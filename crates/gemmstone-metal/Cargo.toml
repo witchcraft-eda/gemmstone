@@ -1,0 +1,21 @@
+[package]
+repository.workspace = true
+name = "gemmstone-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Zero-copy Apple Silicon Unified-Memory Metal compute runtime, shared page-aligned buffer arena, and core FP32 / double-single MSL kernels"
+
+[features]
+default = []
+sparse = ["dep:gemmstone-sparse"]
+
+[dependencies]
+thiserror.workspace = true
+gemmstone-core.workspace = true
+gemmstone-sparse = { workspace = true, optional = true, default-features = false }
+
+[dev-dependencies]
+gemmstone-krylov.workspace = true

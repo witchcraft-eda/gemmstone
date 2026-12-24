@@ -1,0 +1,14 @@
+[package]
+repository.workspace = true
+name = "gemmstone-fixed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Allocation-free pivoted LU solves with fixed array storage"
+
+[dependencies]
+thiserror.workspace = true
+broomstick-core.workspace = true
+broomstick-sum.workspace = true

@@ -1,0 +1,184 @@
+//! Kernel-supported storage types and working-precision arithmetic.
+use broomstick_complex::{Complex, ComplexFactor};
+use broomstick_core::{Arithmetic, Float};
+use broomstick_sum::ProductElement;
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+    impl<R: super::KernelReal> Sealed for super::Complex<R> {}
+}
+
+/// The four scalar representations supported by the linear algebra kernels.
+///
+/// Generic arithmetic can instead use [`broomstick_core::Field`]. This sealed
+/// bound also guarantees dispatch support and an extended-range reduction.
+///
+/// ```compile_fail
+/// use gemmstone_core::KernelScalar;
+/// fn product<T: broomstick_core::Field>(x: T, y: T) -> T {
+///     KernelScalar::mul_fast(x, y)
+/// }
+/// ```
+pub trait KernelScalar: private::Sealed + Arithmetic<Real: KernelReal> + ProductElement {
+    /// Direct product for inner loops. Prefer `*` for complex values near overflow.
+    fn mul_fast(self, rhs: Self) -> Self;
+
+    /// Working-precision quotient, using Smith's formula for complex values.
+    fn div_fast(self, rhs: Self) -> Self;
+}
+
+/// The two supported real kernel precisions.
+pub trait KernelReal: Float + private::Sealed + ComplexFactor {}
+impl KernelReal for f32 {}
+impl KernelReal for f64 {}
+
+impl<T: KernelReal> KernelScalar for T {
+    #[inline]
+    fn mul_fast(self, rhs: Self) -> Self {
+        self * rhs
+    }
+
+    #[inline]
+    fn div_fast(self, rhs: Self) -> Self {
+        self / rhs
+    }
+}
+
+impl<T: KernelReal> KernelScalar for Complex<T> {
+    #[inline]
+    fn mul_fast(self, rhs: Self) -> Self {
+        let re = self.re.mul_add(rhs.re, -(self.im * rhs.im));
+        let im = self.re.mul_add(rhs.im, self.im * rhs.re);
+        Complex { re, im }
+    }
+
+    #[inline]
+    fn div_fast(self, rhs: Self) -> Self {
+        let (mut a, mut b) = (self.re, self.im);
+        let (mut c, mut d) = (rhs.re, rhs.im);
+
+        let half = T::from_f64(0.5);
+        let half_max = T::MAX * half;
+        let ab = a.abs().max(b.abs());
+        let cd = c.abs().max(d.abs());
+        if !ab.is_finite() || !cd.is_finite() {
+            return self / rhs;
+        }
+
+        // A purely real or imaginary divisor needs no cross products.
+        // Halving both components when only one is huge can erase an
+        // exactly representable subnormal in the other component.
+        if d == T::ZERO && c != T::ZERO {
+            return Complex::new(a / c, b / c);
+        }
+        if c == T::ZERO && d != T::ZERO {
+            return Complex::new(b / d, -a / d);
+        }
+
+        let mut post_scale = T::ONE;
+        if cd > half_max {
+            a *= half;
+            b *= half;
+            c *= half;
+            d *= half;
+        } else if ab > half_max {
+            a *= half;
+            b *= half;
+            post_scale = T::ONE + T::ONE;
+        }
+
+        let out = if c.abs() >= d.abs() {
+            let r = d / c;
+            let denom = d.mul_add(r, c);
+            Complex {
+                re: b.mul_add(r, a) / denom,
+                im: (-a).mul_add(r, b) / denom,
+            }
+        } else {
+            let r = c / d;
+            let denom = c.mul_add(r, d);
+            Complex {
+                re: a.mul_add(r, b) / denom,
+                im: b.mul_add(r, -a) / denom,
+            }
+        };
+
+        if post_scale != T::ONE {
+            Complex {
+                re: out.re * post_scale,
+                im: out.im * post_scale,
+            }
+        } else {
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_division_handles_infinite_denominators() {
+        fn check<T: KernelReal>() {
+            let one = Complex::new(T::ONE, T::ZERO);
+            for z in [
+                Complex::new(T::INFINITY, T::ONE),
+                Complex::new(T::ONE, -T::INFINITY),
+            ] {
+                assert_eq!(one.div_fast(z), one / z);
+            }
+            assert_eq!(T::ONE.div_fast(T::INFINITY), T::ZERO);
+        }
+        check::<f32>();
+        check::<f64>();
+    }
+
+    #[test]
+    fn complex_field_fma_and_smith_div() {
+        let a = Complex::from_cartesian(3.0_f64, 4.0);
+        let b = Complex::from_cartesian(1.0_f64, -2.0);
+        let c = Complex::from_cartesian(5.0_f64, 6.0);
+        let ma = Arithmetic::mul_add(a, b, c);
+        assert_eq!(ma, Complex::from_cartesian(16.0, 4.0));
+
+        let big = Complex::from_cartesian(1e200_f64, 1e200);
+        let q = KernelScalar::div_fast(Complex::from_cartesian(2.0e200_f64, 0.0), big);
+        assert!((q.re - 1.0).abs() < 1e-14);
+        assert!((q.im + 1.0).abs() < 1e-14);
+
+        let near_max = Complex::from_cartesian(0.75 * f64::MAX, 0.75 * f64::MAX);
+        let one = KernelScalar::div_fast(near_max, near_max);
+        assert!(
+            (one.re - 1.0).abs() < 1e-14 && one.im.abs() < 1e-14,
+            "got {one:?}"
+        );
+
+        let near_max32 = Complex::from_cartesian(0.75 * f32::MAX, 0.75 * f32::MAX);
+        let one32 = KernelScalar::div_fast(near_max32, near_max32);
+        assert!(
+            (one32.re - 1.0).abs() < 1e-6 && one32.im.abs() < 1e-6,
+            "got {one32:?}"
+        );
+
+        let q_num = KernelScalar::div_fast(near_max, Complex::from_cartesian(2.0, 2.0));
+        assert!((q_num.re - 0.375 * f64::MAX).abs() / f64::MAX < 1e-14);
+        assert!(q_num.im.abs() < 1e-14);
+
+        let q1 = KernelScalar::div_fast(
+            Complex::from_cartesian(10.0_f64, 0.0),
+            Complex::from_cartesian(3.0, 4.0),
+        );
+        assert!((q1.re - 1.2).abs() < 1e-15);
+        assert!((q1.im + 1.6).abs() < 1e-15);
+
+        let q2 = KernelScalar::div_fast(
+            Complex::from_cartesian(10.0_f64, 0.0),
+            Complex::from_cartesian(4.0, 3.0),
+        );
+        assert!((q2.re - 1.6).abs() < 1e-15);
+        assert!((q2.im + 1.2).abs() < 1e-15);
+    }
+}

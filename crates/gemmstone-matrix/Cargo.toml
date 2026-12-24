@@ -1,0 +1,26 @@
+[package]
+repository.workspace = true
+name = "gemmstone-matrix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Owned matrices, columns and structured views with optional accelerated kernels"
+
+[features]
+default = []
+kernels = ["dep:gemmstone-kernels"]
+serde = ["gemmstone-core/serde", "dep:serde"]
+
+[dependencies]
+gemmstone-core.workspace = true
+gemmstone-kernels = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive"] }
+
+[[test]]
+name = "panel"
+required-features = ["kernels"]
+
+[[test]]
+name = "structured"
+required-features = ["kernels"]

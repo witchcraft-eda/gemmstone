@@ -1,0 +1,593 @@
+//! Stages 2–4 of KLU-style sparse LU (`factor`, fast pattern-reusing `refactor`,
+//! `solve_in_place`) supporting Block Triangular Form (BTF), `1 × 1` singleton bypass,
+//! parallel independent BTF diagonal block factorization/refactorization via `Executor` fission,
+//! and composable sparse `ProductAccumulator` backward error / iterative refinement.
+
+mod diagnostics;
+mod scalar;
+mod solve;
+mod supernodal;
+mod tape;
+
+pub use diagnostics::{
+    compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
+    compressed_hermitian_norm_1_with_scratch, compressed_norm_1, compressed_norm_1_scratch_req,
+    compressed_norm_1_with_scratch, sparse_backward_error_with_residuals,
+    sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
+    sparse_componentwise_backward_error_trans,
+    sparse_componentwise_backward_error_trans_with_scratch,
+    sparse_componentwise_backward_error_with_scratch,
+};
+
+use std::sync::Arc;
+
+use crate::compressed::{CompressedView, Major};
+use crate::index::SparseIndex;
+use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
+use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
+use gemmstone_core::SolveError;
+use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, StackReq};
+
+use self::tape::{RefactorTape, SupernodalRefactorPlan};
+
+const UNPIVOTED: usize = usize::MAX;
+
+#[inline]
+fn div_with_inv<T: KernelScalar>(v: T, diag: T, inv_diag: T, use_mul: bool) -> T {
+    if use_mul {
+        let m = v * inv_diag;
+        if m.is_finite() {
+            m
+        } else {
+            KernelScalar::div_fast(v, diag)
+        }
+    } else {
+        KernelScalar::div_fast(v, diag)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BlockFactor<T: KernelScalar, I: SparseIndex> {
+    size: usize,
+    l_ptrs: Vec<usize>,
+    l_indices: Vec<I>,
+    l_values: Vec<T>,
+    u_ptrs: Vec<usize>,
+    u_indices: Vec<I>,
+    u_values: Vec<T>,
+    u_diag: Vec<T>,
+    /// Local row permutation inside the diagonal block: `row_perm[k]` is block-local row at step `k`.
+    row_perm: Vec<usize>,
+    inv_row_perm: Vec<usize>,
+    /// Pre-resolved branchless scatter/elimination tape for fast zero-alloc `refactor`.
+    tape: RefactorTape,
+    /// Supernodal `SME2` frontal plan for large 2D/3D PEX & coupled blocks.
+    snode_plan: SupernodalRefactorPlan<T>,
+}
+
+impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
+    fn new(size: usize, est_nnz: usize) -> Self {
+        Self {
+            size,
+            l_ptrs: vec![0; size + 1],
+            l_indices: Vec::with_capacity(est_nnz),
+            l_values: Vec::with_capacity(est_nnz),
+            u_ptrs: vec![0; size + 1],
+            u_indices: Vec::with_capacity(est_nnz),
+            u_values: Vec::with_capacity(est_nnz),
+            u_diag: vec![T::ZERO; size],
+            row_perm: vec![0; size],
+            inv_row_perm: vec![UNPIVOTED; size],
+            tape: RefactorTape::default(),
+            snode_plan: SupernodalRefactorPlan::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn factor_block(
+        &mut self,
+        col_ptrs: &[usize],
+        local_rows: &[I],
+        src_indices: &[usize],
+        supernodes: &[(usize, usize)],
+        mat_values: &[T],
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let n = self.size;
+        if !supernodes.is_empty() {
+            let pw_cap = MAX_SUPERNODE_PANEL;
+            let need = StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN)
+                .and(StackReq::new_aligned::<T>(pw_cap * pw_cap, LANE_ALIGN))
+                .and(StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n));
+            if stack.can_hold(need) {
+                return self.factor_block_supernodal(
+                    col_ptrs,
+                    local_rows,
+                    src_indices,
+                    supernodes,
+                    mat_values,
+                    options,
+                    pw_cap,
+                    exec,
+                    stack,
+                );
+            }
+        }
+        self.factor_block_scalar(
+            col_ptrs,
+            local_rows,
+            src_indices,
+            mat_values,
+            options,
+            exec,
+            stack,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+enum BlockNumeric<T: KernelScalar, I: SparseIndex> {
+    Singleton(T),
+    Factor(Box<BlockFactor<T, I>>),
+}
+
+/// Persistent numeric sparse LU factors for `P * A * Q` (single block or BTF multi-block).
+///
+/// Growable factor buffers live inside `NumericLu` and retain capacity across calls;
+/// all per-column scatter, DFS reachability, and solve workspaces come strictly from `&mut MemStack`.
+#[derive(Clone, Debug)]
+pub struct NumericLu<T: KernelScalar, I: SparseIndex = usize> {
+    n: usize,
+    plan: Arc<()>,
+    pub(super) valid: bool,
+    blocks: Vec<BlockNumeric<T, I>>,
+    off_values: Vec<T>,
+}
+
+/// Safe, zero-allocation parallel block execution using `Executor::join` binary fission
+/// weighted by block work (`nnz`), keeping 128-byte-aligned disjoint sub-stacks.
+fn par_for_blocks<T, I, F>(
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    sym_blocks: &[BlockSymbolic<I>],
+    num_blocks: &mut [BlockNumeric<T, I>],
+    f: &F,
+) -> Result<bool, SolveError>
+where
+    T: KernelScalar,
+    I: SparseIndex,
+    F: Fn(
+            &BlockSymbolic<I>,
+            &mut BlockNumeric<T, I>,
+            Executor<'_>,
+            &mut MemStack,
+        ) -> Result<bool, SolveError>
+        + Sync,
+{
+    if exec.lanes() <= 1 || num_blocks.len() <= 1 {
+        let mut any_flag = false;
+        for (sb, nb) in sym_blocks.iter().zip(num_blocks.iter_mut()) {
+            exec.check_cancelled()?;
+            any_flag |= f(sb, nb, exec, stack)?;
+        }
+        return Ok(any_flag);
+    }
+
+    let total_weight: usize = sym_blocks.iter().map(BlockSymbolic::work_weight).sum();
+    let left_lanes = exec.lanes() / 2;
+    let target = (total_weight * left_lanes) / exec.lanes();
+    let mut acc = 0usize;
+    let mut mid = 1usize;
+    for (idx, sb) in sym_blocks.iter().enumerate().take(sym_blocks.len() - 1) {
+        acc += sb.work_weight();
+        mid = idx + 1;
+        if acc >= target {
+            break;
+        }
+    }
+
+    let (sl, sr) = sym_blocks.split_at(mid);
+    let (nl, nr) = num_blocks.split_at_mut(mid);
+    let (rl, rr) = exec.join(
+        stack,
+        |le, ls| par_for_blocks(le, ls, sl, nl, f),
+        |re, rs| par_for_blocks(re, rs, sr, nr, f),
+    );
+    Ok(rl? | rr?)
+}
+
+impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
+    /// Stage 2: Gilbert-Peierls sparse LU factorization across all BTF blocks
+    /// (parallelized across independent BTF diagonal blocks when `exec.lanes() > 1`).
+    pub fn factor(
+        mat: CompressedView<'_, T, I>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        let blocks = symbolic
+            .blocks
+            .iter()
+            .map(|sb| match sb {
+                BlockSymbolic::Singleton { .. } => BlockNumeric::Singleton(T::ZERO),
+                BlockSymbolic::Block { size, est_nnz, .. } => {
+                    BlockNumeric::Factor(Box::new(BlockFactor::new(*size, *est_nnz)))
+                }
+            })
+            .collect();
+        let mut lu = Self {
+            n: symbolic.nrows(),
+            plan: Arc::clone(&symbolic.plan),
+            valid: false,
+            blocks,
+            off_values: vec![T::ZERO; symbolic.off_src_indices.len()],
+        };
+        lu.factor_into(mat, symbolic, options, exec, stack)?;
+        Ok(lu)
+    }
+
+    fn check_plan(&self, symbolic: &SymbolicLu<I>) -> Result<(), SolveError> {
+        if self.n != symbolic.nrows() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.n, self.n),
+                actual: (symbolic.nrows(), symbolic.nrows()),
+            });
+        }
+        if !Arc::ptr_eq(&self.plan, &symbolic.plan) {
+            return Err(SolveError::SymbolicMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_factors(&self, symbolic: &SymbolicLu<I>) -> Result<(), SolveError> {
+        self.check_plan(symbolic)?;
+        if !self.valid {
+            return Err(SolveError::InvalidFactorization);
+        }
+        Ok(())
+    }
+
+    /// Re-run full Stage 2 factorization using the original symbolic plan or a clone.
+    /// A failure after mutation invalidates the factors until the next successful build.
+    pub fn factor_into(
+        &mut self,
+        mat: CompressedView<'_, T, I>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.check_plan(symbolic)?;
+        validate_csc_square(mat, symbolic)?;
+        exec.check_cancelled()?;
+        self.valid = false;
+
+        let vals = mat.values();
+        for (dst, &src) in self
+            .off_values
+            .iter_mut()
+            .zip(symbolic.off_src_indices.iter())
+        {
+            let v = vals[src];
+            if !v.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            *dst = v;
+        }
+
+        let min_piv = T::Real::from_f64(options.min_pivot_abs);
+        par_for_blocks(
+            exec,
+            stack,
+            &symbolic.blocks,
+            &mut self.blocks,
+            &|sb, nb, block_exec, s| match (sb, nb) {
+                (BlockSymbolic::Singleton { offset, diag_src }, BlockNumeric::Singleton(d)) => {
+                    let Some(src) = *diag_src else {
+                        return Err(SolveError::singular(
+                            symbolic.col_perm()[*offset].to_usize(),
+                        ));
+                    };
+                    let v = vals[src];
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    if v == T::ZERO || v.abs() < min_piv {
+                        return Err(SolveError::singular(
+                            symbolic.col_perm()[*offset].to_usize(),
+                        ));
+                    }
+                    *d = v;
+                    Ok(false)
+                }
+                (
+                    BlockSymbolic::Block {
+                        offset,
+                        col_ptrs,
+                        local_rows,
+                        src_indices,
+                        supernodes,
+                        ..
+                    },
+                    BlockNumeric::Factor(bf),
+                ) => {
+                    bf.factor_block(
+                        col_ptrs,
+                        local_rows,
+                        src_indices,
+                        supernodes,
+                        vals,
+                        options,
+                        block_exec,
+                        s,
+                    )
+                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))?;
+                    Ok(false)
+                }
+                _ => Err(SolveError::NonSquare),
+            },
+        )?;
+
+        exec.check_cancelled()?;
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Stage 3: Fast numeric refactorization reusing existing pivot permutations and `L`/`U`
+    /// sparsity patterns across all BTF blocks (**zero heap allocations** on `Reused`).
+    ///
+    /// Runs independent BTF blocks in parallel when `exec.lanes() > 1`. If any block's diagonal
+    /// pivot becomes unstable, that block automatically repivots via full `factor_block` and
+    /// `refactor` returns `Ok(RefactorStatus::Repivoted)`. After a failed numeric update,
+    /// solves are rejected and the next refactor rebuilds all blocks.
+    pub fn refactor(
+        &mut self,
+        mat: CompressedView<'_, T, I>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<RefactorStatus, SolveError> {
+        // A failed update can leave partially written blocks and stale tapes.
+        // Never replay them, even if the previous pivot order would work again.
+        if !self.valid {
+            self.factor_into(mat, symbolic, options, exec, stack)?;
+            return Ok(RefactorStatus::Repivoted);
+        }
+        self.check_plan(symbolic)?;
+        validate_csc_square(mat, symbolic)?;
+        exec.check_cancelled()?;
+        self.valid = false;
+
+        let vals = mat.values();
+        for (dst, &src) in self
+            .off_values
+            .iter_mut()
+            .zip(symbolic.off_src_indices.iter())
+        {
+            let v = vals[src];
+            if !v.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            *dst = v;
+        }
+
+        let min_piv = T::Real::from_f64(options.min_pivot_abs);
+        let any_repivoted = par_for_blocks(
+            exec,
+            stack,
+            &symbolic.blocks,
+            &mut self.blocks,
+            &|sb, nb, block_exec, s| match (sb, nb) {
+                (BlockSymbolic::Singleton { offset, diag_src }, BlockNumeric::Singleton(d)) => {
+                    let Some(src) = *diag_src else {
+                        return Err(SolveError::singular(
+                            symbolic.col_perm()[*offset].to_usize(),
+                        ));
+                    };
+                    let v = vals[src];
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    if v == T::ZERO || v.abs() < min_piv {
+                        return Err(SolveError::singular(
+                            symbolic.col_perm()[*offset].to_usize(),
+                        ));
+                    }
+                    *d = v;
+                    Ok(false)
+                }
+                (
+                    BlockSymbolic::Block {
+                        offset,
+                        col_ptrs,
+                        local_rows,
+                        src_indices,
+                        supernodes,
+                        ..
+                    },
+                    BlockNumeric::Factor(bf),
+                ) => bf
+                    .refactor_block(
+                        col_ptrs,
+                        local_rows,
+                        src_indices,
+                        supernodes,
+                        vals,
+                        options,
+                        block_exec,
+                        s,
+                    )
+                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize())),
+                _ => Err(SolveError::NonSquare),
+            },
+        )?;
+
+        exec.check_cancelled()?;
+        self.valid = true;
+        if any_repivoted {
+            Ok(RefactorStatus::Repivoted)
+        } else {
+            Ok(RefactorStatus::Reused)
+        }
+    }
+
+    /// Freeze a factored `NumericLu` for solve-only reuse (`solve_in_place` /
+    /// `solve_vec_in_place`), releasing refactor-only `inv_row_perm`, `RefactorTape`,
+    /// and `SupernodalRefactorPlan` storage plus excess L/U buffer capacity.
+    pub fn freeze(&mut self) {
+        for blk in &mut self.blocks {
+            if let BlockNumeric::Factor(f) = blk {
+                f.inv_row_perm = Vec::new();
+                f.tape = RefactorTape::default();
+                f.snode_plan = SupernodalRefactorPlan::default();
+                f.l_indices.shrink_to_fit();
+                f.l_values.shrink_to_fit();
+                f.u_indices.shrink_to_fit();
+                f.u_values.shrink_to_fit();
+            }
+        }
+        self.off_values.shrink_to_fit();
+    }
+
+    /// Order of the square matrix represented by these factors.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.n
+    }
+
+    /// Total strictly-lower nonzeros stored across all diagonal blocks of `L`.
+    #[inline]
+    pub fn l_nnz(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| match b {
+                BlockNumeric::Singleton(_) => 0,
+                BlockNumeric::Factor(bf) => bf.l_values.len(),
+            })
+            .sum()
+    }
+
+    /// Total nonzeros stored across all diagonal blocks of `U` (including diagonals & singletons).
+    #[inline]
+    pub fn u_nnz(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| match b {
+                BlockNumeric::Singleton(_) => 1,
+                BlockNumeric::Factor(bf) => bf.u_values.len() + bf.u_diag.len(),
+            })
+            .sum()
+    }
+
+    /// Number of off-diagonal upper-BTF entries retained outside diagonal blocks.
+    #[inline]
+    pub fn off_diag_nnz(&self) -> usize {
+        self.off_values.len()
+    }
+}
+
+fn validate_csc_square<T, I: SparseIndex>(
+    mat: CompressedView<'_, T, I>,
+    symbolic: &SymbolicLu<I>,
+) -> Result<(), SolveError> {
+    if mat.nrows() != mat.ncols() {
+        return Err(SolveError::NonSquare);
+    }
+    if mat.nrows() != symbolic.nrows() {
+        return Err(SolveError::DimensionMismatch {
+            expected: (symbolic.nrows(), symbolic.nrows()),
+            actual: mat.shape(),
+        });
+    }
+    if mat.major() != Major::Col
+        || mat.nnz() != symbolic.nnz()
+        || mat.pattern_hash() != symbolic.pattern_hash()
+    {
+        return Err(SolveError::SymbolicMismatch);
+    }
+    Ok(())
+}
+
+/// In-place allocation-free sort of a sparse column's `(indices, values)` by ascending index.
+fn sort_sparse_lane<T: Copy, I: SparseIndex>(indices: &mut [I], values: &mut [T]) {
+    let len = indices.len();
+    if len <= 1 {
+        return;
+    }
+    if len <= 24 {
+        for i in 1..len {
+            let key_i = indices[i];
+            let key_v = values[i];
+            let mut j = i;
+            while j > 0 && indices[j - 1] > key_i {
+                indices[j] = indices[j - 1];
+                values[j] = values[j - 1];
+                j -= 1;
+            }
+            indices[j] = key_i;
+            values[j] = key_v;
+        }
+        return;
+    }
+    if len <= 701 {
+        const GAPS: &[usize] = &[301, 132, 57, 23, 10, 4, 1];
+        for &gap in GAPS {
+            if gap >= len {
+                continue;
+            }
+            for i in gap..len {
+                let key_i = indices[i];
+                let key_v = values[i];
+                let mut j = i;
+                while j >= gap && indices[j - gap] > key_i {
+                    indices[j] = indices[j - gap];
+                    values[j] = values[j - gap];
+                    j -= gap;
+                }
+                indices[j] = key_i;
+                values[j] = key_v;
+            }
+        }
+        return;
+    }
+    let sift_down = |indices: &mut [I], values: &mut [T], mut root: usize, end: usize| {
+        loop {
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let right = left + 1;
+            let mut largest = root;
+            if indices[left] > indices[largest] {
+                largest = left;
+            }
+            if right < end && indices[right] > indices[largest] {
+                largest = right;
+            }
+            if largest == root {
+                break;
+            }
+            indices.swap(root, largest);
+            values.swap(root, largest);
+            root = largest;
+        }
+    };
+    for start in (0..len / 2).rev() {
+        sift_down(indices, values, start, len);
+    }
+    for end in (1..len).rev() {
+        indices.swap(0, end);
+        values.swap(0, end);
+        sift_down(indices, values, 0, end);
+    }
+}

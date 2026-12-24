@@ -1,0 +1,677 @@
+//! Primitive scalar packing, cache-blocked traversal, and Apple SME2/NEON dispatch.
+//! All packing and tile scratch is carved from caller-supplied `&mut MemStack`.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod neon;
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+mod sme2;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(test, all(target_os = "macos", not(miri)))
+))]
+use neon::{pack_native_rows, pack_panel};
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+use sme2::{self as sme, SourceA, SourceB};
+
+use crate::Accum;
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+use gemmstone_core::LANE_ALIGN;
+use gemmstone_core::{KernelReal, MatrixView, MatrixViewMut, MemStack, StackReq};
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+mod wide;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+mod cached;
+
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+mod traversal;
+
+/// Connects each supported primitive representation (`f32`, `f64`) to its packers and microkernels.
+pub(crate) trait NativeScalar: KernelReal {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(test, all(target_os = "macos", not(miri)))
+    ))]
+    /// # Safety
+    /// See the checked caller in `neon::pack_panel` and the panel contract in `pack_neon`.
+    unsafe fn pack<const MR: usize>(
+        source: *const Self,
+        rs: usize,
+        cs: usize,
+        rows: usize,
+        inner: usize,
+        out: *mut Self,
+    );
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(test, all(target_os = "macos", not(miri)))
+    ))]
+    /// # Safety
+    /// `ptr` must point to `len` initialized writable elements where `len` is a multiple of 4.
+    unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self);
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[inline]
+    fn wide_scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
+        let _ = (rows, depth, cols);
+        StackReq::EMPTY
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[inline]
+    fn wide_product<Q: KernelReal, T: KernelReal>(
+        left: MatrixView<'_, Q>,
+        right: MatrixView<'_, T>,
+        output: MatrixViewMut<'_, Self>,
+        map: impl Fn(Q) -> Self + Copy,
+        accum: Accum,
+        alpha: Self,
+        stack: &mut MemStack,
+    ) -> bool {
+        let _ = (left, right, output, map, accum, alpha, stack);
+        false
+    }
+
+    fn scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq;
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute<Q: KernelReal, T: KernelReal>(
+        left: MatrixView<'_, Q>,
+        right: MatrixView<'_, T>,
+        output: MatrixViewMut<'_, Self>,
+        a: impl Fn(Q) -> Self + Copy,
+        b: impl Fn(T) -> Self + Copy,
+        accum: Accum,
+        alpha: Self,
+        stack: &mut MemStack,
+    ) -> bool;
+}
+
+macro_rules! scalar {
+    ($ty:ty, $mr:literal, $nr:literal, $kernel:ident, $packer:ident, $scaler:ident, $scatter:ident, $double:literal; $($extra:item)*) => {
+        impl NativeScalar for $ty {
+            $($extra)*
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(test, all(target_os = "macos", not(miri)))
+            ))]
+            #[inline]
+            unsafe fn pack<const MR: usize>(
+                source: *const Self,
+                rs: usize,
+                cs: usize,
+                rows: usize,
+                inner: usize,
+                out: *mut Self,
+            ) {
+                // SAFETY: the caller supplies the checked panel contract.
+                unsafe {
+                    neon::$packer::<MR>(source, rs, cs, rows, inner, out);
+                }
+            }
+
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(test, all(target_os = "macos", not(miri)))
+            ))]
+            #[inline]
+            unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self) {
+                // SAFETY: caller guarantees `len` initialized writable elements in multiples of 4.
+                unsafe {
+                    neon::$scaler(ptr, len, alpha);
+                }
+            }
+
+            fn scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
+                let port = crate::portable::scratch_req::<$ty>(rows, depth, cols);
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+                {
+                    port
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+                {
+                    if rows < $mr / 2 || cols < $nr / 2 || depth < 16 || !sme::available($double) {
+                        return port;
+                    }
+                    fn for_orient(m: usize, k: usize, n: usize) -> StackReq {
+                        let wide_req = <$ty as NativeScalar>::wide_scratch_req(m, k, n);
+                        let direct_req = {
+                            let blocks = traversal::DirectBlocks::preferred(m, k, n, n, $double);
+                            StackReq::new_aligned::<[$ty; 32]>(blocks.panels(), LANE_ALIGN)
+                        };
+                        let (kc, nb, mb) = if k <= 32 && n <= 32 {
+                            (32, 32 / $nr, 1)
+                        } else if k <= 32 && n <= 64 {
+                            (32, 64 / $nr, 1)
+                        } else if k <= 32 && n <= 128 {
+                            if $double && m > 128 {
+                                (32, 128 / $nr, 4)
+                            } else {
+                                (32, 128 / $nr, 1)
+                            }
+                        } else if k <= 32 {
+                            if $double && m > 128 {
+                                (32, 256 / $nr, 8)
+                            } else {
+                                (32, 256 / $nr, 1)
+                            }
+                        } else if k <= 64 && n <= 64 {
+                            (64, 64 / $nr, 2)
+                        } else if k <= 128 && n <= 128 {
+                            (128, 128 / $nr, 4)
+                        } else {
+                            (128, 256 / $nr, 8)
+                        };
+                        let run_req = StackReq::new_aligned::<[$ty; $mr]>(kc * mb, LANE_ALIGN)
+                            .and(StackReq::new_aligned::<[$ty; $nr]>(kc * nb, LANE_ALIGN))
+                            .and(StackReq::new_aligned::<[[$ty; $nr]; $mr]>(
+                                mb * nb,
+                                LANE_ALIGN,
+                            ));
+                        wide_req.or(direct_req).or(run_req)
+                    }
+                    port.or(for_orient(rows, depth, cols))
+                        .or(for_orient(cols, depth, rows))
+                }
+            }
+
+            #[inline(always)]
+            fn compute<Q: KernelReal, T: KernelReal>(
+                left: MatrixView<'_, Q>,
+                right: MatrixView<'_, T>,
+                output: MatrixViewMut<'_, $ty>,
+                a: impl Fn(Q) -> Self + Copy,
+                b: impl Fn(T) -> Self + Copy,
+                accum: Accum,
+                alpha: Self,
+                stack: &mut MemStack,
+            ) -> bool {
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+                {
+                    let _ = (left, right, output, a, b, accum, alpha, stack);
+                    false
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+                {
+                    if !left.layout().is_non_negative_strides()
+                        || !right.layout().is_non_negative_strides()
+                        || !output.layout().is_non_negative_strides()
+                        || !alpha.is_finite()
+                        || left.nrows() < $mr / 2
+                        || right.ncols() < $nr / 2
+                        || left.ncols() < 16
+                        || !sme::available($double)
+                    {
+                        return false;
+                    }
+
+                    fn run_req(kc: usize, nb: usize, mb: usize) -> StackReq {
+                        StackReq::new_aligned::<[$ty; $mr]>(kc * mb, LANE_ALIGN)
+                            .and(StackReq::new_aligned::<[$ty; $nr]>(kc * nb, LANE_ALIGN))
+                            .and(StackReq::new_aligned::<[[$ty; $nr]; $mr]>(
+                                mb * nb,
+                                LANE_ALIGN,
+                            ))
+                    }
+
+                    #[inline(never)]
+                    #[allow(clippy::too_many_arguments)]
+                    fn run<Q: KernelReal, T: KernelReal>(
+                        left: MatrixView<'_, Q>,
+                        right: MatrixView<'_, T>,
+                        mut output: MatrixViewMut<'_, $ty>,
+                        a: impl Fn(Q) -> $ty + Copy,
+                        b: impl Fn(T) -> $ty + Copy,
+                        accum: Accum,
+                        alpha: $ty,
+                        kc_cap: usize,
+                        nb_cap: usize,
+                        mb_cap: usize,
+                        stack: &mut MemStack,
+                    ) -> bool {
+                        let (kc_cap, nb_cap, mb_cap) = if stack.can_hold(run_req(kc_cap, nb_cap, mb_cap)) {
+                            (kc_cap, nb_cap, mb_cap)
+                        } else if stack.can_hold(run_req(32, 32 / $nr, 1)) {
+                            (32, 32 / $nr, 1)
+                        } else {
+                            return false;
+                        };
+                        let (pa, stack) =
+                            stack.make_aligned_uninit::<[$ty; $mr]>(kc_cap * mb_cap, LANE_ALIGN);
+                        let (pb, stack) =
+                            stack.make_aligned_uninit::<[$ty; $nr]>(kc_cap * nb_cap, LANE_ALIGN);
+                        let (tiles, _) = stack
+                            .make_aligned_uninit::<[[$ty; $nr]; $mr]>(mb_cap * nb_cap, LANE_ALIGN);
+
+                        let scaled_a = move |x: Q| alpha * a(x);
+                        let brs = right.strides().0 as usize;
+                        let bcs = right.strides().1 as usize;
+                        let b_stride = brs
+                            .checked_mul(std::mem::size_of::<$ty>())
+                            .and_then(|bytes| bytes.checked_mul(64));
+                        let direct_b = bcs == 1
+                            && b_stride.is_some()
+                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>();
+                        let b_flags = (if direct_b { b_stride.unwrap() | 4 } else { 0 })
+                            | if $double && sme::sme2_available() { 64 } else { 0 };
+                        let ars = left.strides().0 as usize;
+                        let acs = left.strides().1 as usize;
+                        let a_row_bytes = ars.checked_mul(std::mem::size_of::<$ty>());
+                        let source_a = matches!(acs, 1 | 3)
+                            && a_row_bytes.is_some()
+                            && std::any::TypeId::of::<Q>() == std::any::TypeId::of::<$ty>();
+                        let b_row_bytes = brs.checked_mul(std::mem::size_of::<$ty>());
+                        let source_b = matches!(bcs, 1 | 3)
+                            && b_row_bytes.is_some()
+                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>();
+                        let crs = output.strides().0 as usize;
+                        let ccs = output.strides().1 as usize;
+                        let c_row_bytes = crs.checked_mul(std::mem::size_of::<$ty>());
+                        let short_cpu_scatter = $double
+                            && left.ncols() <= 32
+                            && left.nrows() > 128
+                            && right.ncols() > 32
+                            && ccs == 3;
+                        let stream_scatter =
+                            !short_cpu_scatter && matches!(ccs, 1 | 3) && c_row_bytes.is_some();
+                        let direct_c = accum == Accum::Replace
+                            && !short_cpu_scatter
+                            && ccs == 3
+                            && left.ncols() <= 32
+                            && c_row_bytes.is_some();
+                        let row_blocks = left.nrows().div_ceil(mb_cap * $mr);
+                        let depth_blocks = left.ncols().div_ceil(kc_cap);
+                        let blocks = row_blocks
+                            .checked_mul(depth_blocks)
+                            .expect("bounded block count");
+                        for jc in (0..right.ncols()).step_by(nb_cap * $nr) {
+                            let nc = (nb_cap * $nr).min(right.ncols() - jc);
+                            let count = nc.div_ceil($nr);
+                            let retain_c = traversal::retain_c(traversal::Traffic {
+                                rows: left.nrows(),
+                                depth: left.ncols(),
+                                cols: nc,
+                                row_blocks,
+                                depth_blocks,
+                                padded_rows: left.nrows().div_ceil($mr) * $mr,
+                                padded_cols: count * $nr,
+                                input_bytes: std::mem::size_of::<T>(),
+                                scalar_bytes: std::mem::size_of::<$ty>(),
+                                b_strides: (brs, bcs),
+                                c_strides: (crs, ccs),
+                                direct_b,
+                            });
+                            let mut packed_pc = usize::MAX;
+                            for block in 0..blocks {
+                                let (ib, pb_index) = if retain_c {
+                                    (block / depth_blocks, block % depth_blocks)
+                                } else {
+                                    (block % row_blocks, block / row_blocks)
+                                };
+                                let ic = ib * mb_cap * $mr;
+                                let pc = pb_index * kc_cap;
+                                let mc = (mb_cap * $mr).min(left.nrows() - ic);
+                                let kc = kc_cap.min(left.ncols() - pc);
+                                let row_panels = mc.div_ceil($mr);
+                                let b_descriptor = SourceB {
+                                    // SAFETY: pc/jc select the checked B rectangle.
+                                    source: unsafe {
+                                        right.as_ptr().add(pc * brs + jc * bcs).cast::<$ty>()
+                                    },
+                                    row_bytes: b_row_bytes.unwrap_or(0),
+                                    packed: pb.as_mut_ptr().cast::<$ty>(),
+                                    column_stride: bcs,
+                                };
+                                let mut call_flags = b_flags;
+                                let right_pointer = if direct_b {
+                                    // SAFETY: exact primitive scalar identity with non-negative strides.
+                                    unsafe { right.as_ptr().add(pc * brs + jc).cast::<$ty>() }
+                                } else if packed_pc != pc && source_b {
+                                    packed_pc = pc;
+                                    call_flags |= 16;
+                                    (&b_descriptor as *const SourceB<$ty>).cast::<$ty>()
+                                } else {
+                                    if packed_pc != pc {
+                                        for j in (0..nc).step_by($nr) {
+                                            let start = j / $nr * kc;
+                                            pack_panel(
+                                                right.transpose(),
+                                                jc + j,
+                                                pc,
+                                                $nr.min(nc - j),
+                                                kc,
+                                                &mut pb[start..start + kc],
+                                                b,
+                                                Some(1.0),
+                                            );
+                                        }
+                                        packed_pc = pc;
+                                    }
+                                    pb.as_ptr().cast::<$ty>()
+                                };
+                                let a_descriptor = SourceA {
+                                    // SAFETY: ic/pc select a checked logical cell.
+                                    source: unsafe {
+                                        left.as_ptr().add(ic * ars + pc * acs).cast::<$ty>()
+                                    },
+                                    row_bytes: a_row_bytes.unwrap_or(0),
+                                    packed: pa.as_mut_ptr().cast::<$ty>(),
+                                    rows: mc,
+                                    column_stride: acs,
+                                    alpha,
+                                };
+                                let left_pointer = if source_a {
+                                    call_flags |= 8;
+                                    (&a_descriptor as *const SourceA<$ty>).cast::<$ty>()
+                                } else {
+                                    pack_native_rows(left, ic, pc, mc, kc, pa, scaled_a, Some(alpha))
+                                        .as_ptr()
+                                        .cast()
+                                };
+                                // SAFETY: bounded initialized panels or checked descriptors and
+                                // 128-byte-aligned private scratch carved from MemStack.
+                                let ok = unsafe {
+                                    sme::$kernel(
+                                        left_pointer,
+                                        right_pointer,
+                                        if direct_c {
+                                            output
+                                                .as_mut_ptr()
+                                                .add(ic * crs + jc * ccs)
+                                                .cast::<$ty>()
+                                        } else {
+                                            tiles.as_mut_ptr().cast()
+                                        },
+                                        kc,
+                                        nc,
+                                        if direct_c { c_row_bytes.unwrap() } else { 128 },
+                                        if direct_c { mc } else { row_panels * $mr },
+                                        (if direct_c { 32 } else { 2 })
+                                            | call_flags
+                                            | usize::from(retain_c && pc != 0),
+                                    )
+                                };
+                                if ok == 0 {
+                                    return false;
+                                }
+                                if direct_c {
+                                    continue;
+                                }
+                                if !retain_c || pb_index + 1 == depth_blocks {
+                                    let add_to_c = accum == Accum::Add || (!retain_c && pc != 0);
+                                    if stream_scatter {
+                                        // SAFETY: successful SME computation wrote complete dense tiles.
+                                        let ok = unsafe {
+                                            sme::$scatter(
+                                                tiles.as_ptr().cast(),
+                                                output
+                                                    .as_mut_ptr()
+                                                    .add(ic * crs + jc * ccs)
+                                                    .cast::<$ty>(),
+                                                nc,
+                                                c_row_bytes.unwrap(),
+                                                mc,
+                                                ccs,
+                                                usize::from(add_to_c),
+                                            )
+                                        };
+                                        if ok == 0 {
+                                            return false;
+                                        }
+                                        continue;
+                                    }
+                                    // SAFETY: successful call initialized this dense prefix of tiles.
+                                    let initialized = unsafe {
+                                        std::slice::from_raw_parts(
+                                            tiles.as_ptr().cast::<[[$ty; $nr]; $mr]>(),
+                                            count * row_panels,
+                                        )
+                                    };
+                                    for (panel, tile) in initialized.iter().enumerate() {
+                                        let i = panel / count * $mr;
+                                        let j = panel % count * $nr;
+                                        crate::portable::scatter::tile(
+                                            &mut output,
+                                            ic + i,
+                                            jc + j,
+                                            tile,
+                                            $mr.min(mc - i),
+                                            $nr.min(nc - j),
+                                            add_to_c,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    }
+
+                    #[inline(never)]
+                    #[allow(clippy::too_many_arguments)]
+                    fn run_direct<Q: KernelReal, T: KernelReal>(
+                        left: MatrixView<'_, Q>,
+                        right: MatrixView<'_, T>,
+                        mut output: MatrixViewMut<'_, $ty>,
+                        a: impl Fn(Q) -> $ty + Copy,
+                        accum: Accum,
+                        alpha: $ty,
+                        b_flags: usize,
+                        stack: &mut MemStack,
+                    ) -> bool {
+                        let brs = right.strides().0 as usize;
+                        let blocks = traversal::DirectBlocks::preferred(
+                            left.nrows(), left.ncols(), right.ncols(), brs, $double,
+                        );
+                        let Some(blocks) = blocks.fitting(|panels| {
+                            stack.can_hold(StackReq::new_aligned::<[$ty; 32]>(panels, LANE_ALIGN))
+                        }) else {
+                            return false;
+                        };
+                        let kc_cap = blocks.depth;
+                        let mc_cap = blocks.rows;
+                        let nc_cap = blocks.packed_cols.unwrap_or(right.ncols());
+                        let (scratch, stack) =
+                            stack.make_aligned_uninit::<[$ty; 32]>(kc_cap * (mc_cap / 32), LANE_ALIGN);
+                        let (pb, _) = stack.make_aligned_uninit::<[$ty; 32]>(
+                            kc_cap * (blocks.packed_cols.unwrap_or(0) / 32), LANE_ALIGN,
+                        );
+
+                        let rs = output.strides().0 as usize;
+                        let Some(row_bytes) = rs.checked_mul(std::mem::size_of::<$ty>()) else {
+                            return false;
+                        };
+                        let ars = left.strides().0 as usize;
+                        let acs = left.strides().1 as usize;
+                        let scaled_a = move |x: Q| alpha * a(x);
+                        let source_row_bytes = ars.checked_mul(std::mem::size_of::<$ty>());
+                        let source_a = matches!(acs, 1 | 3)
+                            && source_row_bytes.is_some()
+                            && std::any::TypeId::of::<Q>() == std::any::TypeId::of::<$ty>();
+                        for pc in (0..left.ncols()).step_by(kc_cap) {
+                            let kc = kc_cap.min(left.ncols() - pc);
+                            let acc_flag = usize::from(accum == Accum::Add || pc != 0);
+                            for jc in (0..right.ncols()).step_by(nc_cap) {
+                                let nc = nc_cap.min(right.ncols() - jc);
+                                let b_descriptor = SourceB {
+                                    // SAFETY: pc/jc select a logical B cell. The caller checked
+                                    // both the scalar type and the encoded byte stride.
+                                    source: unsafe {
+                                        right.as_ptr().add(pc * brs + jc).cast::<$ty>()
+                                    },
+                                    row_bytes: brs * size_of::<$ty>(),
+                                    packed: pb.as_mut_ptr().cast::<$ty>(),
+                                    column_stride: 1,
+                                };
+                                for ic in (0..left.nrows()).step_by(mc_cap) {
+                                    let mc = mc_cap.min(left.nrows() - ic);
+                                    let descriptor = SourceA {
+                                        // SAFETY: ic/pc select a logical input cell.
+                                        source: unsafe {
+                                            left.as_ptr().add(ic * ars + pc * acs).cast::<$ty>()
+                                        },
+                                        row_bytes: source_row_bytes.unwrap_or(0),
+                                        packed: scratch.as_mut_ptr().cast::<$ty>(),
+                                        rows: mc,
+                                        column_stride: acs,
+                                        alpha,
+                                    };
+                                    let (left_pointer, a_flags) = if source_a {
+                                        ((&descriptor as *const SourceA<$ty>).cast::<$ty>(), 8)
+                                    } else {
+                                        (
+                                            pack_native_rows(
+                                                left, ic, pc, mc, kc, scratch, scaled_a, Some(alpha),
+                                            )
+                                            .as_ptr()
+                                            .cast(),
+                                            0,
+                                        )
+                                    };
+                                    // The first row block packs B before computing. Later blocks
+                                    // reuse those panels until the next (pc, jc) rectangle.
+                                    let (right_pointer, flags) = if blocks.packed_cols.is_none() {
+                                        (b_descriptor.source, b_flags)
+                                    } else if ic == 0 {
+                                        ((&b_descriptor as *const SourceB<$ty>).cast::<$ty>(), 16)
+                                    } else {
+                                        (b_descriptor.packed.cast_const(), 0)
+                                    };
+                                    // SAFETY: A and B have disjoint panel storage, rounded up to
+                                    // whole 32-lane panels. Direct B and C have unit column stride.
+                                    let ok = unsafe {
+                                        sme::$kernel(
+                                            left_pointer,
+                                            right_pointer,
+                                            output.as_mut_ptr().add(ic * rs + jc).cast::<$ty>(),
+                                            kc,
+                                            nc,
+                                            row_bytes,
+                                            mc,
+                                            acc_flag | flags | a_flags,
+                                        )
+                                    };
+                                    if ok == 0 {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        true
+                    }
+
+                    #[allow(clippy::too_many_arguments)]
+                    fn execute<Q: KernelReal, T: KernelReal>(
+                        left: MatrixView<'_, Q>,
+                        right: MatrixView<'_, T>,
+                        mut output: MatrixViewMut<'_, $ty>,
+                        a: impl Fn(Q) -> $ty + Copy,
+                        b: impl Fn(T) -> $ty + Copy,
+                        accum: Accum,
+                        alpha: $ty,
+                        stack: &mut MemStack,
+                    ) -> bool {
+                        if <$ty as NativeScalar>::wide_product(
+                            left,
+                            right,
+                            output.reborrow(),
+                            a,
+                            accum,
+                            alpha,
+                            stack,
+                        ) {
+                            return true;
+                        }
+                        if output.strides().1 == 1
+                            && right.strides().1 == 1
+                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>()
+                            && let Some(encoded) = (right.strides().0 as usize)
+                                .checked_mul(std::mem::size_of::<$ty>())
+                                .and_then(|bytes| bytes.checked_mul(64))
+                        {
+                            let flags = encoded
+                                | 4
+                                | if $double && sme::sme2_available() { 64 } else { 0 };
+                            return run_direct(left, right, output, a, accum, alpha, flags, stack);
+                        }
+                        let (kc, nb, mb) = if left.ncols() <= 32 && right.ncols() <= 32 {
+                            (32, 32 / $nr, 1)
+                        } else if left.ncols() <= 32 && right.ncols() <= 64 {
+                            (32, 64 / $nr, 1)
+                        } else if left.ncols() <= 32 && right.ncols() <= 128 {
+                            if $double && left.nrows() > 128 && output.strides().1 == 3 {
+                                (32, 128 / $nr, 4)
+                            } else {
+                                (32, 128 / $nr, 1)
+                            }
+                        } else if left.ncols() <= 32 {
+                            if $double && left.nrows() > 128 && output.strides().1 == 3 {
+                                (32, 256 / $nr, 8)
+                            } else {
+                                (32, 256 / $nr, 1)
+                            }
+                        } else if left.ncols() <= 64 && right.ncols() <= 64 {
+                            (64, 64 / $nr, 2)
+                        } else if left.ncols() <= 128 && right.ncols() <= 128 {
+                            (128, 128 / $nr, 4)
+                        } else {
+                            (128, 256 / $nr, 8)
+                        };
+                        run(left, right, output, a, b, accum, alpha, kc, nb, mb, stack)
+                    }
+
+                    if output.strides().0 == 1 {
+                        execute(
+                            right.transpose(),
+                            left.transpose(),
+                            output.into_transpose(),
+                            b,
+                            a,
+                            accum,
+                            alpha,
+                            stack,
+                        )
+                    } else {
+                        execute(left, right, output, a, b, accum, alpha, stack)
+                    }
+                }
+            }
+        }
+    };
+}
+
+scalar!(f32, 32, 32, f32_kernel, pack_f32, scale_f32, f32_scatter, false;);
+scalar!(f64, 32, 16, f64_kernel, pack_f64, scale_f64, f64_scatter, true;
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[inline]
+    fn wide_scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
+        wide::scratch_req(rows, depth, cols).or(cached::scratch_req(rows, depth, cols))
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[inline]
+    fn wide_product<Q: KernelReal, T: KernelReal>(
+        left: MatrixView<'_, Q>,
+        right: MatrixView<'_, T>,
+        output: MatrixViewMut<'_, Self>,
+        map: impl Fn(Q) -> Self + Copy,
+        accum: Accum,
+        alpha: Self,
+        stack: &mut MemStack,
+    ) -> bool {
+        let mut output = output;
+        wide::multiply(left, right, output.reborrow(), map, accum, alpha, stack)
+            || cached::multiply(left, right, output, accum, alpha, stack)
+    }
+);
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos", not(miri)))]
+mod wide_tests;
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos", not(miri)))]
+mod cached_tests;
+
+#[cfg(test)]
+mod packing_tests;

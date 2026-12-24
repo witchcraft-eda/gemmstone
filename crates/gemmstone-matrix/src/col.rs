@@ -1,0 +1,315 @@
+//! Owned dense column vector (`Col<T>`) backed by `Vec<T>` with zero-allocation buffer reuse,
+//! overflow-safe Euclidean norm, and extended-range `ProductAccumulator` inner products.
+use crate::{ShapeError, zeroed_buffer};
+use gemmstone_core::{
+    KernelScalar, MatrixView, MatrixViewMut, SolveError, VectorView, VectorViewMut,
+};
+use std::ops::{Index, IndexMut};
+
+/// Owned dense column vector backed by `Vec<T>`, interoperating zero-cost with [`VectorView`]
+/// and single-column [`MatrixView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Col<T> {
+    data: Vec<T>,
+}
+
+impl<T> Default for Col<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> Col<T> {
+    /// Construct an empty length-`0` column vector with **zero heap allocations**.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    /// Adopt an existing `Vec<T>` without copying.
+    #[inline]
+    pub fn from_vec(data: Vec<T>) -> Self {
+        Self { data }
+    }
+
+    /// Clone elements from a contiguous slice into a new [`Col<T>`].
+    #[inline]
+    pub fn from_slice(slice: &[T]) -> Self
+    where
+        T: Clone,
+    {
+        Self {
+            data: slice.to_vec(),
+        }
+    }
+
+    /// Construct a length-`n` column vector filled with clones of `val`.
+    #[inline]
+    pub fn from_elem(n: usize, val: T) -> Self
+    where
+        T: Clone,
+    {
+        Self { data: vec![val; n] }
+    }
+
+    /// Construct a length-`n` column vector populated by calling `f(i)` for `i in 0..n`.
+    pub fn from_fn(n: usize, f: impl FnMut(usize) -> T) -> Self {
+        let mut col = Self::empty();
+        col.resize_with(n, f);
+        col
+    }
+
+    /// Materialize any strided [`VectorView`] into a contiguous [`Col<T>`].
+    #[track_caller]
+    pub fn from_view(view: VectorView<'_, T>) -> Self
+    where
+        T: Clone,
+    {
+        Self::try_from_view(view).expect("cannot copy column")
+    }
+
+    /// Copy a strided vector after reserving the full output.
+    pub fn try_from_view(view: VectorView<'_, T>) -> Result<Self, ShapeError>
+    where
+        T: Clone,
+    {
+        let mut col = Self::empty();
+        col.try_resize_and_copy_from(view)?;
+        Ok(col)
+    }
+
+    /// Resize `self` to `view.len()` and copy all entries from `view`, performing **zero heap
+    /// allocations** whenever `self.capacity() >= view.len()`.
+    #[track_caller]
+    pub fn resize_and_copy_from(&mut self, view: VectorView<'_, T>)
+    where
+        T: Clone,
+    {
+        self.try_resize_and_copy_from(view)
+            .expect("cannot copy column");
+    }
+
+    /// Reuse existing capacity and leave the column intact if reservation fails.
+    pub fn try_resize_and_copy_from(&mut self, view: VectorView<'_, T>) -> Result<(), ShapeError>
+    where
+        T: Clone,
+    {
+        let elements = view.len();
+        self.data
+            .try_reserve_exact(elements.saturating_sub(self.len()))
+            .map_err(|_| ShapeError::AllocationFailed { elements })?;
+
+        self.data.clear();
+        if let Some(slice) = view.as_slice() {
+            self.data.extend_from_slice(slice);
+        } else {
+            self.data.extend(view.iter().cloned());
+        }
+
+        Ok(())
+    }
+
+    /// Resize `self` to length `n` populated by `f(i)`, performing **zero heap allocations**
+    /// whenever `self.capacity() >= n`.
+    pub fn resize_with(&mut self, n: usize, mut f: impl FnMut(usize) -> T) {
+        self.data.clear();
+        if n > self.data.capacity() {
+            self.data.reserve(n);
+        }
+        for i in 0..n {
+            self.data.push(f(i));
+        }
+    }
+
+    /// Logical vector length `n`.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns `true` iff `self.len() == 0`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Retained physical element capacity of the backing buffer.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Borrow `self` as a [`VectorView`].
+    #[inline]
+    pub fn view(&self) -> VectorView<'_, T> {
+        VectorView::from_slice(&self.data)
+    }
+
+    /// Mutably borrow `self` as a [`VectorViewMut`].
+    #[inline]
+    pub fn view_mut(&mut self) -> VectorViewMut<'_, T> {
+        VectorViewMut::from_slice(&mut self.data)
+    }
+
+    /// Borrow `self` as an `n × 1` [`MatrixView`].
+    #[inline]
+    pub fn as_mat_view(&self) -> MatrixView<'_, T> {
+        self.view().as_matrix()
+    }
+
+    /// Mutably borrow `self` as an `n × 1` [`MatrixViewMut`].
+    #[inline]
+    pub fn as_mat_view_mut(&mut self) -> MatrixViewMut<'_, T> {
+        self.view_mut().into_matrix()
+    }
+
+    /// Contiguous slice of elements.
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    /// Mutable contiguous slice of elements.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
+    /// Unwrap the underlying `Vec<T>`.
+    #[inline]
+    pub fn into_vec(self) -> Vec<T> {
+        self.data
+    }
+
+    /// Shared element iterator.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.data.iter()
+    }
+
+    /// Mutable element iterator.
+    #[inline]
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.data.iter_mut()
+    }
+}
+
+impl<T: KernelScalar> Col<T> {
+    /// Allocate a zero-initialized column vector of length `n`.
+    #[track_caller]
+    pub fn zeros(n: usize) -> Self {
+        Self::try_zeros(n).expect("cannot allocate column")
+    }
+
+    /// Allocate a zero-filled column, returning [`ShapeError::AllocationFailed`]
+    /// if the requested capacity cannot be reserved.
+    pub fn try_zeros(n: usize) -> Result<Self, ShapeError> {
+        Ok(Self::from_vec(zeroed_buffer(n)?))
+    }
+
+    /// Resize `self` to `n` zero entries, performing **zero heap allocations**
+    /// whenever `self.capacity() >= n`.
+    #[inline]
+    #[track_caller]
+    pub fn resize_zeros(&mut self, n: usize) {
+        self.data.clear();
+        self.data.resize(n, T::ZERO);
+    }
+
+    /// Return a new vector scaled elementwise by `alpha`.
+    pub fn scale(&self, alpha: T) -> Self {
+        Self::from_fn(self.len(), |i| KernelScalar::mul_fast(self.data[i], alpha))
+    }
+
+    /// Sesquilinear inner product `xᴴ y = Σᵢ conj(xᵢ) yᵢ` accumulated via
+    /// extended-range [`gemmstone_core::ProductAccumulator`] to avoid intermediate overflow and cancellation.
+    pub fn dot(&self, other: VectorView<'_, T>) -> Result<T, SolveError> {
+        gemmstone_core::reduction::dot(self.view(), other, gemmstone_core::Accuracy::Extended)
+    }
+
+    /// Overflow-safe Euclidean norm with extended accumulation.
+    pub fn norm2(&self) -> T::Real {
+        gemmstone_core::reduction::norm2(self.view(), gemmstone_core::Accuracy::Extended)
+    }
+}
+
+impl<T> From<Vec<T>> for Col<T> {
+    #[inline]
+    fn from(data: Vec<T>) -> Self {
+        Self::from_vec(data)
+    }
+}
+
+impl<T> AsRef<[T]> for Col<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        &self.data
+    }
+}
+
+impl<T> AsMut<[T]> for Col<T> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+}
+
+impl<T> Index<usize> for Col<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: usize) -> &T {
+        &self.data[index]
+    }
+}
+
+impl<T> IndexMut<usize> for Col<T> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        &mut self.data[index]
+    }
+}
+
+impl<T> IntoIterator for Col<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Col<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Col<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.iter_mut()
+    }
+}
+
+impl<T: std::fmt::Display> std::fmt::Display for Col<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (i, item) in self.data.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            item.fmt(f)?;
+        }
+        f.write_str("]")
+    }
+}

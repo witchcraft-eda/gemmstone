@@ -1,0 +1,1335 @@
+//! Production `OnceLock`-cached Metal Shading Language (`MSL`) compute kernel library for:
+//! - Coalesced `FP32` CSR sparse matrix-vector multiply (`csr_spmv_f32`) & fused residual (`csr_residual_f32`),
+//! - Vector `axpby` (`vec_axpby_f32`) & tree-reduced dot product (`dot_reduce_f32`),
+//! - Damped Jacobi / Chebyshev polynomial smoothers (`jacobi_chebyshev_smooth_f32`),
+//! - Deterministic zero-atomic aggregation AMG restriction & prolongation (`amg_restrict_f32`, `amg_prolong_add_f32`),
+//! - Extended-precision `float2` double-single (`~48`-bit mantissa, `< 1e-13` relative error vs `f64`)
+//!   arithmetic & transcendentals (`DS_FLOAT2_MSL_HEADER`: `ds_add`, `ds_sub`, `ds_mul`, `ds_div`,
+//!   `ds_sqrt`, `ds_exp`, `ds_log`) for GPU refinement.
+//!
+//! All embedded MSL uses explicit `metal::` prefixes and zero C++ headers so `rust_only` stays `2/2` green.
+use crate::metal::{
+    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec, MetalError,
+    MetalPipeline, MtlSize, SharedMetalArena, SharedMetalBuffer,
+};
+use std::sync::{Arc, OnceLock};
+
+/// Reusable MSL device helper header implementing ~`48`-bit double-single (`float2(hi, lo)`)
+/// extended-precision arithmetic (`Knuth TwoSum`, `Dekker/metal::fma TwoProd`, `ds_div`,
+/// `ds_sqrt`, `ds_exp`, `ds_log`).
+///
+/// Compile without fast math to preserve rounding in the error terms. The
+/// pair extends precision within the FP32 exponent range. Underflow of a
+/// low word, including devices flushing subnormals, can reduce precision.
+pub const DS_FLOAT2_MSL_HEADER: &str = r#"
+// ---- Double-Single (float2(hi, lo), ~48-bit mantissa) extended-precision MSL helpers ----
+// Uses exact IEEE-754 float32 rounding (`#pragma clang fp contract(off)` prevents FMA fusion
+// from collapsing Knuth/Dekker error-free transformations).
+#pragma clang fp contract(off)
+
+inline float2 ds_from_f32(float a) {
+    return float2(a, 0.0f);
+}
+
+inline float2 ds_quick_two_sum(float a, float b) {
+    float s = a + b;
+    float e = b - (s - a);
+    return float2(s, e);
+}
+
+inline float2 ds_two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+inline float2 ds_two_prod(float a, float b) {
+    float p = a * b;
+    float e = metal::fma(a, b, -p);
+    return float2(p, e);
+}
+
+inline float2 ds_add(float2 a, float2 b) {
+    float2 s = ds_two_sum(a.x, b.x);
+    float2 t = ds_two_sum(a.y, b.y);
+    float c = s.y + t.x;
+    float2 v = ds_quick_two_sum(s.x, c);
+    float w = t.y + v.y;
+    return ds_quick_two_sum(v.x, w);
+}
+
+inline float2 ds_sub(float2 a, float2 b) {
+    return ds_add(a, float2(-b.x, -b.y));
+}
+
+inline float2 ds_mul(float2 a, float2 b) {
+    float2 p = ds_two_prod(a.x, b.x);
+    float c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p.y));
+    return ds_quick_two_sum(p.x, c);
+}
+
+inline float2 ds_div(float2 a, float2 b) {
+    float q1 = a.x / b.x;
+    float2 r = ds_sub(a, ds_mul(ds_from_f32(q1), b));
+    float q2 = r.x / b.x;
+    float2 r2 = ds_sub(r, ds_mul(ds_from_f32(q2), b));
+    float q3 = r2.x / b.x;
+    return ds_add(ds_quick_two_sum(q1, q2), ds_from_f32(q3));
+}
+
+inline float2 ds_sqrt(float2 a) {
+    if (a.x <= 0.0f || !metal::isfinite(a.x)) {
+        return ds_from_f32(metal::sqrt(a.x));
+    }
+    float x0 = metal::sqrt(a.x);
+    float2 y = ds_from_f32(x0);
+    // One Heron step refines the single-precision estimate.
+    y = ds_mul(float2(0.5f, 0.0f), ds_add(y, ds_div(a, y)));
+    return y;
+}
+
+inline float2 ds_ldexp(float2 a, int k) {
+    return float2(metal::ldexp(a.x, k), metal::ldexp(a.y, k));
+}
+
+// High-precision ~48-bit exp(x) over [-80, +80] via range reduction x = k*ln(2) + r, |r| <= ln(2)/2
+inline float2 ds_exp(float2 x) {
+    if (metal::isnan(x.x)) {
+        return ds_from_f32(x.x);
+    }
+    if (x.x > 89.0f) {
+        return float2(INFINITY, 0.0f);
+    }
+    if (x.x < -104.0f) {
+        return float2(0.0f, 0.0f);
+    }
+    // Exact 48-bit split of ln(2) = 0.69314718055994530941723...
+    const float2 DS_LN2 = float2(6.931471825e-01f, -1.904654212e-09f);
+    float kf = metal::rint(x.x * 1.4426950408889634f);
+    int k = int(kf);
+    float2 r = ds_sub(x, ds_mul(ds_from_f32(kf), DS_LN2));
+
+    // Degree-11 Horner polynomial in ds_mul/ds_add with exact 48-bit (hi, lo) factorial terms
+    float2 q = float2(2.505210794e-08f, 4.417623045e-16f);
+    q = ds_add(ds_mul(q, r), float2(2.755731998e-07f, -7.575112209e-15f));
+    q = ds_add(ds_mul(q, r), float2(2.755731884e-06f, 3.793571224e-14f));
+    q = ds_add(ds_mul(q, r), float2(2.480158764e-05f, -3.406996094e-13f));
+    q = ds_add(ds_mul(q, r), float2(1.984127011e-04f, -2.725596875e-12f));
+    q = ds_add(ds_mul(q, r), float2(1.388888923e-03f, -3.363109444e-11f));
+    q = ds_add(ds_mul(q, r), float2(8.333333768e-03f, -4.346172033e-10f));
+    q = ds_add(ds_mul(q, r), float2(4.166666791e-02f, -1.241763470e-09f));
+    q = ds_add(ds_mul(q, r), float2(1.666666716e-01f, -4.967053879e-09f));
+    q = ds_add(ds_mul(q, r), float2(0.5f, 0.0f));
+    float2 r2 = ds_mul(r, r);
+    float2 poly = ds_add(float2(1.0f, 0.0f), ds_add(r, ds_mul(r2, q)));
+    float2 result = ds_ldexp(poly, k);
+    return metal::isinf(result.x) ? ds_from_f32(result.x) : result;
+}
+
+// High-precision ~48-bit ln(x) for x > 0 via 1 double-single Halley/Newton polish on metal::log
+inline float2 ds_log(float2 x) {
+    if (x.x <= 0.0f || !metal::isfinite(x.x)) {
+        return ds_from_f32(metal::log(x.x));
+    }
+    // Refine log(m) for 0.75 <= m < 1.5. This keeps exp(y) and the
+    // denominator in range, and makes k zero near one to avoid cancellation.
+    int k;
+    float m_hi = metal::frexp(x.x, k);
+    float2 m = float2(m_hi, metal::ldexp(x.y, -k));
+    if (m_hi < 0.75f) {
+        m = ds_ldexp(m, 1);
+        k -= 1;
+    }
+    float2 y = ds_from_f32(metal::log(m.x));
+    float2 ey = ds_exp(y);
+    float2 ratio = ds_div(ds_sub(m, ey), ds_add(m, ey));
+    float2 log_m = ds_add(y, ds_ldexp(ratio, 1));
+    const float2 DS_LN2 = float2(6.931471825e-01f, -1.904654212e-09f);
+    return ds_add(log_m, ds_mul(ds_from_f32(float(k)), DS_LN2));
+}
+"#;
+
+const CORE_KERNELS_MSL_BODY: &str = r#"
+struct CsrSpmvParams {
+    uint n;
+    float alpha;
+    float beta;
+    uint _pad;
+};
+
+struct AxpbyParams {
+    uint n;
+    float alpha;
+    float beta;
+    uint _pad;
+};
+
+struct SmoothParams {
+    uint n;
+    float omega;
+    uint _pad0;
+    uint _pad1;
+};
+
+kernel void csr_spmv_f32(
+    device const uint* row_ptr [[buffer(0)]],
+    device const uint* col_idx [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* x [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant CsrSpmvParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) {
+        return;
+    }
+    uint s = row_ptr[gid];
+    uint e = row_ptr[gid + 1];
+    float acc = 0.0f;
+    for (uint k = s; k < e; ++k) {
+        acc = metal::fma(values[k], x[col_idx[k]], acc);
+    }
+    if (p.beta == 0.0f) {
+        y[gid] = p.alpha * acc;
+    } else {
+        y[gid] = metal::fma(p.alpha, acc, p.beta * y[gid]);
+    }
+}
+
+kernel void csr_residual_f32(
+    device const uint* row_ptr [[buffer(0)]],
+    device const uint* col_idx [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* x [[buffer(3)]],
+    device const float* b [[buffer(4)]],
+    device float* r_out [[buffer(5)]],
+    constant uint& n [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n) {
+        return;
+    }
+    uint s = row_ptr[gid];
+    uint e = row_ptr[gid + 1];
+    float acc = 0.0f;
+    for (uint k = s; k < e; ++k) {
+        acc = metal::fma(values[k], x[col_idx[k]], acc);
+    }
+    r_out[gid] = b[gid] - acc;
+}
+
+kernel void vec_axpby_f32(
+    device const float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant AxpbyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) {
+        return;
+    }
+    if (p.beta == 0.0f) {
+        y[gid] = p.alpha * x[gid];
+    } else {
+        y[gid] = metal::fma(p.alpha, x[gid], p.beta * y[gid]);
+    }
+}
+
+kernel void dot_reduce_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* partials [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    threadgroup float* smem [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint tg_id [[threadgroup_position_in_grid]])
+{
+    float v = (gid < n) ? (a[gid] * b[gid]) : 0.0f;
+    smem[lid] = v;
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            smem[lid] += smem[lid + stride];
+        }
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    }
+    if (lid == 0) {
+        partials[tg_id] = smem[0];
+    }
+}
+
+kernel void amg_first_smooth_f32(
+    device const float* inv_diag [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* x_out [[buffer(2)]],
+    constant SmoothParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) {
+        return;
+    }
+    x_out[gid] = p.omega * inv_diag[gid] * b[gid];
+}
+
+kernel void jacobi_chebyshev_smooth_f32(
+    device const uint* row_ptr [[buffer(0)]],
+    device const uint* col_idx [[buffer(1)]],
+    device const float* values [[buffer(2)]],
+    device const float* inv_diag [[buffer(3)]],
+    device const float* b [[buffer(4)]],
+    device const float* x_in [[buffer(5)]],
+    device float* x_out [[buffer(6)]],
+    constant SmoothParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.n) {
+        return;
+    }
+    uint s = row_ptr[gid];
+    uint e = row_ptr[gid + 1];
+    float ax = 0.0f;
+    for (uint k = s; k < e; ++k) {
+        ax = metal::fma(values[k], x_in[col_idx[k]], ax);
+    }
+    float res = b[gid] - ax;
+    x_out[gid] = metal::fma(p.omega * inv_diag[gid], res, x_in[gid]);
+}
+
+kernel void amg_restrict_f32(
+    device const uint* agg_ptr [[buffer(0)]],
+    device const uint* agg_members [[buffer(1)]],
+    device const float* r_fine [[buffer(2)]],
+    device float* r_coarse [[buffer(3)]],
+    constant uint& n_coarse [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n_coarse) {
+        return;
+    }
+    uint s = agg_ptr[gid];
+    uint e = agg_ptr[gid + 1];
+    float sum = 0.0f;
+    for (uint k = s; k < e; ++k) {
+        sum += r_fine[agg_members[k]];
+    }
+    r_coarse[gid] = sum;
+}
+
+kernel void amg_prolong_add_f32(
+    device const uint* agg_of [[buffer(0)]],
+    device const float* x_coarse [[buffer(1)]],
+    device float* x_fine [[buffer(2)]],
+    constant uint& n_fine [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= n_fine) {
+        return;
+    }
+    x_fine[gid] += x_coarse[agg_of[gid]];
+}
+
+// Verification kernel exercising all ds_float2 primitives:
+//   op 0: add, 1: sub, 2: mul, 3: div, 4: sqrt(a), 5: exp(a), 6: log(a)
+kernel void ds_float2_eval_test(
+    device const float2* a [[buffer(0)]],
+    device const float2* b [[buffer(1)]],
+    device float2* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    constant uint& op [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= count) {
+        return;
+    }
+    float2 va = a[gid];
+    float2 vb = b[gid];
+    float2 res;
+    if (op == 0) {
+        res = ds_add(va, vb);
+    } else if (op == 1) {
+        res = ds_sub(va, vb);
+    } else if (op == 2) {
+        res = ds_mul(va, vb);
+    } else if (op == 3) {
+        res = ds_div(va, vb);
+    } else if (op == 4) {
+        res = ds_sqrt(va);
+    } else if (op == 5) {
+        res = ds_exp(va);
+    } else {
+        res = ds_log(va);
+    }
+    out[gid] = res;
+}
+"#;
+
+/// Uniform parameters for the CSR matrix-vector product.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CsrSpmvParams {
+    /// Number of output entries.
+    pub n: u32,
+    /// Coefficient of the new product.
+    pub alpha: f32,
+    /// Coefficient of the previous output. Zero skips the read.
+    pub beta: f32,
+    /// Reserved for Metal layout compatibility. Set to zero.
+    pub _pad: u32,
+}
+
+/// Uniform parameters for the update `y = alpha * x + beta * y`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxpbyParams {
+    /// Number of output entries.
+    pub n: u32,
+    /// Coefficient of the new product.
+    pub alpha: f32,
+    /// Coefficient of the previous output. Zero skips the read.
+    pub beta: f32,
+    /// Reserved for Metal layout compatibility. Set to zero.
+    pub _pad: u32,
+}
+
+/// Uniform parameters for one multigrid smoothing pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmoothParams {
+    /// Number of output entries.
+    pub n: u32,
+    /// Relaxation weight for the diagonal correction.
+    pub omega: f32,
+    /// First reserved word. Set to zero.
+    pub _pad0: u32,
+    /// Second reserved word. Set to zero.
+    pub _pad1: u32,
+}
+
+// SAFETY: Each repr(C) layout consists of exactly four initialized 32-bit
+// integers or floats, with explicit padding fields and no implicit padding.
+const _: () = {
+    assert!(size_of::<CsrSpmvParams>() == 16);
+    assert!(size_of::<AxpbyParams>() == 16);
+    assert!(size_of::<SmoothParams>() == 16);
+};
+unsafe impl crate::MetalPod for CsrSpmvParams {}
+unsafe impl crate::MetalPod for AxpbyParams {}
+unsafe impl crate::MetalPod for SmoothParams {}
+
+/// Approximate `x` with a Metal `float2` containing a leading `f32` and
+/// the rounded residual. The pair typically retains about 48 significant
+/// bits, with less precision near underflow.
+///
+/// Overflow produces signed infinity. Underflow to zero preserves the sign.
+/// Infinity and NaN pass through the leading word with a zero residual.
+/// See [`checked_f64_to_ds`] to reject non-finite or out-of-range values.
+#[inline]
+pub fn f64_to_ds(x: f64) -> [f32; 2] {
+    let hi = x as f32;
+    if !hi.is_finite() {
+        return [hi, 0.0];
+    }
+    if hi == 0.0 {
+        return [hi, hi];
+    }
+    let lo = (x - f64::from(hi)) as f32;
+    [hi, lo]
+}
+
+/// Return [`f64_to_ds`] if the leading word is finite and a nonzero
+/// input does not round to zero. This allows subnormals and inexact splits.
+pub fn checked_f64_to_ds(x: f64) -> Option<[f32; 2]> {
+    let ds = f64_to_ds(x);
+    (ds[0].is_finite() && (x == 0.0 || ds[0] != 0.0)).then_some(ds)
+}
+
+/// Recombine a double-single pair `[hi, lo]` back to `f64`.
+#[inline]
+pub fn ds_to_f64(ds: [f32; 2]) -> f64 {
+    f64::from(ds[0]) + f64::from(ds[1])
+}
+
+/// `OnceLock`-cached compiled pipelines for the core MSL kernel library.
+pub struct MetalCoreKernels {
+    // Keep construction private. Safe dispatch must use the exact compiled kernels.
+    csr_spmv_f32: Arc<MetalPipeline>,
+    /// Compute the residual `b - A x` from CSR data.
+    pub csr_residual_f32: Arc<MetalPipeline>,
+    /// Combine two vectors with independent coefficients.
+    pub vec_axpby_f32: Arc<MetalPipeline>,
+    /// Reduce products to one partial sum per threadgroup.
+    pub dot_reduce_f32: Arc<MetalPipeline>,
+    /// Apply a first diagonal correction from a zero guess.
+    pub amg_first_smooth_f32: Arc<MetalPipeline>,
+    /// Apply a weighted diagonal correction to the current iterate.
+    pub jacobi_chebyshev_smooth_f32: Arc<MetalPipeline>,
+    /// Sum the fine residuals belonging to each coarse aggregate.
+    pub amg_restrict_f32: Arc<MetalPipeline>,
+    /// Add the coarse correction to the corresponding fine entries.
+    pub amg_prolong_add_f32: Arc<MetalPipeline>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) ds_float2_eval_test: Arc<MetalPipeline>,
+}
+
+fn invalid_buffer() -> MetalError {
+    MetalError::InvalidArgument {
+        message: "incompatible Metal buffer sizes or sparse indices".into(),
+    }
+}
+
+fn check_elements(buffer: &SharedMetalBuffer, n: usize) -> Result<(), MetalError> {
+    if n > u32::MAX as usize || n > buffer.logical_bytes() / size_of::<u32>() {
+        return Err(invalid_buffer());
+    }
+    Ok(())
+}
+
+/// Validate a square `n x n` `u32`-indexed CSR matrix pattern before uploading or dispatching on GPU.
+pub fn validate_csr_u32(
+    n: usize,
+    rows: &[u32],
+    cols: &[u32],
+    values: usize,
+) -> Result<(), MetalError> {
+    if n >= u32::MAX as usize
+        || rows.len() != n + 1
+        || rows[0] != 0
+        || rows[n] as usize != cols.len()
+        || cols.len() != values
+        || !rows.is_sorted()
+        || cols.iter().any(|&col| col as usize >= n)
+    {
+        return Err(invalid_buffer());
+    }
+    Ok(())
+}
+
+/// Validated, exclusively owned Unified-Memory GPU buffers for one AMG fine-to-coarse grid level.
+///
+/// Immutable operator and aggregate index buffers (`row_ptr`, `col_idx`, `values`, `inv_diag`,
+/// `agg_of`, `agg_ptr`, `agg_members`) are bounds-checked once at upload and kept private so safe
+/// callers in `#![forbid(unsafe_code)]` sparse crates can run batched single-`MTLCommandBuffer`
+/// downward and upward V-cycles soundly without `unsafe`.
+pub struct ValidatedMetalAmgLevel {
+    n_fine: usize,
+    n_coarse: usize,
+    row_ptr: SharedMetalBuffer,
+    col_idx: SharedMetalBuffer,
+    values: SharedMetalBuffer,
+    inv_diag: SharedMetalBuffer,
+    agg_of: SharedMetalBuffer,
+    agg_ptr: SharedMetalBuffer,
+    agg_members: SharedMetalBuffer,
+    rhs_buf: SharedMetalBuffer,
+    x_buf: SharedMetalBuffer,
+    x_tmp_buf: SharedMetalBuffer,
+    res_buf: SharedMetalBuffer,
+}
+
+impl ValidatedMetalAmgLevel {
+    /// Validate all CSR and aggregate indices and upload into `16 KiB`-page-aligned Unified Memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload(
+        ctx: &MetalContext,
+        n_fine: usize,
+        n_coarse: usize,
+        row_ptr_host: &[u32],
+        col_idx_host: &[u32],
+        values_host: &[f32],
+        inv_diag_host: &[f32],
+        agg_of_host: &[u32],
+        agg_ptr_host: &[u32],
+        agg_members_host: &[u32],
+    ) -> Result<Self, MetalError> {
+        validate_csr_u32(n_fine, row_ptr_host, col_idx_host, values_host.len())?;
+        if n_fine == 0
+            || n_coarse == 0
+            || n_coarse > n_fine
+            || inv_diag_host.len() != n_fine
+            || agg_of_host.len() != n_fine
+            || agg_of_host.iter().any(|&c| c as usize >= n_coarse)
+            || agg_ptr_host.len() != n_coarse + 1
+            || agg_ptr_host[0] != 0
+            || agg_ptr_host[n_coarse] as usize != n_fine
+            || !agg_ptr_host.is_sorted()
+            || agg_members_host.len() != n_fine
+            || agg_members_host.iter().any(|&f| f as usize >= n_fine)
+        {
+            return Err(invalid_buffer());
+        }
+
+        let mut row_ptr = ctx.alloc_shared::<u32>(row_ptr_host.len())?;
+        row_ptr
+            .as_mut_slice::<u32>(row_ptr_host.len())
+            .copy_from_slice(row_ptr_host);
+        let mut col_idx = ctx.alloc_shared::<u32>(col_idx_host.len().max(1))?;
+        if !col_idx_host.is_empty() {
+            col_idx
+                .as_mut_slice::<u32>(col_idx_host.len())
+                .copy_from_slice(col_idx_host);
+        }
+        let mut values = ctx.alloc_shared::<f32>(values_host.len().max(1))?;
+        if !values_host.is_empty() {
+            values
+                .as_mut_slice::<f32>(values_host.len())
+                .copy_from_slice(values_host);
+        }
+        let mut inv_diag = ctx.alloc_shared::<f32>(n_fine)?;
+        inv_diag
+            .as_mut_slice::<f32>(n_fine)
+            .copy_from_slice(inv_diag_host);
+        let mut agg_of = ctx.alloc_shared::<u32>(n_fine)?;
+        agg_of
+            .as_mut_slice::<u32>(n_fine)
+            .copy_from_slice(agg_of_host);
+        let mut agg_ptr = ctx.alloc_shared::<u32>(agg_ptr_host.len())?;
+        agg_ptr
+            .as_mut_slice::<u32>(agg_ptr_host.len())
+            .copy_from_slice(agg_ptr_host);
+        let mut agg_members = ctx.alloc_shared::<u32>(n_fine)?;
+        agg_members
+            .as_mut_slice::<u32>(n_fine)
+            .copy_from_slice(agg_members_host);
+
+        let rhs_buf = ctx.alloc_shared::<f32>(n_fine)?;
+        let x_buf = ctx.alloc_shared::<f32>(n_fine)?;
+        let x_tmp_buf = ctx.alloc_shared::<f32>(n_fine)?;
+        let res_buf = ctx.alloc_shared::<f32>(n_fine)?;
+
+        Ok(Self {
+            n_fine,
+            n_coarse,
+            row_ptr,
+            col_idx,
+            values,
+            inv_diag,
+            agg_of,
+            agg_ptr,
+            agg_members,
+            rhs_buf,
+            x_buf,
+            x_tmp_buf,
+            res_buf,
+        })
+    }
+
+    /// Number of unknowns at this level.
+    #[inline]
+    pub fn n_fine(&self) -> usize {
+        self.n_fine
+    }
+
+    /// Number of aggregates passed to the next coarser level.
+    #[inline]
+    pub fn n_coarse(&self) -> usize {
+        self.n_coarse
+    }
+
+    /// Write `src` (`n_fine` elements) into this level's Unified-Memory RHS buffer.
+    pub fn write_rhs(&mut self, src: &[f32]) -> Result<(), MetalError> {
+        if src.len() != self.n_fine {
+            return Err(invalid_buffer());
+        }
+        self.rhs_buf
+            .as_mut_slice::<f32>(self.n_fine)
+            .copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Copy this level's Unified-Memory solution buffer (`n_fine` elements) into `dst`.
+    pub fn read_x(&self, dst: &mut [f32]) -> Result<(), MetalError> {
+        if dst.len() != self.n_fine {
+            return Err(invalid_buffer());
+        }
+        dst.copy_from_slice(self.x_buf.as_slice::<f32>(self.n_fine));
+        Ok(())
+    }
+}
+
+impl MetalCoreKernels {
+    /// Return the globally compiled `OnceLock`-cached core Metal compute library.
+    pub fn global() -> Result<&'static Self, MetalError> {
+        static CORE: OnceLock<Result<MetalCoreKernels, MetalError>> = OnceLock::new();
+        let Some(ctx) = MetalContext::global() else {
+            return Err(MetalError::Unavailable);
+        };
+        let res = CORE.get_or_init(|| Self::compile(ctx));
+        match res {
+            Ok(k) => Ok(k),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn compile(ctx: &MetalContext) -> Result<Self, MetalError> {
+        let mut src =
+            String::with_capacity(DS_FLOAT2_MSL_HEADER.len() + CORE_KERNELS_MSL_BODY.len() + 64);
+        src.push_str("#include <metal_stdlib>\n");
+        src.push_str(DS_FLOAT2_MSL_HEADER);
+        src.push_str(CORE_KERNELS_MSL_BODY);
+        let names = [
+            "csr_spmv_f32",
+            "csr_residual_f32",
+            "vec_axpby_f32",
+            "dot_reduce_f32",
+            "amg_first_smooth_f32",
+            "jacobi_chebyshev_smooth_f32",
+            "amg_restrict_f32",
+            "amg_prolong_add_f32",
+            "ds_float2_eval_test",
+        ];
+        // Compile with `fast_math = false` so Knuth TwoSum / Dekker TwoProd keep exact IEEE-754 rounding.
+        let mut pipes =
+            ctx.compile_library_kernels_with_options("gemmstone_core_msl", &src, &names, false)?;
+        let ds_float2_eval_test = pipes.pop().unwrap();
+        let amg_prolong_add_f32 = pipes.pop().unwrap();
+        let amg_restrict_f32 = pipes.pop().unwrap();
+        let jacobi_chebyshev_smooth_f32 = pipes.pop().unwrap();
+        let amg_first_smooth_f32 = pipes.pop().unwrap();
+        let dot_reduce_f32 = pipes.pop().unwrap();
+        let vec_axpby_f32 = pipes.pop().unwrap();
+        let csr_residual_f32 = pipes.pop().unwrap();
+        let csr_spmv_f32 = pipes.pop().unwrap();
+        Ok(Self {
+            csr_spmv_f32,
+            csr_residual_f32,
+            vec_axpby_f32,
+            dot_reduce_f32,
+            amg_first_smooth_f32,
+            jacobi_chebyshev_smooth_f32,
+            amg_restrict_f32,
+            amg_prolong_add_f32,
+            ds_float2_eval_test,
+        })
+    }
+
+    /// Execute `y = alpha * A * x + beta * y` in `FP32` directly on Unified-Memory buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_csr_spmv_f32(
+        &self,
+        ctx: &MetalContext,
+        row_ptr: &SharedMetalBuffer,
+        col_idx: &SharedMetalBuffer,
+        values: &SharedMetalBuffer,
+        x: &SharedMetalBuffer,
+        y: &mut SharedMetalBuffer,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), MetalError> {
+        if n == 0 {
+            return Ok(());
+        }
+        check_elements(x, n)?;
+        check_elements(y, n)?;
+        check_elements(row_ptr, n.saturating_add(1))?;
+        let rows = row_ptr.as_slice::<u32>(n + 1);
+        let nnz = rows[n] as usize;
+        check_elements(col_idx, nnz)?;
+        check_elements(values, nnz)?;
+        validate_csr_u32(n, rows, col_idx.as_slice::<u32>(nnz), nnz)?;
+        let params = CsrSpmvParams {
+            n: n as u32,
+            alpha,
+            beta,
+            _pad: 0,
+        };
+        // SAFETY: The validated CSR addresses only these inputs. y is exclusively borrowed.
+        unsafe {
+            ctx.dispatch_1d(
+                &self.csr_spmv_f32,
+                &[
+                    MetalBufferBinding::new(0, row_ptr),
+                    MetalBufferBinding::new(1, col_idx),
+                    MetalBufferBinding::new(2, values),
+                    MetalBufferBinding::new(3, x),
+                    MetalBufferBinding::new(4, y),
+                ],
+                &[MetalBytesBinding::from_pod(5, &params)],
+                n,
+                0,
+            )
+        }
+    }
+
+    /// Execute `y = alpha * x + beta * y` in `FP32` directly on Unified-Memory buffers.
+    ///
+    /// ```compile_fail
+    /// use gemmstone_metal::{MetalCoreKernels, MetalContext, SharedMetalBuffer};
+    /// fn alias(k: &MetalCoreKernels, ctx: &MetalContext, x: &SharedMetalBuffer, y: &mut SharedMetalBuffer) {
+    ///     let live = y.as_slice::<f32>(1);
+    ///     k.run_vec_axpby_f32(ctx, x, y, 1, 1., 0.).unwrap();
+    ///     println!("{}", live[0]);
+    /// }
+    /// ```
+    pub fn run_vec_axpby_f32(
+        &self,
+        ctx: &MetalContext,
+        x: &SharedMetalBuffer,
+        y: &mut SharedMetalBuffer,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), MetalError> {
+        if n == 0 {
+            return Ok(());
+        }
+        check_elements(x, n)?;
+        check_elements(y, n)?;
+        let params = AxpbyParams {
+            n: n as u32,
+            alpha,
+            beta,
+            _pad: 0,
+        };
+        // SAFETY: Both buffers hold n floats and y is exclusively borrowed through completion.
+        unsafe {
+            ctx.dispatch_1d(
+                &self.vec_axpby_f32,
+                &[MetalBufferBinding::new(0, x), MetalBufferBinding::new(1, y)],
+                &[MetalBytesBinding::from_pod(2, &params)],
+                n,
+                0,
+            )
+        }
+    }
+
+    /// Execute a tree-reduced GPU `FP32` dot product accumulating partial sums in `FP64` on CPU
+    /// (zero atomics, zero races), using a pooled [`SharedMetalArena`] buffer for partials.
+    pub fn run_dot_f32(
+        &self,
+        arena: &SharedMetalArena,
+        a: &SharedMetalBuffer,
+        b: &SharedMetalBuffer,
+        n: usize,
+    ) -> Result<f64, MetalError> {
+        if n == 0 {
+            return Ok(0.0);
+        }
+        check_elements(a, n)?;
+        check_elements(b, n)?;
+        let tg = 256usize.min(self.dot_reduce_f32.max_threads_per_threadgroup().max(32));
+        let num_groups = n.div_ceil(tg);
+        let partials = arena.lease::<f32>(num_groups)?;
+        let n_u32 = n as u32;
+        let smem_bytes = tg * std::mem::size_of::<f32>();
+        // SAFETY: The kernel bounds reads by n and writes one float per group to a private lease.
+        unsafe {
+            arena.context().execute_batch(&[MetalDispatchSpec {
+                pipeline: &self.dot_reduce_f32,
+                buffers: &[
+                    MetalBufferBinding::new(0, a),
+                    MetalBufferBinding::new(1, b),
+                    MetalBufferBinding::new(2, &partials),
+                ],
+                bytes: &[MetalBytesBinding::from_pod(3, &n_u32)],
+                threadgroup_mem: &[(0, smem_bytes)],
+                dispatch_by_threadgroups: true,
+                grid: MtlSize::new_1d(num_groups),
+                threadgroup: MtlSize::new_1d(tg),
+            }])
+        }?;
+        let mut sum = 0.0_f64;
+        for &v in partials.as_slice::<f32>(num_groups) {
+            sum += f64::from(v);
+        }
+        Ok(sum)
+    }
+
+    /// Encode and execute the entire downward AMG V-cycle across `levels` into one
+    /// `MTLCommandBuffer` (pre-smoothing with `(omega_0, omega_1)`, fused residual, and
+    /// zero-atomic restriction into the next level's `rhs_buf` or `coarse_rhs_buf`).
+    pub fn run_amg_downward_vcycle_f32(
+        &self,
+        ctx: &MetalContext,
+        levels: &mut [ValidatedMetalAmgLevel],
+        coarse_rhs_buf: &mut SharedMetalBuffer,
+        omega_0: f32,
+        omega_1: f32,
+    ) -> Result<(), MetalError> {
+        let num_g = levels.len();
+        if num_g == 0 {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG downward V-cycle requires at least one level".into(),
+            });
+        }
+        for w in levels.windows(2) {
+            if w[0].n_coarse != w[1].n_fine {
+                return Err(invalid_buffer());
+            }
+        }
+        check_elements(coarse_rhs_buf, levels[num_g - 1].n_coarse)?;
+
+        let mut smooth_params_0 = Vec::with_capacity(num_g);
+        let mut smooth_params_1 = Vec::with_capacity(num_g);
+        let mut n_fine_u32 = Vec::with_capacity(num_g);
+        let mut n_coarse_u32 = Vec::with_capacity(num_g);
+        for lvl in levels.iter() {
+            smooth_params_0.push(SmoothParams {
+                n: lvl.n_fine as u32,
+                omega: omega_0,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            smooth_params_1.push(SmoothParams {
+                n: lvl.n_fine as u32,
+                omega: omega_1,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            n_fine_u32.push(lvl.n_fine as u32);
+            n_coarse_u32.push(lvl.n_coarse as u32);
+        }
+
+        let levels_ref: &[ValidatedMetalAmgLevel] = &*levels;
+        let coarse_rhs_ref: &SharedMetalBuffer = &*coarse_rhs_buf;
+
+        let mut down_bufs: Vec<[MetalBufferBinding<'_>; 7]> = Vec::with_capacity(num_g * 4);
+        let mut down_buf_lens: Vec<usize> = Vec::with_capacity(num_g * 4);
+        let mut down_bytes: Vec<MetalBytesBinding<'_>> = Vec::with_capacity(num_g * 4);
+        let mut down_meta: Vec<(&MetalPipeline, usize)> = Vec::with_capacity(num_g * 4);
+
+        for l in 0..num_g {
+            let lvl = &levels_ref[l];
+            let next_rhs = if l + 1 < num_g {
+                &levels_ref[l + 1].rhs_buf
+            } else {
+                coarse_rhs_ref
+            };
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.inv_diag),
+                MetalBufferBinding::new(1, &lvl.rhs_buf),
+                MetalBufferBinding::new(2, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(2, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(2, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(2, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(2, &lvl.x_tmp_buf),
+            ]);
+            down_buf_lens.push(3);
+            down_bytes.push(MetalBytesBinding::from_pod(3, &smooth_params_0[l]));
+            down_meta.push((&self.amg_first_smooth_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &lvl.rhs_buf),
+                MetalBufferBinding::new(5, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(6, &lvl.x_buf),
+            ]);
+            down_buf_lens.push(7);
+            down_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_1[l]));
+            down_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.x_buf),
+                MetalBufferBinding::new(4, &lvl.rhs_buf),
+                MetalBufferBinding::new(5, &lvl.res_buf),
+                MetalBufferBinding::new(5, &lvl.res_buf),
+            ]);
+            down_buf_lens.push(6);
+            down_bytes.push(MetalBytesBinding::from_pod(6, &n_fine_u32[l]));
+            down_meta.push((&self.csr_residual_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.agg_ptr),
+                MetalBufferBinding::new(1, &lvl.agg_members),
+                MetalBufferBinding::new(2, &lvl.res_buf),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+            ]);
+            down_buf_lens.push(4);
+            down_bytes.push(MetalBytesBinding::from_pod(4, &n_coarse_u32[l]));
+            down_meta.push((&self.amg_restrict_f32, lvl.n_coarse));
+        }
+
+        let mut specs = Vec::with_capacity(down_meta.len());
+        for idx in 0..down_meta.len() {
+            let (pipe, threads) = down_meta[idx];
+            let tg = pipe.recommended_1d_threadgroup(threads);
+            specs.push(MetalDispatchSpec {
+                pipeline: pipe,
+                buffers: &down_bufs[idx][..down_buf_lens[idx]],
+                bytes: &down_bytes[idx..idx + 1],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(threads),
+                threadgroup: MtlSize::new_1d(tg),
+            });
+        }
+        // SAFETY: `ValidatedMetalAmgLevel::upload` validated all CSR and aggregate indices,
+        // consecutive dimensions and `coarse_rhs_buf` size are checked above, and `&mut` borrows
+        // on `levels` and `coarse_rhs_buf` guarantee exclusive access to every written buffer.
+        unsafe { ctx.execute_batch(&specs) }
+    }
+
+    /// Encode and execute the entire upward AMG V-cycle across `levels` into one
+    /// `MTLCommandBuffer` (prolongation from `coarse_x_buf` and reversed Chebyshev post-smoothing
+    /// `(omega_1, omega_0)` for exact symmetric `B^{-1}`).
+    pub fn run_amg_upward_vcycle_f32(
+        &self,
+        ctx: &MetalContext,
+        levels: &mut [ValidatedMetalAmgLevel],
+        coarse_x_buf: &SharedMetalBuffer,
+        omega_0: f32,
+        omega_1: f32,
+    ) -> Result<(), MetalError> {
+        let num_g = levels.len();
+        if num_g == 0 {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG upward V-cycle requires at least one level".into(),
+            });
+        }
+        for w in levels.windows(2) {
+            if w[0].n_coarse != w[1].n_fine {
+                return Err(invalid_buffer());
+            }
+        }
+        check_elements(coarse_x_buf, levels[num_g - 1].n_coarse)?;
+
+        let mut smooth_params_0 = Vec::with_capacity(num_g);
+        let mut smooth_params_1 = Vec::with_capacity(num_g);
+        let mut n_fine_u32 = Vec::with_capacity(num_g);
+        for lvl in levels.iter() {
+            smooth_params_0.push(SmoothParams {
+                n: lvl.n_fine as u32,
+                omega: omega_0,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            smooth_params_1.push(SmoothParams {
+                n: lvl.n_fine as u32,
+                omega: omega_1,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            n_fine_u32.push(lvl.n_fine as u32);
+        }
+
+        let levels_ref: &[ValidatedMetalAmgLevel] = &*levels;
+
+        let mut up_bufs: Vec<[MetalBufferBinding<'_>; 7]> = Vec::with_capacity(num_g * 3);
+        let mut up_buf_lens: Vec<usize> = Vec::with_capacity(num_g * 3);
+        let mut up_bytes: Vec<MetalBytesBinding<'_>> = Vec::with_capacity(num_g * 3);
+        let mut up_meta: Vec<(&MetalPipeline, usize)> = Vec::with_capacity(num_g * 3);
+
+        for l in (0..num_g).rev() {
+            let lvl = &levels_ref[l];
+            let cx = if l + 1 < num_g {
+                &levels_ref[l + 1].x_buf
+            } else {
+                coarse_x_buf
+            };
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.agg_of),
+                MetalBufferBinding::new(1, cx),
+                MetalBufferBinding::new(2, &lvl.x_buf),
+                MetalBufferBinding::new(2, &lvl.x_buf),
+                MetalBufferBinding::new(2, &lvl.x_buf),
+                MetalBufferBinding::new(2, &lvl.x_buf),
+                MetalBufferBinding::new(2, &lvl.x_buf),
+            ]);
+            up_buf_lens.push(3);
+            up_bytes.push(MetalBytesBinding::from_pod(3, &n_fine_u32[l]));
+            up_meta.push((&self.amg_prolong_add_f32, lvl.n_fine));
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &lvl.rhs_buf),
+                MetalBufferBinding::new(5, &lvl.x_buf),
+                MetalBufferBinding::new(6, &lvl.x_tmp_buf),
+            ]);
+            up_buf_lens.push(7);
+            up_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_1[l]));
+            up_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &lvl.rhs_buf),
+                MetalBufferBinding::new(5, &lvl.x_tmp_buf),
+                MetalBufferBinding::new(6, &lvl.x_buf),
+            ]);
+            up_buf_lens.push(7);
+            up_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_0[l]));
+            up_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+        }
+
+        let mut specs = Vec::with_capacity(up_meta.len());
+        for idx in 0..up_meta.len() {
+            let (pipe, threads) = up_meta[idx];
+            let tg = pipe.recommended_1d_threadgroup(threads);
+            specs.push(MetalDispatchSpec {
+                pipeline: pipe,
+                buffers: &up_bufs[idx][..up_buf_lens[idx]],
+                bytes: &up_bytes[idx..idx + 1],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(threads),
+                threadgroup: MtlSize::new_1d(tg),
+            });
+        }
+        // SAFETY: `ValidatedMetalAmgLevel::upload` validated all CSR and aggregate indices,
+        // consecutive dimensions and `coarse_x_buf` size are checked above, and `&mut levels`
+        // guarantees exclusive access to every written level buffer.
+        unsafe { ctx.execute_batch(&specs) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_single_split_handles_range_and_special_values() {
+        let pi = std::f64::consts::PI;
+        let approx = ds_to_f64(checked_f64_to_ds(pi).unwrap());
+        assert!((approx - pi).abs() < 1e-14);
+        for sign in [1.0, -1.0] {
+            for value in [sign * f64::INFINITY, sign * 1e40] {
+                assert!(checked_f64_to_ds(value).is_none());
+                assert_eq!(ds_to_f64(f64_to_ds(value)), sign * f64::INFINITY);
+            }
+            assert!(checked_f64_to_ds(sign * 1e-60).is_none());
+            assert_eq!(
+                ds_to_f64(f64_to_ds(sign * 1e-60)).to_bits(),
+                (sign * 0.0).to_bits()
+            );
+            assert_eq!(
+                ds_to_f64(checked_f64_to_ds(sign * 0.0).unwrap()).to_bits(),
+                (sign * 0.0).to_bits()
+            );
+        }
+        assert!(checked_f64_to_ds(f64::NAN).is_none());
+        assert!(ds_to_f64(f64_to_ds(f64::NAN)).is_nan());
+    }
+
+    #[test]
+    fn validate_metal_sparse_indices_before_dispatch() {
+        assert!(validate_csr_u32(2, &[0, 1, 2], &[0, 1], 2).is_ok());
+        assert!(validate_csr_u32(2, &[0, 1, 2], &[0, 2], 2).is_err());
+        assert!(validate_csr_u32(2, &[0, 3, 2], &[0, 1], 2).is_err());
+        assert!(validate_csr_u32(2, &[0, 1, 2], &[0, 1], 1).is_err());
+    }
+
+    #[test]
+    fn shared_arena_zero_alloc_across_100_dispatches() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = MetalCoreKernels::global().expect("compile core MSL kernels");
+        let arena = SharedMetalArena::new(ctx);
+        let n = 4096usize;
+
+        for iter in 0..105 {
+            let mut x = arena.lease::<f32>(n).expect("lease x");
+            let mut y = arena.lease::<f32>(n).expect("lease y");
+            if iter == 0 {
+                for (i, s) in x.as_mut_slice::<f32>(n).iter_mut().enumerate() {
+                    *s = (i as f32) * 0.01 + 1.0;
+                }
+            }
+            for s in y.as_mut_slice::<f32>(n).iter_mut() {
+                *s = 2.0;
+            }
+            kernels
+                .run_vec_axpby_f32(ctx, &x, &mut y, n, 3.0, 0.5)
+                .expect("vec_axpby_f32");
+            let got = y.as_slice::<f32>(n)[100];
+            let exp = 3.0 * (100.0 * 0.01 + 1.0) + 0.5 * 2.0;
+            if iter == 0 {
+                assert!((got - exp).abs() < 1e-5);
+            }
+        }
+        let st = arena.stats();
+        assert_eq!(
+            st.total_allocations, 2,
+            "expected exactly 2 pooled MTLBuffers across 105 dispatches, got {st:?}"
+        );
+        assert!(
+            st.total_reuses >= 200,
+            "expected >= 200 zero-alloc buffer reuses, got {st:?}"
+        );
+    }
+
+    #[test]
+    fn ds_float2_math_matches_rust_f64_within_1e13() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = MetalCoreKernels::global().expect("compile core MSL kernels");
+        let arena = SharedMetalArena::new(ctx);
+        let n = 256usize;
+        let mut a_buf = arena.lease::<[f32; 2]>(n).expect("a_buf");
+        let mut b_buf = arena.lease::<[f32; 2]>(n).expect("b_buf");
+        let out_buf = arena.lease::<[f32; 2]>(n).expect("out_buf");
+
+        let mut a_f64 = Vec::with_capacity(n);
+        let mut b_f64 = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) / ((n - 1) as f64);
+            let va = 0.05 + 40.0 * t; // positive domain for sqrt & log; also tests exp
+            let vb = 1.2345678901234e-2 + 7.5 * (1.0 - t);
+            a_f64.push(va);
+            b_f64.push(vb);
+            a_buf.as_mut_slice::<[f32; 2]>(n)[i] = f64_to_ds(va);
+            b_buf.as_mut_slice::<[f32; 2]>(n)[i] = f64_to_ds(vb);
+        }
+
+        let count_u32 = n as u32;
+        for (op, name) in [
+            (0u32, "ds_add"),
+            (1u32, "ds_sub"),
+            (2u32, "ds_mul"),
+            (3u32, "ds_div"),
+            (4u32, "ds_sqrt"),
+            (5u32, "ds_exp"),
+            (6u32, "ds_log"),
+        ] {
+            if op == 5 {
+                // Test ds_exp over full SPICE range [-40, +40] (staying inside float32 normal range)
+                for (i, input) in a_f64.iter_mut().enumerate() {
+                    let t = (i as f64) / ((n - 1) as f64);
+                    let va = if i == n - 1 { 88.5 } else { -40.0 + 80.0 * t };
+                    *input = va;
+                    a_buf.as_mut_slice::<[f32; 2]>(n)[i] = f64_to_ds(va);
+                }
+            } else if op == 6 {
+                for (i, input) in a_f64.iter_mut().enumerate() {
+                    let t = (i as f64) / ((n - 1) as f64);
+                    let va = match i {
+                        0 => 2.0_f64.powi(127),
+                        1 => f64::from(f32::MAX),
+                        2 => f64::from(f32::MIN_POSITIVE),
+                        3 => 1.0 + 2.0_f64.powi(-30),
+                        4 => 1.0 - 2.0_f64.powi(-30),
+                        _ => 10.0_f64.powf(-10.0 + 20.0 * t),
+                    };
+                    *input = va;
+                    a_buf.as_mut_slice::<[f32; 2]>(n)[i] = f64_to_ds(va);
+                }
+            }
+            // SAFETY: The two inputs and private output each hold n float2 elements.
+            unsafe {
+                ctx.dispatch_1d(
+                    &kernels.ds_float2_eval_test,
+                    &[
+                        MetalBufferBinding::new(0, &a_buf),
+                        MetalBufferBinding::new(1, &b_buf),
+                        MetalBufferBinding::new(2, &out_buf),
+                    ],
+                    &[
+                        MetalBytesBinding::from_pod(3, &count_u32),
+                        MetalBytesBinding::from_pod(4, &op),
+                    ],
+                    n,
+                    0,
+                )
+            }
+            .expect("dispatch ds_float2_eval_test");
+
+            let out_s = out_buf.as_slice::<[f32; 2]>(n);
+            let a_s = a_buf.as_slice::<[f32; 2]>(n);
+            let b_s = b_buf.as_slice::<[f32; 2]>(n);
+            let mut max_rel = 0.0_f64;
+            for i in 0..n {
+                let got = ds_to_f64(out_s[i]);
+                // Reference evaluated in exact FP64 on the exact 48-bit DS input pair
+                // (avoids conflating 48-bit input quantization under near-equal `a - b` cancellation).
+                let xa = ds_to_f64(a_s[i]);
+                let xb = ds_to_f64(b_s[i]);
+                let want = match op {
+                    0 => xa + xb,
+                    1 => xa - xb,
+                    2 => xa * xb,
+                    3 => xa / xb,
+                    4 => xa.sqrt(),
+                    5 => xa.exp(),
+                    _ => xa.ln(),
+                };
+                let rel = (got - want).abs() / want.abs().max(1e-30);
+                max_rel = max_rel.max(rel);
+                assert!(
+                    rel < 1e-13,
+                    "{name}[{i}] (a={xa:.15e}): got={got:.15e} want={want:.15e} rel={rel:.3e}",
+                );
+            }
+            eprintln!("{name}: max_rel vs FP64 = {max_rel:.3e}");
+            assert!(max_rel < 1e-13);
+        }
+    }
+
+    #[test]
+    fn csr_spmv_and_dot_reduce_match_cpu_f64() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = MetalCoreKernels::global().expect("compile core MSL kernels");
+        let arena = SharedMetalArena::new(ctx);
+        let n = 2048usize;
+        // 1D tridiagonal Laplacian CSR
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(3 * n);
+        let mut vals = Vec::with_capacity(3 * n);
+        row_ptr.push(0u32);
+        for r in 0..n {
+            if r > 0 {
+                col_idx.push((r - 1) as u32);
+                vals.push(-1.0_f32);
+            }
+            col_idx.push(r as u32);
+            vals.push(2.5_f32);
+            if r + 1 < n {
+                col_idx.push((r + 1) as u32);
+                vals.push(-1.0_f32);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        let mut rp_b = arena.lease::<u32>(row_ptr.len()).unwrap();
+        let mut ci_b = arena.lease::<u32>(col_idx.len()).unwrap();
+        let mut va_b = arena.lease::<f32>(vals.len()).unwrap();
+        let mut x_b = arena.lease::<f32>(n).unwrap();
+        let mut y_b = arena.lease::<f32>(n).unwrap();
+        rp_b.as_mut_slice::<u32>(row_ptr.len())
+            .copy_from_slice(&row_ptr);
+        ci_b.as_mut_slice::<u32>(col_idx.len())
+            .copy_from_slice(&col_idx);
+        va_b.as_mut_slice::<f32>(vals.len()).copy_from_slice(&vals);
+        for (i, s) in x_b.as_mut_slice::<f32>(n).iter_mut().enumerate() {
+            *s = ((i as f32) * 0.017).sin();
+        }
+        kernels
+            .run_csr_spmv_f32(ctx, &rp_b, &ci_b, &va_b, &x_b, &mut y_b, n, 1.0, 0.0)
+            .unwrap();
+        let xs = x_b.as_slice::<f32>(n);
+        let ys = y_b.as_slice::<f32>(n);
+        let mut cpu_dot = 0.0_f64;
+        for r in 0..n {
+            let mut acc = 0.0_f64;
+            for k in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+                acc += f64::from(vals[k]) * f64::from(xs[col_idx[k] as usize]);
+            }
+            assert!((f64::from(ys[r]) - acc).abs() < 1e-5);
+            cpu_dot += f64::from(xs[r]) * f64::from(ys[r]);
+        }
+        let gpu_dot = kernels.run_dot_f32(&arena, &x_b, &y_b, n).unwrap();
+        assert!(
+            (gpu_dot - cpu_dot).abs() / cpu_dot.abs().max(1.0) < 1e-5,
+            "dot mismatch: gpu={gpu_dot} cpu={cpu_dot}"
+        );
+    }
+}

@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run workspace tests (default CPU features including the scheduler)
+        run: cargo test --workspace
+      - name: Run workspace tests (all features including serde)
+        run: cargo test --workspace --all-features
+      - name: Test pure-CPU multi-threaded mode (zero Metal)
+        run: cargo test -p gemmstone --no-default-features --features "dense,sparse,scheduler"
+      - name: Test minimal single-threaded dense mode (without the scheduler or Metal)
+        run: cargo test -p gemmstone --no-default-features --features "dense"
+      - name: Test individual facade features
+        run: |
+          cargo check -p gemmstone --all-targets --no-default-features
+          for features in fixed matrix matrix,serde kernels matrix,kernels iterative sparse scheduler full; do
+            cargo test -p gemmstone --no-default-features --features "$features"
+          done
+      - name: Compile and test runnable examples
+        run: |
+          cargo test --examples
+          cargo run --example sparse_klu_refactor
+          cargo run --example mixed_precision_pcg
+          cargo run --example svd_qz_and_sparse_cholesky
+      - name: Verify zero-warning rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+        run: cargo doc --no-deps --workspace --all-features
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 check --workspace --all-targets --all-features
+      - run: cargo +1.100.1 test --workspace --all-features

@@ -1,0 +1,852 @@
+//! Persistent QoS-tiered work-stealing [`WorkScheduler`] with two priority lanes
+//! (`Interactive` > `Batch`), cooperative epoch cancellation ([`CancelToken`] / [`GenerationEpoch`]),
+//! lazy `ThroughputPool` E-core spawning, [`ParallelBackend`] integration, and reusable
+//! 128-byte-aligned per-worker `MemBuffer` arenas.
+//!
+//! Zero external concurrency crates are used; all synchronization relies on `std::sync::atomic`
+//! and per-worker `thread::park`/`unpark` (avoiding global `Mutex`/`Condvar` wake storms).
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod context;
+mod deque;
+mod worker;
+
+pub use context::{
+    CachePadded, CancelToken, Cancelled, DispatchOptions, GenerationEpoch, JobPriority,
+    SchedulerStatsSnapshot, TaskContext, current_ambient_cancel, current_ambient_priority,
+    current_lane_cap, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
+    set_global_lane_cap, with_ambient_context, with_lane_cap, with_serial_scope,
+};
+pub use worker::try_yield_one_pending_task;
+
+use crate::policy::SchedulerPolicy;
+use context::{SchedulerStats, prewarm_driver_arena_tls};
+use deque::{JobSlot, SLOTS_PER_LANE, SchedulerPartition, par_for_each_core};
+use gemmstone_core::{Executor, LANE_ALIGN, MemStack, ParallelBackend, StackReq};
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use worker::{SchedulerCore, WorkerWakeSlot, format_info_human, format_info_json, worker_loop};
+
+/// Persistent two-tier QoS work-stealing scheduler (`FastPool` + lazily spawned `ThroughputPool`).
+pub struct WorkScheduler {
+    // Declared before `core` so partition views drop before worker shutdown completes.
+    fast_partitions: Box<[SchedulerPartition]>,
+    throughput_partitions: Box<[SchedulerPartition]>,
+    core: Arc<SchedulerCore>,
+    fast_handles: Vec<JoinHandle<()>>,
+    ecore_handles: Mutex<Vec<JoinHandle<()>>>,
+    ecores_started: AtomicBool,
+    eff_bg: usize,
+    arena_bytes: usize,
+}
+
+impl std::fmt::Debug for WorkScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkScheduler")
+            .field("policy", &self.core.policy)
+            .field("fast_workers", &self.fast_handles.len())
+            .field("ecore_workers_configured", &self.eff_bg)
+            .field(
+                "ecore_workers_started",
+                &self.ecores_started.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+static GLOBAL_SCHEDULER: OnceLock<WorkScheduler> = OnceLock::new();
+
+impl WorkScheduler {
+    /// Return the process-wide persistent [`WorkScheduler`] configured from
+    /// [`SchedulerPolicy::default_for_host`].
+    pub fn global() -> &'static Self {
+        GLOBAL_SCHEDULER
+            .get_or_init(|| Self::with_policy(SchedulerPolicy::default_for_host().clone()))
+    }
+
+    /// Construct an isolated [`WorkScheduler`] with a custom [`SchedulerPolicy`] (ideal for tests).
+    pub fn with_policy(policy: SchedulerPolicy) -> Self {
+        let fast_lanes = policy.fast_lanes.max(1);
+        let fast_bg = fast_lanes.saturating_sub(1);
+        let eff_bg = if policy.use_ecores_for_coarse_batch {
+            policy.efficiency_lanes
+        } else {
+            0
+        };
+
+        // Resolve host policy at construction so even the first executor
+        // dispatch can consult the arbiter without allocating.
+        crate::arbiter::HardwareArbiter::global();
+        let interactive_slots: Box<[JobSlot; SLOTS_PER_LANE]> = (0..SLOTS_PER_LANE)
+            .map(|_| JobSlot::new(fast_lanes + eff_bg))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let batch_slots: Box<[JobSlot; SLOTS_PER_LANE]> = (0..SLOTS_PER_LANE)
+            .map(|_| JobSlot::new(fast_lanes + eff_bg))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+
+        let fast_wakers: Box<[WorkerWakeSlot]> = (0..fast_bg)
+            .map(|_| WorkerWakeSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let ecore_wakers: Box<[WorkerWakeSlot]> = (0..eff_bg)
+            .map(|_| WorkerWakeSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        let arena_bytes = policy.worker_arena_bytes.max(LANE_ALIGN);
+        let core = Arc::new(SchedulerCore {
+            policy,
+            interactive_slots,
+            batch_slots,
+            interactive_mask: CachePadded::new(AtomicU64::new(0)),
+            batch_mask: CachePadded::new(AtomicU64::new(0)),
+            ecore_batch_mask: CachePadded::new(AtomicU64::new(0)),
+            fast_wakers,
+            ecore_wakers,
+            shutdown: AtomicBool::new(false),
+            stats: SchedulerStats::default(),
+        });
+
+        let fast_partitions = SchedulerPartition::build_table(&core, fast_bg, true);
+        let throughput_partitions = SchedulerPartition::build_table(&core, fast_bg + eff_bg, false);
+
+        let mut fast_handles = Vec::with_capacity(fast_bg);
+        for i in 0..fast_bg {
+            let c = Arc::clone(&core);
+            let lane_id = 1 + i;
+            fast_handles.push(
+                thread::Builder::new()
+                    .name(format!("gemmstone-fast-{lane_id}"))
+                    .spawn(move || worker_loop(c, i, lane_id, true, arena_bytes))
+                    .expect("spawn fast worker"),
+            );
+        }
+
+        for w in core.fast_wakers.iter() {
+            while w.thread.get().is_none() {
+                thread::yield_now();
+            }
+        }
+        let _ = crate::sme2::Sme2Governor::global();
+        let _ = crate::HardwareArbiter::global();
+
+        Self {
+            fast_partitions,
+            throughput_partitions,
+            core,
+            fast_handles,
+            ecore_handles: Mutex::new(Vec::new()),
+            ecores_started: AtomicBool::new(eff_bg == 0),
+            eff_bg,
+            arena_bytes,
+        }
+    }
+
+    pub(super) fn ensure_ecores_started(&self) {
+        if self.eff_bg == 0 || self.ecores_started.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut handles) = self.ecore_handles.lock() else {
+            return;
+        };
+        if self.ecores_started.load(Ordering::Acquire) {
+            return;
+        }
+        let fast_lanes = self.fast_lanes();
+        handles.reserve(self.eff_bg);
+        for i in 0..self.eff_bg {
+            let c = Arc::clone(&self.core);
+            let lane_id = fast_lanes + i;
+            let arena_bytes = self.arena_bytes;
+            handles.push(
+                thread::Builder::new()
+                    .name(format!("gemmstone-eff-{lane_id}"))
+                    .spawn(move || worker_loop(c, i, lane_id, false, arena_bytes))
+                    .expect("spawn efficiency worker"),
+            );
+        }
+        for w in self.core.ecore_wakers.iter() {
+            while w.thread.get().is_none() {
+                thread::yield_now();
+            }
+        }
+        self.ecores_started.store(true, Ordering::Release);
+    }
+
+    /// Whether configured efficiency workers have started.
+    #[inline]
+    pub fn ecores_spawned(&self) -> bool {
+        self.eff_bg > 0 && self.ecores_started.load(Ordering::Acquire)
+    }
+
+    /// Return the configuration used to create this scheduler.
+    #[inline]
+    pub fn policy(&self) -> &SchedulerPolicy {
+        &self.core.policy
+    }
+
+    /// Number of fast lanes including the driver, before applying lane caps.
+    #[inline]
+    pub fn fast_lanes(&self) -> usize {
+        1 + self.fast_handles.len()
+    }
+
+    /// Maximum number of additional efficiency workers enabled by policy.
+    #[inline]
+    pub fn efficiency_lanes(&self) -> usize {
+        self.eff_bg
+    }
+
+    /// Combined fast and efficiency lane count, including the driver once.
+    #[inline]
+    pub fn total_lanes(&self) -> usize {
+        self.fast_lanes() + self.efficiency_lanes()
+    }
+
+    /// Effective fast lanes available to the calling thread after respecting any active
+    /// [`with_lane_cap`] / [`set_global_lane_cap`] override and nested-parallelism guard.
+    #[inline]
+    pub fn effective_fast_lanes(&self) -> usize {
+        if is_in_parallel_scope() {
+            return 1;
+        }
+        let mut base = self.fast_lanes();
+        if current_ambient_priority() == Some(JobPriority::Batch) {
+            let arbiter = crate::arbiter::HardwareArbiter::global();
+            if arbiter.is_interactive_lease_active() {
+                base = base.min(arbiter.batch_fast_lane_cap_for(&self.core.policy));
+            }
+        }
+        match current_lane_cap() {
+            Some(cap) => base.min(cap).max(1),
+            None => base,
+        }
+    }
+
+    /// Effective throughput lanes (`fast + efficiency`) available to the calling thread.
+    #[inline]
+    pub fn effective_total_lanes(&self) -> usize {
+        if is_in_parallel_scope() {
+            return 1;
+        }
+        let mut base = self.total_lanes();
+        if current_ambient_priority() == Some(JobPriority::Batch) {
+            let arbiter = crate::arbiter::HardwareArbiter::global();
+            if let Some(cap) =
+                arbiter.effective_lane_cap_for(&self.core.policy, JobPriority::Batch, false)
+            {
+                base = base.min(cap);
+            }
+        }
+        match current_lane_cap() {
+            Some(cap) => base.min(cap).max(1),
+            None => base,
+        }
+    }
+
+    /// Borrow a fast-tier [`Executor`] backed directly by this scheduler's `FastPool`
+    /// (`Super + Performance` lanes, zero duplicate thread pool).
+    #[inline]
+    pub fn fast_executor(&self) -> Executor<'_> {
+        let lanes = self.effective_fast_lanes();
+        Executor::Backend(&self.fast_partitions[lanes - 1])
+    }
+
+    /// Borrow a throughput-tier [`Executor`] spanning `FastPool + ThroughputPool` lanes
+    /// (lazily starting configured Efficiency workers when `lanes > fast_lanes`).
+    #[inline]
+    pub fn efficiency_executor(&self) -> Executor<'_> {
+        let lanes = self.effective_total_lanes();
+        if lanes > self.fast_lanes() {
+            self.ensure_ecores_started();
+        }
+        Executor::Backend(&self.throughput_partitions[lanes - 1])
+    }
+
+    /// Borrow an [`Executor`] selected by `fast_cores_only` (`true` -> [`Self::fast_executor`],
+    /// `false` -> [`Self::efficiency_executor`]).
+    #[inline]
+    pub fn executor_for_policy(&self, fast_cores_only: bool) -> Executor<'_> {
+        if fast_cores_only {
+            self.fast_executor()
+        } else {
+            self.efficiency_executor()
+        }
+    }
+
+    /// Read scheduler counters and add process-wide SME2 governor statistics.
+    /// Workers publish task counts in batches, so recent work may still be pending.
+    #[inline]
+    pub fn stats(&self) -> SchedulerStatsSnapshot {
+        let mut snap = self.core.stats.snapshot();
+        let gov = crate::sme2::Sme2Governor::global().stats();
+        snap.sme2_permits_acquired = snap.sme2_permits_acquired.saturating_add(gov.sme2_acquired);
+        snap.neon_spillovers = snap.neon_spillovers.saturating_add(gov.neon_spilled);
+        snap.sme2_batched_solves = snap.sme2_batched_solves.saturating_add(gov.sme2_batched);
+        snap
+    }
+
+    /// Record an SME2 permit acquired outside the global governor.
+    #[inline]
+    pub fn record_sme2_acquired(&self) {
+        self.core
+            .stats
+            .sme2_permits_acquired
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a kernel routed to NEON while SME2 was busy.
+    #[inline]
+    pub fn record_neon_spillover(&self) {
+        self.core
+            .stats
+            .neon_spillovers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a batched solve executed with SME2.
+    #[inline]
+    pub fn record_sme2_batched(&self) {
+        self.core
+            .stats
+            .sme2_batched_solves
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reserve scratch for the calling thread in [`Self::par_for_each_with_options`].
+    /// Other workers grow their arenas independently as needed. [`Executor`]
+    /// operations use the caller's stack directly and require no prewarming.
+    pub fn prewarm_driver_arena(&self, min_req: StackReq) {
+        let base_bytes = self
+            .core
+            .policy
+            .worker_arena_bytes
+            .max(min_req.size_bytes())
+            .max(LANE_ALIGN);
+        let align = min_req.align_bytes().max(LANE_ALIGN);
+        prewarm_driver_arena_tls(base_bytes, align);
+    }
+
+    /// Execute `f(index, &mut ctx)` across `0..n` using this scheduler's persistent workers.
+    pub fn par_for_each_indexed<F>(&self, n: usize, priority: JobPriority, f: F)
+    where
+        F: Fn(usize, &mut TaskContext<'_>) + Sync,
+    {
+        let opts = DispatchOptions {
+            priority,
+            ..DispatchOptions::default()
+        };
+        with_ambient_context(priority, CancelToken::None, || {
+            self.par_for_each_with_options(n, opts, f)
+        })
+        .expect("non-cancellable par_for_each_indexed cannot be cancelled");
+    }
+
+    /// Execute `f(index, &mut ctx)` across `0..n` with priority, cancellation, grain, and E-core gating.
+    pub fn par_for_each_with_options<F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        f: F,
+    ) -> Result<(), Cancelled>
+    where
+        F: Fn(usize, &mut TaskContext<'_>) + Sync,
+    {
+        par_for_each_core(&self.core, Some(self), n, opts, false, f)
+    }
+
+    /// Deterministically evaluate `f(i, &mut ctx) -> R` for `i in 0..n` in canonical `0..n` order.
+    pub fn par_map_indexed<R, F>(&self, n: usize, priority: JobPriority, f: F) -> Vec<R>
+    where
+        R: Send,
+        F: Fn(usize, &mut TaskContext<'_>) -> R + Sync,
+    {
+        let opts = DispatchOptions {
+            priority,
+            ..DispatchOptions::default()
+        };
+        with_ambient_context(priority, CancelToken::None, || {
+            self.par_map_indexed_cancellable(n, opts, f)
+        })
+        .expect("non-cancellable par_map_indexed cannot be cancelled")
+    }
+
+    /// Cancellable version of [`Self::par_map_indexed`].
+    pub fn par_map_indexed_cancellable<R, F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        f: F,
+    ) -> Result<Vec<R>, Cancelled>
+    where
+        R: Send,
+        F: Fn(usize, &mut TaskContext<'_>) -> R + Sync,
+    {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut slots: Vec<MaybeUninit<R>> = Vec::with_capacity(n);
+        // SAFETY: `MaybeUninit<R>` requires no initialization.
+        unsafe { slots.set_len(n) };
+        let init_flags: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+
+        struct Cleanup<'a, R> {
+            slots: &'a mut [MaybeUninit<R>],
+            flags: &'a [AtomicBool],
+            armed: bool,
+        }
+        impl<R> Drop for Cleanup<'_, R> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                for (slot, flag) in self.slots.iter_mut().zip(self.flags.iter()) {
+                    if flag.load(Ordering::Acquire) {
+                        // SAFETY: `flag == true` proves this slot was initialized exactly once.
+                        unsafe { slot.assume_init_drop() };
+                    }
+                }
+            }
+        }
+
+        let raw_ptr = slots.as_mut_ptr() as usize;
+        let mut cleanup = Cleanup {
+            slots: &mut slots,
+            flags: &init_flags,
+            armed: true,
+        };
+
+        let res = self.par_for_each_with_options(n, opts, |i, ctx| {
+            let val = f(i, ctx);
+            // SAFETY: each index `i` in `0..n` is claimed at most once across all workers.
+            unsafe {
+                (raw_ptr as *mut MaybeUninit<R>)
+                    .add(i)
+                    .write(MaybeUninit::new(val));
+            }
+            cleanup.flags[i].store(true, Ordering::Release);
+        });
+
+        match res {
+            Ok(()) => {
+                if cleanup.flags.iter().all(|fl| fl.load(Ordering::Acquire)) {
+                    cleanup.armed = false;
+                    drop(cleanup);
+                    // SAFETY: every element `0..n` is initialized and `MaybeUninit<R>` has identical layout to `R`.
+                    let out = unsafe {
+                        let ptr = slots.as_mut_ptr().cast::<R>();
+                        let len = slots.len();
+                        let cap = slots.capacity();
+                        std::mem::forget(slots);
+                        Vec::from_raw_parts(ptr, len, cap)
+                    };
+                    Ok(out)
+                } else {
+                    Err(Cancelled)
+                }
+            }
+            Err(Cancelled) => Err(Cancelled),
+        }
+    }
+
+    /// Fallible deterministic indexed parallel map returning results in canonical `0..n` order,
+    /// or the first error in canonical index order if any item fails or cancels.
+    pub fn par_try_map_indexed<R, E, F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        f: F,
+    ) -> Result<Vec<R>, E>
+    where
+        R: Send,
+        E: Send,
+        F: Fn(usize, &mut TaskContext<'_>) -> Result<R, E> + Sync,
+    {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let effective_cancel = if matches!(opts.cancel, CancelToken::None) {
+            current_ambient_cancel()
+        } else {
+            opts.cancel.clone()
+        };
+        let pre_cancelled = effective_cancel.is_cancelled();
+        let aborted = AtomicBool::new(false);
+
+        struct SlotCell<T>(UnsafeCell<Option<T>>);
+        // SAFETY: Each slot `i` in `0..n` is written at most once by the unique worker claiming
+        // index `i`, and only read after `par_for_each_with_options` joins all workers.
+        unsafe impl<T: Send> Sync for SlotCell<T> {}
+
+        let slots: Vec<SlotCell<Result<R, E>>> =
+            (0..n).map(|_| SlotCell(UnsafeCell::new(None))).collect();
+
+        let inner_opts = DispatchOptions {
+            cancel: CancelToken::None,
+            max_lanes: if pre_cancelled {
+                Some(1)
+            } else {
+                opts.max_lanes
+            },
+            ..opts
+        };
+        let priority = opts.priority;
+        let _ = with_ambient_context(priority, CancelToken::None, || {
+            self.par_for_each_with_options(n, inner_opts, |i, ctx| {
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut sub_ctx = TaskContext {
+                    stack: ctx.stack,
+                    lane_id: ctx.lane_id,
+                    is_fast_core: ctx.is_fast_core,
+                    cancel: &effective_cancel,
+                };
+                let res = if matches!(effective_cancel, CancelToken::None) {
+                    f(i, &mut sub_ctx)
+                } else {
+                    with_ambient_context(priority, effective_cancel.clone(), || f(i, &mut sub_ctx))
+                };
+                if res.is_err() {
+                    aborted.store(true, Ordering::Release);
+                }
+                // SAFETY: each index `i` in `0..n` is claimed at most once across all workers.
+                unsafe {
+                    *slots[i].0.get() = Some(res);
+                }
+            })
+        });
+
+        let mut out = Vec::with_capacity(n);
+        let mut first_err: Option<E> = None;
+        for slot in slots {
+            if let Some(res) = slot.0.into_inner() {
+                match res {
+                    Ok(v) if first_err.is_none() => out.push(v),
+                    Ok(_) => {}
+                    Err(e) if first_err.is_none() => first_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        debug_assert_eq!(out.len(), n);
+        Ok(out)
+    }
+
+    /// Fallible deterministic indexed parallel map with lazy reusable per-lane state (`S`).
+    pub fn par_try_map_with_lane_state<S, R, E, Init, F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        init_lane: Init,
+        f: F,
+    ) -> Result<Vec<R>, E>
+    where
+        S: Send,
+        R: Send,
+        E: Send,
+        Init: Fn() -> Result<S, E> + Sync,
+        F: Fn(usize, &mut S, &mut TaskContext<'_>) -> Result<R, E> + Sync,
+    {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let lane_slots = self.total_lanes().max(1);
+        let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
+        self.par_try_map_indexed(n, opts, |i, ctx| {
+            let slot = ctx.lane_id.min(states.len() - 1);
+            let mut guard = states[slot]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(init_lane()?);
+            }
+            let state = guard.as_mut().expect("lane state initialized");
+            f(i, state, ctx)
+        })
+    }
+
+    /// Format host topology, policy, and counters for display, optionally including
+    /// the number of interactive generations cancelled by the caller.
+    pub fn format_scheduler_info_human(&self, cancelled_interactive_epochs: Option<u64>) -> String {
+        format_info_human(
+            self.policy(),
+            &self.stats(),
+            self.ecores_spawned(),
+            cancelled_interactive_epochs,
+        )
+    }
+
+    /// Format topology, policy, counters and optional interactive generation data
+    /// as JSON. Set `include_ok` to include a top-level success flag.
+    pub fn format_scheduler_info_json(
+        &self,
+        cancelled_interactive_epochs: Option<u64>,
+        current_interactive_epoch: Option<u64>,
+        include_ok: bool,
+    ) -> String {
+        format_info_json(
+            self.policy(),
+            &self.stats(),
+            self.ecores_spawned(),
+            cancelled_interactive_epochs,
+            current_interactive_epoch,
+            include_ok,
+        )
+    }
+
+    /// Process disjoint mutable chunks of `slice` in parallel without requiring `unsafe` in callers.
+    pub fn par_chunks_mut<T, F>(
+        &self,
+        slice: &mut [T],
+        chunk_size: usize,
+        opts: DispatchOptions,
+        f: F,
+    ) -> Result<(), Cancelled>
+    where
+        T: Send,
+        F: Fn(usize, &mut [T], &mut TaskContext<'_>) + Sync,
+    {
+        let len = slice.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let step = chunk_size.max(1);
+        let num_chunks = len.div_ceil(step);
+        let base_ptr = slice.as_mut_ptr() as usize;
+        self.par_for_each_with_options(num_chunks, opts, |chunk_idx, ctx| {
+            let start = chunk_idx * step;
+            let end = (start + step).min(len);
+            // SAFETY: Each `chunk_idx` in `0..num_chunks` is claimed at most once across all
+            // workers, yielding strictly disjoint `[start..end)` sub-slices of `slice`, and
+            // `par_for_each_with_options` joins all workers before returning.
+            let chunk = unsafe {
+                std::slice::from_raw_parts_mut((base_ptr as *mut T).add(start), end - start)
+            };
+            f(start, chunk, ctx);
+        })
+    }
+}
+
+impl ParallelBackend for WorkScheduler {
+    #[inline]
+    fn lanes(&self) -> usize {
+        self.effective_fast_lanes()
+    }
+
+    #[inline]
+    fn is_in_parallel_scope(&self) -> bool {
+        worker::in_scheduler_scope(&self.core)
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        is_ambient_cancelled()
+    }
+
+    #[inline]
+    fn kernel_thresholds(&self) -> gemmstone_core::KernelThresholds {
+        self.core.policy.kernel_thresholds()
+    }
+
+    #[inline]
+    fn fission_part(&self, part_index: usize, total_parts: usize) -> Option<&dyn ParallelBackend> {
+        let lanes = self.effective_fast_lanes();
+        self.fast_partitions[lanes - 1].fission_part(part_index, total_parts)
+    }
+
+    fn fission_for_each(
+        &self,
+        n: usize,
+        stack: &mut MemStack,
+        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+    ) {
+        let lanes = self.effective_fast_lanes();
+        self.fast_partitions[lanes - 1].fission_for_each(n, stack, f);
+    }
+
+    fn join_raw(
+        &self,
+        stack: &mut MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+    ) {
+        let lanes = self.effective_fast_lanes();
+        self.fast_partitions[lanes - 1].join_raw(stack, left, right);
+    }
+}
+
+impl Drop for WorkScheduler {
+    fn drop(&mut self) {
+        self.core.shutdown.store(true, Ordering::SeqCst);
+        for w in self
+            .core
+            .fast_wakers
+            .iter()
+            .chain(self.core.ecore_wakers.iter())
+        {
+            if let Some(t) = w.thread.get() {
+                t.unpark();
+            }
+        }
+        for h in self.fast_handles.drain(..) {
+            let _ = h.join();
+        }
+        if let Ok(mut ecores) = self.ecore_handles.lock() {
+            for h in ecores.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::topology::{HardwareTopology, PerfLevel, PerfTierKind};
+    use gemmstone_core::MemBuffer;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(super) fn test_policy(fast_lanes: usize, eff_lanes: usize) -> SchedulerPolicy {
+        let mut levels = vec![PerfLevel {
+            index: 0,
+            name: "Performance".into(),
+            kind: PerfTierKind::Performance,
+            physical_cpus: fast_lanes,
+            logical_cpus: fast_lanes,
+            cpus_per_l2: fast_lanes,
+            l2_cache_bytes: 16 * 1024 * 1024,
+            l1d_cache_bytes: 128 * 1024,
+            l1i_cache_bytes: 192 * 1024,
+        }];
+        if eff_lanes > 0 {
+            levels.push(PerfLevel {
+                index: 1,
+                name: "Efficiency".into(),
+                kind: PerfTierKind::Efficiency,
+                physical_cpus: eff_lanes,
+                logical_cpus: eff_lanes,
+                cpus_per_l2: eff_lanes,
+                l2_cache_bytes: 8 * 1024 * 1024,
+                l1d_cache_bytes: 96 * 1024,
+                l1i_cache_bytes: 160 * 1024,
+            });
+        }
+        let topo = HardwareTopology::from_levels(
+            "Test Silicon",
+            fast_lanes + eff_lanes,
+            levels,
+            false,
+            false,
+            false,
+        );
+        let mut p = SchedulerPolicy::from_hardware_base(&topo);
+        p.worker_arena_bytes = 256 * 1024;
+        p.ecore_min_batch_items = 8;
+        p.ecore_min_task_us = 100;
+        p
+    }
+
+    #[test]
+    fn executor_scheduler_fission_for_each_and_join_share_fast_pool() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 2));
+        assert!(
+            !scheduler.ecores_spawned(),
+            "E-cores must remain lazily unspawned"
+        );
+        let exec = scheduler.fast_executor();
+        assert_eq!(exec.lanes(), 4);
+
+        let per_lane = StackReq::new_aligned::<f64>(32, LANE_ALIGN);
+        let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
+        let sum = AtomicUsize::new(0);
+        exec.fission_for_each(24, MemStack::new(&mut buf), |i, sub, stack| {
+            assert_eq!(sub.lanes(), 1);
+            assert_eq!(stack.as_ptr() as usize % LANE_ALIGN, 0);
+            let (vals, _) = stack.make_aligned_uninit::<f64>(32, LANE_ALIGN);
+            vals[0].write(i as f64);
+            sum.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), (1..=24).sum::<usize>());
+        // The last worker can publish its batched count after the caller
+        // has observed the job's completion. Wait only for telemetry here.
+        let start = std::time::Instant::now();
+        while scheduler.stats().fast_tasks < 24 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            thread::yield_now();
+        }
+
+        let (a, b) = exec.join(
+            MemStack::new(&mut buf),
+            |_e, s| {
+                assert_eq!(s.as_ptr() as usize % LANE_ALIGN, 0);
+                42usize
+            },
+            |_e, s| {
+                assert_eq!(s.as_ptr() as usize % LANE_ALIGN, 0);
+                58usize
+            },
+        );
+        assert_eq!(a + b, 100);
+        assert!(!scheduler.ecores_spawned());
+
+        let direct_exec = Executor::from_backend(&scheduler);
+        assert_eq!(direct_exec.lanes(), 4);
+        let parts: Vec<_> = exec.fission(2).collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].lanes(), 2);
+        assert_eq!(parts[1].lanes(), 2);
+
+        let eff_exec = scheduler.executor_for_policy(false);
+        assert_eq!(eff_exec.lanes(), 6);
+        assert!(scheduler.ecores_spawned());
+    }
+
+    #[test]
+    fn par_try_map_indexed_cancellation_and_lane_state_work_cleanly() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        let epoch = GenerationEpoch::new();
+        let tok = epoch.token_for(0);
+        epoch.set(1);
+
+        let cancelled: Result<Vec<usize>, &'static str> = scheduler.par_try_map_indexed(
+            32,
+            DispatchOptions::interactive()
+                .with_cancel(tok)
+                .with_grain(1),
+            |i, ctx| {
+                if ctx.is_cancelled() {
+                    return Err("cancelled");
+                }
+                Ok(i * 2)
+            },
+        );
+        assert_eq!(cancelled, Err("cancelled"));
+
+        let mapped: Vec<usize> = scheduler
+            .par_try_map_with_lane_state(
+                64,
+                DispatchOptions::from_ambient_batch(100).with_grain(1),
+                || Ok::<Vec<usize>, &'static str>(Vec::with_capacity(8)),
+                |i, buf, _ctx| {
+                    buf.clear();
+                    buf.push(i);
+                    Ok(buf[0] * 3)
+                },
+            )
+            .unwrap();
+        assert_eq!(mapped, (0..64).map(|i| i * 3).collect::<Vec<_>>());
+    }
+}

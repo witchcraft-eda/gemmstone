@@ -1,0 +1,10 @@
+//! Eigenvalue, Schur and singular value decompositions.
+pub mod hermitian_eigen;
+pub mod qz;
+pub mod schur;
+pub mod svd;
+
+pub use hermitian_eigen::{HermitianEigen, SymEigen};
+pub use qz::{GeneralizedSchur, Qz};
+pub use schur::{RealSchur, Schur};
+pub use svd::{SingularValues, Svd, SvdJob};

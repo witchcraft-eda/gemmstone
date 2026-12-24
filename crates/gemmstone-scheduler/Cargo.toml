@@ -1,0 +1,13 @@
+[package]
+repository.workspace = true
+name = "gemmstone-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Hardware topology discovery, QoS WorkScheduler, ThreadPool, SME2 permit governor, HardwareArbiter, and AccelPolicy"
+
+[dependencies]
+thiserror.workspace = true
+gemmstone-core.workspace = true

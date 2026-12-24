@@ -1,0 +1,25 @@
+[package]
+repository.workspace = true
+name = "gemmstone-sparse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone sparse matrices, pattern-locked stamping, reusable KLU-style sparse LU, and Krylov solvers"
+
+[features]
+default = []
+serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmstone-matrix/serde"]
+
+[dependencies]
+thiserror.workspace = true
+gemmstone-core.workspace = true
+gemmstone-krylov.workspace = true
+gemmstone-matrix = { workspace = true, features = ["kernels"] }
+gemmstone-kernels = { workspace = true, default-features = false }
+serde = { workspace = true, optional = true, features = ["derive"] }
+
+[dev-dependencies]
+gemmstone-scheduler.workspace = true
+gemmstone-dense = { workspace = true, default-features = false }
+serde_json.workspace = true

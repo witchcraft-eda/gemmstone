@@ -1,0 +1,501 @@
+//! Symbolic ordering is shared across numeric workspaces. Only a successful update
+//! produces a handle with solve methods.
+use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
+use crate::{CompressedPattern, CompressedView, SparseError, SparseIndex};
+use gemmstone_core::{
+    ConjTrans, Executor, Factorization, KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch,
+    SolveError, StackReq, VectorViewMut,
+};
+use std::sync::Arc;
+
+/// Immutable analysis, shareable across scalar types and concurrent frequency sweeps.
+#[derive(Debug)]
+struct Analysis<I: SparseIndex> {
+    symbolic: SymbolicLu<I>,
+    options: NumericLuOptions,
+}
+
+/// Storage for repeated CSC factorizations. Each update checks the new pattern.
+/// Shared index arrays make the check constant-time. Independently assembled
+/// matrices with identical coordinates also work.
+///
+/// The initial ordering selects scalar or packed updates for each block.
+/// Later updates use observed fill to choose between them. Run
+/// `cargo run --release -p gemmstone-sparse --example block_dispatch` to compare
+/// timings against a scalar-only scratch budget.
+///
+/// Only a successful factorization provides solve methods.
+///
+/// ```compile_fail
+/// use gemmstone_sparse::{CompressedPattern, SparseLuWorkspace};
+/// fn invalid(p: &CompressedPattern) {
+///     let mut ws = SparseLuWorkspace::<f64>::analyze(p).unwrap();
+///     ws.solve_in_place(&mut [0.0]).unwrap();
+/// }
+/// ```
+pub struct SparseLuWorkspace<T: KernelScalar, I: SparseIndex = usize> {
+    analysis: Arc<Analysis<I>>,
+    numeric: Option<SparseLu<T, I>>,
+    scratch: MemBuffer,
+}
+
+/// Successful sparse LU factorization with its exact ordering and pivot policy.
+#[derive(Clone, Debug)]
+pub struct SparseLu<T: KernelScalar, I: SparseIndex = usize> {
+    analysis: Arc<Analysis<I>>,
+    lu: NumericLu<T, I>,
+    status: Option<RefactorStatus>,
+}
+
+/// A completed sparse LU borrowed from a reusable workspace.
+pub type SparseLuRef<'a, T, I = usize> = &'a SparseLu<T, I>;
+
+impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
+    /// Analyze a square CSC pattern using the default ordering.
+    pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SparseError> {
+        Self::analyze_with_options(pattern, LuOptions::default())
+    }
+
+    /// Analyze once. Reuse through [`Self::factor`] or share via [`Self::fork`].
+    pub fn analyze_with_options(
+        pattern: &CompressedPattern<I>,
+        options: LuOptions,
+    ) -> Result<Self, SparseError> {
+        options.numeric.validate()?;
+        let mut scratch = MemBuffer::new(StackReq::EMPTY);
+        let symbolic = SymbolicLu::analyze(pattern, options.symbolic, Executor::Seq, &mut scratch)?;
+        Ok(Self::with_analysis(options.numeric, symbolic, scratch))
+    }
+
+    /// Analyze a CSC matrix with value-aware matching before the first factorization.
+    pub fn analyze_matrix(
+        view: CompressedView<'_, T, I>,
+        options: LuOptions,
+    ) -> Result<Self, SparseError> {
+        options.numeric.validate()?;
+        let mut scratch = MemBuffer::new(StackReq::EMPTY);
+        let symbolic =
+            SymbolicLu::analyze_matrix(view, options.symbolic, Executor::Seq, &mut scratch)?;
+        Ok(Self::with_analysis(options.numeric, symbolic, scratch))
+    }
+
+    fn with_analysis(
+        options: NumericLuOptions,
+        symbolic: SymbolicLu<I>,
+        scratch: MemBuffer,
+    ) -> Self {
+        Self {
+            analysis: Arc::new(Analysis { symbolic, options }),
+            numeric: None,
+            scratch,
+        }
+    }
+
+    /// Create an independent numeric workspace with the same pattern and ordering.
+    pub fn fork<U: KernelScalar>(&self) -> SparseLuWorkspace<U, I> {
+        SparseLuWorkspace {
+            analysis: self.analysis.clone(),
+            numeric: None,
+            scratch: MemBuffer::new(StackReq::EMPTY),
+        }
+    }
+
+    /// Reuse an existing analysis with fresh numeric storage.
+    pub fn from_symbolic(
+        symbolic: SymbolicLu<I>,
+        options: NumericLuOptions,
+    ) -> Result<Self, SolveError> {
+        options.validate()?;
+        Ok(Self::with_analysis(
+            options,
+            symbolic,
+            MemBuffer::new(StackReq::EMPTY),
+        ))
+    }
+
+    /// Inspect the ordering and structural diagnostics.
+    pub fn symbolic(&self) -> &SymbolicLu<I> {
+        &self.analysis.symbolic
+    }
+
+    /// Scratch for an update followed by sequential vector solves.
+    pub fn factor_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        Self::update_req(self.symbolic(), exec)
+    }
+
+    fn update_req(symbolic: &SymbolicLu<I>, exec: Executor<'_>) -> StackReq {
+        symbolic
+            .factor_scratch_req::<T>(exec)
+            .or(symbolic.refactor_scratch_req::<T>(exec))
+            .or(symbolic.solve_scratch_req::<T>(1, Executor::Seq))
+    }
+
+    /// Factor a matrix with the analyzed CSC pattern, reusing pivots and buffers when possible.
+    /// A rejected pattern leaves the previous numeric factor intact.
+    pub fn factor(
+        &mut self,
+        view: CompressedView<'_, T, I>,
+    ) -> Result<SparseLuRef<'_, T, I>, SparseError> {
+        self.factor_with_executor(view, Executor::Seq)
+    }
+
+    /// Update the factors and solve, reusing one buffer across both operations.
+    /// The output may be reused on the following call.
+    pub fn factor_and_solve_into(
+        &mut self,
+        view: CompressedView<'_, T, I>,
+        rhs: &[T],
+        output: &mut [T],
+    ) -> Result<(), SparseError> {
+        let exec = Executor::Seq;
+        let mut scratch = Scratch::Growable(&mut self.scratch);
+        let factor = Self::update(
+            &self.analysis,
+            &mut self.numeric,
+            view,
+            exec,
+            scratch.reborrow(),
+        )?;
+        factor.solve_slice_into(rhs, output, exec, scratch)?;
+        Ok(())
+    }
+
+    /// Factor with the given lane budget. All scratch growth happens before parallel work.
+    pub fn factor_with_executor(
+        &mut self,
+        view: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+    ) -> Result<SparseLuRef<'_, T, I>, SparseError> {
+        Self::update(
+            &self.analysis,
+            &mut self.numeric,
+            view,
+            exec,
+            Scratch::Growable(&mut self.scratch),
+        )
+    }
+
+    /// Use caller-provided scratch, releasing it as soon as the update completes.
+    /// A short fixed stack fails before changing the factors.
+    /// Persistent factor storage can still grow on first use or repivoting.
+    pub fn factor_with_scratch<'a, 's>(
+        &'a mut self,
+        view: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<SparseLuRef<'a, T, I>, SparseError> {
+        Self::update(
+            &self.analysis,
+            &mut self.numeric,
+            view,
+            exec,
+            scratch.into(),
+        )
+    }
+
+    fn update<'a>(
+        analysis: &Arc<Analysis<I>>,
+        numeric: &'a mut Option<SparseLu<T, I>>,
+        view: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+        mut scratch: Scratch<'_>,
+    ) -> Result<SparseLuRef<'a, T, I>, SparseError> {
+        exec.check_cancelled()?;
+        let symbolic = &analysis.symbolic;
+        view.check_pattern(symbolic.pattern())?;
+        let stack = SparseLu::<T, I>::update_stack(symbolic, exec, &mut scratch)?;
+        match numeric {
+            Some(factor) => {
+                let status = factor
+                    .lu
+                    .refactor(view, symbolic, analysis.options, exec, stack)?;
+                factor.status = Some(status);
+                Ok(factor)
+            }
+            slot @ None => Ok(slot.insert(SparseLu {
+                lu: NumericLu::factor(view, symbolic, analysis.options, exec, stack)?,
+                analysis: analysis.clone(),
+                status: None,
+            })),
+        }
+    }
+
+    /// Borrow the last completed factor, if no subsequent update invalidated it.
+    pub fn current(&self) -> Option<SparseLuRef<'_, T, I>> {
+        self.numeric.as_ref().filter(|factor| factor.lu.valid)
+    }
+}
+
+impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
+    fn update_stack<'s>(
+        symbolic: &SymbolicLu<I>,
+        exec: Executor<'_>,
+        scratch: &'s mut Scratch<'_>,
+    ) -> Result<&'s mut MemStack, SolveError> {
+        let req = match scratch {
+            Scratch::Fixed(_) => symbolic.scalar_factor_scratch_req::<T>(exec),
+            Scratch::Growable(_) => symbolic.factor_scratch_req::<T>(exec),
+        };
+        scratch.try_as_stack(req)
+    }
+
+    /// Analyze and factor a matrix with the default pivot policy.
+    pub fn new(view: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
+        let sym = SymbolicLu::new(&view.to_pattern())?;
+        Self::factor(
+            view,
+            &sym,
+            NumericLuOptions::default(),
+            Executor::Seq,
+            &mut MemBuffer::new(StackReq::EMPTY),
+        )
+    }
+
+    /// Factor an analyzed matrix. Clones of the ordering share all immutable arrays.
+    pub fn factor<'s>(
+        view: CompressedView<'_, T, I>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        options.validate()?;
+        view.check_pattern(symbolic.pattern())?;
+        let mut scratch = scratch.into();
+        let stack = Self::update_stack(symbolic, exec, &mut scratch)?;
+        Ok(Self {
+            analysis: Arc::new(Analysis {
+                symbolic: symbolic.clone(),
+                options,
+            }),
+            lu: NumericLu::factor(view, symbolic, options, exec, stack)?,
+            status: None,
+        })
+    }
+
+    /// Transfer the factor buffers into a reusable workspace without copying them.
+    pub fn into_workspace(self) -> SparseLuWorkspace<T, I> {
+        SparseLuWorkspace {
+            analysis: self.analysis.clone(),
+            numeric: Some(self),
+            scratch: MemBuffer::new(StackReq::EMPTY),
+        }
+    }
+
+    /// Reuse this factor's storage. On failure the partially updated factor is dropped.
+    /// Use a workspace to retain the buffers across failed attempts.
+    pub fn refactor<'s>(
+        mut self,
+        view: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        view.check_pattern(self.symbolic().pattern())?;
+        let mut scratch = scratch.into();
+        let stack = Self::update_stack(self.symbolic(), exec, &mut scratch)?;
+        self.status = Some(self.lu.refactor(
+            view,
+            &self.analysis.symbolic,
+            self.analysis.options,
+            exec,
+            stack,
+        )?);
+        Ok(self)
+    }
+
+    /// Discard refactorization caches for solve-only retention.
+    pub fn freeze(&mut self) {
+        self.lu.freeze();
+    }
+
+    /// Order of the factored system.
+    pub fn nrows(&self) -> usize {
+        self.lu.nrows()
+    }
+
+    /// Stored lower-triangular entries.
+    pub fn l_nnz(&self) -> usize {
+        self.lu.l_nnz()
+    }
+
+    /// Stored upper-triangular entries.
+    pub fn u_nnz(&self) -> usize {
+        self.lu.u_nnz()
+    }
+
+    /// Stored inter-block entries.
+    pub fn off_diag_nnz(&self) -> usize {
+        self.lu.off_diag_nnz()
+    }
+
+    /// Solve a block of right-hand sides, allocating the output and scratch.
+    pub fn solve(
+        &self,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        gemmstone_matrix::solve::solve(self, rhs)
+    }
+
+    /// Solve a vector, allocating the output and scratch.
+    pub fn solve_vec(
+        &self,
+        rhs: crate::VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        gemmstone_matrix::solve::solve_vec(self, rhs)
+    }
+
+    /// Solve a matrix in place with checked scratch.
+    pub fn solve_in_place<'s>(
+        &self,
+        rhs: MatrixViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_with_scratch(rhs, mode, exec, scratch.into())
+    }
+
+    /// Solve a vector in place with checked scratch.
+    pub fn solve_vec_in_place<'s>(
+        &self,
+        rhs: VectorViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_vec_with_scratch(rhs, mode, exec, scratch.into())
+    }
+
+    /// Required storage for iterative refinement.
+    pub fn refine_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.lu.refine_scratch_req(self.symbolic(), exec)
+    }
+
+    /// Refine one solution against its original matrix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_in_place<'s>(
+        &self,
+        original: CompressedView<'_, T, I>,
+        rhs: crate::VectorView<'_, T>,
+        sol: VectorViewMut<'_, T>,
+        max_steps: usize,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<crate::RefinementReport<T::Real>, SolveError> {
+        self.refine_with_trans_in_place(
+            original,
+            ConjTrans::NoTrans,
+            rhs,
+            sol,
+            max_steps,
+            exec,
+            scratch,
+        )
+    }
+
+    /// Refine a forward, transpose or adjoint solution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refine_with_trans_in_place<'s>(
+        &self,
+        original: CompressedView<'_, T, I>,
+        mode: ConjTrans,
+        rhs: crate::VectorView<'_, T>,
+        sol: VectorViewMut<'_, T>,
+        max_steps: usize,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<crate::RefinementReport<T::Real>, SolveError> {
+        exec.check_cancelled()?;
+        original.check_pattern(self.symbolic().pattern())?;
+        gemmstone_matrix::solve::check_rhs(self.dim(), (rhs.len(), 1))?;
+        gemmstone_matrix::solve::check_rhs(self.dim(), (sol.len(), 1))?;
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(self.refine_scratch_req(exec))?;
+        self.lu.refine_with_trans_in_place(
+            self.symbolic(),
+            original,
+            mode,
+            rhs,
+            sol,
+            max_steps,
+            exec,
+            stack,
+        )
+    }
+
+    /// Pivot reuse status, or `None` on first factorization.
+    pub fn status(&self) -> Option<RefactorStatus> {
+        self.status
+    }
+
+    /// The ordering used for this factorization.
+    pub fn symbolic(&self) -> &SymbolicLu<I> {
+        &self.analysis.symbolic
+    }
+
+    /// Required storage for a reciprocal condition estimate.
+    pub fn rcond_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.symbolic().rcond_scratch_req::<T>(exec)
+    }
+
+    /// Estimate the reciprocal condition number given the original matrix 1-norm.
+    /// For fixed scratch, include `symbolic().rcond_scratch_req::<T>(Executor::Seq)`
+    /// when sizing the buffer.
+    pub fn estimate_rcond_1<'s>(
+        &self,
+        a_norm_1: T::Real,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<T::Real, SolveError> {
+        exec.check_cancelled()?;
+        let req = self.symbolic().rcond_scratch_req::<T>(exec);
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(req)?;
+        self.lu
+            .estimate_rcond_1(self.symbolic(), a_norm_1, exec, stack)
+    }
+
+    /// Solve into a separate output with temporary scratch.
+    pub fn solve_into(&self, rhs: &[T], x: &mut [T]) -> Result<(), SolveError> {
+        gemmstone_core::SolveWorkspace::growable(Executor::Seq).solve_into(self, rhs, x)
+    }
+
+    /// Solve a contiguous right-hand side with checked caller-provided scratch.
+    pub fn solve_slice_in_place<'s>(
+        &self,
+        rhs: &mut [T],
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_vec_with_scratch(
+            VectorViewMut::from_slice(rhs),
+            ConjTrans::NoTrans,
+            exec,
+            scratch.into(),
+        )
+    }
+}
+
+impl<T: KernelScalar, I: SparseIndex> Factorization<T> for SparseLu<T, I> {
+    fn dim(&self) -> usize {
+        self.symbolic().nrows()
+    }
+    fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        self.symbolic().solve_scratch_req::<T>(nrhs, exec)
+    }
+    fn solve_with_scratch(
+        &self,
+        rhs: MatrixViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        mut scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        gemmstone_matrix::solve::check_rhs(self.dim(), rhs.shape())?;
+        let stack = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
+        self.lu
+            .solve_in_place(self.symbolic(), rhs, mode, exec, stack)
+    }
+}

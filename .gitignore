@@ -1,0 +1,10 @@
+/target/
+/Cargo.lock
+/.cargo/config.toml
+/.cargo/oss-stub/
+**/*.rs.bk
+.DS_Store
+__pycache__/
+/tools/gemmstone-oss-suites/.cache/
+/tools/gemmstone-oss-suites/*/target/
+/tools/gemmstone-oss-suites/*/Cargo.lock

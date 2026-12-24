@@ -1,0 +1,850 @@
+//! Uniform real and complex Schur decomposition `A = Q * T * Q^H` across `f32`, `f64`,
+//! `Complex<f32>`, and `Complex<f64>`:
+//! - Unitary Householder upper-Hessenberg reduction (`dgehrd` / `zgehrd`) with Level-3
+//!   Compact-WY `Q_0` accumulation (`dorghr` / `zunghr`) via `SME2` + [`Executor`] `GEMM`;
+//! - Real scalars (`f32`, `f64`): Francis double-shift implicit QR iteration (`dlahqr`)
+//!   with exact `2 × 2` real Schur standardization (`dlanv2`), producing orthogonal `Q`
+//!   and quasi-upper-triangular `T`;
+//! - Complex scalars (`Complex<f32>`, `Complex<f64>`): single-shift complex Wilkinson QR
+//!   iteration (`zhseqr` / `zlahqr`), producing unitary `Q` and strictly upper-triangular
+//!   `T` whose diagonal entries are the complex eigenvalues of `A`.
+use crate::equilibrate::checked_div_field;
+use crate::error::SolveError;
+use crate::givens::{Givens, lanv2_real_canonical};
+use crate::householder::{
+    apply_householder_left, apply_householder_right, apply_wy_sequence_left, householder_column,
+    householder_small_real, wy_scratch_req,
+};
+use crate::mat::Mat;
+use gemmstone_core::Arithmetic;
+use gemmstone_core::Magnitude;
+use gemmstone_core::{
+    Complex, Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
+    StackReq, Zero,
+};
+
+const SCHUR_WY_BLOCK: usize = 32;
+const SCHUR_WY_THRESHOLD: usize = 64;
+
+/// Backwards-compatible alias for [`Schur<T>`].
+pub type RealSchur<T> = Schur<T>;
+
+/// Real or complex Schur decomposition `A = Q T Qᴴ` (`T: KernelScalar`).
+///
+/// - For real `T` (`f32`, `f64`), `Q` is orthogonal and `T` is real quasi-upper-triangular
+///   (`1 × 1` blocks for real eigenvalues and standardized `2 × 2` blocks for complex-conjugate pairs).
+/// - For complex `T` (`Complex<f32>`, `Complex<f64>`), `Q` is unitary and `T` is strictly
+///   upper-triangular (`T[i, j] == 0` for `i > j`) with complex eigenvalues on the diagonal `T[i, i]`.
+///
+/// Reuse storage through [`SchurWorkspace`].
+#[derive(Clone, Debug)]
+pub struct Schur<T: KernelScalar> {
+    q: Mat<T>,
+    t: Mat<T>,
+}
+
+impl<T: KernelScalar> Schur<T> {
+    /// Construct an empty [`Schur<T>`] workspace ready for [`SchurWorkspace::compute`]
+    /// with **zero heap allocations**.
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            q: Mat::empty(),
+            t: Mat::empty(),
+        }
+    }
+
+    /// Workspace requirement for [`Self::compute`] and [`SchurWorkspace::compute`].
+    pub fn compute_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
+        if n == 0 {
+            return StackReq::EMPTY;
+        }
+        let tau_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+        let work_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+        if n >= SCHUR_WY_THRESHOLD {
+            let kb = SCHUR_WY_BLOCK.min(n - 2);
+            tau_req.and(work_req.or(wy_scratch_req::<T>(n - 1, kb, n - 1, exec)))
+        } else {
+            tau_req.and(work_req)
+        }
+    }
+
+    /// Compute the Schur decomposition `A = Q T Qᴴ` of square matrix `mat` with internally
+    /// managed scratch memory on [`Executor::Seq`].
+    pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
+        Self::compute(mat, Executor::Seq, &mut crate::owned::scratch())
+    }
+
+    /// Compute the Schur decomposition `A = Q T Qᴴ` of square matrix `mat`.
+    pub fn compute<'s>(
+        mat: MatrixView<'_, T>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::compute_scratch_req(mat.nrows(), exec))?;
+        let mut out = Self::empty();
+        out.compute_into(mat, exec, stack)?;
+        Ok(out)
+    }
+
+    /// Compute the Schur decomposition `A = Q T Qᴴ` of square matrix `mat` into `self`,
+    /// reusing owned `Q` and `T` buffers with **zero heap allocations** whenever
+    /// physical capacities are `>= n * n`.
+    ///
+    pub(crate) fn compute_into(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let n = mat.nrows();
+        if n == 0 {
+            self.q.try_resize_zeros(0, 0)?;
+            self.t.try_resize_zeros(0, 0)?;
+            return Ok(());
+        }
+
+        self.t.try_resize_zeros(n, n)?;
+        let h = &mut self.t;
+        let mut max_abs = T::Real::ZERO;
+        let mut triangular = true;
+        for i in 0..n {
+            for j in 0..n {
+                let v = mat[(i, j)];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = v.abs();
+                if i > j && v != T::ZERO {
+                    triangular = false;
+                }
+                if a > max_abs {
+                    max_abs = a;
+                }
+                h[(i, j)] = v;
+            }
+        }
+
+        self.q.try_resize_identity(n)?;
+        let q = &mut self.q;
+
+        if triangular {
+            return Ok(());
+        }
+
+        // A common scale can erase the smallest entries of a graded matrix.
+        if !max_abs.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+        let max_t = T::from_real(max_abs);
+        for i in 0..n {
+            for j in 0..n {
+                h[(i, j)] = checked_div_field(h[(i, j)], max_t)?;
+            }
+        }
+
+        let (mut tau_buf, stack_rem) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+        // 1. Reduce `h` to upper Hessenberg form `Q_0^H * A * Q_0` via unitary Householder reflectors,
+        //    preserving `v_tail` below the first subdiagonal of `h` until `Q_0` is accumulated.
+        {
+            let has_work = stack_rem.can_hold(StackReq::new_aligned::<T>(n, LANE_ALIGN));
+            let mut opt_work = if has_work {
+                Some(
+                    stack_rem
+                        .make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO)
+                        .0,
+                )
+            } else {
+                None
+            };
+
+            for (k, tau_slot) in tau_buf.iter_mut().enumerate().take(n.saturating_sub(2)) {
+                exec.check_cancelled()?;
+                let tau = householder_column(h.view_mut(), k + 1, k)?;
+                *tau_slot = tau;
+                if tau == T::ZERO {
+                    continue;
+                }
+                let rem_cols = n - k - 1;
+                {
+                    let (h_left, h_right) = h.view_mut().split_at_columns(k + 1)?;
+                    let v_tail = h_left.as_view().slice((k + 2)..n, k..(k + 1))?.column(0)?;
+                    let dst = h_right.into_slice((k + 1)..n, 0..rem_cols)?;
+                    let work_slice: &mut [T] = match opt_work.as_deref_mut() {
+                        Some(w) => &mut w[..rem_cols],
+                        None => &mut [],
+                    };
+                    apply_householder_left(v_tail, tau, dst, work_slice)?;
+                }
+                {
+                    let (h_left, h_right) = h.view_mut().split_at_columns(k + 1)?;
+                    let v_tail = h_left.as_view().slice((k + 2)..n, k..(k + 1))?.column(0)?;
+                    let dst_h = h_right.into_slice(0..n, 0..rem_cols)?;
+                    apply_householder_right(v_tail, tau.conj(), dst_h)?;
+                }
+            }
+        }
+
+        // Accumulate `Q_0 = H_0^H ... H_{n-3}^H` on `q[1..n, 1..n]` via Compact-WY GEMM (`n >= 64`).
+        if n > 2 {
+            let h_factors = h.view().slice(1..n, 0..(n - 2))?;
+            let q_sub = q.view_mut().into_slice(1..n, 1..n)?;
+            apply_wy_sequence_left(
+                h_factors,
+                &tau_buf[..(n - 2)],
+                q_sub,
+                false,
+                SCHUR_WY_BLOCK,
+                n >= SCHUR_WY_THRESHOLD,
+                exec,
+                stack_rem,
+            )?;
+            for k in 0..(n - 2) {
+                for r in (k + 2)..n {
+                    h[(r, k)] = T::ZERO;
+                }
+            }
+        }
+
+        // 2. Implicit QR iteration: Francis double-shift (`dlahqr`) for real `T`,
+        //    or single-shift complex Wilkinson QR (`zlahqr`) for complex `T`.
+        let is_real_field = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Real>();
+        if is_real_field {
+            schur_iterate_real(h, q, max_abs, exec)?;
+        } else {
+            schur_iterate_complex(h, q, max_abs, exec)?;
+        }
+
+        Ok(())
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.t.nrows()
+    }
+
+    /// Unitary / orthogonal Schur vector matrix `Q` (`A = Q T Qᴴ`).
+    #[inline]
+    pub fn q(&self) -> MatrixView<'_, T> {
+        self.q.view()
+    }
+
+    /// Schur matrix `T` (quasi-upper-triangular for real `T`, upper-triangular for complex `T`).
+    #[inline]
+    pub fn t(&self) -> MatrixView<'_, T> {
+        self.t.view()
+    }
+
+    /// Consume `self` and return `(Q, T)`.
+    #[inline]
+    pub fn into_parts(self) -> (Mat<T>, Mat<T>) {
+        (self.q, self.t)
+    }
+
+    /// Iterate over all `n` eigenvalues extracted from `T` with **zero heap allocations**.
+    #[inline]
+    pub fn eigenvalues_iter(&self) -> impl ExactSizeIterator<Item = Complex<T::Real>> + '_ {
+        SchurEigenvalues {
+            t: self.t.view(),
+            idx: 0,
+            pending: None,
+        }
+    }
+
+    /// Write up to `out.len()` eigenvalues from `T` into `out` with **zero heap allocations**,
+    /// returning the number of eigenvalues written.
+    pub fn write_eigenvalues(&self, out: &mut [Complex<T::Real>]) -> usize {
+        let mut count = 0usize;
+        for (slot, val) in out.iter_mut().zip(self.eigenvalues_iter()) {
+            *slot = val;
+            count += 1;
+        }
+        count
+    }
+
+    /// Extract all `n` eigenvalues from the Schur form `T`.
+    pub fn complex_eigenvalues(&self) -> Vec<Complex<T::Real>> {
+        self.eigenvalues_iter().collect()
+    }
+}
+
+/// Francis double-shift implicit QR iteration (`dlahqr`) on real upper-Hessenberg `h`.
+fn schur_iterate_real<T: KernelScalar>(
+    h: &mut Mat<T>,
+    q: &mut Mat<T>,
+    max_abs: T::Real,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let n = h.nrows();
+    let eps = T::Real::EPSILON;
+    let small_num = KernelScalar::div_fast(
+        T::Real::MIN_POSITIVE * T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE),
+        eps,
+    );
+    let dat1 = T::Real::from_f64(0.75);
+    let dat2 = T::Real::from_f64(-0.4375);
+    let max_total_iter = 60 * n.max(10);
+    let mut total_iter = 0usize;
+    let mut iter_block = 0usize;
+    let mut iu = n - 1;
+
+    while iu > 0 {
+        exec.check_cancelled()?;
+        let mut l = 0usize;
+        for i in (1..=iu).rev() {
+            let sub = h[(i, i - 1)].abs();
+            if sub <= small_num {
+                h[(i, i - 1)] = T::ZERO;
+                l = i;
+                break;
+            }
+            let mut tst = h[(i - 1, i - 1)].abs() + h[(i, i)].abs();
+            if tst == T::Real::ZERO {
+                if i >= 2 {
+                    tst += h[(i - 1, i - 2)].abs();
+                }
+                if i + 1 < n {
+                    tst += h[(i + 1, i)].abs();
+                }
+            }
+            if sub <= (eps * tst).max(small_num) {
+                h[(i, i - 1)] = T::ZERO;
+                l = i;
+                break;
+            }
+        }
+
+        if l == iu {
+            iu -= 1;
+            iter_block = 0;
+            continue;
+        }
+
+        if l == iu - 1 {
+            standardize_real_2x2(h, q, l, n);
+            if l == 0 {
+                break;
+            }
+            iu = l - 1;
+            iter_block = 0;
+            continue;
+        }
+
+        iter_block += 1;
+        total_iter += 1;
+        if total_iter > max_total_iter {
+            return Err(SolveError::ConvergenceFailure);
+        }
+
+        let (h11, h22, h12, h21) = if iter_block.is_multiple_of(10) {
+            let s = h[(iu, iu - 1)].abs() + h[(iu - 1, iu - 2)].abs();
+            let diag = dat1 * s + h[(iu, iu)].real();
+            (diag, diag, dat2 * s, s)
+        } else if iter_block % 10 == 5 {
+            let s = h[(l + 1, l)].abs() + h[(l + 2, l + 1)].abs();
+            let diag = dat1 * s + h[(l, l)].real();
+            (diag, diag, dat2 * s, s)
+        } else {
+            (
+                h[(iu - 1, iu - 1)].real(),
+                h[(iu, iu)].real(),
+                h[(iu - 1, iu)].real(),
+                h[(iu, iu - 1)].real(),
+            )
+        };
+
+        let mut m = l;
+        let mut v = [T::Real::ZERO; 3];
+        for cand in (l..=(iu - 2)).rev() {
+            let h00 = h[(cand, cand)].real();
+            let h01 = h[(cand, cand + 1)].real();
+            let h10 = h[(cand + 1, cand)].real();
+            let s = h11 - h00;
+            let t = h22 - h00;
+            let q_val = h[(cand + 1, cand + 1)].real() - h00 - s - t;
+            let r = h[(cand + 2, cand + 1)].real();
+            let m_scale = s
+                .abs()
+                .max(t.abs())
+                .max(h12.abs())
+                .max(h21.abs())
+                .max(h10.abs())
+                .max(h01.abs())
+                .max(q_val.abs())
+                .max(r.abs());
+            let (p_s, q_s, r_s) = if m_scale == T::Real::ZERO {
+                (T::Real::ONE, T::Real::ZERO, T::Real::ZERO)
+            } else {
+                let ss = KernelScalar::div_fast(s, m_scale);
+                let ts = KernelScalar::div_fast(t, m_scale);
+                let h12s = KernelScalar::div_fast(h12, m_scale);
+                let h21s = KernelScalar::div_fast(h21, m_scale);
+                let h10s = KernelScalar::div_fast(h10, m_scale);
+                let h01s = KernelScalar::div_fast(h01, m_scale);
+                let qs = KernelScalar::div_fast(q_val, m_scale);
+                let rs = KernelScalar::div_fast(r, m_scale);
+                (ss * ts - h12s * h21s + h01s * h10s, qs * h10s, rs * h10s)
+            };
+            let sum = p_s.abs() + q_s.abs() + r_s.abs();
+            if !sum.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            if sum == T::Real::ZERO {
+                v = [T::Real::ONE, T::Real::ZERO, T::Real::ZERO];
+            } else {
+                v = [
+                    KernelScalar::div_fast(p_s, sum),
+                    KernelScalar::div_fast(q_s, sum),
+                    KernelScalar::div_fast(r_s, sum),
+                ];
+            }
+            m = cand;
+            if cand == l {
+                break;
+            }
+            let lhs = h[(cand, cand - 1)].abs() * (v[1].abs() + v[2].abs());
+            let rhs = eps
+                * v[0].abs()
+                * (h[(cand - 1, cand - 1)].abs() + h00.abs() + h[(cand + 1, cand + 1)].abs());
+            if lhs <= rhs {
+                break;
+            }
+        }
+
+        for k in m..iu {
+            let nr = (iu - k + 1).min(3);
+            if k > m {
+                v[0] = h[(k, k - 1)].real();
+                v[1] = h[(k + 1, k - 1)].real();
+                v[2] = if nr == 3 {
+                    h[(k + 2, k - 1)].real()
+                } else {
+                    T::Real::ZERO
+                };
+            }
+
+            let (refl, tau, alpha) = householder_small_real(&v, nr);
+            if tau == T::Real::ZERO {
+                continue;
+            }
+
+            if k > m {
+                h[(k, k - 1)] = T::from_real(alpha);
+                h[(k + 1, k - 1)] = T::ZERO;
+                if nr == 3 {
+                    h[(k + 2, k - 1)] = T::ZERO;
+                }
+            } else if m > l {
+                let scale = T::Real::ONE - tau * refl[0] * refl[0];
+                h[(m, m - 1)] = h[(m, m - 1)].scale(scale);
+            }
+
+            if nr == 3 {
+                let (v0, v1, v2) = (refl[0], refl[1], refl[2]);
+                let (t0, t1, t2) = (tau * v0, tau * v1, tau * v2);
+                for c in k..n {
+                    let dot =
+                        h[(k, c)].scale(v0) + h[(k + 1, c)].scale(v1) + h[(k + 2, c)].scale(v2);
+                    h[(k, c)] -= dot.scale(t0);
+                    h[(k + 1, c)] -= dot.scale(t1);
+                    h[(k + 2, c)] -= dot.scale(t2);
+                }
+                let r_end = (k + 4).min(iu + 1);
+                for r in 0..r_end {
+                    let dot =
+                        h[(r, k)].scale(v0) + h[(r, k + 1)].scale(v1) + h[(r, k + 2)].scale(v2);
+                    h[(r, k)] -= dot.scale(t0);
+                    h[(r, k + 1)] -= dot.scale(t1);
+                    h[(r, k + 2)] -= dot.scale(t2);
+                }
+                for r in 0..n {
+                    let dot =
+                        q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1) + q[(r, k + 2)].scale(v2);
+                    q[(r, k)] -= dot.scale(t0);
+                    q[(r, k + 1)] -= dot.scale(t1);
+                    q[(r, k + 2)] -= dot.scale(t2);
+                }
+            } else {
+                let (v0, v1) = (refl[0], refl[1]);
+                let (t0, t1) = (tau * v0, tau * v1);
+                for c in k..n {
+                    let dot = h[(k, c)].scale(v0) + h[(k + 1, c)].scale(v1);
+                    h[(k, c)] -= dot.scale(t0);
+                    h[(k + 1, c)] -= dot.scale(t1);
+                }
+                let r_end = iu + 1;
+                for r in 0..r_end {
+                    let dot = h[(r, k)].scale(v0) + h[(r, k + 1)].scale(v1);
+                    h[(r, k)] -= dot.scale(t0);
+                    h[(r, k + 1)] -= dot.scale(t1);
+                }
+                for r in 0..n {
+                    let dot = q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1);
+                    q[(r, k)] -= dot.scale(t0);
+                    q[(r, k + 1)] -= dot.scale(t1);
+                }
+            }
+        }
+    }
+
+    // Clean strict lower-triangular noise below the subdiagonal and rescale `T`.
+    for i in 0..n {
+        for j in 0..n {
+            if i > j + 1 {
+                h[(i, j)] = T::ZERO;
+            } else {
+                let scaled = h[(i, j)].scale(max_abs);
+                if !scaled.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                h[(i, j)] = scaled;
+            }
+        }
+    }
+
+    // Re-check 2x2 real blocks after final rescaling in case tiny off-diagonal `b` underflowed
+    // to zero while `c` stayed nonzero.
+    let mut i = 0usize;
+    while i + 1 < n {
+        if h[(i + 1, i)] != T::ZERO {
+            if h[(i, i + 1)] == T::ZERO {
+                standardize_real_2x2(h, q, i, n);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Single-shift complex Wilkinson implicit QR iteration (`zhseqr` / `zlahqr`) reducing
+/// complex upper-Hessenberg `h` to strictly upper-triangular Schur form.
+fn schur_iterate_complex<T: KernelScalar>(
+    h: &mut Mat<T>,
+    q: &mut Mat<T>,
+    max_abs: T::Real,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let n = h.nrows();
+    let eps = T::Real::EPSILON;
+    let small_num = KernelScalar::div_fast(
+        T::Real::MIN_POSITIVE * T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE),
+        eps,
+    );
+    let unit_phase =
+        make_complex_field::<T>(T::Real::from_f64(0.736_512), T::Real::from_f64(0.676_424));
+    let half = T::Real::from_f64(0.5);
+    let max_total_iter = 60 * n.max(10);
+    let mut total_iter = 0usize;
+    let mut iter_block = 0usize;
+    let mut iu = n - 1;
+
+    while iu > 0 {
+        exec.check_cancelled()?;
+        let mut l = 0usize;
+        for i in (1..=iu).rev() {
+            let sub = h[(i, i - 1)].abs();
+            if sub <= small_num {
+                h[(i, i - 1)] = T::ZERO;
+                l = i;
+                break;
+            }
+            let mut tst = h[(i - 1, i - 1)].abs() + h[(i, i)].abs();
+            if tst == T::Real::ZERO {
+                if i >= 2 {
+                    tst += h[(i - 1, i - 2)].abs();
+                }
+                if i + 1 < n {
+                    tst += h[(i + 1, i)].abs();
+                }
+            }
+            if sub <= (eps * tst).max(small_num) {
+                h[(i, i - 1)] = T::ZERO;
+                l = i;
+                break;
+            }
+        }
+
+        if l == iu {
+            iu -= 1;
+            iter_block = 0;
+            continue;
+        }
+
+        iter_block += 1;
+        total_iter += 1;
+        if total_iter > max_total_iter {
+            return Err(SolveError::ConvergenceFailure);
+        }
+
+        let shift = if iter_block.is_multiple_of(10) {
+            let prev = if iu >= l + 2 {
+                h[(iu - 1, iu - 2)].abs()
+            } else {
+                T::Real::ZERO
+            };
+            let s = h[(iu, iu - 1)].abs() + prev;
+            h[(iu, iu)] + unit_phase.scale(s)
+        } else if iter_block % 10 == 5 {
+            let next = if l + 2 <= iu {
+                h[(l + 2, l + 1)].abs()
+            } else {
+                T::Real::ZERO
+            };
+            let s = h[(l + 1, l)].abs() + next;
+            h[(l, l)] + unit_phase.scale(s)
+        } else {
+            let h11 = h[(iu - 1, iu - 1)];
+            let h12 = h[(iu - 1, iu)];
+            let h21 = h[(iu, iu - 1)];
+            let h22 = h[(iu, iu)];
+            let diff_raw = h11 - h22;
+            let sc = diff_raw.abs().max(h12.abs()).max(h21.abs());
+            if sc == T::Real::ZERO {
+                h22
+            } else {
+                let sc_t = T::from_real(sc);
+                let diff_s = KernelScalar::div_fast(diff_raw, sc_t).scale(half);
+                let h12_s = KernelScalar::div_fast(h12, sc_t);
+                let h21_s = KernelScalar::div_fast(h21, sc_t);
+                let disc =
+                    KernelScalar::mul_fast(diff_s, diff_s) + KernelScalar::mul_fast(h12_s, h21_s);
+                let root = complex_sqrt_field(disc);
+                let d_plus = diff_s + root;
+                let d_minus = diff_s - root;
+                let denom = if d_plus.abs() >= d_minus.abs() {
+                    d_plus
+                } else {
+                    d_minus
+                };
+                if denom == T::ZERO {
+                    h22
+                } else {
+                    h22 - KernelScalar::div_fast(KernelScalar::mul_fast(h12_s, h21_s), denom)
+                        .scale(sc)
+                }
+            }
+        };
+
+        let mut x0 = h[(l, l)] - shift;
+        let mut x1 = h[(l + 1, l)];
+        for k in l..iu {
+            if k > l {
+                x0 = h[(k, k - 1)];
+                x1 = h[(k + 1, k - 1)];
+            }
+            let (gl, r) = Givens::lartg(x0, x1);
+            if k > l {
+                h[(k, k - 1)] = r;
+                h[(k + 1, k - 1)] = T::ZERO;
+            }
+            if !gl.is_identity() {
+                gl.apply_rows(h.view_mut(), k, k + 1, k..n);
+                let gl_adj = gl.adjoint();
+                let r_end = (k + 3).min(iu + 1);
+                gl_adj.apply_cols(h.view_mut(), k, k + 1, 0..r_end);
+                gl_adj.apply_cols(q.view_mut(), k, k + 1, 0..n);
+            }
+        }
+    }
+
+    // Strictly upper-triangularize `T` and rescale by `max_abs`.
+    for i in 0..n {
+        for j in 0..n {
+            if i > j {
+                h[(i, j)] = T::ZERO;
+            } else {
+                let scaled = h[(i, j)].scale(max_abs);
+                if !scaled.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                h[(i, j)] = scaled;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+struct SchurEigenvalues<'a, T: KernelScalar> {
+    t: MatrixView<'a, T>,
+    idx: usize,
+    pending: Option<Complex<T::Real>>,
+}
+
+impl<T: KernelScalar> Iterator for SchurEigenvalues<'_, T> {
+    type Item = Complex<T::Real>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(val) = self.pending.take() {
+            return Some(val);
+        }
+        let n = self.t.nrows();
+        let i = self.idx;
+        if i >= n {
+            return None;
+        }
+        if std::any::TypeId::of::<T>() != std::any::TypeId::of::<T::Real>() {
+            self.idx = i + 1;
+            let diag = self.t[(i, i)];
+            return Some(Complex::from_cartesian(diag.real(), diag.imag()));
+        }
+        if i + 1 < n && self.t[(i + 1, i)] != T::ZERO {
+            let a = self.t[(i, i)].real();
+            let b = self.t[(i, i + 1)].real();
+            let c = self.t[(i + 1, i)].real();
+            let d = self.t[(i + 1, i + 1)].real();
+            let tr_half = a.midpoint(d);
+            let diff_half = a.midpoint(-d);
+            let scale = diff_half.abs().max(b.abs()).max(c.abs());
+            let (e1, e2) = if scale == T::Real::ZERO {
+                let z = Complex::from_cartesian(tr_half, T::Real::ZERO);
+                (z, z)
+            } else {
+                let dh = KernelScalar::div_fast(diff_half, scale);
+                let bs = KernelScalar::div_fast(b, scale);
+                let cs = KernelScalar::div_fast(c, scale);
+                let disc = dh * dh + bs * cs;
+                if disc < T::Real::ZERO {
+                    let imag = scale * (-disc).sqrt();
+                    (
+                        Complex::from_cartesian(tr_half, imag),
+                        Complex::from_cartesian(tr_half, -imag),
+                    )
+                } else {
+                    let root = scale * disc.sqrt();
+                    (
+                        Complex::from_cartesian(tr_half + root, T::Real::ZERO),
+                        Complex::from_cartesian(tr_half - root, T::Real::ZERO),
+                    )
+                }
+            };
+            self.idx = i + 2;
+            self.pending = Some(e2);
+            Some(e1)
+        } else {
+            self.idx = i + 1;
+            Some(Complex::from_cartesian(
+                self.t[(i, i)].real(),
+                T::Real::ZERO,
+            ))
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = (self.t.nrows() - self.idx) + usize::from(self.pending.is_some());
+        (rem, Some(rem))
+    }
+}
+
+impl<T: KernelScalar> ExactSizeIterator for SchurEigenvalues<'_, T> {}
+
+/// Standardize a `2x2` real diagonal block at `(k, k+1)` via LAPACK `dlanv2`, writing the
+/// exact canonical block directly into `H[k..=k+1, k..=k+1]` and applying the Givens similarity
+/// rotation to the remaining rows/columns of `H` and columns of `Q`.
+fn standardize_real_2x2<T: KernelScalar>(h: &mut Mat<T>, q: &mut Mat<T>, k: usize, n: usize) {
+    let (rot, aa, bb, cc, dd) = lanv2_real_canonical(
+        h[(k, k)].real(),
+        h[(k, k + 1)].real(),
+        h[(k + 1, k)].real(),
+        h[(k + 1, k + 1)].real(),
+    );
+    let g = Givens::from_real(rot.c, rot.s);
+    if !g.is_identity() {
+        g.apply_rows(h.view_mut(), k, k + 1, (k + 2)..n);
+        let g_t = g.adjoint();
+        g_t.apply_cols(h.view_mut(), k, k + 1, 0..k);
+        g_t.apply_cols(q.view_mut(), k, k + 1, 0..n);
+    }
+    h[(k, k)] = T::from_real(aa);
+    h[(k, k + 1)] = T::from_real(bb);
+    h[(k + 1, k)] = T::from_real(cc);
+    h[(k + 1, k + 1)] = T::from_real(dd);
+}
+
+#[inline]
+fn make_complex_field<T: KernelScalar>(re: T::Real, im: T::Real) -> T {
+    let mut out = T::from_real(re);
+    if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f32>>() {
+        c.im = im.to_f64() as f32;
+    } else if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f64>>() {
+        c.im = im.to_f64();
+    }
+    out
+}
+
+#[inline]
+fn complex_sqrt_field<T: KernelScalar>(z: T) -> T {
+    let re = z.real();
+    let im = z.imag();
+    if re == T::Real::ZERO && im == T::Real::ZERO {
+        return T::ZERO;
+    }
+    let mag = z.abs();
+    let half = T::Real::from_f64(0.5);
+    if re >= T::Real::ZERO {
+        let u = ((mag + re) * half).sqrt();
+        let v = if u == T::Real::ZERO {
+            T::Real::ZERO
+        } else {
+            KernelScalar::div_fast(im, T::Real::from_f64(2.0) * u)
+        };
+        make_complex_field(u, v)
+    } else {
+        let v_mag = ((mag - re) * half).sqrt();
+        let v = if im >= T::Real::ZERO { v_mag } else { -v_mag };
+        let u = if v_mag == T::Real::ZERO {
+            T::Real::ZERO
+        } else {
+            KernelScalar::div_fast(im.abs(), T::Real::from_f64(2.0) * v_mag)
+        };
+        make_complex_field(u, v)
+    }
+}
+
+/// Reusable buffers for [`Schur`]. Only a successful update yields a factor.
+pub struct SchurWorkspace<T: KernelScalar>(Schur<T>);
+/// A factor borrowed until the next mutable use of the workspace.
+pub type SchurRef<'a, T> = &'a Schur<T>;
+
+impl<T: KernelScalar> Default for SchurWorkspace<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<T: KernelScalar> SchurWorkspace<T> {
+    /// Create storage without allocating.
+    pub const fn new() -> Self {
+        Self(Schur::empty())
+    }
+
+    /// Reuse storage and check scratch before any buffers are overwritten.
+    pub fn compute<'s>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<SchurRef<'_, T>, SolveError> {
+        exec.check_cancelled()?;
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Schur::<T>::compute_scratch_req(mat.nrows(), exec))?;
+        self.0.compute_into(mat, exec, stack)?;
+        Ok(&self.0)
+    }
+}

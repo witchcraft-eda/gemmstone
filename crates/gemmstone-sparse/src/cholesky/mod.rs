@@ -1,0 +1,40 @@
+//! Sparse symmetric and Hermitian solvers with symbolic analysis, numerical
+//! factorization, and allocation-free refactorization and solves.
+//!
+//! - [`SparseCholesky`] computes `P A Pᵀ = L Lᴴ` for positive definite matrices.
+//!   A nonpositive pivot produces [`gemmstone_core::NumericError::NotPositiveDefinite`].
+//!   Inconsistent triangles or a non-real diagonal produce [`gemmstone_core::NumericError::NotHermitian`].
+//! - [`SparseLdlt`] computes `P A Pᵀ = L D Lᴴ` with unit lower triangular `L`
+//!   and real scalar pivots. It supports quasi-definite and saddle-point
+//!   systems when elimination produces nonzero pivots. Use [`crate::SparseLu`]
+//!   for indefinite systems requiring 2 × 2 pivots.
+
+pub(crate) mod numeric;
+mod workspace;
+pub use workspace::*;
+mod symbolic;
+
+pub use crate::lu::{
+    compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
+    compressed_hermitian_norm_1_with_scratch,
+};
+pub use symbolic::SymbolicCholesky;
+
+use crate::lu::Ordering;
+
+/// Configuration options for [`SymbolicCholesky::analyze`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CholeskyOptions {
+    /// Fill-reducing symmetric permutation policy (`Ordering::Amd` by default).
+    /// A COLAMD request uses AMD on the symmetric graph.
+    pub ordering: Ordering,
+}
+
+impl Default for CholeskyOptions {
+    fn default() -> Self {
+        Self {
+            ordering: Ordering::Amd,
+        }
+    }
+}

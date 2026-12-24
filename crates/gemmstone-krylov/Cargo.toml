@@ -1,0 +1,19 @@
+[package]
+repository.workspace = true
+name = "gemmstone-krylov"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Matrix-free Krylov methods over gemmstone-core operators"
+
+[features]
+default = []
+serde = ["dep:serde", "gemmstone-core/serde"]
+
+[dependencies]
+thiserror.workspace = true
+gemmstone-core.workspace = true
+broomstick-sum.workspace = true
+serde = { workspace = true, optional = true, features = ["derive"] }
+gemmstone-matrix = { workspace = true, default-features = false }

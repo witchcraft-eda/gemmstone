@@ -1,0 +1,21 @@
+Data file for testing COMPLEX LAPACK linear eqn. routines (gemmstone)
+8                      Number of values of M
+0 1 2 3 5 10 50 70     Values of M (row dimension)
+8                      Number of values of N
+0 1 2 3 5 10 50 70     Values of N (column dimension)
+3                      Number of values of NRHS
+1 2 15                 Values of NRHS (number of right hand sides)
+3                      Number of values of NB
+1 3 20                 Values of NB (the blocksize)
+1 5 1                  Values of NX (crossover point)
+3                      Number of values of RANK
+30 50 90               Values of rank (as a % of N)
+30.0                   Threshold value of test ratio
+T                      Put T to test the LAPACK routines
+T                      Put T to test the driver routines
+T                      Put T to test the error exits
+CGE   11               LU: CGETRF, CGETRS, CGESV, CGECON
+CPO    9               Cholesky: CPOTRF, CPOTRS, CPOSV, CPOCON
+CQR    9               QR: CGEQRF
+CQP    3               ColPivQR: CGEQP3 (unfixed columns)
+1 2 3

@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "gemmstone-fortran-shim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+gemmstone = { path = "../../..", default-features = false, features = ["dense", "scheduler"] }
+
+[profile.release]
+opt-level = 3

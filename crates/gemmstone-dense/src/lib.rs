@@ -1,0 +1,107 @@
+#![doc = include_str!("../README.md")]
+//!
+//! ## Solver selection
+//!
+//! Use [`Qr`] for full-rank least squares, [`ColPivQr`] for rank estimation,
+//! and [`Svd`] for minimum-norm solutions. [`GeneralizedSchur`] solves matrix
+//! pencils without inverting the second matrix. For symmetric indefinite
+//! systems, [`PivotedLdlt`] reports inertia and [`SaddleWorkspace`] assembles
+//! constraint systems.
+//!
+//! ## Reusing a factorization
+//!
+//! [`Lu::new`] and [`Lu::solve`] allocate their outputs and manage scratch internally.
+//! To reuse storage, size a [`MemBuffer`] for the largest operation. A factorization
+//! may grow its own buffers on the first update or when dimensions increase.
+//!
+//! ```
+//! use gemmstone_dense::{ConjTrans, Executor::Seq, Lu, LuOptions, LuWorkspace, MemBuffer, MemStack, SolveError, mat};
+//!
+//! let a = mat![[2.0_f64, 0.0], [0.0, 4.0]];
+//! let mut rhs = mat![[2.0], [8.0]];
+//! let req = Lu::<f64>::factor_scratch_req(2, Seq)
+//!     .or(Lu::<f64>::solve_scratch_req(2, 1, Seq));
+//! let mut scratch = MemBuffer::new(req);
+//! let stack = MemStack::new(&mut scratch);
+//! let mut ws = LuWorkspace::new();
+//! let options = LuOptions::default().equilibrate(false);
+//! let lu = ws.factor_with_scratch(a.view(), options, Seq, &mut *stack)?;
+//! lu.solve_in_place(rhs.view_mut(), ConjTrans::NoTrans, Seq, stack)?;
+//! assert_eq!(rhs, mat![[1.0], [2.0]]);
+//! # Ok::<(), SolveError>(())
+//! ```
+//!
+//! A workspace exposes no solve methods, and a borrowed factor prevents concurrent updates.
+//! ```compile_fail
+//! use gemmstone_dense::{LuWorkspace, Mat};
+//! let ws = LuWorkspace::<f64>::new();
+//! ws.solve(Mat::identity(2).view());
+//! ```
+//! ```compile_fail
+//! use gemmstone_dense::{LuWorkspace, Mat};
+//! let mut ws = LuWorkspace::<f64>::new();
+//! let a = Mat::identity(2);
+//! let f = ws.factor(a.view()).unwrap();
+//! ws.factor(a.view()).unwrap();
+//! f.determinant();
+//! ```
+#![forbid(unsafe_code)]
+
+pub mod batch;
+pub mod cholesky;
+pub mod col_piv_qr;
+pub mod equilibrate;
+pub mod error;
+pub mod givens;
+pub mod householder;
+pub mod ldlt;
+pub mod lu;
+pub mod mixed_lu;
+mod owned;
+pub mod qr;
+pub mod rcond;
+pub mod refine;
+pub mod spectral;
+
+/// Backwards-compatible module re-exporting [`hermitian_eigen`] (`SymEigen` / `HermitianEigen`).
+pub mod sym_eigen {
+    pub use crate::hermitian_eigen::*;
+}
+
+pub use batch::{BatchError, BatchedLu};
+pub use cholesky::{Cholesky, CholeskyRef, CholeskyWorkspace, solve_with_cholesky_in_place};
+pub use col::Col;
+pub use col_piv_qr::{
+    ColPivQr, ColPivQrRef, ColPivQrWorkspace, solve_col_piv_qr_least_squares_raw,
+};
+pub use equilibrate::Equilibration;
+pub use error::{ConjTrans, Diag, OpSide, Side, SolveError};
+pub use gemmstone_core::{
+    Arithmetic, Complex, Conjugate, Elementary, Executor, Factorization, Field, Float, Inverse,
+    KernelReal, KernelScalar, Layout, LayoutError, Magnitude, MatrixView, MatrixViewMut, MemBuffer,
+    MemStack, NumericError, One, Real, Scalar, Scratch, Shape, ShapeError, StackReq, Strides,
+    VectorView, VectorViewMut, Zero,
+};
+pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
+pub use gemmstone_matrix::{OpView, SelfAdjointView, TriangularView, col, macros, mat, ops};
+pub use givens::Givens;
+pub use hermitian_eigen::{HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace, SymEigen};
+pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltWorkspace, SaddleWorkspace};
+pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
+pub use mat::Mat;
+pub use mixed_lu::{
+    MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedPrecisionScalar, MixedSolveMode,
+    MixedSolveReport,
+};
+pub use qr::{Qr, QrRef, QrWorkspace, solve_least_squares_raw};
+pub use qz::{GeneralizedSchur, GeneralizedSchurRef, GeneralizedSchurWorkspace, Qz};
+pub use rcond::{
+    estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, rcond_estimate_scratch_req,
+};
+pub use refine::{
+    RefinementReport, RefinementStatus, componentwise_backward_error,
+    componentwise_backward_error_trans, validate_backward_error,
+};
+pub use schur::{RealSchur, Schur, SchurRef, SchurWorkspace};
+pub use spectral::{hermitian_eigen, qz, schur, svd};
+pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};

@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "sparse-suite-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gemmstone = { path = "../../.." }
+
+[profile.release]
+opt-level = 3

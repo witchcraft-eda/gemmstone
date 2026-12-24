@@ -1,0 +1,522 @@
+//! Gilbert–Peierls left-looking scalar sparse LU factorization and fixed-pivot scalar tape refactorization.
+
+use crate::index::SparseIndex;
+use crate::lu::NumericLuOptions;
+use gemmstone_core::Arithmetic;
+use gemmstone_core::SolveError;
+use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, StackReq, Zero};
+
+use super::{BlockFactor, UNPIVOTED, div_with_inv, sort_sparse_lane};
+
+impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn factor_block_scalar(
+        &mut self,
+        col_ptrs: &[usize],
+        local_rows: &[I],
+        src_indices: &[usize],
+        mat_values: &[T],
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let n = self.size;
+        self.l_indices.clear();
+        self.l_values.clear();
+        self.u_indices.clear();
+        self.u_values.clear();
+        self.l_ptrs.fill(0);
+        self.u_ptrs.fill(0);
+        self.u_diag.fill(T::ZERO);
+        if self.inv_row_perm.len() != n {
+            self.inv_row_perm.resize(n, UNPIVOTED);
+        }
+        self.inv_row_perm.fill(UNPIVOTED);
+        self.snode_plan.enabled = false;
+        self.snode_plan.snodes.clear();
+        self.snode_plan.panels.clear();
+
+        if n == 0 {
+            return Ok(());
+        }
+
+        let (mut x, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut mark, stack) = stack.make_with::<usize>(n, |_| UNPIVOTED);
+        let (mut dfs_stack, stack) = stack.make_with::<usize>(n, |_| 0);
+        let (mut dfs_ptr, stack) = stack.make_with::<usize>(n, |_| 0);
+        let (mut reach, stack) = stack.make_with::<usize>(n, |_| 0);
+        let (mut unpivoted_rows, stack) = stack.make_with::<usize>(n, |_| 0);
+        let (mut row_mark, _) = stack.make_with::<usize>(n, |_| UNPIVOTED);
+
+        let piv_tol = T::Real::from_f64(options.pivot_tolerance);
+        let min_piv = T::Real::from_f64(options.min_pivot_abs);
+
+        for k in 0..n {
+            if k % 64 == 0 {
+                exec.check_cancelled()?;
+            }
+            let c_start = col_ptrs[k];
+            let c_end = col_ptrs[k + 1];
+
+            // 1. Iterative DFS reachability across already-factored L[:, 0..k]
+            let mut top = n;
+            for pos in c_start..c_end {
+                let v = mat_values[src_indices[pos]];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let orig_r = local_rows[pos].to_usize();
+                let j_root = self.inv_row_perm[orig_r];
+                if j_root != UNPIVOTED && mark[j_root] != k {
+                    mark[j_root] = k;
+                    dfs_stack[0] = j_root;
+                    dfs_ptr[0] = self.l_ptrs[j_root];
+                    let mut sp = 1usize;
+
+                    while sp > 0 {
+                        let u = dfs_stack[sp - 1];
+                        let p = dfs_ptr[sp - 1];
+                        if p < self.l_ptrs[u + 1] {
+                            dfs_ptr[sp - 1] = p + 1;
+                            let r_child = self.l_indices[p].to_usize();
+                            let j_child = self.inv_row_perm[r_child];
+                            if j_child != UNPIVOTED && mark[j_child] != k {
+                                mark[j_child] = k;
+                                dfs_stack[sp] = j_child;
+                                dfs_ptr[sp] = self.l_ptrs[j_child];
+                                sp += 1;
+                            }
+                        } else {
+                            sp -= 1;
+                            top -= 1;
+                            reach[top] = u;
+                        }
+                    }
+                }
+            }
+
+            // 2. Scatter local column k into dense workspace `x`.
+            let mut unpiv_count = 0usize;
+            for pos in c_start..c_end {
+                let orig_r = local_rows[pos].to_usize();
+                x[orig_r] = mat_values[src_indices[pos]];
+                if self.inv_row_perm[orig_r] == UNPIVOTED && row_mark[orig_r] != k {
+                    row_mark[orig_r] = k;
+                    unpivoted_rows[unpiv_count] = orig_r;
+                    unpiv_count += 1;
+                }
+            }
+
+            // 3. Sparse triangular solve in topological order `reach[top..n]`.
+            let u_col_start = self.u_indices.len();
+            for &j in &reach[top..n] {
+                let piv_orig_r = self.row_perm[j];
+                let xj = x[piv_orig_r];
+                if !xj.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                x[piv_orig_r] = T::ZERO;
+
+                let j_idx = I::try_from_usize(j).ok_or(SolveError::OutOfRange)?;
+                self.u_indices.push(j_idx);
+                self.u_values.push(xj);
+
+                let neg_xj = -xj;
+                for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
+                    let r_child = self.l_indices[p].to_usize();
+                    let updated =
+                        gemmstone_core::Arithmetic::mul_add(self.l_values[p], neg_xj, x[r_child]);
+                    if !updated.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    x[r_child] = updated;
+                    if self.inv_row_perm[r_child] == UNPIVOTED && row_mark[r_child] != k {
+                        row_mark[r_child] = k;
+                        unpivoted_rows[unpiv_count] = r_child;
+                        unpiv_count += 1;
+                    }
+                }
+            }
+            self.u_ptrs[k + 1] = self.u_indices.len();
+
+            sort_sparse_lane(
+                &mut self.u_indices[u_col_start..self.u_ptrs[k + 1]],
+                &mut self.u_values[u_col_start..self.u_ptrs[k + 1]],
+            );
+
+            // 4. Threshold partial pivoting with local diagonal preference (`k`).
+            let mut max_abs = T::Real::ZERO;
+            let mut best_row = UNPIVOTED;
+            for &r in &unpivoted_rows[..unpiv_count] {
+                let a = x[r].abs();
+                if !a.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                if a > max_abs {
+                    max_abs = a;
+                    best_row = r;
+                }
+            }
+
+            if best_row == UNPIVOTED || max_abs == T::Real::ZERO || max_abs < min_piv {
+                return Err(SolveError::singular(k));
+            }
+
+            let piv_row = if self.inv_row_perm[k] == UNPIVOTED
+                && row_mark[k] == k
+                && x[k].abs() >= piv_tol * max_abs
+                && x[k].abs() >= min_piv
+                && x[k].abs() > T::Real::ZERO
+            {
+                k
+            } else {
+                best_row
+            };
+
+            let diag = x[piv_row];
+            x[piv_row] = T::ZERO;
+            if !diag.is_finite() || diag == T::ZERO {
+                return Err(SolveError::singular(k));
+            }
+
+            self.row_perm[k] = piv_row;
+            self.inv_row_perm[piv_row] = k;
+            self.u_diag[k] = diag;
+
+            // 5. Store strictly-lower L[:, k] (local unpivoted indices) and clear `x`.
+            let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+            for &r in &unpivoted_rows[..unpiv_count] {
+                if r == piv_row {
+                    continue;
+                }
+                let xr = x[r];
+                x[r] = T::ZERO;
+                let val = div_with_inv(xr, diag, inv_diag, use_mul);
+                if !val.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
+                self.l_indices.push(r_idx);
+                self.l_values.push(val);
+            }
+            self.l_ptrs[k + 1] = self.l_indices.len();
+        }
+
+        // 6. Remap L indices to pivoted block-local coordinates (`inv_row_perm`).
+        for idx in &mut self.l_indices {
+            let piv_r = self.inv_row_perm[idx.to_usize()];
+            debug_assert!(piv_r < n);
+            *idx = I::try_from_usize(piv_r).ok_or(SolveError::OutOfRange)?;
+        }
+
+        self.compile_refactor_tape(local_rows, src_indices);
+        Ok(())
+    }
+
+    /// Fast pattern-reusing refactorization of this block using either the pre-resolved supernodal
+    /// `SME2` panel plan or the pre-resolved branchless scalar [`super::tape::RefactorTape`] (zero
+    /// DFS, zero heap allocations on `Reused`). Returns `Ok(true)` if repivoted.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refactor_block(
+        &mut self,
+        col_ptrs: &[usize],
+        local_rows: &[I],
+        src_indices: &[usize],
+        supernodes: &[(usize, usize)],
+        mat_values: &[T],
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<bool, SolveError> {
+        let n = self.size;
+        if n == 0 {
+            return Ok(false);
+        }
+        if self.inv_row_perm.len() != n {
+            self.inv_row_perm.resize(n, UNPIVOTED);
+            self.inv_row_perm.fill(UNPIVOTED);
+            for (k, &orig_r) in self.row_perm.iter().enumerate() {
+                if orig_r < n {
+                    self.inv_row_perm[orig_r] = k;
+                }
+            }
+        }
+
+        let piv_tol = T::Real::from_f64(options.pivot_tolerance);
+        let refac_tol = T::Real::from_f64(options.refactor_pivot_tolerance);
+        let min_piv = T::Real::from_f64(options.min_pivot_abs);
+
+        // Fast Path A: Supernodal `SME2` frontal refactor (zero DFS, zero heap allocs).
+        if self.snode_plan.enabled && self.tape.valid {
+            let max_pw = self.snode_plan.max_pw;
+            let max_sw = self.snode_plan.max_sw;
+            let max_h = self.snode_plan.max_h_sub;
+            let snode_req = StackReq::new_aligned::<T>(n * max_pw, LANE_ALIGN)
+                .and(StackReq::new_aligned::<T>(max_sw * max_pw, LANE_ALIGN))
+                .and(StackReq::new_aligned::<T>(max_h * max_pw, LANE_ALIGN))
+                .and(StackReq::new::<usize>(n))
+                .and(StackReq::new::<usize>(n));
+            if stack.can_hold(snode_req) {
+                let needs_repivot = self.refactor_supernodal_inner(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
+                )?;
+                if needs_repivot {
+                    self.factor_block(
+                        col_ptrs,
+                        local_rows,
+                        src_indices,
+                        supernodes,
+                        mat_values,
+                        options,
+                        exec,
+                        stack,
+                    )?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+
+        // Fast Path B: Pre-resolved branchless scalar RefactorTape (zero DFS, zero inv_row_perm lookup).
+        let needs_repivot = if self.tape.valid {
+            self.refactor_tape_scalar_inner(
+                col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
+            )?
+        } else {
+            self.refactor_untaped_scalar(
+                col_ptrs,
+                local_rows,
+                src_indices,
+                mat_values,
+                piv_tol,
+                refac_tol,
+                min_piv,
+                exec,
+                stack,
+            )?
+        };
+
+        if needs_repivot {
+            self.factor_block(
+                col_ptrs,
+                local_rows,
+                src_indices,
+                supernodes,
+                mat_values,
+                options,
+                exec,
+                stack,
+            )?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refactor_untaped_scalar(
+        &mut self,
+        col_ptrs: &[usize],
+        local_rows: &[I],
+        src_indices: &[usize],
+        mat_values: &[T],
+        piv_tol: T::Real,
+        refac_tol: T::Real,
+        min_piv: T::Real,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<bool, SolveError> {
+        let n = self.size;
+        let (mut x, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let mut repivot = false;
+
+        'col_loop: for k in 0..n {
+            if k % 64 == 0 {
+                exec.check_cancelled()?;
+            }
+            let mut col_max = T::Real::ZERO;
+            for pos in col_ptrs[k]..col_ptrs[k + 1] {
+                let v = mat_values[src_indices[pos]];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = v.abs();
+                if a > col_max {
+                    col_max = a;
+                }
+                let piv_r = self.inv_row_perm[local_rows[pos].to_usize()];
+                if piv_r >= n {
+                    repivot = true;
+                    break 'col_loop;
+                }
+                x[piv_r] = v;
+            }
+
+            for u_pos in self.u_ptrs[k]..self.u_ptrs[k + 1] {
+                let j = self.u_indices[u_pos].to_usize();
+                let xj = x[j];
+                x[j] = T::ZERO;
+                if !xj.is_finite() {
+                    repivot = true;
+                    break 'col_loop;
+                }
+                self.u_values[u_pos] = xj;
+                if xj == T::ZERO {
+                    continue;
+                }
+                let neg_xj = -xj;
+                for l_pos in self.l_ptrs[j]..self.l_ptrs[j + 1] {
+                    let i = self.l_indices[l_pos].to_usize();
+                    x[i] = gemmstone_core::Arithmetic::mul_add(self.l_values[l_pos], neg_xj, x[i]);
+                }
+            }
+
+            let diag = x[k];
+            x[k] = T::ZERO;
+            let diag_abs = diag.abs();
+
+            let l_start = self.l_ptrs[k];
+            let l_end = self.l_ptrs[k + 1];
+            let mut max_below = T::Real::ZERO;
+            for &l_idx in &self.l_indices[l_start..l_end] {
+                let a = x[l_idx.to_usize()].abs();
+                if !a.is_finite() {
+                    repivot = true;
+                    break 'col_loop;
+                }
+                if a > max_below {
+                    max_below = a;
+                }
+            }
+
+            if !diag.is_finite()
+                || diag == T::ZERO
+                || diag_abs < min_piv
+                || diag_abs < refac_tol * col_max
+                || (max_below > T::Real::ZERO && diag_abs < piv_tol * max_below)
+            {
+                repivot = true;
+                break 'col_loop;
+            }
+
+            self.u_diag[k] = diag;
+            let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+            for l_pos in l_start..l_end {
+                let i = self.l_indices[l_pos].to_usize();
+                let val = div_with_inv(x[i], diag, inv_diag, use_mul);
+                x[i] = T::ZERO;
+                if !val.is_finite() {
+                    repivot = true;
+                    break 'col_loop;
+                }
+                self.l_values[l_pos] = val;
+            }
+        }
+        Ok(repivot)
+    }
+
+    /// Pre-resolved branchless scalar tape refactor (`0` DFS, `0` `inv_row_perm` lookups,
+    /// `0` per-FMA finite checks, single `inv_diag` multiply per column).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refactor_tape_scalar_inner(
+        &mut self,
+        col_ptrs: &[usize],
+        mat_values: &[T],
+        piv_tol: T::Real,
+        refac_tol: T::Real,
+        min_piv: T::Real,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<bool, SolveError> {
+        let n = self.size;
+        let (mut x, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let scatter_pairs = &self.tape.scatter_pairs;
+        let u_indices = &self.u_indices;
+        let l_indices = &self.l_indices;
+        let l_ptrs = &self.l_ptrs;
+        let u_ptrs = &self.u_ptrs;
+        let l_values = &mut self.l_values;
+        let u_values = &mut self.u_values;
+        let u_diag = &mut self.u_diag;
+
+        for k in 0..n {
+            if k % 64 == 0 {
+                exec.check_cancelled()?;
+            }
+            let mut col_max = T::Real::ZERO;
+            for &(src, piv_r) in &scatter_pairs[col_ptrs[k]..col_ptrs[k + 1]] {
+                let v = mat_values[src as usize];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = v.abs();
+                if a > col_max {
+                    col_max = a;
+                }
+                x[piv_r as usize] = v;
+            }
+
+            let mut nonfinite = false;
+            for u_pos in u_ptrs[k]..u_ptrs[k + 1] {
+                let j = u_indices[u_pos].to_usize();
+                let xj = x[j];
+                x[j] = T::ZERO;
+                if !xj.is_finite() {
+                    nonfinite = true;
+                }
+                u_values[u_pos] = xj;
+                if xj == T::ZERO {
+                    continue;
+                }
+                let neg_xj = -xj;
+                for l_pos in l_ptrs[j]..l_ptrs[j + 1] {
+                    let i = l_indices[l_pos].to_usize();
+                    x[i] = gemmstone_core::Arithmetic::mul_add(l_values[l_pos], neg_xj, x[i]);
+                }
+            }
+
+            let diag = x[k];
+            x[k] = T::ZERO;
+            let diag_abs = diag.abs();
+
+            let l_start = l_ptrs[k];
+            let l_end = l_ptrs[k + 1];
+            let mut max_below = T::Real::ZERO;
+            nonfinite |= !diag.is_finite();
+            for &r_idx in &l_indices[l_start..l_end] {
+                let a = x[r_idx.to_usize()].abs();
+                if !a.is_finite() {
+                    nonfinite = true;
+                } else if a > max_below {
+                    max_below = a;
+                }
+            }
+
+            if nonfinite
+                || diag == T::ZERO
+                || diag_abs < min_piv
+                || diag_abs < refac_tol * col_max
+                || (max_below > T::Real::ZERO && diag_abs < piv_tol * max_below)
+            {
+                return Ok(true);
+            }
+
+            u_diag[k] = diag;
+            let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+            for l_pos in l_start..l_end {
+                let i = l_indices[l_pos].to_usize();
+                let xi = x[i];
+                x[i] = T::ZERO;
+                let val = div_with_inv(xi, diag, inv_diag, use_mul);
+                if !val.is_finite() {
+                    return Ok(true);
+                }
+                l_values[l_pos] = val;
+            }
+        }
+        Ok(false)
+    }
+}

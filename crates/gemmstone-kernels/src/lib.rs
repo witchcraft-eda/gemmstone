@@ -1,0 +1,32 @@
+#![doc = include_str!("../README.md")]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod panel;
+pub mod potrf;
+pub mod trsm;
+
+mod gemm;
+mod native;
+mod pack_numeric;
+mod portable;
+mod syrk;
+#[cfg(any(target_arch = "x86_64", test))]
+mod x86;
+
+pub use gemm::{
+    GemmBackendPolicy, GemmDispatchOptions, GemmShape, MixedInput, gemm, gemm_conj,
+    gemm_conj_with_options, gemm_field_scratch_req, gemm_field_scratch_req_with_shape,
+    gemm_field_slice, gemm_field_slice_with_shape, gemm_mixed, gemm_mixed_scratch_req,
+    gemm_scratch_req, gemm_with_options,
+};
+pub use gemmstone_core::{Accum, Side, layout::Conj};
+pub use gemmstone_core::{KernelReal as RealGemmScalar, KernelScalar as GemmScalar};
+pub use panel::{axpy, gemv, ger, scal};
+pub use syrk::{
+    HerkTrans, SyrkTrans, herk, herk_scratch_req, herk_with_options, syrk, syrk_scratch_req,
+    syrk_with_options,
+};
+pub use trsm::{trsm, trsm_scratch_req};
+
+#[cfg(test)]
+mod api_tests;

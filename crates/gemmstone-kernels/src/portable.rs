@@ -1,0 +1,720 @@
+//! Portable Rust fallback supporting `f32`, `f64`, `Complex<f32>`, `Complex<f64>`,
+//! mixed `f32`/`f64` inputs, `Accum::{Replace, Add}`, general `alpha`, and signed strides.
+//! On `aarch64`, executes a register-blocked per-core NEON `fmla` microkernel (`8x4`).
+//! On `x86_64`, executes runtime-detected `AVX2 + FMA` microkernels (`4x8` `f64`, `8x8` `f32`).
+//! All panel buffers are carved from caller-supplied `&mut MemStack`.
+use crate::{Accum, pack_numeric};
+use gemmstone_core::{KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+use std::any::TypeId;
+use std::mem::MaybeUninit;
+
+pub(crate) mod scatter;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const BLOCK_MR: usize = 8;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const BLOCK_MR: usize = 4;
+
+const BLOCK_NR: usize = 4;
+const BLOCK_KC: usize = 128;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const BLOCK_NC: usize = 128;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const BLOCK_NC: usize = 64;
+
+#[inline]
+pub(crate) fn scratch_req<S: KernelScalar>(rows: usize, depth: usize, cols: usize) -> StackReq {
+    if rows < 4 || cols < 4 || depth < 8 || (rows <= 8 && cols <= 8 && depth <= 8) {
+        return StackReq::EMPTY;
+    }
+    panel_req::<S>(BLOCK_KC, BLOCK_NC)
+}
+
+fn panel_req<S: KernelScalar>(kc: usize, nc: usize) -> StackReq {
+    let pa = StackReq::new_aligned::<[S; BLOCK_MR]>(kc, LANE_ALIGN);
+    let pb = StackReq::new_aligned::<S>(kc * nc, LANE_ALIGN);
+    pa.and(pb)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multiply<A: Copy, B: Copy, S: KernelScalar>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    accum: Accum,
+    alpha: S,
+    force_scalar: bool,
+    stack: &mut MemStack,
+) {
+    if output.is_empty() {
+        return;
+    }
+    if left.ncols() == 0 {
+        if accum == Accum::Replace {
+            let mut output = output;
+            output.fill(S::ZERO);
+        }
+        return;
+    }
+    let use_blocked = !(left.nrows() < 4
+        || right.ncols() < 4
+        || left.ncols() < 8
+        || (left.nrows() <= 8 && right.ncols() <= 8 && left.ncols() <= 8));
+    if use_blocked {
+        let req = scratch_req::<S>(left.nrows(), left.ncols(), right.ncols());
+        if stack.can_hold(req) {
+            dispatch_blocked::<_, _, _, BLOCK_KC, BLOCK_NC>(
+                left,
+                right,
+                output,
+                a,
+                b,
+                accum,
+                alpha,
+                force_scalar,
+                stack,
+            );
+            return;
+        }
+        // The typed convenience API supplies 64 KiB. Smaller panels keep
+        // strided products on the packed path even with that budget.
+        if stack.can_hold(panel_req::<S>(64, 64)) {
+            dispatch_blocked::<_, _, _, 64, 64>(
+                left,
+                right,
+                output,
+                a,
+                b,
+                accum,
+                alpha,
+                force_scalar,
+                stack,
+            );
+            return;
+        }
+    }
+    basic(left, right, output, a, b, accum, alpha);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_blocked<A: Copy, B: Copy, S: KernelScalar, const KC: usize, const NC: usize>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    accum: Accum,
+    alpha: S,
+    force_scalar: bool,
+    stack: &mut MemStack,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if !force_scalar && crate::x86::has_avx2_fma() {
+        if TypeId::of::<S>() == TypeId::of::<f64>() {
+            blocked::<_, _, _, { crate::x86::AVX2_F64_MR }, { crate::x86::AVX2_F64_NR }, KC, NC>(
+                left, right, output, a, b, accum, alpha, false, stack,
+            );
+            return;
+        }
+        if TypeId::of::<S>() == TypeId::of::<f32>() {
+            blocked::<_, _, _, { crate::x86::AVX2_F32_MR }, { crate::x86::AVX2_F32_NR }, KC, NC>(
+                left, right, output, a, b, accum, alpha, false, stack,
+            );
+            return;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = force_scalar;
+        blocked::<_, _, _, 4, BLOCK_NR, KC, NC>(
+            left, right, output, a, b, accum, alpha, true, stack,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        blocked::<_, _, _, BLOCK_MR, BLOCK_NR, KC, NC>(
+            left,
+            right,
+            output,
+            a,
+            b,
+            accum,
+            alpha,
+            force_scalar,
+            stack,
+        );
+    }
+}
+
+#[inline(always)]
+fn basic<A: Copy, B: Copy, S: KernelScalar>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    mut output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    accum: Accum,
+    alpha: S,
+) {
+    let unit_alpha = alpha == S::ONE;
+    if (left.nrows() > 8 || right.ncols() > 8 || left.ncols() > 8)
+        && left.ncols() != 0
+        && let (Some(av), Some(bv), Some(cv)) = (
+            left.as_row_major_slice(),
+            right.as_row_major_slice(),
+            output.as_row_major_slice_mut(),
+        )
+    {
+        for (av, cv) in av
+            .chunks_exact(left.ncols())
+            .zip(cv.chunks_exact_mut(right.ncols()))
+        {
+            if accum == Accum::Replace {
+                cv.fill(S::ZERO);
+            }
+            for (&av, bv) in av.iter().zip(bv.chunks_exact(right.ncols())) {
+                let av = if unit_alpha {
+                    a(av)
+                } else {
+                    KernelScalar::mul_fast(alpha, a(av))
+                };
+                for (cv, &bv) in cv.iter_mut().zip(bv) {
+                    *cv = gemmstone_core::Arithmetic::mul_add(av, b(bv), *cv);
+                }
+            }
+        }
+    } else {
+        for r in 0..left.nrows() {
+            for j in 0..right.ncols() {
+                let mut sum = S::ZERO;
+                for p in 0..left.ncols() {
+                    sum =
+                        gemmstone_core::Arithmetic::mul_add(a(left[(r, p)]), b(right[(p, j)]), sum);
+                }
+                if !unit_alpha {
+                    sum = KernelScalar::mul_fast(alpha, sum);
+                }
+                if accum == Accum::Add {
+                    output[(r, j)] += sum;
+                } else {
+                    output[(r, j)] = sum;
+                }
+            }
+        }
+    }
+}
+
+/// Compute the starting scalar offset inside the packed `B` panel (`pb_buf`) for micro-panel column
+/// offset `j` (a multiple of `NR`) and depth block `kc`.
+#[inline(always)]
+pub(crate) const fn pb_panel_offset(j: usize, kc: usize) -> usize {
+    j * kc
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blocked<
+    A: Copy,
+    B: Copy,
+    S: KernelScalar,
+    const MR: usize,
+    const NR: usize,
+    const KC: usize,
+    const NC: usize,
+>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    mut output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    accum: Accum,
+    alpha: S,
+    force_scalar: bool,
+    stack: &mut MemStack,
+) {
+    const {
+        assert!(MR > 0 && NR > 0 && KC > 0 && NC > 0 && NC.is_multiple_of(NR));
+    }
+    let unit_alpha = alpha == S::ONE;
+    let (pa_buf, stack) = stack.make_aligned_uninit::<[S; MR]>(KC, LANE_ALIGN);
+    let (pb_buf, _) = stack.make_aligned_uninit::<S>(KC * NC, LANE_ALIGN);
+
+    for jc in (0..right.ncols()).step_by(NC) {
+        let nc = NC.min(right.ncols() - jc);
+        for pc in (0..left.ncols()).step_by(KC) {
+            let kc = KC.min(left.ncols() - pc);
+            let add_output = accum == Accum::Add || pc != 0;
+            for j in (0..nc).step_by(NR) {
+                let start = pb_panel_offset(j, kc);
+                // SAFETY: NC is a multiple of NR; pb_buf has KC*NC elements aligned to 128 bytes.
+                // The selected kc*NR slots form kc complete aligned disjoint panels.
+                let panel = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        pb_buf[start..start + kc * NR]
+                            .as_mut_ptr()
+                            .cast::<MaybeUninit<[S; NR]>>(),
+                        kc,
+                    )
+                };
+                pack_numeric::left(right.transpose(), jc + j, pc, NR.min(nc - j), kc, panel, b);
+            }
+            for ic in (0..left.nrows()).step_by(MR) {
+                let mc = MR.min(left.nrows() - ic);
+                let pa = pack_numeric::left(left, ic, pc, mc, kc, pa_buf, a);
+                for j in (0..nc).step_by(NR) {
+                    let nr = NR.min(nc - j);
+                    let mut c = [[S::ZERO; NR]; MR];
+                    let start = pb_panel_offset(j, kc);
+                    // SAFETY: this depth block initialized every complete B micro-panel.
+                    let pb = unsafe {
+                        std::slice::from_raw_parts(pb_buf.as_ptr().add(start).cast::<[S; NR]>(), kc)
+                    };
+                    accumulate_microtile::<S, MR, NR>(pa, pb, &mut c, force_scalar);
+                    if !unit_alpha {
+                        for row in &mut c[..mc] {
+                            for val in &mut row[..nr] {
+                                *val = KernelScalar::mul_fast(alpha, *val);
+                            }
+                        }
+                    }
+                    scatter::tile(&mut output, ic, jc + j, &c, mc, nr, add_output);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
+    pa: &[[S; MR]],
+    pb: &[[S; NR]],
+    c: &mut [[S; NR]; MR],
+    force_scalar: bool,
+) {
+    let _ = force_scalar;
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if !force_scalar {
+        if MR == 8 && NR == 4 && TypeId::of::<S>() == TypeId::of::<f64>() {
+            // SAFETY: compile-time `MR == 8`, `NR == 4`, and `TypeId` confirm exact `f64` layout;
+            // `pa.len().min(pb.len())` bounds both panels.
+            unsafe {
+                neon_fmla_8x4_f64(
+                    pa.as_ptr().cast::<[f64; 8]>(),
+                    pb.as_ptr().cast::<[f64; 4]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f64; 4]; 8]>(),
+                );
+            }
+            return;
+        }
+        if MR == 8 && NR == 4 && TypeId::of::<S>() == TypeId::of::<f32>() {
+            // SAFETY: compile-time `MR == 8`, `NR == 4`, and `TypeId` confirm exact `f32` layout.
+            unsafe {
+                neon_fmla_8x4_f32(
+                    pa.as_ptr().cast::<[f32; 8]>(),
+                    pb.as_ptr().cast::<[f32; 4]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 4]; 8]>(),
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if !force_scalar && crate::x86::has_avx2_fma() {
+        if MR == crate::x86::AVX2_F64_MR
+            && NR == crate::x86::AVX2_F64_NR
+            && TypeId::of::<S>() == TypeId::of::<f64>()
+        {
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
+            // `MR == 4`, `NR == 8`, and `TypeId` confirm exact `f64` layout;
+            // `pa.len().min(pb.len())` bounds both packed panels.
+            unsafe {
+                crate::x86::avx2_fma_4x8_f64(
+                    pa.as_ptr().cast::<[f64; 4]>(),
+                    pb.as_ptr().cast::<[f64; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 4]>(),
+                );
+            }
+            return;
+        }
+        if MR == crate::x86::AVX2_F32_MR
+            && NR == crate::x86::AVX2_F32_NR
+            && TypeId::of::<S>() == TypeId::of::<f32>()
+        {
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
+            // `MR == 8`, `NR == 8`, and `TypeId` confirm exact `f32` layout;
+            // `pa.len().min(pb.len())` bounds both packed panels.
+            unsafe {
+                crate::x86::avx2_fma_8x8_f32(
+                    pa.as_ptr().cast::<[f32; 8]>(),
+                    pb.as_ptr().cast::<[f32; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 8]; 8]>(),
+                );
+            }
+            return;
+        }
+    }
+    for (a_row, b_row) in pa.iter().zip(pb) {
+        for r in 0..MR {
+            for col in 0..NR {
+                c[r][col] = gemmstone_core::Arithmetic::mul_add(a_row[r], b_row[col], c[r][col]);
+            }
+        }
+    }
+}
+
+/// Register-blocked 8x4 `f64` NEON `fmla.2d` microkernel (16 vector accumulators, 0 spills).
+///
+/// # Safety
+/// `pa` and `pb` must each point to `kc` initialized `[f64; 8]` and `[f64; 4]` rows respectively,
+/// and `c` must point to a valid writable `[[f64; 4]; 8]` accumulator tile.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn neon_fmla_8x4_f64(
+    pa: *const [f64; 8],
+    pb: *const [f64; 4],
+    kc: usize,
+    c: *mut [[f64; 4]; 8],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: Caller guarantees `kc` readable `pa`/`pb` panels and writable `c`.
+    unsafe {
+        let z = vdupq_n_f64(0.0);
+        let (mut c00, mut c01) = (z, z);
+        let (mut c10, mut c11) = (z, z);
+        let (mut c20, mut c21) = (z, z);
+        let (mut c30, mut c31) = (z, z);
+        let (mut c40, mut c41) = (z, z);
+        let (mut c50, mut c51) = (z, z);
+        let (mut c60, mut c61) = (z, z);
+        let (mut c70, mut c71) = (z, z);
+
+        let mut k = 0usize;
+        while k < kc {
+            let ap = pa.add(k).cast::<f64>();
+            let bp = pb.add(k).cast::<f64>();
+            let b0 = vld1q_f64(bp);
+            let b1 = vld1q_f64(bp.add(2));
+
+            let a01 = vld1q_f64(ap);
+            let a23 = vld1q_f64(ap.add(2));
+            let a45 = vld1q_f64(ap.add(4));
+            let a67 = vld1q_f64(ap.add(6));
+
+            c00 = vfmaq_laneq_f64::<0>(c00, b0, a01);
+            c01 = vfmaq_laneq_f64::<0>(c01, b1, a01);
+            c10 = vfmaq_laneq_f64::<1>(c10, b0, a01);
+            c11 = vfmaq_laneq_f64::<1>(c11, b1, a01);
+
+            c20 = vfmaq_laneq_f64::<0>(c20, b0, a23);
+            c21 = vfmaq_laneq_f64::<0>(c21, b1, a23);
+            c30 = vfmaq_laneq_f64::<1>(c30, b0, a23);
+            c31 = vfmaq_laneq_f64::<1>(c31, b1, a23);
+
+            c40 = vfmaq_laneq_f64::<0>(c40, b0, a45);
+            c41 = vfmaq_laneq_f64::<0>(c41, b1, a45);
+            c50 = vfmaq_laneq_f64::<1>(c50, b0, a45);
+            c51 = vfmaq_laneq_f64::<1>(c51, b1, a45);
+
+            c60 = vfmaq_laneq_f64::<0>(c60, b0, a67);
+            c61 = vfmaq_laneq_f64::<0>(c61, b1, a67);
+            c70 = vfmaq_laneq_f64::<1>(c70, b0, a67);
+            c71 = vfmaq_laneq_f64::<1>(c71, b1, a67);
+
+            k += 1;
+        }
+
+        let cp = c.cast::<f64>();
+        vst1q_f64(cp.add(0), c00);
+        vst1q_f64(cp.add(2), c01);
+        vst1q_f64(cp.add(4), c10);
+        vst1q_f64(cp.add(6), c11);
+        vst1q_f64(cp.add(8), c20);
+        vst1q_f64(cp.add(10), c21);
+        vst1q_f64(cp.add(12), c30);
+        vst1q_f64(cp.add(14), c31);
+        vst1q_f64(cp.add(16), c40);
+        vst1q_f64(cp.add(18), c41);
+        vst1q_f64(cp.add(20), c50);
+        vst1q_f64(cp.add(22), c51);
+        vst1q_f64(cp.add(24), c60);
+        vst1q_f64(cp.add(26), c61);
+        vst1q_f64(cp.add(28), c70);
+        vst1q_f64(cp.add(30), c71);
+    }
+}
+
+/// Register-blocked 8x4 `f32` NEON `fmla.4s` microkernel.
+///
+/// # Safety
+/// `pa` and `pb` must each point to `kc` initialized `[f32; 8]` and `[f32; 4]` rows respectively,
+/// and `c` must point to a valid writable `[[f32; 4]; 8]` accumulator tile.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn neon_fmla_8x4_f32(
+    pa: *const [f32; 8],
+    pb: *const [f32; 4],
+    kc: usize,
+    c: *mut [[f32; 4]; 8],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: Caller guarantees `kc` readable `pa`/`pb` panels and writable `c`.
+    unsafe {
+        let z = vdupq_n_f32(0.0);
+        let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
+        let (mut c4, mut c5, mut c6, mut c7) = (z, z, z, z);
+
+        let mut k = 0usize;
+        while k < kc {
+            let ap = pa.add(k).cast::<f32>();
+            let bp = pb.add(k).cast::<f32>();
+            let b = vld1q_f32(bp);
+            let a03 = vld1q_f32(ap);
+            let a47 = vld1q_f32(ap.add(4));
+
+            c0 = vfmaq_laneq_f32::<0>(c0, b, a03);
+            c1 = vfmaq_laneq_f32::<1>(c1, b, a03);
+            c2 = vfmaq_laneq_f32::<2>(c2, b, a03);
+            c3 = vfmaq_laneq_f32::<3>(c3, b, a03);
+
+            c4 = vfmaq_laneq_f32::<0>(c4, b, a47);
+            c5 = vfmaq_laneq_f32::<1>(c5, b, a47);
+            c6 = vfmaq_laneq_f32::<2>(c6, b, a47);
+            c7 = vfmaq_laneq_f32::<3>(c7, b, a47);
+
+            k += 1;
+        }
+
+        let cp = c.cast::<f32>();
+        vst1q_f32(cp.add(0), c0);
+        vst1q_f32(cp.add(4), c1);
+        vst1q_f32(cp.add(8), c2);
+        vst1q_f32(cp.add(12), c3);
+        vst1q_f32(cp.add(16), c4);
+        vst1q_f32(cp.add(20), c5);
+        vst1q_f32(cp.add(24), c6);
+        vst1q_f32(cp.add(28), c7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gemmstone_core::MemBuffer;
+
+    #[test]
+    fn mixed_precision_depth_and_column_tails_preserve_padding() {
+        let cases: &[(usize, usize)] = if cfg!(miri) {
+            &[(129, 7)]
+        } else {
+            &[(129, 7), (17, 131)]
+        };
+        for &(k, n) in cases {
+            let m = 5;
+            let ars = (1isize, (m + 3) as isize);
+            let brs = ((2 * (3 * n + 7)) as isize, 3isize);
+            let crs = ((2 * (3 * n + 7)) as isize, 3isize);
+            let mut a = vec![f64::NAN; (k - 1) * (ars.1 as usize) + m];
+            let mut b = vec![f32::NAN; k * (brs.0 as usize)];
+            let mut c = vec![-99.0f32; m * (crs.0 as usize)];
+            for r in 0..m {
+                for p in 0..k {
+                    a[r * (ars.0 as usize) + p * (ars.1 as usize)] =
+                        ((r * 7 + p * 13) % 47) as f64 / 17.0 - 1.0;
+                }
+            }
+            for p in 0..k {
+                for j in 0..n {
+                    b[p * (brs.0 as usize) + j * (brs.1 as usize)] =
+                        ((p * 3 + j * 11) % 43) as f32 / 19.0 - 1.0;
+                }
+            }
+            let av = MatrixView::from_strided(&a, m, k, ars.0, ars.1).unwrap();
+            let bv = MatrixView::from_strided(&b, k, n, brs.0, brs.1).unwrap();
+            let cv = MatrixViewMut::from_strided(&mut c, m, n, crs.0, crs.1).unwrap();
+            let mut buf = MemBuffer::new(scratch_req::<f32>(m, k, n));
+            multiply(
+                av,
+                bv,
+                cv,
+                |v| v as f32,
+                |v| v,
+                Accum::Replace,
+                1.0,
+                false,
+                MemStack::new(&mut buf),
+            );
+            for r in 0..m {
+                for offset in 0..(crs.0 as usize) {
+                    let actual = c[r * (crs.0 as usize) + offset];
+                    if offset < n * (crs.1 as usize) && offset.is_multiple_of(crs.1 as usize) {
+                        let j = offset / (crs.1 as usize);
+                        let mut expected = 0.0;
+                        let mut magnitude = 0.0;
+                        for p in 0..k {
+                            let product = a[r * (ars.0 as usize) + p * (ars.1 as usize)] as f32
+                                as f64
+                                * b[p * (brs.0 as usize) + j * (brs.1 as usize)] as f64;
+                            expected += product;
+                            magnitude += product.abs();
+                        }
+                        assert!(
+                            (actual as f64 - expected).abs()
+                                <= 8.0 * f32::EPSILON as f64 * k as f64 * magnitude
+                        );
+                    } else {
+                        assert_eq!(actual, -99.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn force_portable_neon_matches_sme2_across_real_and_complex() {
+        use crate::{GemmBackendPolicy, GemmDispatchOptions, gemm_scratch_req, gemm_with_options};
+        use gemmstone_core::{Complex, Executor};
+
+        for &n in &[17usize, 32, 64, 96] {
+            let a: Vec<f64> = (0..n * n)
+                .map(|i| ((i * 7 + 3) % 29) as f64 * 0.125 - 1.5)
+                .collect();
+            let b: Vec<f64> = (0..n * n)
+                .map(|i| ((i * 5 + 11) % 23) as f64 * 0.125 - 1.2)
+                .collect();
+            let mut c_sme = vec![0.25_f64; n * n];
+            let mut c_neon = vec![0.25_f64; n * n];
+            let mut buf = MemBuffer::new(gemm_scratch_req::<f64>(n, n, n, Executor::Seq));
+            for &(accum, alpha) in &[(Accum::Replace, 1.0_f64), (Accum::Add, -0.75_f64)] {
+                gemm_with_options(
+                    MatrixView::from_row_major(&a, n, n).unwrap(),
+                    MatrixView::from_row_major(&b, n, n).unwrap(),
+                    MatrixViewMut::from_row_major(&mut c_sme, n, n).unwrap(),
+                    accum,
+                    alpha,
+                    Executor::Seq,
+                    GemmDispatchOptions {
+                        backend: GemmBackendPolicy::ForceSme2,
+                        ..Default::default()
+                    },
+                    MemStack::new(&mut buf),
+                )
+                .unwrap();
+                gemm_with_options(
+                    MatrixView::from_row_major(&a, n, n).unwrap(),
+                    MatrixView::from_row_major(&b, n, n).unwrap(),
+                    MatrixViewMut::from_row_major(&mut c_neon, n, n).unwrap(),
+                    accum,
+                    alpha,
+                    Executor::Seq,
+                    GemmDispatchOptions {
+                        backend: GemmBackendPolicy::ForcePortableNeon,
+                        ..Default::default()
+                    },
+                    MemStack::new(&mut buf),
+                )
+                .unwrap();
+                for (x, y) in c_sme.iter().zip(&c_neon) {
+                    assert!(
+                        (x - y).abs() <= 1e-11 * (1.0 + x.abs()),
+                        "f64 mismatch at n={n}: sme={x} neon={y}"
+                    );
+                }
+            }
+
+            let af: Vec<f32> = a.iter().map(|&v| v as f32).collect();
+            let bf: Vec<f32> = b.iter().map(|&v| v as f32).collect();
+            let mut cf_sme = vec![0.0_f32; n * n];
+            let mut cf_neon = vec![0.0_f32; n * n];
+            let mut fbuf = MemBuffer::new(gemm_scratch_req::<f32>(n, n, n, Executor::Seq));
+            gemm_with_options(
+                MatrixView::from_row_major(&af, n, n).unwrap(),
+                MatrixView::from_row_major(&bf, n, n).unwrap(),
+                MatrixViewMut::from_row_major(&mut cf_sme, n, n).unwrap(),
+                Accum::Replace,
+                1.25_f32,
+                Executor::Seq,
+                GemmDispatchOptions {
+                    backend: GemmBackendPolicy::ForceSme2,
+                    ..Default::default()
+                },
+                MemStack::new(&mut fbuf),
+            )
+            .unwrap();
+            gemm_with_options(
+                MatrixView::from_row_major(&af, n, n).unwrap(),
+                MatrixView::from_row_major(&bf, n, n).unwrap(),
+                MatrixViewMut::from_row_major(&mut cf_neon, n, n).unwrap(),
+                Accum::Replace,
+                1.25_f32,
+                Executor::Seq,
+                GemmDispatchOptions {
+                    backend: GemmBackendPolicy::ForcePortableNeon,
+                    ..Default::default()
+                },
+                MemStack::new(&mut fbuf),
+            )
+            .unwrap();
+            for (x, y) in cf_sme.iter().zip(&cf_neon) {
+                assert!(
+                    (x - y).abs() <= 1e-4 * (1.0 + x.abs()),
+                    "f32 mismatch at n={n}: sme={x} neon={y}"
+                );
+            }
+
+            let ac: Vec<Complex<f64>> = (0..n * n)
+                .map(|i| Complex::from_cartesian(a[i], b[i] * 0.5))
+                .collect();
+            let bc: Vec<Complex<f64>> = (0..n * n)
+                .map(|i| Complex::from_cartesian(b[i], -a[i] * 0.25))
+                .collect();
+            let mut cc_sme = vec![Complex::from_cartesian(0.0, 0.0); n * n];
+            let mut cc_neon = vec![Complex::from_cartesian(0.0, 0.0); n * n];
+            let mut cbuf = MemBuffer::new(gemm_scratch_req::<Complex<f64>>(n, n, n, Executor::Seq));
+            gemm_with_options(
+                MatrixView::from_row_major(&ac, n, n).unwrap(),
+                MatrixView::from_row_major(&bc, n, n).unwrap(),
+                MatrixViewMut::from_row_major(&mut cc_sme, n, n).unwrap(),
+                Accum::Replace,
+                Complex::from_cartesian(1.0, -0.5),
+                Executor::Seq,
+                GemmDispatchOptions {
+                    backend: GemmBackendPolicy::ForceSme2,
+                    ..Default::default()
+                },
+                MemStack::new(&mut cbuf),
+            )
+            .unwrap();
+            gemm_with_options(
+                MatrixView::from_row_major(&ac, n, n).unwrap(),
+                MatrixView::from_row_major(&bc, n, n).unwrap(),
+                MatrixViewMut::from_row_major(&mut cc_neon, n, n).unwrap(),
+                Accum::Replace,
+                Complex::from_cartesian(1.0, -0.5),
+                Executor::Seq,
+                GemmDispatchOptions {
+                    backend: GemmBackendPolicy::ForcePortableNeon,
+                    ..Default::default()
+                },
+                MemStack::new(&mut cbuf),
+            )
+            .unwrap();
+            for (x, y) in cc_sme.iter().zip(&cc_neon) {
+                assert!(
+                    (x.re - y.re).abs() <= 1e-11 * (1.0 + x.re.abs())
+                        && (x.im - y.im).abs() <= 1e-11 * (1.0 + x.im.abs()),
+                    "Complex<f64> mismatch at n={n}: sme={x:?} neon={y:?}"
+                );
+            }
+        }
+    }
+}

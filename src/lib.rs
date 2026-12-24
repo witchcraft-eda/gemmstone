@@ -1,0 +1,127 @@
+//! Dense, sparse and matrix-free linear algebra.
+//!
+//! The [`prelude`] brings common types and solver traits into scope. Borrowed
+//! [`views`], [`scalar`] arithmetic and [`execution`] policies are always available.
+//!
+//! The default features enable dense and sparse solvers and CPU scheduling.
+//! Select `matrix` for owned matrices, `fixed` for small systems stored in arrays,
+//! `kernels` for accelerated products or `iterative` for matrix-free solvers.
+//! Enable `metal` for Apple GPU support.
+#![forbid(unsafe_code)]
+
+// Exercise the published quickstart as part of the ordinary doctest suite.
+#[cfg(all(doctest, feature = "dense"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+/// Common types, macros and extension traits.
+pub mod prelude {
+    #[cfg(feature = "dense")]
+    pub use crate::DenseSolve;
+    #[cfg(feature = "matrix")]
+    pub use crate::{Col, Mat, col, mat};
+    pub use crate::{Executor, Factorization, LinOp, Preconditioner, Scratch, SolveWorkspace};
+}
+
+/// Borrowed views, owned storage and checked layouts.
+pub mod views {
+    pub use gemmstone_core::{
+        Layout, LayoutError, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, Shape,
+        ShapeError, Strides, VectorView, VectorViewMut, ViewIter, ViewIterMut, check_shape,
+        checked_count,
+    };
+}
+
+/// Execution policy, checked scratch and optional scheduler capabilities.
+pub mod execution {
+    pub use gemmstone_core::{
+        Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN, MatrixUnitGovernor,
+        MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, Scratch, SolveWorkspace, StackReq,
+        fission_scratch_req_for_lanes,
+    };
+
+    #[cfg(feature = "scheduler")]
+    pub use gemmstone_scheduler::{
+        AccelPolicy, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelToken, Cancelled,
+        DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
+        DEFAULT_METAL_SLICE_PACE_US, DispatchOptions, GenerationEpoch, HardwareArbiter,
+        HardwareTopology, InteractiveLease, InteractiveLeaseGuard, JobPriority, PerfLevel,
+        PerfTierKind, PoolPartition, SchedulerPolicy, SchedulerStatsSnapshot, Sme2Governor,
+        Sme2Permit, Sme2StatsSnapshot, TaskContext, ThreadPool, ThreadQos, WorkScheduler,
+        current_ambient_cancel, current_ambient_priority, current_lane_cap, global_lane_cap,
+        is_ambient_cancelled, is_in_parallel_scope, metal_disabled_by_env,
+        recommended_performance_lanes, register_metal_uma_probe, set_current_thread_qos,
+        set_global_lane_cap, try_yield_one_pending_task, with_ambient_context, with_lane_cap,
+        with_serial_scope,
+    };
+}
+
+/// Scalar arithmetic and extended-range accumulators.
+pub mod scalar {
+    pub use gemmstone_core::{
+        Arithmetic, Complex, Complex32, Complex64, ComplexFactor, Conjugate, Coordinate,
+        Elementary, Field, Float, KernelReal, KernelScalar, Magnitude, One, ProductAccumulator,
+        ProductBounds, Real, Scalar, Scaled, ScaledSum, Zero,
+    };
+}
+
+pub use gemmstone_core::{
+    Accum, Accuracy, Arithmetic, Complex, Complex32, Complex64, ConjTrans, Conjugate, Diag,
+    Elementary, Equilibration, Executor, Factorization, Field, Float, IdentityPreconditioner,
+    Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp, Magnitude, MatrixLayout,
+    MatrixStorage, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One, OpSide,
+    Preconditioner, Real, RefinementReport, RefinementStatus, Scalar, Scratch, Shape, ShapeError,
+    Side, SolveError, SolveWorkspace, StackReq, Strides, StructureError, VectorView, VectorViewMut,
+    Zero, reduction,
+};
+
+#[cfg(feature = "dense")]
+#[doc = include_str!("../docs/dense.md")]
+pub mod dense {
+    #[doc(inline)]
+    pub use gemmstone_dense::*;
+}
+
+#[cfg(feature = "dense")]
+pub use dense::{
+    BatchedLu, Cholesky, CholeskyWorkspace, ColPivQr, DenseSolve, HermitianEigen, Lu, LuOptions,
+    LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur, SingularValues,
+    Svd, SvdJob,
+};
+
+#[cfg(feature = "fixed")]
+#[doc(inline)]
+pub use gemmstone_fixed as fixed;
+
+#[cfg(feature = "kernels")]
+#[doc(inline)]
+pub use gemmstone_kernels as kernels;
+
+#[cfg(feature = "iterative")]
+#[doc(inline)]
+pub use gemmstone_krylov as iterative;
+
+#[cfg(feature = "matrix")]
+#[doc(inline)]
+pub use gemmstone_matrix as matrix;
+
+#[cfg(feature = "matrix")]
+pub use gemmstone_matrix::{Col, Mat, OpView, SelfAdjointView, TriangularView, col, mat};
+
+#[cfg(feature = "metal")]
+#[doc(inline)]
+pub use gemmstone_metal as metal;
+
+#[cfg(feature = "sparse")]
+#[doc = include_str!("../docs/sparse.md")]
+pub mod sparse {
+    #[doc(inline)]
+    pub use gemmstone_sparse::*;
+}
+
+#[cfg(feature = "sparse")]
+pub use sparse::{
+    BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, CompressedMat,
+    CompressedPattern, CompressedView, Coo, Major, PatternBuilder, PatternValues, SparseCholesky,
+    SparseError, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
+};

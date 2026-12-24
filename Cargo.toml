@@ -1,0 +1,102 @@
+[workspace]
+members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/witchcraft-eda/gemmstone"
+
+[workspace.dependencies]
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.1.0" }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.1.0" }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.1.0" }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.1.0" }
+gemmstone-core = { path = "crates/gemmstone-core", version = "0.1.0" }
+gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.1.0" }
+gemmstone-scheduler = { path = "crates/gemmstone-scheduler", version = "0.1.0" }
+gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.1.0" }
+gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.1.0", default-features = false }
+gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.1.0", default-features = false }
+gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.1.0", default-features = false }
+gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.1.0", default-features = false }
+gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.1.0", default-features = false }
+dyn-stack = "0.13.2"
+thiserror = "2"
+serde = "1"
+serde_json = "1"
+
+[package]
+repository.workspace = true
+name = "gemmstone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Dense, sparse and matrix-free linear algebra"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["dense", "sparse", "scheduler"]
+fixed = ["dep:gemmstone-fixed"]
+matrix = ["dep:gemmstone-matrix"]
+kernels = ["dep:gemmstone-kernels", "gemmstone-matrix?/kernels"]
+dense = ["matrix", "kernels", "dep:gemmstone-dense"]
+iterative = ["dep:gemmstone-krylov"]
+sparse = ["matrix", "kernels", "iterative", "dep:gemmstone-sparse", "gemmstone-metal?/sparse"]
+scheduler = ["dep:gemmstone-scheduler"]
+metal = ["dep:gemmstone-metal"]
+full = ["fixed", "dense", "sparse", "scheduler", "metal"]
+serde = [
+    "gemmstone-core/serde",
+    "gemmstone-matrix?/serde",
+    "gemmstone-krylov?/serde",
+    "gemmstone-dense?/serde",
+    "gemmstone-sparse?/serde",
+]
+
+[dependencies]
+gemmstone-core.workspace = true
+gemmstone-fixed = { workspace = true, optional = true }
+gemmstone-matrix = { workspace = true, optional = true }
+gemmstone-kernels = { workspace = true, optional = true }
+gemmstone-dense = { workspace = true, optional = true }
+gemmstone-krylov = { workspace = true, optional = true }
+gemmstone-sparse = { workspace = true, optional = true }
+gemmstone-scheduler = { workspace = true, optional = true }
+gemmstone-metal = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[example]]
+name = "sparse_klu_refactor"
+required-features = ["sparse"]
+
+[[example]]
+name = "mixed_precision_pcg"
+required-features = ["sparse", "scheduler"]
+
+[[example]]
+name = "svd_qz_and_sparse_cholesky"
+required-features = ["dense", "sparse"]
+
+[[bench]]
+name = "gemmstone_bench"
+harness = false
+required-features = ["dense", "sparse", "scheduler"]
+
+[[bench]]
+name = "scheduler_sme2_bench"
+harness = false
+required-features = ["sparse", "scheduler"]
+
+[[bench]]
+name = "mixed_precision_gpu_bench"
+harness = false
+required-features = ["dense", "scheduler", "metal"]

@@ -1,0 +1,308 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+mod arnoldi;
+mod bicgstab;
+mod cg;
+pub mod cycle;
+mod fgmres;
+mod gmres;
+mod minres;
+mod plan;
+
+use gemmstone_core::{Float, KernelReal, KernelScalar, Magnitude, Scaled, Zero};
+
+pub use bicgstab::BiCgStab;
+pub use cg::Cg;
+pub use fgmres::Fgmres;
+pub use gemmstone_matrix::Col;
+pub use gmres::Gmres;
+pub use minres::Minres;
+pub use plan::{KrylovConfig, KrylovError, KrylovMethod, KrylovPlan};
+
+/// Stopping criteria for runtime method selection and one-shot solves.
+///
+/// For repeated solves, configure the method directly with [`Gmres::new`]
+/// or [`Cg::new`] and call [`KrylovConfig::prepare`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IterativeOptions<R: KernelReal> {
+    /// Maximum number of iterations (for GMRES, total inner Arnoldi iterations).
+    /// Zero checks the initial residual without applying the preconditioner.
+    pub max_iterations: usize,
+    /// Relative residual tolerance: converge when `||b - A x||_2 <= max(atol, rtol * ||b||_2)`.
+    pub rtol: R,
+    /// Absolute residual tolerance floor.
+    pub atol: R,
+    /// Restart Krylov subspace dimension (positive for [`Gmres`] and [`Fgmres`], ignored by other methods).
+    pub restart: usize,
+}
+
+impl<R: KernelReal> Default for IterativeOptions<R> {
+    fn default() -> Self {
+        Self {
+            max_iterations: 1000,
+            rtol: R::EPSILON.sqrt(),
+            atol: R::ZERO,
+            restart: 30,
+        }
+    }
+}
+
+/// Explicit reason an iterative solver did not converge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminationReason {
+    /// The iteration budget was exhausted.
+    MaxIterations,
+    /// The recurrence could no longer produce a valid step.
+    Breakdown,
+    /// The operator or preconditioner failed a positive-definiteness check.
+    NotPositiveDefinite,
+    /// An input vector or computed quantity failed a finiteness check.
+    NonFinite,
+    /// The iteration ceased to make sufficient progress.
+    Stagnated,
+}
+
+/// Inspect this outcome even after applying `?` to the solver's result.
+/// An incomplete iterate can still be useful, for example as a warm start.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use gemmstone_krylov::IterativeOutcome;
+/// use gemmstone_core::SolveError;
+/// fn solve(result: Result<IterativeOutcome<f64>, SolveError>) -> Result<(), SolveError> {
+///     result?;
+///     Ok(())
+/// }
+/// ```
+///
+/// Use [`Self::ensure_converged`] to propagate non-convergence with diagnostics.
+#[must_use = "check convergence before using the iterate"]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IterativeOutcome<R: KernelReal> {
+    /// The residual met the requested tolerance.
+    Converged {
+        /// Iterations used, zero if the initial guess sufficed.
+        iterations: usize,
+        /// Final residual norm.
+        residual: R,
+    },
+    /// The solver stopped before meeting the requested tolerance.
+    NotConverged {
+        /// Condition that stopped the iteration.
+        reason: TerminationReason,
+        /// Iteration count at termination.
+        iterations: usize,
+        /// Most recent residual norm, possibly non-finite.
+        last_residual: R,
+    },
+}
+
+/// Diagnostics returned by [`IterativeOutcome::ensure_converged`].
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+#[error(
+    "solver stopped after {iterations} iterations ({reason:?}, last residual {last_residual:?})"
+)]
+pub struct NonConvergence<R: KernelReal> {
+    /// Condition that stopped the iteration.
+    pub reason: TerminationReason,
+    /// Iteration count at termination.
+    pub iterations: usize,
+    /// Most recent residual norm, possibly non-finite.
+    pub last_residual: R,
+}
+
+impl<R: KernelReal> IterativeOutcome<R> {
+    /// Require convergence while retaining the details of an incomplete solve.
+    #[inline]
+    pub fn ensure_converged(self) -> Result<(), NonConvergence<R>> {
+        match self {
+            Self::Converged { .. } => Ok(()),
+            Self::NotConverged {
+                reason,
+                iterations,
+                last_residual,
+            } => Err(NonConvergence {
+                reason,
+                iterations,
+                last_residual,
+            }),
+        }
+    }
+
+    /// Whether the residual met the requested tolerance.
+    #[inline]
+    pub fn is_converged(&self) -> bool {
+        matches!(self, Self::Converged { .. })
+    }
+
+    /// Iteration count at termination, including unsuccessful solves.
+    #[inline]
+    pub fn iterations(&self) -> usize {
+        match *self {
+            Self::Converged { iterations, .. } | Self::NotConverged { iterations, .. } => {
+                iterations
+            }
+        }
+    }
+
+    /// Last residual norm reported by the solver, possibly non-finite on failure.
+    #[inline]
+    pub fn residual(&self) -> R {
+        match *self {
+            Self::Converged { residual, .. }
+            | Self::NotConverged {
+                last_residual: residual,
+                ..
+            } => residual,
+        }
+    }
+}
+
+type MaxGain<R> = Option<(Scaled<R>, Scaled<R>)>;
+
+#[inline]
+fn update_cancel_factor<R: KernelReal>(sa: R, sb: R, max_gain: &mut MaxGain<R>) -> R {
+    if sa > R::ZERO && sb > R::ZERO {
+        let sa_s = Scaled::new(sa);
+        let sb_s = Scaled::new(sb);
+        match *max_gain {
+            None => {
+                *max_gain = Some((sb_s, sa_s));
+                R::ONE
+            }
+            Some((max_sb, max_sa)) => {
+                let ratio = max_sb.product(sa_s).ratio(max_sa.product(sb_s));
+                if !ratio.is_finite() {
+                    R::from_f64(1e6)
+                } else if ratio < R::ONE {
+                    *max_gain = Some((sb_s, sa_s));
+                    R::ONE
+                } else {
+                    ratio
+                }
+            }
+        }
+    } else {
+        R::ONE
+    }
+}
+
+/// Check a positive-definite quadratic form, allowing roundoff in its imaginary part.
+#[inline]
+fn check_hermitian_positive<T: KernelScalar>(
+    dot: ScaledDot<T>,
+    sa: T::Real,
+    sb: T::Real,
+    sqrt_n: T::Real,
+    max_gain: &mut MaxGain<T::Real>,
+) -> bool {
+    !dot.is_zero()
+        && dot.mantissa.real() > T::Real::ZERO
+        && (dot.mantissa.imag() == T::Real::ZERO
+            || check_hermitian_real(dot, sa, sb, sqrt_n, max_gain))
+}
+
+#[inline]
+fn check_hermitian_real<T: KernelScalar>(
+    dot: ScaledDot<T>,
+    sa: T::Real,
+    sb: T::Real,
+    sqrt_n: T::Real,
+    max_gain: &mut MaxGain<T::Real>,
+) -> bool {
+    // MINRES also uses this gain estimate in the real bilinear symmetry check.
+    let cancel_factor = update_cancel_factor(sa, sb, max_gain);
+    let im_abs = dot.mantissa.imag().abs();
+    if im_abs == T::Real::ZERO {
+        return true;
+    }
+    let base_bound = T::Real::from_f64(1024.0) * sqrt_n * T::Real::EPSILON;
+    let cancel_rel = (T::Real::from_f64(64.0) * sqrt_n * T::Real::EPSILON * cancel_factor)
+        .min(T::Real::from_f64(0.05));
+    // Bound the imaginary component relative to ||a||∞ ||b||∞ + |Re(aᴴb)|.
+    // The dot's scale is independent of the two vector norms.
+    let reference = Scaled::new(sa)
+        .product(Scaled::new(sb))
+        .plus(dot.scale.product(Scaled::new(dot.mantissa.real().abs())));
+    dot.scale.product(Scaled::new(im_abs)).ratio(reference) <= base_bound.max(cancel_rel)
+}
+
+pub(crate) use broomstick_sum::{
+    adaptive_dot as inner_product, scaled_dot_with_norms as inner_product_scaled_with_norms,
+};
+pub use gemmstone_core::ScaledDot;
+
+/// Keep the exponent separate until a Krylov recurrence has taken its ratio.
+#[inline]
+pub fn inner_product_scaled<T: KernelScalar>(
+    a: &[T],
+    b: &[T],
+) -> Result<ScaledDot<T>, gemmstone_core::SolveError> {
+    Ok(inner_product_scaled_with_norms(a, b)?.0)
+}
+
+/// Euclidean norm with working-precision accumulation.
+pub fn norm2<T: KernelScalar>(v: &[T]) -> T::Real {
+    view_norm2(gemmstone_core::VectorView::from_slice(v))
+}
+pub(crate) fn view_norm2<T: KernelScalar>(v: gemmstone_core::VectorView<'_, T>) -> T::Real {
+    gemmstone_core::reduction::norm2(v, gemmstone_core::Accuracy::Fast)
+}
+#[cfg(test)]
+mod tests {
+    use super::{inner_product, inner_product_scaled, inner_product_scaled_with_norms};
+    use gemmstone_core::Complex;
+
+    #[test]
+    fn rejects_mismatched_lengths() {
+        assert!(matches!(
+            inner_product_scaled(&[2f64], &[3., 5.]),
+            Err(gemmstone_core::SolveError::DimensionMismatch {
+                expected: (1, 1),
+                actual: (2, 1)
+            })
+        ));
+        assert!(super::norm2(&[f64::INFINITY, f64::NAN]).is_nan());
+    }
+    #[test]
+    fn scaled_dot_keeps_crossed_exponents() {
+        let a = [1.0e200_f64, 1.0e-200];
+        let b = [1.0e-200, 1.0e200];
+        let (dot, sa, sb) = inner_product_scaled_with_norms(&a, &b).unwrap();
+        assert_eq!((sa, sb), (a[0], b[1]));
+        let one = inner_product_scaled(&[1.0], &[1.0]).unwrap();
+        assert_eq!(dot.div_real(one), 2.0);
+        assert_eq!(inner_product(&a, &b).unwrap(), 2.0);
+
+        let c = Complex::from_cartesian;
+        let x = [c(0.0, 1e30_f32), c(1e-30, 0.0)];
+        let y = [c(1e-30, 0.0), c(0.0, -1e30)];
+        assert_eq!(inner_product(&x, &y).unwrap(), c(0.0, -2.0));
+        let one = inner_product_scaled(&[c(1.0, 0.0)], &[c(1.0, 0.0)]).unwrap();
+        assert_eq!(
+            inner_product_scaled(&x, &y).unwrap().ratio(one),
+            c(0.0, -2.0)
+        );
+    }
+
+    #[test]
+    fn scaled_dot_takes_ratios_before_rounding_and_recovers_cancellation() {
+        for value in [1.0e200_f64, 1.0e-200] {
+            let square = inner_product_scaled(&[value], &[value]).unwrap();
+            let twice = inner_product_scaled(&[value], &[value * 2.0]).unwrap();
+            assert!(square.is_finite() && !square.is_zero());
+            assert_eq!(twice.div_real(square), 2.0);
+        }
+        let m = f64::MAX;
+        assert_eq!(inner_product(&[m, 1.0, m], &[m, 1.0, -m]).unwrap(), 1.0);
+        let x = Complex::from_cartesian(1e200_f64, 1e-200);
+        let y = Complex::from_cartesian(1.0, 0.0);
+        assert_eq!(inner_product(&[y], &[x]).unwrap(), x);
+    }
+}
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

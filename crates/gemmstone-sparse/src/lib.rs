@@ -1,0 +1,91 @@
+#![doc = include_str!("../README.md")]
+//!
+//! ## Choosing a solver
+//!
+//! - [`SparseLu`] handles general square systems. For repeated updates,
+//!   [`SparseLuWorkspace`] can share symbolic analysis across scalar types.
+//! - [`SparseCholesky`] handles positive definite matrices and [`SparseLdlt`]
+//!   handles quasi-definite systems. Supply one triangle or matching entries.
+//! - [`SparseQr`] solves full-column-rank real least squares problems.
+//! - [`KronWorkspace`] eliminates interior variables for repeated port solves.
+//! - [`ProjectedGaussSeidel`] handles box constraints. Check [`ContactReport::converged`]
+//!   before accepting the returned iterate.
+//!
+//! ## Banded systems
+//!
+//! [`BandLuWorkspace`] stores a narrow band and the extra fill for pivoting.
+//! [`BlockCsr::factor`] selects band LU for block chains and sparse LU otherwise.
+//!
+//! ```
+//! use gemmstone_sparse::{BandLuWorkspace, SolveError};
+//!
+//! let mut workspace = BandLuWorkspace::default();
+//! let lu = workspace.tridiagonal(&[2.], &[0., 0.], &[3.])?;
+//! let mut rhs = [6., 4.];
+//!
+//! lu.solve_in_place(&mut rhs)?;
+//! assert_eq!(rhs, [2., 2.]);
+//! # Ok::<(), SolveError>(())
+//! ```
+#![forbid(unsafe_code)]
+
+mod band_lu;
+mod banded;
+pub mod cholesky;
+pub mod compressed;
+pub mod constraints;
+pub mod coo;
+pub mod error;
+pub mod index;
+pub mod iterative;
+pub mod kron;
+pub mod lu;
+pub mod op;
+pub mod qr;
+pub mod spmv;
+
+pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
+pub use cholesky::{
+    CholeskyOptions, SparseCholesky, SparseCholeskyRef, SparseCholeskyWorkspace, SparseLdlt,
+    SparseLdltRef, SparseLdltWorkspace, SymbolicCholesky, compressed_hermitian_norm_1,
+    compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
+};
+pub use compressed::{CompressedMat, CompressedPattern, CompressedView, Major, PatternValues};
+pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
+pub use coo::{Coo, PatternBuilder, StampMap, StampSlot};
+pub use error::SparseError;
+pub use gemmstone_core::{
+    Accum, Arithmetic, Complex, ConjTrans, Conjugate, Elementary, Executor, Factorization, Field,
+    Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError, Magnitude, MatrixView,
+    MatrixViewMut, MemBuffer, MemStack, NumericError, One, Real, RefinementReport,
+    RefinementStatus, Scalar, Scratch, Shape, ShapeError, SolveError, StackReq, Strides,
+    StructureError, VectorView, VectorViewMut, Zero,
+};
+pub use gemmstone_matrix::{Col, Mat};
+pub use index::SparseIndex;
+pub use iterative::{
+    AmgScratch, Fp32AmgPreconditioner, Fp32Csr, Fp32Ic0Preconditioner, Ilu0Preconditioner,
+    Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg,
+    MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg,
+};
+pub use kron::{KronRef, KronWorkspace};
+pub use lu::{
+    BtfDecomposition, LuOptions, NumericLuOptions, Ordering, RefactorStatus, SparseLu, SparseLuRef,
+    SparseLuWorkspace, SymbolicLu, SymbolicLuOptions, WeightedTransversal, amd_order,
+    btf_decompose, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
+    compressed_norm_1_with_scratch, max_product_transversal, max_product_transversal_scratch_req,
+    max_product_transversal_with_scratch, max_transversal, sparse_componentwise_backward_error,
+    sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
+    sparse_componentwise_backward_error_trans_with_scratch,
+    sparse_componentwise_backward_error_with_scratch,
+};
+pub use op::{IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner};
+pub use qr::SparseQr;
+pub use spmv::{spmm, spmv, spmv_real_complex};
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+use cholesky::numeric::{SparseCholesky as RawCholesky, SparseLdlt as RawLdlt};
+#[cfg(test)]
+use lu::NumericLu;

@@ -1,0 +1,411 @@
+//! Compact real band LU with partial pivoting, including across block boundaries.
+use crate::{
+    BlockCsr, CompressedMat, CompressedPattern, SparseError, SparseLuRef, SparseLuWorkspace,
+};
+use gemmstone_core::{
+    Accum, ConjTrans, Executor, Factorization, LinOp, MatrixViewMut, MemStack, Scratch, SolveError,
+    StackReq, StructureError, VectorView, VectorViewMut,
+};
+
+/// Reusable storage for scalar bands and block chains. Tridiagonal systems
+/// use four scalars per row (one extra superdiagonal for pivot fill).
+#[derive(Default)]
+pub struct BandLuWorkspace {
+    data: Vec<f64>,
+    swaps: Vec<usize>,
+    lower: usize,
+    width: usize,
+}
+
+/// Borrowed, completed factor. Refactorization requires releasing this borrow.
+pub struct BandLu<'a>(&'a BandLuWorkspace);
+
+impl BandLuWorkspace {
+    /// Factor a band without constructing a sparse pattern. The callback is
+    /// called once per entry in the original band, including structural zeros.
+    pub fn factor(
+        &mut self,
+        n: usize,
+        lower: usize,
+        upper: usize,
+        mut entry: impl FnMut(usize, usize) -> f64,
+    ) -> Result<BandLu<'_>, SolveError> {
+        let lower = lower.min(n.saturating_sub(1));
+        let upper = upper.min(n.saturating_sub(1));
+        let width = lower
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(upper + 1))
+            .ok_or(SolveError::OutOfRange)?;
+        let len = n.checked_mul(width).ok_or(SolveError::OutOfRange)?;
+        self.data
+            .try_reserve(len.saturating_sub(self.data.len()))
+            .map_err(|_| SolveError::OutOfRange)?;
+        self.data.resize(len, 0.);
+        self.data.fill(0.);
+        self.swaps.resize(n, 0);
+        self.lower = lower;
+        self.width = width;
+        let at = |i: usize, j: usize| i * width + lower + j - i;
+        let a = &mut self.data;
+        for i in 0..n {
+            for j in i.saturating_sub(lower)..(i + upper + 1).min(n) {
+                let v = entry(i, j);
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                a[at(i, j)] = v;
+            }
+        }
+        // Keep earlier multipliers in elimination order. Replay swaps at
+        // each forward substitution step, in reverse order for A transpose.
+        for k in 0..n {
+            let end = (k + lower + 1).min(n);
+            let stop = (k + lower + upper + 1).min(n);
+            let mut p = k;
+            for i in k + 1..end {
+                if a[at(i, k)].abs() > a[at(p, k)].abs() {
+                    p = i;
+                }
+            }
+            if a[at(p, k)] == 0. {
+                return Err(SolveError::singular(k));
+            }
+            self.swaps[k] = p;
+            if p != k {
+                for j in k..stop {
+                    a.swap(at(k, j), at(p, j));
+                }
+            }
+            for i in k + 1..end {
+                let m = a[at(i, k)] / a[at(k, k)];
+                a[at(i, k)] = m;
+                for j in k + 1..stop {
+                    let v = (-m).mul_add(a[at(k, j)], a[at(i, j)]);
+                    if !v.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    a[at(i, j)] = v;
+                }
+            }
+        }
+        Ok(BandLu(self))
+    }
+
+    /// The lower and upper slices both have length n-1.
+    pub fn tridiagonal(
+        &mut self,
+        lower: &[f64],
+        diagonal: &[f64],
+        upper: &[f64],
+    ) -> Result<BandLu<'_>, SolveError> {
+        let n = diagonal.len();
+        let m = n.saturating_sub(1);
+        if (lower.len(), upper.len()) != (m, m) {
+            return Err(SolveError::DimensionMismatch {
+                expected: (m, m),
+                actual: (lower.len(), upper.len()),
+            });
+        }
+        self.factor(n, 1, 1, |i, j| match i.cmp(&j) {
+            std::cmp::Ordering::Less => upper[i],
+            std::cmp::Ordering::Equal => diagonal[i],
+            std::cmp::Ordering::Greater => lower[j],
+        })
+    }
+
+    /// Read block rows directly. Use BlockLuWorkspace for non-banded patterns.
+    pub fn block_chain<const B: usize>(
+        &mut self,
+        a: &BlockCsr<B>,
+    ) -> Result<BandLu<'_>, SolveError> {
+        let p = a.pattern();
+        if p.nrows() != p.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        for i in 0..p.nrows() {
+            if p.lane_indices(i).iter().any(|&j| j.abs_diff(i) > 1) {
+                return Err(StructureError::PatternMismatch.into());
+            }
+        }
+        let band = B.saturating_mul(2) - 1;
+        self.factor(p.nrows() * B, band, band, |i, j| {
+            let row = i / B;
+            match p.lane_indices(row).binary_search(&(j / B)) {
+                Ok(k) => a.blocks()[p.lane_range(row).start + k][i % B][j % B],
+                Err(_) => 0.,
+            }
+        })
+    }
+}
+
+impl BandLu<'_> {
+    /// Allocation-free single-column solve.
+    pub fn solve_in_place(&self, x: &mut [f64]) -> Result<(), SolveError> {
+        let n = x.len();
+        self.solve_with_scratch(
+            MatrixViewMut::from_col_major(x, n, 1)?,
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            Scratch::Fixed(MemStack::new(&mut [])),
+        )
+    }
+}
+impl Factorization<f64> for BandLu<'_> {
+    fn dim(&self) -> usize {
+        self.0.swaps.len()
+    }
+    fn solve_scratch_req(&self, _: usize, _: Executor<'_>) -> StackReq {
+        StackReq::EMPTY
+    }
+    fn solve_with_scratch(
+        &self,
+        mut x: MatrixViewMut<'_, f64>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        _: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        let n = self.dim();
+        if x.nrows() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, x.ncols()),
+                actual: x.shape(),
+            });
+        }
+        exec.check_cancelled()?;
+        let w = self.0;
+        let at = |i: usize, j: usize| w.data[i * w.width + w.lower + j - i];
+        let bottom = |k: usize| (k + w.lower + 1).min(n);
+        let right = |k: usize| (k + w.width - w.lower).min(n);
+        for c in 0..x.ncols() {
+            exec.check_cancelled()?;
+            if (0..n).any(|i| !x[(i, c)].is_finite()) {
+                return Err(SolveError::NonFinite);
+            }
+            if mode == ConjTrans::NoTrans {
+                for k in 0..n {
+                    let p = w.swaps[k];
+                    let v = x[(p, c)];
+                    x[(p, c)] = x[(k, c)];
+                    x[(k, c)] = v;
+                    for i in k + 1..bottom(k) {
+                        x[(i, c)] = (-at(i, k)).mul_add(v, x[(i, c)]);
+                    }
+                }
+                for k in (0..n).rev() {
+                    let mut v = x[(k, c)];
+                    for j in k + 1..right(k) {
+                        v = (-at(k, j)).mul_add(x[(j, c)], v);
+                    }
+                    x[(k, c)] = v / at(k, k);
+                }
+            } else {
+                for k in 0..n {
+                    let v = x[(k, c)] / at(k, k);
+                    x[(k, c)] = v;
+                    for j in k + 1..right(k) {
+                        x[(j, c)] = (-at(k, j)).mul_add(v, x[(j, c)]);
+                    }
+                }
+                for k in (0..n).rev() {
+                    let mut v = x[(k, c)];
+                    for i in k + 1..bottom(k) {
+                        v = (-at(i, k)).mul_add(x[(i, c)], v);
+                    }
+                    let p = w.swaps[k];
+                    x[(k, c)] = x[(p, c)];
+                    x[(p, c)] = v;
+                }
+            }
+            if (0..n).any(|i| !x[(i, c)].is_finite()) {
+                return Err(SolveError::OutOfRange);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// General block sparse fallback. Compile the scalar scatter and symbolic LU
+/// once, then update only values when coefficients change.
+pub struct BlockLuWorkspace<const B: usize> {
+    pattern: CompressedPattern,
+    scatter: Vec<usize>,
+    matrix: CompressedMat<f64>,
+    lu: SparseLuWorkspace<f64>,
+}
+
+impl<const B: usize> BlockLuWorkspace<B> {
+    /// Expand the block pattern into scalar CSC coordinates and analyze it once.
+    pub fn analyze(a: &BlockCsr<B>) -> Result<Self, SparseError> {
+        let matrix = a.to_csc()?;
+        let lu = SparseLuWorkspace::analyze(matrix.pattern())?;
+        let pattern = a.pattern().clone();
+        let mut scatter = Vec::with_capacity(matrix.values().len());
+        for i in 0..pattern.nrows() {
+            for &j in pattern.lane_indices(i) {
+                for r in i * B..(i + 1) * B {
+                    for c in j * B..(j + 1) * B {
+                        let p = matrix.pattern();
+                        let offset = p
+                            .lane_indices(c)
+                            .binary_search(&r)
+                            .map_err(|_| StructureError::PatternMismatch)?;
+                        scatter.push(p.lane_range(c).start + offset);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            pattern,
+            scatter,
+            matrix,
+            lu,
+        })
+    }
+
+    /// Refactor the current block values. The pattern must match the one passed to
+    /// [`Self::analyze`].
+    pub fn factor(&mut self, a: &BlockCsr<B>) -> Result<SparseLuRef<'_, f64>, SparseError> {
+        if a.pattern() != &self.pattern {
+            return Err(StructureError::PatternMismatch.into());
+        }
+        for (v, &i) in a.blocks().iter().flatten().flatten().zip(&self.scatter) {
+            self.matrix.values_mut()[i] = *v;
+        }
+        self.lu.factor(self.matrix.as_view())
+    }
+}
+
+impl<const B: usize> LinOp<f64> for BlockCsr<B> {
+    fn nrows(&self) -> usize {
+        self.pattern().nrows() * B
+    }
+    fn ncols(&self) -> usize {
+        self.pattern().ncols() * B
+    }
+    fn apply(
+        &self,
+        x: VectorView<'_, f64>,
+        y: VectorViewMut<'_, f64>,
+        accum: Accum,
+        alpha: f64,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_trans(ConjTrans::NoTrans, x, y, accum, alpha, exec, scratch)
+    }
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, f64>,
+        mut y: VectorViewMut<'_, f64>,
+        accum: Accum,
+        alpha: f64,
+        exec: Executor<'_>,
+        _: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let expected = self.shape_for(trans);
+        let actual = (y.len(), x.len());
+        if expected != actual {
+            return Err(SolveError::DimensionMismatch { expected, actual });
+        }
+        exec.check_cancelled()?;
+        if accum == Accum::Replace {
+            for i in 0..y.len() {
+                y[i] = 0.;
+            }
+        }
+        if alpha == 0. {
+            return Ok(());
+        }
+        for i in 0..self.pattern().nrows() {
+            if i % 128 == 0 {
+                exec.check_cancelled()?;
+            }
+            for k in self.pattern().lane_range(i) {
+                let j = self.pattern().indices()[k];
+                for (r, row) in self.blocks()[k].iter().enumerate() {
+                    for (c, &a) in row.iter().enumerate() {
+                        let (u, v) = (i * B + r, j * B + c);
+                        let (u, v) = if trans == ConjTrans::NoTrans {
+                            (u, v)
+                        } else {
+                            (v, u)
+                        };
+                        y[u] = a.mul_add(alpha * x[v], y[u]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A completed one-shot block factorization. The private representation
+/// prevents exposing a workspace before a successful factorization.
+pub struct BlockFactor(Backend);
+
+enum Backend {
+    Chain(BandLuWorkspace),
+    General(Box<crate::SparseLu<f64>>),
+}
+
+impl BlockFactor {
+    pub(crate) fn new<const B: usize>(matrix: &BlockCsr<B>) -> Result<Self, SolveError> {
+        let p = matrix.pattern();
+        if p.nrows() != p.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        if (0..p.nrows()).all(|i| p.lane_indices(i).iter().all(|&j| j.abs_diff(i) <= 1)) {
+            let mut workspace = BandLuWorkspace::default();
+            workspace.block_chain(matrix)?;
+            Ok(Self(Backend::Chain(workspace)))
+        } else {
+            Ok(Self(Backend::General(Box::new(crate::SparseLu::new(
+                matrix.to_csc()?.as_view(),
+            )?))))
+        }
+    }
+
+    /// Solve for a single right-hand side in flattened block order, writing into `x`.
+    pub fn solve_into(&self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolveError> {
+        let expected = (self.dim(), self.dim());
+        let actual = (rhs.len(), x.len());
+        if actual != expected {
+            return Err(SolveError::DimensionMismatch { expected, actual });
+        }
+        match &self.0 {
+            Backend::Chain(ws) => {
+                x.copy_from_slice(rhs);
+                BandLu(ws).solve_in_place(x)
+            }
+            Backend::General(lu) => lu.solve_into(rhs, x),
+        }
+    }
+}
+
+impl Factorization<f64> for BlockFactor {
+    fn dim(&self) -> usize {
+        match &self.0 {
+            Backend::Chain(ws) => BandLu(ws).dim(),
+            Backend::General(lu) => lu.dim(),
+        }
+    }
+    fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        match &self.0 {
+            Backend::Chain(_) => StackReq::EMPTY,
+            Backend::General(lu) => lu.solve_scratch_req(nrhs, exec),
+        }
+    }
+    fn solve_with_scratch(
+        &self,
+        rhs: MatrixViewMut<'_, f64>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        match &self.0 {
+            Backend::Chain(ws) => BandLu(ws).solve_with_scratch(rhs, mode, exec, scratch),
+            Backend::General(lu) => lu.solve_with_scratch(rhs, mode, exec, scratch),
+        }
+    }
+}

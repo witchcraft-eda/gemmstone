@@ -1,0 +1,570 @@
+//! Lock-free [`Sme2Governor`] hardware coprocessor permit limiter with thread-local re-entrancy
+//! and telemetry counters.
+//!
+//! Hardware `SME2` outer-product matrix units are cluster-shared scarce resources (`K_sme2* = 3`
+//! on 6-fast-core Apple M6). Bounding concurrent `smstart` regions via [`Sme2Permit`]
+//! eliminates `T=6..12` arbiter contention cliffs while allowing saturated threads to spill medium
+//! matrices (`<= neon_spillover_max_dim`) onto per-core NEON `fmla` pipelines or cooperatively run
+//! pending scalar tasks.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use crate::arbiter::HardwareArbiter;
+use crate::policy::SchedulerPolicy;
+use crate::scheduler::{
+    CachePadded, JobPriority, current_ambient_priority, try_yield_one_pending_task,
+};
+use gemmstone_core::{
+    KernelThresholds, MatrixUnitGovernor, MatrixUnitLease, register_default_matrix_governor,
+};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+thread_local! {
+    /// `(governor_address, nested_depth)` tracking re-entrant permit ownership on this thread.
+    /// Pure `Copy` type (no `Drop`, zero macOS TLS destructor heap allocation).
+    static REENTRANT_OWNER: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// Snapshot of [`Sme2Governor`] runtime counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sme2StatsSnapshot {
+    /// Upper bound on concurrent independent SME2 streams.
+    pub max_permits: usize,
+    /// Unallocated permits at capture time, including reserved permits.
+    pub available_permits: usize,
+    /// Successful acquisitions excluding reentrant use of a held permit.
+    pub sme2_acquired: u64,
+    /// Kernels recorded as routed to NEON.
+    pub neon_spilled: u64,
+    /// Batched SME2 solves recorded by the caller.
+    pub sme2_batched: u64,
+    /// Blocking acquisitions that failed their initial attempt.
+    pub sme2_waited: u64,
+}
+
+/// Lock-free permit limiter governing concurrent `SME2` (`smstart`) streams.
+#[derive(Debug)]
+pub struct Sme2Governor {
+    max_permits: usize,
+    use_global_arbiter: bool,
+    available: CachePadded<AtomicUsize>,
+    waiters: CachePadded<AtomicUsize>,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
+    sme2_acquired: CachePadded<AtomicU64>,
+    neon_spilled: CachePadded<AtomicU64>,
+    sme2_batched: CachePadded<AtomicU64>,
+    sme2_waited: CachePadded<AtomicU64>,
+}
+
+static GLOBAL_SME2_GOVERNOR: OnceLock<Sme2Governor> = OnceLock::new();
+
+impl Sme2Governor {
+    /// Return the process-wide [`Sme2Governor`] sized to `SchedulerPolicy::default_for_host().max_concurrent_sme2`,
+    /// registering it as the default [`MatrixUnitGovernor`] in `gemmstone-core`.
+    #[inline]
+    pub fn global() -> &'static Self {
+        let gov = GLOBAL_SME2_GOVERNOR.get_or_init(|| {
+            Self::with_limit_inner(
+                SchedulerPolicy::default_for_host().max_concurrent_sme2,
+                true,
+            )
+        });
+        register_default_matrix_governor(gov);
+        gov
+    }
+
+    /// Construct an isolated [`Sme2Governor`] allowing at most `max_permits` (`>= 1`) concurrent holders.
+    pub fn with_limit(max_permits: usize) -> Self {
+        Self::with_limit_inner(max_permits, false)
+    }
+
+    fn with_limit_inner(max_permits: usize, use_global_arbiter: bool) -> Self {
+        let cap = max_permits.max(1);
+        Self {
+            max_permits: cap,
+            use_global_arbiter,
+            available: CachePadded::new(AtomicUsize::new(cap)),
+            waiters: CachePadded::new(AtomicUsize::new(0)),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
+            sme2_acquired: CachePadded::new(AtomicU64::new(0)),
+            neon_spilled: CachePadded::new(AtomicU64::new(0)),
+            sme2_batched: CachePadded::new(AtomicU64::new(0)),
+            sme2_waited: CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Wake any parked waiters (called by [`HardwareArbiter`] when an [`InteractiveLease`](crate::InteractiveLease) releases).
+    #[inline]
+    pub fn notify_all_waiters(&self) {
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _g = self.wait_mu.lock();
+            self.wait_cv.notify_all();
+        }
+    }
+
+    #[inline]
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Configured concurrency limit (`K_sme2*`).
+    #[inline]
+    pub fn max_permits(&self) -> usize {
+        self.max_permits
+    }
+
+    /// Number of currently unallocated permits.
+    #[inline]
+    pub fn available_permits(&self) -> usize {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking attempt to acquire an `SME2` permit using ambient [`JobPriority`].
+    ///
+    /// If the calling thread already holds a permit on this governor (e.g. an outer blocked
+    /// `LU` / `QR` / `TRSM` / 4M `Complex` sweep), returns immediately with zero atomic traffic.
+    /// On the global governor, `JobPriority::Batch` respects any active `InteractiveLease`
+    /// interactive permit reservation in [`HardwareArbiter::global`].
+    #[inline]
+    pub fn try_acquire(&self) -> Option<Sme2Permit<'_>> {
+        let prio = current_ambient_priority().unwrap_or(JobPriority::Batch);
+        self.try_acquire_for(prio)
+    }
+
+    /// Non-blocking attempt to acquire an `SME2` permit for explicit `priority`.
+    #[inline]
+    pub fn try_acquire_for(&self, priority: JobPriority) -> Option<Sme2Permit<'_>> {
+        if self.use_global_arbiter {
+            self.try_acquire_with_arbiter(priority, HardwareArbiter::global())
+        } else {
+            self.try_acquire_with_reserved(0)
+        }
+    }
+
+    /// Non-blocking attempt to acquire an `SME2` permit honoring `arbiter`'s active `InteractiveLease`.
+    #[inline]
+    pub fn try_acquire_with_arbiter(
+        &self,
+        priority: JobPriority,
+        arbiter: &HardwareArbiter,
+    ) -> Option<Sme2Permit<'_>> {
+        let reserved = if priority == JobPriority::Batch {
+            arbiter.sme2_reserved_for_limit(self.max_permits)
+        } else {
+            0
+        };
+        let permit = self.try_acquire_with_reserved(reserved);
+        if permit.is_none() && reserved > 0 && self.available.load(Ordering::Relaxed) > 0 {
+            arbiter.record_batch_sme2_reservation();
+        }
+        permit
+    }
+
+    #[inline]
+    fn try_acquire_with_reserved(&self, reserved: usize) -> Option<Sme2Permit<'_>> {
+        let my_id = self.id();
+        let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
+        if owner == my_id && depth > 0 {
+            REENTRANT_OWNER.with(|c| c.set((my_id, depth + 1)));
+            return Some(Sme2Permit {
+                _thread: std::marker::PhantomData,
+                governor: self,
+                reentrant: true,
+            });
+        }
+
+        let mut cur = self.available.load(Ordering::Relaxed);
+        loop {
+            if cur <= reserved {
+                return None;
+            }
+            match self.available.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
+                    if depth == 0 {
+                        REENTRANT_OWNER.with(|c| c.set((my_id, 1)));
+                    }
+                    return Some(Sme2Permit {
+                        _thread: std::marker::PhantomData,
+                        governor: self,
+                        reentrant: false,
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Acquire an `SME2` permit using ambient [`JobPriority`], cooperatively running pending
+    /// scalar/NEON tasks from `WorkScheduler` (if inside a worker/driver) or parking quietly on
+    /// the turnstile `Condvar` so waiting threads do not burn CPU or bounce the `available` cache line.
+    pub fn acquire_or_yield(&self) -> Sme2Permit<'_> {
+        let prio = current_ambient_priority().unwrap_or(JobPriority::Batch);
+        self.acquire_or_yield_for(prio)
+    }
+
+    /// Acquire an `SME2` permit for explicit `priority`.
+    pub fn acquire_or_yield_for(&self, priority: JobPriority) -> Sme2Permit<'_> {
+        if self.use_global_arbiter {
+            self.acquire_or_yield_with_arbiter(priority, HardwareArbiter::global())
+        } else {
+            self.acquire_or_yield_inner(|| self.try_acquire_with_reserved(0), || false)
+        }
+    }
+
+    /// Acquire an `SME2` permit honoring `arbiter`'s active `InteractiveLease` reservation.
+    pub fn acquire_or_yield_with_arbiter(
+        &self,
+        priority: JobPriority,
+        arbiter: &HardwareArbiter,
+    ) -> Sme2Permit<'_> {
+        self.acquire_or_yield_inner(
+            || self.try_acquire_with_arbiter(priority, arbiter),
+            || {
+                priority == JobPriority::Batch
+                    && arbiter.sme2_reserved_for_limit(self.max_permits) > 0
+            },
+        )
+    }
+
+    fn acquire_or_yield_inner<'a, TryFn, ResFn>(
+        &'a self,
+        try_fn: TryFn,
+        has_reservation: ResFn,
+    ) -> Sme2Permit<'a>
+    where
+        TryFn: Fn() -> Option<Sme2Permit<'a>>,
+        ResFn: Fn() -> bool,
+    {
+        if let Some(permit) = try_fn() {
+            return permit;
+        }
+        self.sme2_waited.fetch_add(1, Ordering::Relaxed);
+        loop {
+            for _ in 0..32 {
+                if let Some(permit) = try_fn() {
+                    return permit;
+                }
+                std::hint::spin_loop();
+            }
+            if try_yield_one_pending_task() {
+                continue;
+            }
+            // Park quietly on the turnstile until an active holder drops its permit or lease expires.
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.wait_mu.lock().expect("sme2 wait mutex poisoned");
+            loop {
+                if let Some(permit) = try_fn() {
+                    drop(guard);
+                    self.waiters.fetch_sub(1, Ordering::Release);
+                    return permit;
+                }
+                if has_reservation() {
+                    let (g, _) = self
+                        .wait_cv
+                        .wait_timeout(guard, Duration::from_millis(5))
+                        .expect("sme2 wait mutex poisoned");
+                    guard = g;
+                } else {
+                    guard = self.wait_cv.wait(guard).expect("sme2 wait mutex poisoned");
+                }
+            }
+        }
+    }
+
+    /// Record that a saturated thread spilled a medium matrix onto the per-core NEON `fmla` kernel.
+    #[inline]
+    pub fn record_neon_spill(&self) {
+        self.neon_spilled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a batched multi-RHS dense/sparse solve (`nrhs >= multi_rhs_batch_min`).
+    #[inline]
+    pub fn record_sme2_batched(&self) {
+        self.sme2_batched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot live governor counters.
+    #[inline]
+    pub fn stats(&self) -> Sme2StatsSnapshot {
+        Sme2StatsSnapshot {
+            max_permits: self.max_permits,
+            available_permits: self.available.load(Ordering::Relaxed),
+            sme2_acquired: self.sme2_acquired.load(Ordering::Relaxed),
+            neon_spilled: self.neon_spilled.load(Ordering::Relaxed),
+            sme2_batched: self.sme2_batched.load(Ordering::Relaxed),
+            sme2_waited: self.sme2_waited.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII handle granting exclusive right to enter an `SME2` (`smstart`) kernel stream.
+#[derive(Debug)]
+pub struct Sme2Permit<'a> {
+    governor: &'a Sme2Governor,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    reentrant: bool,
+}
+
+impl Sme2Governor {
+    #[inline]
+    fn release_raw(&self, reentrant: bool) {
+        let my_id = self.id();
+        let (owner, depth) = REENTRANT_OWNER.with(Cell::get);
+        if owner == my_id && depth > 0 {
+            // Leases can be dropped in any order. The last lease returns the slot.
+            if depth > 1 {
+                REENTRANT_OWNER.with(|c| c.set((my_id, depth - 1)));
+                return;
+            }
+            REENTRANT_OWNER.with(|c| c.set((0, 0)));
+        } else if reentrant {
+            return;
+        }
+        {
+            self.available.fetch_add(1, Ordering::SeqCst);
+            if self.waiters.load(Ordering::SeqCst) > 0 {
+                // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
+                let _g = self.wait_mu.lock();
+                self.wait_cv.notify_one();
+            }
+        }
+    }
+}
+
+impl<'a> Sme2Permit<'a> {
+    /// Convert this permit into a type-erased, zero-allocation [`MatrixUnitLease`].
+    #[inline]
+    pub fn into_lease(self) -> MatrixUnitLease<'a> {
+        let governor = self.governor;
+        let reentrant = self.reentrant;
+        std::mem::forget(self);
+        MatrixUnitLease::new(governor, reentrant)
+    }
+}
+
+impl Drop for Sme2Permit<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.governor.release_raw(self.reentrant);
+    }
+}
+
+impl MatrixUnitGovernor for Sme2Governor {
+    fn record_batch(&self) {
+        self.record_sme2_batched()
+    }
+    fn release(&self, reentrant: bool) {
+        self.release_raw(reentrant);
+    }
+
+    #[inline]
+    fn thresholds(&self) -> KernelThresholds {
+        SchedulerPolicy::default_for_host().kernel_thresholds()
+    }
+
+    #[inline]
+    fn try_acquire(&self) -> Option<MatrixUnitLease<'_>> {
+        Sme2Governor::try_acquire(self).map(Sme2Permit::into_lease)
+    }
+
+    #[inline]
+    fn acquire_or_spill(&self, work_flops: usize) -> Option<MatrixUnitLease<'_>> {
+        if let Some(permit) = Sme2Governor::try_acquire(self) {
+            return Some(permit.into_lease());
+        }
+        let policy = SchedulerPolicy::default_for_host();
+        if work_flops <= policy.neon_spillover_max_flops {
+            self.record_neon_spill();
+            return None;
+        }
+        Some(self.acquire_or_yield().into_lease())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    fn dropping_the_first_permit_keeps_the_nested_slot() {
+        let governor = Sme2Governor::with_limit(1);
+        let first = governor.try_acquire().unwrap();
+        let second = governor.try_acquire().unwrap().into_lease();
+        drop(first);
+        assert_eq!(governor.available_permits(), 0);
+        drop(second);
+        assert_eq!(governor.available_permits(), 1);
+    }
+
+    #[test]
+    fn reentrant_permit_uses_single_slot_and_restores_cleanly() {
+        let gov = Sme2Governor::with_limit(2);
+        assert_eq!(gov.available_permits(), 2);
+        {
+            let p1 = gov.try_acquire().expect("first permit");
+            assert_eq!(gov.available_permits(), 1);
+            {
+                let p2 = gov.try_acquire().expect("reentrant permit");
+                assert_eq!(gov.available_permits(), 1);
+                assert_eq!(gov.stats().sme2_acquired, 1);
+                drop(p2);
+            }
+            assert_eq!(gov.available_permits(), 1);
+            drop(p1);
+        }
+        assert_eq!(gov.available_permits(), 2);
+    }
+
+    #[test]
+    fn permit_limit_strictly_bounds_concurrent_holders() {
+        let limit = 2usize;
+        let gov = Arc::new(Sme2Governor::with_limit(limit));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let spilled = Arc::new(AtomicUsize::new(0));
+        let bar = Arc::new(Barrier::new(6));
+
+        thread::scope(|s| {
+            for _ in 0..6 {
+                let g = Arc::clone(&gov);
+                let a = Arc::clone(&active);
+                let p = Arc::clone(&peak);
+                let sp = Arc::clone(&spilled);
+                let b = Arc::clone(&bar);
+                s.spawn(move || {
+                    b.wait();
+                    for iter in 0..60 {
+                        if iter % 2 == 0 {
+                            if let Some(_permit) = g.try_acquire() {
+                                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                                p.fetch_max(cur, Ordering::SeqCst);
+                                for _ in 0..30 {
+                                    std::hint::spin_loop();
+                                }
+                                a.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                g.record_neon_spill();
+                                sp.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            let _permit = g.acquire_or_yield();
+                            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                            p.fetch_max(cur, Ordering::SeqCst);
+                            for _ in 0..20 {
+                                std::hint::spin_loop();
+                            }
+                            a.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(peak.load(Ordering::SeqCst) <= limit);
+        assert_eq!(gov.available_permits(), limit);
+        assert_eq!(
+            gov.stats().neon_spilled as usize,
+            spilled.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn interactive_lease_reserves_interactive_sme2_permit_without_exceeding_k_sme2() {
+        let mut policy = SchedulerPolicy::default_for_host().clone();
+        policy.max_concurrent_sme2 = 3;
+        let arbiter = HardwareArbiter::with_policy(policy);
+        let gov = Arc::new(Sme2Governor::with_limit(3));
+
+        // While unleased, Batch can acquire all 3 permits (100% K_sme2*).
+        let (tx_hold, rx_hold) = std::sync::mpsc::channel::<()>();
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+        {
+            let _lease = arbiter.acquire_interactive_lease("client-1", Duration::from_millis(200));
+            // Spawn 2 batch holders on separate threads (reentrancy is per-thread).
+            let g1 = Arc::clone(&gov);
+            let g2 = Arc::clone(&gov);
+            let arb_ptr = &arbiter as *const HardwareArbiter as usize;
+            let tx_r1 = tx_ready.clone();
+            let tx_r2 = tx_ready;
+            let (tx_h2, rx_h2) = std::sync::mpsc::channel::<()>();
+
+            thread::scope(|s| {
+                s.spawn(move || {
+                    // SAFETY: `arbiter` lives for the entire `thread::scope`.
+                    let arb = unsafe { &*(arb_ptr as *const HardwareArbiter) };
+                    let _p = g1
+                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                        .expect("batch holder 1 gets permit");
+                    tx_r1.send(()).unwrap();
+                    let _ = rx_hold.recv();
+                });
+                s.spawn(move || {
+                    // SAFETY: `arbiter` lives for the entire `thread::scope`.
+                    let arb = unsafe { &*(arb_ptr as *const HardwareArbiter) };
+                    let _p = g2
+                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                        .expect("batch holder 2 gets permit");
+                    tx_r2.send(()).unwrap();
+                    let _ = rx_h2.recv();
+                });
+
+                rx_ready.recv().unwrap();
+                rx_ready.recv().unwrap();
+
+                // 2 of 3 permits held by Batch; 3rd is reserved for Interactive!
+                assert_eq!(gov.available_permits(), 1);
+                assert!(
+                    gov.try_acquire_with_arbiter(JobPriority::Batch, &arbiter)
+                        .is_none(),
+                    "3rd Batch permit must be refused while InteractiveLease reserves 1 permit"
+                );
+                assert!(arbiter.stats().batch_sme2_reservations_enforced >= 1);
+
+                // Interactive thread acquires the reserved 3rd permit instantaneously!
+                let p_ui = gov
+                    .try_acquire_with_arbiter(JobPriority::Interactive, &arbiter)
+                    .expect("Interactive acquires reserved SME2 permit with zero wait");
+                assert_eq!(gov.available_permits(), 0);
+                drop(p_ui);
+                assert_eq!(gov.available_permits(), 1);
+
+                let _ = tx_hold.send(());
+                let _ = tx_h2.send(());
+            });
+        }
+
+        // Lease dropped -> Batch can now take all 3 permits across 3 threads.
+        assert_eq!(gov.available_permits(), 3);
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let bar = Arc::new(Barrier::new(3));
+        thread::scope(|s| {
+            for _ in 0..3 {
+                let g = Arc::clone(&gov);
+                let a = Arc::clone(&acquired);
+                let b = Arc::clone(&bar);
+                let arb = &arbiter;
+                s.spawn(move || {
+                    let _p = g
+                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                        .expect("unleased batch gets full K_sme2*");
+                    a.fetch_add(1, Ordering::SeqCst);
+                    b.wait();
+                });
+            }
+        });
+        assert_eq!(acquired.load(Ordering::SeqCst), 3);
+        assert_eq!(gov.available_permits(), 3);
+    }
+}

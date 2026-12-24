@@ -1,0 +1,23 @@
+[package]
+repository.workspace = true
+name = "gemmstone-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+description = "Allocation-free scalar and complex GEMM engine with Apple SME2/NEON microkernels for strided matrices"
+
+[features]
+default = []
+serde = ["gemmstone-core/serde"]
+
+[dependencies]
+gemmstone-core.workspace = true
+
+[[bench]]
+name = "gemm"
+harness = false
+
+[dev-dependencies]
+gemmstone-scheduler.workspace = true

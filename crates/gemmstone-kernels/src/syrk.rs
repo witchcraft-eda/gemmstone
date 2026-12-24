@@ -1,0 +1,914 @@
+//! Allocation-free, parallel, `SME2`/`NEON`/`AVX2`-accelerated Level-3 symmetric (`syrk`)
+//! and Hermitian (`herk`) rank-`k` triangular updates.
+//!
+//! Only the selected triangle ([`Side::Lower`] or [`Side::Upper`]) of `C` is read and written;
+//! the opposite strict triangle is never accessed (preserving packed storage or `NaN` sentinels).
+//! Recursive `16`-aligned splitting dispatches off-diagonal rectangular blocks directly into
+//! [`crate::gemm_conj_with_options`] (`~50%` FLOP reduction over a full `n × n` GEMM) and updates
+//! diagonal sub-triangles concurrently via [`Executor::join`].
+#![forbid(unsafe_code)]
+
+use crate::gemm::{field_real_work_factor, field_serial_scratch_req};
+use crate::{Accum, Conj, GemmDispatchOptions, gemm_conj_with_options};
+use gemmstone_core::{
+    ConjTrans, Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack, One, ShapeError, Side,
+    StackReq, Zero, check_shape,
+};
+
+/// Base-case threshold (`n <= 32`) computed directly in L1 cache without recursion or `MemStack`.
+const SYRK_BASE: usize = 32;
+
+/// Alignment quantum (`16`) for recursive split points (`n > 32`), ensuring off-diagonal
+/// rectangular GEMM blocks hit full `16 × 16` `SME2` ZA tiles (and `8 × 8` / `8 × 4` SIMD tiles).
+const TILE_ALIGN: usize = 16;
+
+/// Transpose operation selector for [`syrk`] (unconjugated symmetric rank-`k` update).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SyrkTrans {
+    /// Compute `C <- alpha * A * A^T + beta * C`, where `A` has shape `n × k` and `C` is `n × n`.
+    #[default]
+    NoTrans,
+    /// Compute `C <- alpha * A^T * A + beta * C`, where `A` has shape `k × n` and `C` is `n × n`.
+    Trans,
+}
+
+impl From<SyrkTrans> for ConjTrans {
+    #[inline]
+    fn from(t: SyrkTrans) -> Self {
+        match t {
+            SyrkTrans::NoTrans => Self::NoTrans,
+            SyrkTrans::Trans => Self::Trans,
+        }
+    }
+}
+
+impl TryFrom<ConjTrans> for SyrkTrans {
+    type Error = ConjTrans;
+
+    #[inline]
+    fn try_from(t: ConjTrans) -> Result<Self, Self::Error> {
+        match t {
+            ConjTrans::NoTrans => Ok(Self::NoTrans),
+            ConjTrans::Trans => Ok(Self::Trans),
+            ConjTrans::ConjTrans => Err(ConjTrans::ConjTrans),
+        }
+    }
+}
+
+/// Conjugate-transpose operation selector for [`herk`] (Hermitian rank-`k` update).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HerkTrans {
+    /// Compute `C <- alpha * A * A^H + beta * C`, where `A` has shape `n × k` and `C` is `n × n`.
+    #[default]
+    NoTrans,
+    /// Compute `C <- alpha * A^H * A + beta * C`, where `A` has shape `k × n` and `C` is `n × n`.
+    ConjTrans,
+}
+
+impl From<HerkTrans> for ConjTrans {
+    #[inline]
+    fn from(t: HerkTrans) -> Self {
+        match t {
+            HerkTrans::NoTrans => Self::NoTrans,
+            HerkTrans::ConjTrans => Self::ConjTrans,
+        }
+    }
+}
+
+impl TryFrom<ConjTrans> for HerkTrans {
+    type Error = ConjTrans;
+
+    #[inline]
+    fn try_from(t: ConjTrans) -> Result<Self, Self::Error> {
+        match t {
+            ConjTrans::NoTrans => Ok(Self::NoTrans),
+            ConjTrans::ConjTrans => Ok(Self::ConjTrans),
+            ConjTrans::Trans => Err(ConjTrans::Trans),
+        }
+    }
+}
+
+#[inline]
+const fn syrk_split(n: usize) -> usize {
+    debug_assert!(n > SYRK_BASE);
+    let half = n / 2;
+    (half / TILE_ALIGN) * TILE_ALIGN
+}
+
+/// Scratch memory requirement for [`syrk`] and [`syrk_with_options`] on output dimension `n`,
+/// contraction depth `k`, and executor `exec`.
+pub fn syrk_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>) -> StackReq {
+    if n <= SYRK_BASE || k == 0 {
+        return StackReq::EMPTY;
+    }
+    let mut per_lane = StackReq::EMPTY;
+    let mut active = [0usize; 8];
+    let mut active_len = 1usize;
+    active[0] = n;
+
+    while active_len > 0 {
+        let mut next = [0usize; 8];
+        let mut next_len = 0usize;
+        for &cur in &active[..active_len] {
+            let mid = syrk_split(cur);
+            let rest = cur - mid;
+            let req_lower = field_serial_scratch_req::<T>(rest, k, mid);
+            let req_upper = field_serial_scratch_req::<T>(mid, k, rest);
+            per_lane = per_lane.or(req_lower).or(req_upper);
+
+            for child in [mid, rest] {
+                if child > SYRK_BASE && !next[..next_len].contains(&child) && next_len < next.len()
+                {
+                    next[next_len] = child;
+                    next_len += 1;
+                }
+            }
+        }
+        active = next;
+        active_len = next_len;
+    }
+    exec.fission_scratch_req(per_lane)
+}
+
+/// Scratch memory requirement for [`herk`] and [`herk_with_options`] on output dimension `n`,
+/// contraction depth `k`, and executor `exec`.
+#[inline]
+pub fn herk_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>) -> StackReq {
+    syrk_scratch_req::<T>(n, k, exec)
+}
+
+/// Level-3 symmetric rank-`k` triangular update without heap allocation:
+/// - [`SyrkTrans::NoTrans`]: `C <- alpha * A * A^T` ([`Accum::Replace`]) or `C += alpha * A * A^T`
+///   ([`Accum::Add`]), where `A` is `n × k` and `C` is `n × n`.
+/// - [`SyrkTrans::Trans`]: `C <- alpha * A^T * A` ([`Accum::Replace`]) or `C += alpha * A^T * A`
+///   ([`Accum::Add`]), where `A` is `k × n` and `C` is `n × n`.
+///
+/// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
+/// modified; the opposite strict triangle is left completely untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn syrk<T: KernelScalar>(
+    side: Side,
+    trans: SyrkTrans,
+    a: MatrixView<'_, T>,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let opts = GemmDispatchOptions::for_executor(exec);
+    syrk_with_options(side, trans, a, c, accum, alpha, exec, opts, stack)
+}
+
+/// Like [`syrk`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn syrk_with_options<T: KernelScalar>(
+    side: Side,
+    trans: SyrkTrans,
+    a: MatrixView<'_, T>,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let n = validate_square_output(&c)?;
+    let b = match trans {
+        SyrkTrans::NoTrans => {
+            check_shape((n, a.ncols()), a.shape())?;
+            a
+        }
+        SyrkTrans::Trans => {
+            check_shape((a.nrows(), n), a.shape())?;
+            a.transpose()
+        }
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    if b.ncols() == 0 || alpha == T::ZERO {
+        if accum == Accum::Replace {
+            zero_triangle(&mut c, side);
+        }
+        return Ok(());
+    }
+    let cap = opts.lanes(exec);
+    rk_recursive(
+        side,
+        b,
+        Conj::No,
+        Conj::No,
+        false,
+        c,
+        accum,
+        alpha,
+        <T::Real as Zero>::ZERO,
+        exec,
+        cap,
+        opts,
+        stack,
+    );
+    Ok(())
+}
+
+/// Level-3 Hermitian rank-`k` triangular update with real scalar `alpha: T::Real` and zero heap
+/// allocations:
+/// - [`HerkTrans::NoTrans`]: `C <- alpha * A * A^H` ([`Accum::Replace`]) or `C += alpha * A * A^H`
+///   ([`Accum::Add`]), where `A` is `n × k` and `C` is `n × n`.
+/// - [`HerkTrans::ConjTrans`]: `C <- alpha * A^H * A` ([`Accum::Replace`]) or `C += alpha * A^H * A`
+///   ([`Accum::Add`]), where `A` is `k × n` and `C` is `n × n`.
+///
+/// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
+/// modified; the opposite strict triangle is left completely untouched. When `alpha != 0` and
+/// `k > 0` (or when `accum == Accum::Replace`), diagonal entries of `c` are enforced strictly real
+/// (`Im(C[i, i]) == 0`), matching BLAS `ZHERK`/`CHERK`.
+#[allow(clippy::too_many_arguments)]
+pub fn herk<T: KernelScalar>(
+    side: Side,
+    trans: HerkTrans,
+    a: MatrixView<'_, T>,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T::Real,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let opts = GemmDispatchOptions::for_executor(exec);
+    herk_with_options(side, trans, a, c, accum, alpha, exec, opts, stack)
+}
+
+/// Like [`herk`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn herk_with_options<T: KernelScalar>(
+    side: Side,
+    trans: HerkTrans,
+    a: MatrixView<'_, T>,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T::Real,
+    exec: Executor<'_>,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let n = validate_square_output(&c)?;
+    let (b, conj_row, conj_col) = match trans {
+        HerkTrans::NoTrans => {
+            check_shape((n, a.ncols()), a.shape())?;
+            (a, Conj::No, Conj::Yes)
+        }
+        HerkTrans::ConjTrans => {
+            check_shape((a.nrows(), n), a.shape())?;
+            (a.transpose(), Conj::Yes, Conj::No)
+        }
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    if b.ncols() == 0 || alpha == <T::Real as Zero>::ZERO {
+        if accum == Accum::Replace {
+            zero_triangle(&mut c, side);
+        }
+        return Ok(());
+    }
+    let cap = opts.lanes(exec);
+    rk_recursive(
+        side,
+        b,
+        conj_row,
+        conj_col,
+        true,
+        c,
+        accum,
+        T::from_real(alpha),
+        alpha,
+        exec,
+        cap,
+        opts,
+        stack,
+    );
+    Ok(())
+}
+
+#[inline]
+fn validate_square_output<T>(c: &MatrixViewMut<'_, T>) -> Result<usize, ShapeError> {
+    let (rows, cols) = c.shape();
+    check_shape((rows, rows), (rows, cols))?;
+    Ok(rows)
+}
+
+fn zero_triangle<T: KernelScalar>(c: &mut MatrixViewMut<'_, T>, side: Side) {
+    let n = c.nrows();
+    match side {
+        Side::Lower => {
+            for r in 0..n {
+                for col in 0..=r {
+                    c[(r, col)] = T::ZERO;
+                }
+            }
+        }
+        Side::Upper => {
+            for r in 0..n {
+                for col in r..n {
+                    c[(r, col)] = T::ZERO;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn worth_parallelizing_diag<T: KernelScalar>(
+    exec: Executor<'_>,
+    mid: usize,
+    rest: usize,
+    k: usize,
+    opts: GemmDispatchOptions,
+) -> bool {
+    let min_flops = opts
+        .min_parallel_flops
+        .unwrap_or_else(|| exec.kernel_thresholds().intra_gemm_min_flops / 4);
+    let tri_pairs = (mid.saturating_mul(mid + 1) + rest.saturating_mul(rest + 1)) / 2;
+    let work = tri_pairs
+        .saturating_mul(k)
+        .saturating_mul(field_real_work_factor::<T>());
+    work >= min_flops
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rk_recursive<T: KernelScalar>(
+    side: Side,
+    b: MatrixView<'_, T>,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha_t: T,
+    alpha_real: T::Real,
+    exec: Executor<'_>,
+    lane_cap: usize,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) {
+    let n = b.nrows();
+    if n <= SYRK_BASE {
+        rk_base(
+            side,
+            b,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c,
+            accum,
+            alpha_t,
+            alpha_real,
+        );
+        return;
+    }
+
+    let mid = syrk_split(n);
+    let rest = n - mid;
+    let k = b.ncols();
+
+    let (b0, b1) = b.split_at_rows(mid).expect("valid syrk row split");
+    let (c_top, c_bot) = c.split_at_rows(mid).expect("valid syrk output row split");
+    let (c00, c01) = c_top
+        .split_at_columns(mid)
+        .expect("valid syrk top col split");
+    let (c10, c11) = c_bot
+        .split_at_columns(mid)
+        .expect("valid syrk bottom col split");
+
+    let total_lanes = exec.lanes().min(lane_cap).max(1);
+    let mut sub_opts = opts;
+    sub_opts.max_parallel_lanes = Some(total_lanes);
+
+    match side {
+        Side::Lower => {
+            let _ = c01;
+            gemm_conj_with_options(
+                b1,
+                conj_row,
+                b0.transpose(),
+                conj_col,
+                c10,
+                accum,
+                alpha_t,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal lower GEMM shapes");
+        }
+        Side::Upper => {
+            let _ = c10;
+            gemm_conj_with_options(
+                b0,
+                conj_row,
+                b1.transpose(),
+                conj_col,
+                c01,
+                accum,
+                alpha_t,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal upper GEMM shapes");
+        }
+    }
+
+    if total_lanes > 1 && worth_parallelizing_diag::<T>(exec, mid, rest, k, opts) {
+        let left_lanes = (total_lanes / 2).max(1);
+        let right_lanes = (total_lanes - left_lanes).max(1);
+        exec.join(
+            stack,
+            |e_left, s_left| {
+                rk_recursive(
+                    side,
+                    b0,
+                    conj_row,
+                    conj_col,
+                    hermitian_diag,
+                    c00,
+                    accum,
+                    alpha_t,
+                    alpha_real,
+                    e_left,
+                    left_lanes,
+                    opts,
+                    s_left,
+                );
+            },
+            |e_right, s_right| {
+                rk_recursive(
+                    side,
+                    b1,
+                    conj_row,
+                    conj_col,
+                    hermitian_diag,
+                    c11,
+                    accum,
+                    alpha_t,
+                    alpha_real,
+                    e_right,
+                    right_lanes,
+                    opts,
+                    s_right,
+                );
+            },
+        );
+    } else {
+        rk_recursive(
+            side,
+            b0,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c00,
+            accum,
+            alpha_t,
+            alpha_real,
+            Executor::Seq,
+            1,
+            opts,
+            stack,
+        );
+        rk_recursive(
+            side,
+            b1,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c11,
+            accum,
+            alpha_t,
+            alpha_real,
+            Executor::Seq,
+            1,
+            opts,
+            stack,
+        );
+    }
+}
+
+#[inline(always)]
+fn apply_conj<T: KernelScalar>(x: T, conj: Conj) -> T {
+    match conj {
+        Conj::No => x,
+        Conj::Yes => x.conj(),
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_off_diag<T: KernelScalar>(
+    c: &mut MatrixViewMut<'_, T>,
+    r: usize,
+    col: usize,
+    sum: T,
+    hermitian_diag: bool,
+    accum: Accum,
+    alpha_t: T,
+    alpha_real: T::Real,
+) {
+    let scaled = if hermitian_diag {
+        if alpha_real == <T::Real as One>::ONE {
+            sum
+        } else {
+            sum.scale(alpha_real)
+        }
+    } else if alpha_t == T::ONE {
+        sum
+    } else {
+        KernelScalar::mul_fast(alpha_t, sum)
+    };
+    match accum {
+        Accum::Replace => c[(r, col)] = scaled,
+        Accum::Add => c[(r, col)] += scaled,
+    }
+}
+
+#[inline(always)]
+fn write_hermitian_diag<T: KernelScalar>(
+    c: &mut MatrixViewMut<'_, T>,
+    idx: usize,
+    diag_sum: T::Real,
+    accum: Accum,
+    alpha_real: T::Real,
+) {
+    let scaled = if alpha_real == <T::Real as One>::ONE {
+        diag_sum
+    } else {
+        KernelScalar::mul_fast(alpha_real, diag_sum)
+    };
+    c[(idx, idx)] = match accum {
+        Accum::Replace => T::from_real(scaled),
+        Accum::Add => T::from_real(c[(idx, idx)].real() + scaled),
+    };
+}
+
+#[inline(always)]
+fn dot_slices<T: KernelScalar>(row_i: &[T], conj_row: Conj, row_j: &[T], conj_col: Conj) -> T {
+    let mut sum = T::ZERO;
+    match (conj_row, conj_col) {
+        (Conj::No, Conj::No) => {
+            for (&bi, &bj) in row_i.iter().zip(row_j) {
+                sum = gemmstone_core::Arithmetic::mul_add(bi, bj, sum);
+            }
+        }
+        (Conj::No, Conj::Yes) => {
+            for (&bi, &bj) in row_i.iter().zip(row_j) {
+                sum = gemmstone_core::Arithmetic::mul_add(bi, bj.conj(), sum);
+            }
+        }
+        (Conj::Yes, Conj::No) => {
+            for (&bi, &bj) in row_i.iter().zip(row_j) {
+                sum = gemmstone_core::Arithmetic::mul_add(bi.conj(), bj, sum);
+            }
+        }
+        (Conj::Yes, Conj::Yes) => {
+            for (&bi, &bj) in row_i.iter().zip(row_j) {
+                sum = gemmstone_core::Arithmetic::mul_add(bi.conj(), bj.conj(), sum);
+            }
+        }
+    }
+    sum
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rk_base<T: KernelScalar>(
+    side: Side,
+    b: MatrixView<'_, T>,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha_t: T,
+    alpha_real: T::Real,
+) {
+    let n = b.nrows();
+    let k = b.ncols();
+    debug_assert!(n <= SYRK_BASE && n == c.nrows() && n == c.ncols() && k > 0);
+    let (rs, cs) = b.strides();
+    let is_real = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Real>();
+
+    // Fast path 1: contiguous rows (`cs == 1`) — SIMD-friendly contiguous slice dot products.
+    if cs == 1 {
+        for i in 0..n {
+            let row_i_view = b.row(i).expect("row i in bounds");
+            let row_i = row_i_view
+                .as_slice()
+                .expect("cs == 1 guarantees contiguous row slice");
+
+            if side == Side::Lower {
+                for j in 0..i {
+                    let row_j_view = b.row(j).expect("row j in bounds");
+                    let row_j = row_j_view
+                        .as_slice()
+                        .expect("cs == 1 guarantees contiguous row slice");
+                    let sum = dot_slices(row_i, conj_row, row_j, conj_col);
+                    write_off_diag(
+                        &mut c,
+                        i,
+                        j,
+                        sum,
+                        hermitian_diag,
+                        accum,
+                        alpha_t,
+                        alpha_real,
+                    );
+                }
+            }
+
+            if hermitian_diag {
+                let mut diag_sum = <T::Real as Zero>::ZERO;
+                if is_real {
+                    for &v in row_i {
+                        let vr = v.real();
+                        diag_sum = gemmstone_core::Arithmetic::mul_add(vr, vr, diag_sum);
+                    }
+                } else {
+                    for &v in row_i {
+                        let vr = v.real();
+                        let vi = v.imag();
+                        diag_sum = gemmstone_core::Arithmetic::mul_add(
+                            vr,
+                            vr,
+                            gemmstone_core::Arithmetic::mul_add(vi, vi, diag_sum),
+                        );
+                    }
+                }
+                write_hermitian_diag(&mut c, i, diag_sum, accum, alpha_real);
+            } else {
+                let mut sum = T::ZERO;
+                for &v in row_i {
+                    sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
+                }
+                write_off_diag(&mut c, i, i, sum, false, accum, alpha_t, alpha_real);
+            }
+
+            if side == Side::Upper {
+                for j in (i + 1)..n {
+                    let row_j_view = b.row(j).expect("row j in bounds");
+                    let row_j = row_j_view
+                        .as_slice()
+                        .expect("cs == 1 guarantees contiguous row slice");
+                    let sum = dot_slices(row_i, conj_row, row_j, conj_col);
+                    write_off_diag(
+                        &mut c,
+                        i,
+                        j,
+                        sum,
+                        hermitian_diag,
+                        accum,
+                        alpha_t,
+                        alpha_real,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: contiguous columns (`rs == 1`, e.g. `Trans` / `ConjTrans` on row-major `A`) —
+    // rank-1 outer accumulation into a stack-resident triangular buffer (`<= 528` scalars in L1).
+    if rs == 1 {
+        const TRI_CAP: usize = SYRK_BASE * (SYRK_BASE + 1) / 2;
+        let mut tri = [T::ZERO; TRI_CAP];
+        let mut diag_re = [<T::Real as Zero>::ZERO; SYRK_BASE];
+
+        for p in 0..k {
+            let col_view = b.column(p).expect("col p in bounds");
+            let col = col_view
+                .as_slice()
+                .expect("rs == 1 guarantees contiguous column slice");
+
+            if hermitian_diag {
+                if is_real {
+                    for (d, &v) in diag_re[..n].iter_mut().zip(col) {
+                        let vr = v.real();
+                        *d = gemmstone_core::Arithmetic::mul_add(vr, vr, *d);
+                    }
+                } else {
+                    for (d, &v) in diag_re[..n].iter_mut().zip(col) {
+                        let vr = v.real();
+                        let vi = v.imag();
+                        *d = gemmstone_core::Arithmetic::mul_add(
+                            vr,
+                            vr,
+                            gemmstone_core::Arithmetic::mul_add(vi, vi, *d),
+                        );
+                    }
+                }
+            }
+
+            match side {
+                Side::Lower => {
+                    let diag_extra = usize::from(!hermitian_diag);
+                    for i in 0..n {
+                        let base = i * (i + 1) / 2;
+                        let len = i + diag_extra;
+                        let bi = apply_conj(col[i], conj_row);
+                        let dst = &mut tri[base..base + len];
+                        let src = &col[..len];
+                        match conj_col {
+                            Conj::No => {
+                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
+                                    *acc_cell =
+                                        gemmstone_core::Arithmetic::mul_add(bi, bj, *acc_cell);
+                                }
+                            }
+                            Conj::Yes => {
+                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
+                                    *acc_cell = gemmstone_core::Arithmetic::mul_add(
+                                        bi,
+                                        bj.conj(),
+                                        *acc_cell,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Side::Upper => {
+                    let diag_skip = usize::from(hermitian_diag);
+                    let mut base = 0usize;
+                    for i in 0..n {
+                        let start_j = i + diag_skip;
+                        let len = n - start_j;
+                        let bi = apply_conj(col[i], conj_row);
+                        let dst = &mut tri[base..base + len];
+                        let src = &col[start_j..n];
+                        match conj_col {
+                            Conj::No => {
+                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
+                                    *acc_cell =
+                                        gemmstone_core::Arithmetic::mul_add(bi, bj, *acc_cell);
+                                }
+                            }
+                            Conj::Yes => {
+                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
+                                    *acc_cell = gemmstone_core::Arithmetic::mul_add(
+                                        bi,
+                                        bj.conj(),
+                                        *acc_cell,
+                                    );
+                                }
+                            }
+                        }
+                        base += n - i;
+                    }
+                }
+            }
+        }
+
+        match side {
+            Side::Lower => {
+                for i in 0..n {
+                    let base = i * (i + 1) / 2;
+                    for j in 0..i {
+                        write_off_diag(
+                            &mut c,
+                            i,
+                            j,
+                            tri[base + j],
+                            hermitian_diag,
+                            accum,
+                            alpha_t,
+                            alpha_real,
+                        );
+                    }
+                    if hermitian_diag {
+                        write_hermitian_diag(&mut c, i, diag_re[i], accum, alpha_real);
+                    } else {
+                        write_off_diag(
+                            &mut c,
+                            i,
+                            i,
+                            tri[base + i],
+                            false,
+                            accum,
+                            alpha_t,
+                            alpha_real,
+                        );
+                    }
+                }
+            }
+            Side::Upper => {
+                let mut base = 0usize;
+                for (i, &d_re) in diag_re[..n].iter().enumerate() {
+                    if hermitian_diag {
+                        write_hermitian_diag(&mut c, i, d_re, accum, alpha_real);
+                        for (offset, j) in ((i + 1)..n).enumerate() {
+                            write_off_diag(
+                                &mut c,
+                                i,
+                                j,
+                                tri[base + offset],
+                                true,
+                                accum,
+                                alpha_t,
+                                alpha_real,
+                            );
+                        }
+                    } else {
+                        for (offset, j) in (i..n).enumerate() {
+                            write_off_diag(
+                                &mut c,
+                                i,
+                                j,
+                                tri[base + offset],
+                                false,
+                                accum,
+                                alpha_t,
+                                alpha_real,
+                            );
+                        }
+                    }
+                    base += n - i;
+                }
+            }
+        }
+        return;
+    }
+
+    // General signed / non-unit stride path.
+    for i in 0..n {
+        if side == Side::Lower {
+            for j in 0..i {
+                let mut sum = T::ZERO;
+                for p in 0..k {
+                    let bi = apply_conj(b[(i, p)], conj_row);
+                    let bj = apply_conj(b[(j, p)], conj_col);
+                    sum = gemmstone_core::Arithmetic::mul_add(bi, bj, sum);
+                }
+                write_off_diag(
+                    &mut c,
+                    i,
+                    j,
+                    sum,
+                    hermitian_diag,
+                    accum,
+                    alpha_t,
+                    alpha_real,
+                );
+            }
+        }
+
+        if hermitian_diag {
+            let mut diag_sum = <T::Real as Zero>::ZERO;
+            if is_real {
+                for p in 0..k {
+                    let vr = b[(i, p)].real();
+                    diag_sum = gemmstone_core::Arithmetic::mul_add(vr, vr, diag_sum);
+                }
+            } else {
+                for p in 0..k {
+                    let v = b[(i, p)];
+                    let vr = v.real();
+                    let vi = v.imag();
+                    diag_sum = gemmstone_core::Arithmetic::mul_add(
+                        vr,
+                        vr,
+                        gemmstone_core::Arithmetic::mul_add(vi, vi, diag_sum),
+                    );
+                }
+            }
+            write_hermitian_diag(&mut c, i, diag_sum, accum, alpha_real);
+        } else {
+            let mut sum = T::ZERO;
+            for p in 0..k {
+                let v = b[(i, p)];
+                sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
+            }
+            write_off_diag(&mut c, i, i, sum, false, accum, alpha_t, alpha_real);
+        }
+
+        if side == Side::Upper {
+            for j in (i + 1)..n {
+                let mut sum = T::ZERO;
+                for p in 0..k {
+                    let bi = apply_conj(b[(i, p)], conj_row);
+                    let bj = apply_conj(b[(j, p)], conj_col);
+                    sum = gemmstone_core::Arithmetic::mul_add(bi, bj, sum);
+                }
+                write_off_diag(
+                    &mut c,
+                    i,
+                    j,
+                    sum,
+                    hermitian_diag,
+                    accum,
+                    alpha_t,
+                    alpha_real,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
