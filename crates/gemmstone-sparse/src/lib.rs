@@ -36,12 +36,14 @@ pub mod compressed;
 pub mod constraints;
 pub mod coo;
 pub mod index;
+pub mod io;
 pub mod iterative;
 pub mod kron;
 pub mod lu;
 pub mod op;
 pub mod qr;
 pub mod spmv;
+pub mod triangular;
 
 pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
 pub use cholesky::{
@@ -55,14 +57,20 @@ pub use compressed::{
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, DirichletSystem, PatternBuilder, PatternSlots, StampMap, StampSlot};
 pub use gemmstone_core::{
-    Accum, Arithmetic, Complex, ConjTrans, Conjugate, DirectWorkspace, Elementary, ExecContext,
-    Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,
-    LinearSolver, Magnitude, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One,
-    Real, RefinementReport, RefinementStatus, Scalar, Scratch, Shape, ShapeError, SolveError,
-    SolveWorkspace, StackReq, Strides, StructureError, VectorView, VectorViewMut, Zero,
+    Accum, Arithmetic, Complex, ConjTrans, Conjugate, Diag, DirectWorkspace, Elementary,
+    ExecContext, Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout,
+    LayoutError, LinearSolver, Magnitude, MatrixView, MatrixViewMut, MemBuffer, MemStack,
+    NumericError, One, Real, RefinementReport, RefinementStatus, Scalar, Scratch, Shape,
+    ShapeError, Side, SolveError, SolveWorkspace, StackReq, Strides, StructureError, VectorView,
+    VectorViewMut, Zero,
 };
 pub use gemmstone_matrix::{Col, Mat};
 pub use index::SparseIndex;
+pub use io::{
+    MatrixMarketError, MatrixMarketField, MatrixMarketFormat, MatrixMarketHeader,
+    MatrixMarketSymmetry, read_matrix_market_coo, read_matrix_market_csc, read_matrix_market_csr,
+    read_matrix_market_header, write_matrix_market,
+};
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
     Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
@@ -92,6 +100,7 @@ pub use spmv::{
     spmm, spmm_with_executor, spmv, spmv_real_complex, spmv_real_complex_with_executor,
     spmv_with_executor,
 };
+pub use triangular::{sptrsv, sptrsv_with_executor};
 
 #[cfg(test)]
 mod tests;
