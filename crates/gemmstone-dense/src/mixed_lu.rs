@@ -180,11 +180,7 @@ fn equilibrate_and_demote_into<T: MixedPrecisionScalar>(
     }
 
     work64.try_resize_and_copy_from(a)?;
-    let max_sweeps = if sweeps == 0 {
-        0
-    } else {
-        sweeps.max(RUIZ_MAX_SWEEPS)
-    };
+    let max_sweeps = sweeps.min(RUIZ_MAX_SWEEPS);
     let mut had_underflow = eq.compute_and_apply_tracked_reuse(work64.view_mut(), max_sweeps)?;
 
     a32.try_resize_zeros(n, n)?;
@@ -928,5 +924,61 @@ impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
         let stack = scratch.try_as_stack(MixedLu::<T>::scratch_req(a.nrows(), exec))?;
         self.0.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
         Ok(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equilibrate_respects_caller_ruiz_sweeps_instead_of_forcing_max() {
+        // Skewed non-equilibrated matrix whose row/column scales still evolve after 1 sweep.
+        let a = Mat::from_row_major_vec(
+            3,
+            3,
+            vec![
+                1e8_f64, 1.0, 1e-4, //
+                1.0, 1e-2, 1.0, //
+                1e-4, 1.0, 1e6, //
+            ],
+        )
+        .unwrap();
+
+        let mut eq1 = Equilibration::empty();
+        let mut w1 = Mat::zeros(0, 0);
+        let mut a32_1 = Mat::zeros(0, 0);
+        let mut rnz = Vec::new();
+        let mut cnz = Vec::new();
+        equilibrate_and_demote_into(
+            a.view(),
+            1,
+            &mut eq1,
+            &mut w1,
+            &mut a32_1,
+            &mut rnz,
+            &mut cnz,
+        )
+        .unwrap();
+
+        let mut eq10 = Equilibration::empty();
+        let mut w10 = Mat::zeros(0, 0);
+        let mut a32_10 = Mat::zeros(0, 0);
+        equilibrate_and_demote_into(
+            a.view(),
+            RUIZ_MAX_SWEEPS,
+            &mut eq10,
+            &mut w10,
+            &mut a32_10,
+            &mut rnz,
+            &mut cnz,
+        )
+        .unwrap();
+
+        // Previously `sweeps.max(RUIZ_MAX_SWEEPS)` forced 10 sweeps even when `sweeps == 1`.
+        assert_ne!(
+            eq1.row_scales, eq10.row_scales,
+            "ruiz_sweeps=1 must stop after 1 sweep rather than running RUIZ_MAX_SWEEPS"
+        );
     }
 }
