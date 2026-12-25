@@ -1,8 +1,9 @@
 //! Owned dense column vector (`Col<T>`) backed by `Vec<T>` with zero-allocation buffer reuse,
 //! overflow-safe Euclidean norm, and extended-range `ProductAccumulator` inner products.
-use crate::{ShapeError, zeroed_buffer};
+use crate::{Mat, ShapeError, zeroed_buffer};
 use gemmstone_core::{
-    KernelScalar, MatrixView, MatrixViewMut, SolveError, VectorView, VectorViewMut,
+    Float, KernelScalar, MatrixView, MatrixViewMut, One, ProductAccumulator, Scaled, ScaledSum,
+    SolveError, VectorView, VectorViewMut, Zero,
 };
 use std::ops::{Index, IndexMut};
 
@@ -265,9 +266,84 @@ impl<T: KernelScalar> Col<T> {
         gemmstone_core::reduction::dot(self.view(), other, gemmstone_core::Accuracy::Extended)
     }
 
-    /// Overflow-safe Euclidean norm with extended accumulation.
+    /// Bilinear (unconjugated) inner product `xᵀ y = Σᵢ xᵢ yᵢ` accumulated via
+    /// extended-range [`ProductAccumulator`].
+    pub fn dot_unconj(&self, other: VectorView<'_, T>) -> Result<T, SolveError> {
+        if self.len() != other.len() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.len(), 1),
+                actual: (other.len(), 1),
+            });
+        }
+
+        let mut acc = ProductAccumulator::<T>::new();
+        for (&a, &b) in self.data.iter().zip(other.iter()) {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            acc.add_product(a, b);
+        }
+
+        let out = acc.rounded();
+        if !out.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+
+        Ok(out)
+    }
+
+    /// Overflow-safe Euclidean 2-norm `‖x‖₂` with extended accumulation.
     pub fn norm2(&self) -> T::Real {
         gemmstone_core::reduction::norm2(self.view(), gemmstone_core::Accuracy::Extended)
+    }
+
+    /// Overflow-safe Manhattan 1-norm `‖x‖₁ = Σᵢ |xᵢ|` with extended accumulation.
+    pub fn norm_1(&self) -> T::Real {
+        let mut sum = ScaledSum::<T::Real>::new();
+        let mut saw_inf = false;
+
+        for &v in &self.data {
+            let a = v.abs();
+            if a.is_nan() {
+                return a;
+            }
+            if a.is_infinite() {
+                saw_inf = true;
+            } else {
+                sum.add(Scaled::new(a));
+            }
+        }
+
+        if saw_inf {
+            T::Real::INFINITY
+        } else {
+            sum.total().ratio(Scaled::new(T::Real::ONE))
+        }
+    }
+
+    /// Infinity (maximum-magnitude) norm `‖x‖_∞ = maxᵢ |xᵢ|` (`0` for empty vectors).
+    pub fn norm_inf(&self) -> T::Real {
+        let mut best = T::Real::ZERO;
+        for &v in &self.data {
+            let a = v.abs();
+            if a.is_nan() {
+                return a;
+            }
+            if a > best {
+                best = a;
+            }
+        }
+        best
+    }
+
+    /// Compute the Hermitian rank-1 outer product `self * otherᴴ`.
+    pub fn outer(&self, other: VectorView<'_, T>) -> Result<Mat<T>, ShapeError> {
+        Mat::outer(self.view(), other)
+    }
+
+    /// Compute the unconjugated rank-1 outer product `self * otherᵀ`.
+    pub fn outer_unconj(&self, other: VectorView<'_, T>) -> Result<Mat<T>, ShapeError> {
+        Mat::outer_unconj(self.view(), other)
     }
 }
 

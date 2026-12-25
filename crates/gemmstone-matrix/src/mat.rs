@@ -2,8 +2,9 @@
 //! with zero-allocation buffer reuse across varying smaller dimensions.
 use crate::zeroed_buffer;
 use gemmstone_core::{
-    KernelScalar, Layout, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut,
-    ProductAccumulator, ShapeError, SolveError, VectorView, VectorViewMut,
+    Float, KernelScalar, Layout, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, One,
+    ProductAccumulator, Scaled, ScaledSum, ShapeError, SolveError, VectorView, VectorViewMut, Zero,
+    checked_count,
 };
 use std::ops::{Index, IndexMut, Range};
 
@@ -225,6 +226,311 @@ impl<T: KernelScalar> Mat<T> {
             || self.view().iter().copied(),
             gemmstone_core::Accuracy::Extended,
         )
+    }
+
+    /// Induced matrix 1-norm `‖A‖₁ = max_j Σᵢ |A[i, j]|` (maximum absolute column sum).
+    pub fn norm_1(&self) -> T::Real {
+        let (rows, cols) = self.shape();
+        let one = Scaled::new(T::Real::ONE);
+        let mut best = T::Real::ZERO;
+
+        for c in 0..cols {
+            let mut sum = ScaledSum::<T::Real>::new();
+            let mut saw_inf = false;
+
+            for r in 0..rows {
+                let a = self[(r, c)].abs();
+                if a.is_nan() {
+                    return a;
+                }
+                if a.is_infinite() {
+                    saw_inf = true;
+                } else {
+                    sum.add(Scaled::new(a));
+                }
+            }
+
+            let col_norm = if saw_inf {
+                T::Real::INFINITY
+            } else {
+                sum.total().ratio(one)
+            };
+            if col_norm > best {
+                best = col_norm;
+            }
+        }
+
+        best
+    }
+
+    /// Induced matrix infinity-norm `‖A‖_∞ = max_i Σⱼ |A[i, j]|` (maximum absolute row sum).
+    pub fn norm_inf(&self) -> T::Real {
+        let (rows, cols) = self.shape();
+        let one = Scaled::new(T::Real::ONE);
+        let mut best = T::Real::ZERO;
+
+        for r in 0..rows {
+            let mut sum = ScaledSum::<T::Real>::new();
+            let mut saw_inf = false;
+
+            for c in 0..cols {
+                let a = self[(r, c)].abs();
+                if a.is_nan() {
+                    return a;
+                }
+                if a.is_infinite() {
+                    saw_inf = true;
+                } else {
+                    sum.add(Scaled::new(a));
+                }
+            }
+
+            let row_norm = if saw_inf {
+                T::Real::INFINITY
+            } else {
+                sum.total().ratio(one)
+            };
+            if row_norm > best {
+                best = row_norm;
+            }
+        }
+
+        best
+    }
+
+    /// Elementwise max-magnitude norm `max_{i,j} |A[i, j]|` (`0` for empty matrices).
+    pub fn norm_max(&self) -> T::Real {
+        let mut best = T::Real::ZERO;
+        for &v in self.view().iter() {
+            let a = v.abs();
+            if a.is_nan() {
+                return a;
+            }
+            if a > best {
+                best = a;
+            }
+        }
+        best
+    }
+
+    /// Horizontally concatenate matrices `[A, B, ...]` with identical row counts.
+    pub fn hstack(blocks: &[MatrixView<'_, T>]) -> Result<Self, ShapeError> {
+        let Some(&first) = blocks.first() else {
+            return Ok(Self::empty());
+        };
+
+        let rows = first.nrows();
+        let mut total_cols = 0usize;
+        for &blk in blocks {
+            if blk.nrows() != rows {
+                return Err(ShapeError::ShapeMismatch {
+                    expected: (rows, blk.ncols()),
+                    actual: blk.shape(),
+                });
+            }
+            total_cols =
+                total_cols
+                    .checked_add(blk.ncols())
+                    .ok_or(ShapeError::DimensionOverflow {
+                        rows,
+                        cols: usize::MAX,
+                    })?;
+        }
+
+        let mut out = Self::try_zeros(rows, total_cols)?;
+        let mut col_offset = 0usize;
+        for &blk in blocks {
+            let bc = blk.ncols();
+            for c in 0..bc {
+                for r in 0..rows {
+                    out[(r, col_offset + c)] = blk[(r, c)];
+                }
+            }
+            col_offset += bc;
+        }
+
+        Ok(out)
+    }
+
+    /// Vertically concatenate matrices `[A; B; ...]` with identical column counts.
+    pub fn vstack(blocks: &[MatrixView<'_, T>]) -> Result<Self, ShapeError> {
+        let Some(&first) = blocks.first() else {
+            return Ok(Self::empty());
+        };
+
+        let cols = first.ncols();
+        let mut total_rows = 0usize;
+        for &blk in blocks {
+            if blk.ncols() != cols {
+                return Err(ShapeError::ShapeMismatch {
+                    expected: (blk.nrows(), cols),
+                    actual: blk.shape(),
+                });
+            }
+            total_rows =
+                total_rows
+                    .checked_add(blk.nrows())
+                    .ok_or(ShapeError::DimensionOverflow {
+                        rows: usize::MAX,
+                        cols,
+                    })?;
+        }
+
+        let mut out = Self::try_zeros(total_rows, cols)?;
+        let mut row_offset = 0usize;
+        for &blk in blocks {
+            let br = blk.nrows();
+            for c in 0..cols {
+                for r in 0..br {
+                    out[(row_offset + r, c)] = blk[(r, c)];
+                }
+            }
+            row_offset += br;
+        }
+
+        Ok(out)
+    }
+
+    /// Assemble a block matrix from a rectangular grid of views `[[A, B], [C, D], ...]`.
+    ///
+    /// Every block in row `i` must share the same row count, and every block in column `j` must
+    /// share the same column count.
+    pub fn from_blocks(grid: &[&[MatrixView<'_, T>]]) -> Result<Self, ShapeError> {
+        if grid.is_empty() {
+            return Ok(Self::empty());
+        }
+
+        let block_cols = grid[0].len();
+        if block_cols == 0 {
+            if grid.iter().any(|row| !row.is_empty()) {
+                return Err(ShapeError::ShapeMismatch {
+                    expected: (grid.len(), 0),
+                    actual: (grid.len(), 1),
+                });
+            }
+            return Ok(Self::empty());
+        }
+
+        let mut row_heights = Vec::with_capacity(grid.len());
+        let mut col_widths = vec![0usize; block_cols];
+        for (br, row) in grid.iter().enumerate() {
+            if row.len() != block_cols {
+                return Err(ShapeError::ShapeMismatch {
+                    expected: (grid.len(), block_cols),
+                    actual: (grid.len(), row.len()),
+                });
+            }
+            let h = row[0].nrows();
+            row_heights.push(h);
+
+            for (bc, &blk) in row.iter().enumerate() {
+                if blk.nrows() != h {
+                    return Err(ShapeError::ShapeMismatch {
+                        expected: (h, blk.ncols()),
+                        actual: blk.shape(),
+                    });
+                }
+                if br == 0 {
+                    col_widths[bc] = blk.ncols();
+                } else if blk.ncols() != col_widths[bc] {
+                    return Err(ShapeError::ShapeMismatch {
+                        expected: (h, col_widths[bc]),
+                        actual: blk.shape(),
+                    });
+                }
+            }
+        }
+
+        let total_rows = row_heights
+            .iter()
+            .try_fold(0usize, |acc, &h| acc.checked_add(h))
+            .ok_or(ShapeError::DimensionOverflow {
+                rows: usize::MAX,
+                cols: 0,
+            })?;
+        let total_cols = col_widths
+            .iter()
+            .try_fold(0usize, |acc, &w| acc.checked_add(w))
+            .ok_or(ShapeError::DimensionOverflow {
+                rows: total_rows,
+                cols: usize::MAX,
+            })?;
+
+        let mut out = Self::try_zeros(total_rows, total_cols)?;
+        let mut r_off = 0usize;
+        for (br, row) in grid.iter().enumerate() {
+            let mut c_off = 0usize;
+            for (bc, &blk) in row.iter().enumerate() {
+                for c in 0..col_widths[bc] {
+                    for r in 0..row_heights[br] {
+                        out[(r_off + r, c_off + c)] = blk[(r, c)];
+                    }
+                }
+                c_off += col_widths[bc];
+            }
+            r_off += row_heights[br];
+        }
+
+        Ok(out)
+    }
+
+    /// Compute the dense Kronecker product `A ⊗ B` of shape `(A.nrows() * B.nrows(), A.ncols() * B.ncols())`.
+    pub fn kron(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Result<Self, ShapeError> {
+        let (ma, na) = a.shape();
+        let (mb, nb) = b.shape();
+        let rows = ma
+            .checked_mul(mb)
+            .ok_or(ShapeError::DimensionOverflow { rows: ma, cols: mb })?;
+        let cols = na
+            .checked_mul(nb)
+            .ok_or(ShapeError::DimensionOverflow { rows: na, cols: nb })?;
+        let _ = checked_count(rows, cols)?;
+
+        let mut out = Self::try_zeros(rows, cols)?;
+        for ca in 0..na {
+            for ra in 0..ma {
+                let a_val = a[(ra, ca)];
+                let r_base = ra * mb;
+                let c_base = ca * nb;
+                for cb in 0..nb {
+                    for rb in 0..mb {
+                        out[(r_base + rb, c_base + cb)] = a_val * b[(rb, cb)];
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Compute the Hermitian rank-1 outer product `u * vᴴ`, where `out[(i, j)] = u[i] * conj(v[j])`.
+    pub fn outer(u: VectorView<'_, T>, v: VectorView<'_, T>) -> Result<Self, ShapeError> {
+        let m = u.len();
+        let n = v.len();
+        let mut out = Self::try_zeros(m, n)?;
+        for j in 0..n {
+            let vj = v[j].conj();
+            for i in 0..m {
+                out[(i, j)] = u[i] * vj;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Compute the unconjugated rank-1 outer product `u * vᵀ`, where `out[(i, j)] = u[i] * v[j]`.
+    pub fn outer_unconj(u: VectorView<'_, T>, v: VectorView<'_, T>) -> Result<Self, ShapeError> {
+        let m = u.len();
+        let n = v.len();
+        let mut out = Self::try_zeros(m, n)?;
+        for j in 0..n {
+            let vj = v[j];
+            for i in 0..m {
+                out[(i, j)] = u[i] * vj;
+            }
+        }
+
+        Ok(out)
     }
 }
 

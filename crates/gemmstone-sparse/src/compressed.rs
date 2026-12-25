@@ -1759,3 +1759,52 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
         Ok(())
     }
 }
+
+impl<T: std::fmt::Display, I: SparseIndex> std::fmt::Display for CompressedView<'_, T, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MAX_PREVIEW: usize = 16;
+
+        let major_str = match self.major() {
+            Major::Col => "CSC",
+            Major::Row => "CSR",
+        };
+        let total = (self.nrows() as f64) * (self.ncols() as f64);
+        let density_pct = if total > 0.0 {
+            100.0 * (self.nnz() as f64) / total
+        } else {
+            0.0
+        };
+
+        write!(
+            f,
+            "CompressedMat({}x{}, {}, nnz={}, density={density_pct:.2}%)",
+            self.nrows(),
+            self.ncols(),
+            major_str,
+            self.nnz()
+        )?;
+
+        if self.nnz() == 0 {
+            return Ok(());
+        }
+
+        f.write_str(" [")?;
+        for (idx, (r, c, v)) in self.iter().take(MAX_PREVIEW).enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "({r}, {c})={v}")?;
+        }
+
+        if self.nnz() > MAX_PREVIEW {
+            write!(f, ", ... ({} more)", self.nnz() - MAX_PREVIEW)?;
+        }
+        f.write_str("]")
+    }
+}
+
+impl<T: std::fmt::Display, I: SparseIndex> std::fmt::Display for CompressedMat<T, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_view().fmt(f)
+    }
+}

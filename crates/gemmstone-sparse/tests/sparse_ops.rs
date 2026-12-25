@@ -1237,3 +1237,26 @@ fn pinned_pivot_prefix_and_staged_static_mutable_sparse_lu() {
         assert!(diff.re.hypot(diff.im) < 1e-12);
     }
 }
+
+#[test]
+fn compressed_mat_and_view_display_format_header_and_truncate_large_nnz() {
+    let mut coo = Coo::<f64, u32>::new(3, 3);
+    coo.push(0, 0, 2.0);
+    coo.push(2, 1, -4.5);
+    let (csc, _) = coo.compile_csc().unwrap();
+
+    let s = format!("{csc}");
+    assert!(s.contains("CompressedMat(3x3, CSC, nnz=2"));
+    assert!(s.contains("(0, 0)=2"));
+    assert!(s.contains("(2, 1)=-4.5"));
+    assert_eq!(s, format!("{}", csc.as_view()));
+
+    let mut big = Coo::<f64, u32>::new(20, 20);
+    for i in 0..20 {
+        big.push(i, i, (i + 1) as f64);
+    }
+    let (csr, _) = big.compile_csr().unwrap();
+    let big_s = format!("{csr}");
+    assert!(big_s.contains("CompressedMat(20x20, CSR, nnz=20"));
+    assert!(big_s.contains("... (4 more)"));
+}

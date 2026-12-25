@@ -189,3 +189,75 @@ fn mat_and_col_ergonomics_assign_mixed_complex_and_overflow_safe_scale() {
     let scaled = &big * Complex64::new(1e-100, 1e-100);
     assert!(scaled[(0, 0)].re.is_finite() && scaled[(0, 0)].im.is_finite());
 }
+
+#[test]
+fn mat_and_col_block_assembly_kron_outer_and_norms() {
+    let a = mat![[1.0_f64, -2.0], [3.0, -4.0]];
+    let b = mat![[5.0_f64], [6.0]];
+    let c = mat![[7.0_f64, 8.0]];
+    let d = mat![[9.0_f64]];
+
+    // hstack / vstack / from_blocks
+    let h = Mat::hstack(&[a.view(), b.view()]).unwrap();
+    assert_eq!(h, mat![[1.0, -2.0, 5.0], [3.0, -4.0, 6.0]]);
+
+    let v = Mat::vstack(&[a.view(), c.view()]).unwrap();
+    assert_eq!(v, mat![[1.0, -2.0], [3.0, -4.0], [7.0, 8.0]]);
+
+    let grid = Mat::from_blocks(&[&[a.view(), b.view()], &[c.view(), d.view()]]).unwrap();
+    assert_eq!(
+        grid,
+        mat![[1.0, -2.0, 5.0], [3.0, -4.0, 6.0], [7.0, 8.0, 9.0]]
+    );
+
+    assert!(matches!(
+        Mat::hstack(&[a.view(), c.view()]),
+        Err(ShapeError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        Mat::vstack(&[a.view(), b.view()]),
+        Err(ShapeError::ShapeMismatch { .. })
+    ));
+    assert!(matches!(
+        Mat::from_blocks(&[&[a.view(), b.view()], &[c.view(), a.view()]]),
+        Err(ShapeError::ShapeMismatch { .. })
+    ));
+
+    // Norms on Mat and Col
+    assert_eq!(a.norm_1(), 6.0);
+    assert_eq!(a.norm_inf(), 7.0);
+    assert_eq!(a.norm_max(), 4.0);
+
+    let x = col![1.0_f64, -3.0, 2.0];
+    assert_eq!(x.norm_1(), 6.0);
+    assert_eq!(x.norm_inf(), 3.0);
+
+    // Kronecker product A (2x2) ⊗ I_2 (2x2)
+    let id2 = Mat::<f64>::identity(2);
+    let kr = Mat::kron(a.view(), id2.view()).unwrap();
+    assert_eq!(
+        kr,
+        mat![
+            [1.0, 0.0, -2.0, 0.0],
+            [0.0, 1.0, 0.0, -2.0],
+            [3.0, 0.0, -4.0, 0.0],
+            [0.0, 3.0, 0.0, -4.0]
+        ]
+    );
+
+    // Complex outer (Hermitian vs unconjugated) and bilinear dot_unconj
+    let z = Complex64::new;
+    let u = col![z(1.0, 2.0), z(0.0, -1.0)];
+    let w = col![z(3.0, -1.0), z(2.0, 4.0)];
+
+    let out_h = u.outer(w.view()).unwrap();
+    assert_eq!(out_h[(0, 0)], u[0] * w[0].conj());
+    assert_eq!(out_h[(1, 1)], u[1] * w[1].conj());
+
+    let out_t = u.outer_unconj(w.view()).unwrap();
+    assert_eq!(out_t[(0, 0)], u[0] * w[0]);
+    assert_eq!(out_t[(1, 1)], u[1] * w[1]);
+
+    let d_u = u.dot_unconj(w.view()).unwrap();
+    assert_eq!(d_u, u[0] * w[0] + u[1] * w[1]);
+}
