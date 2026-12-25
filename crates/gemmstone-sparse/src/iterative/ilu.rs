@@ -595,8 +595,8 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                     r_scale = a;
                 }
             }
-            let row_norm = if r_scale == T::Real::ZERO {
-                T::Real::ZERO
+            let (row_norm, sq_sqrt) = if r_scale == T::Real::ZERO {
+                (T::Real::ZERO, T::Real::ZERO)
             } else {
                 let st = T::from_real(r_scale);
                 let mut sq = T::Real::ZERO;
@@ -604,9 +604,18 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                     let s = KernelScalar::div_fast(v, st);
                     sq += s.abs_sq();
                 }
-                r_scale * sq.sqrt()
+                let root = sq.sqrt();
+                (r_scale * root, root)
             };
-            let tau_i = drop_tol * row_norm;
+            let tau_i = if drop_tol == T::Real::ZERO {
+                T::Real::ZERO
+            } else if row_norm.is_finite() {
+                let t = drop_tol * row_norm;
+                if t.is_finite() { t } else { T::Real::INFINITY }
+            } else {
+                let t = (drop_tol * r_scale) * sq_sqrt;
+                if t.is_finite() { t } else { T::Real::INFINITY }
+            };
 
             for (&c_i, &v) in r_cols.iter().zip(r_vals) {
                 if v == T::ZERO {
@@ -1045,5 +1054,52 @@ impl<T: KernelScalar, I: SparseIndex> IlutWorkspace<T, I> {
     /// Release excess capacity.
     pub fn shrink_to_fit(&mut self) {
         self.0.shrink_to_fit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Coo;
+    use gemmstone_core::{MemBuffer, Preconditioner};
+
+    #[test]
+    fn ilut_zero_drop_tol_retains_u_off_diagonals_when_row_norm_overflows() {
+        // Row 0 has two entries of `0.8 * f64::MAX`, so its L2 norm overflows to +inf.
+        // With `drop_tol == 0.0`, `0.0 * inf = NaN` previously dropped the U off-diagonal.
+        let s = 0.8 * f64::MAX;
+        let mut coo = Coo::<f64>::new(2, 2);
+        coo.push(0, 0, s);
+        coo.push(0, 1, s);
+        coo.push(1, 1, 2.0);
+        let mat = coo.compile_csr().unwrap().0;
+
+        let opts = IlutOptions {
+            drop_tol: 0.0,
+            max_fill_per_row: 4,
+            diag_shift: 0.0,
+        };
+        let ilut = IlutPreconditioner::factor(mat.as_view(), opts).unwrap();
+        assert_eq!(
+            ilut.u_values.len(),
+            1,
+            "U off-diagonal must be retained when drop_tol == 0.0 despite infinite row norm"
+        );
+
+        // Verify applying M^{-1} to [s, 2.0] solves [[s, s], [0, 2]] x = [s, 2] -> x = [0, 1].
+        let rhs = [s, 2.0];
+        let mut out = [0.0; 2];
+        let mut buf = MemBuffer::new(ilut.apply_scratch_req(Executor::Seq));
+        ilut.apply(
+            VectorView::from_slice(&rhs),
+            VectorViewMut::from_slice(&mut out),
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        assert!(
+            out[0].abs() < 1e-12 && (out[1] - 1.0).abs() < 1e-12,
+            "got {out:?}"
+        );
     }
 }
