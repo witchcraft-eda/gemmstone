@@ -4,9 +4,9 @@ Assemble sparse matrices from triplets, solve systems and reuse the sparsity
 pattern when coefficients change.
 
 ```rust
-use gemmstone_sparse::{Coo, SparseError, SparseLuWorkspace};
+use gemmstone_sparse::{Coo, SolveError, SparseLuWorkspace};
 
-fn main() -> Result<(), SparseError> {
+fn main() -> Result<(), SolveError> {
     let mut entries = Coo::<f64, u32>::new(2, 2);
     entries.try_push(0, 0, 2.0)?;
     entries.try_push(1, 1, 4.0)?;

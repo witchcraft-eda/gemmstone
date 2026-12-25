@@ -166,9 +166,7 @@ fn cancelled_scheduler_leaves_the_right_hand_side_untouched() {
 
 #[test]
 fn weighted_factor_checks_fixed_scratch_before_touching_pivots() {
-    use gemmstone_sparse::{
-        Executor, LuOptions, MemBuffer, MemStack, SparseError, compressed_norm_1,
-    };
+    use gemmstone_sparse::{Executor, LuOptions, MemBuffer, MemStack, compressed_norm_1};
     let mut coo = Coo::<f64, u32>::new(2, 2);
     for (i, j, v) in [(0, 0, 4.), (1, 0, 2.), (0, 1, 1.), (1, 1, 3.)] {
         coo.push(i, j, v);
@@ -198,7 +196,7 @@ fn weighted_factor_checks_fixed_scratch_before_touching_pivots() {
             exec,
             MemStack::new(&mut [])
         ),
-        Err(SparseError::Solve(SolveError::InsufficientScratch { .. }))
+        Err(SolveError::InsufficientScratch { .. })
     ));
     let fac = ws
         .factor_with_scratch(a.as_view(), exec, MemStack::new(&mut buf))
@@ -217,7 +215,6 @@ fn weighted_factor_checks_fixed_scratch_before_touching_pivots() {
 #[test]
 fn cancellation_during_numeric_update_requires_a_fresh_factorization() {
     use gemmstone_core::{Executor, MemStack, ParallelBackend};
-    use gemmstone_sparse::SparseError;
 
     #[derive(Debug)]
     struct CancelAfter(std::sync::atomic::AtomicUsize);
@@ -270,7 +267,7 @@ fn cancellation_during_numeric_update_requires_a_fresh_factorization() {
     let backend = CancelAfter(0.into());
     assert!(matches!(
         ws.factor_with_executor(a.as_view(), Executor::Backend(&backend)),
-        Err(SparseError::Solve(SolveError::Cancelled))
+        Err(SolveError::Cancelled)
     ));
     let f = ws.factor(a.as_view()).unwrap();
     assert_eq!(f.status(), Some(RefactorStatus::Repivoted));
@@ -303,15 +300,11 @@ fn same_nnz_different_coordinates_cannot_change_the_system() {
     ws.factor(equivalent.as_view()).unwrap();
     assert!(matches!(
         ws.factor(other.as_view()),
-        Err(gemmstone_sparse::SparseError::Structure(
-            StructureError::PatternMismatch
-        ))
+        Err(SolveError::Structure(StructureError::PatternMismatch))
     ));
     assert!(matches!(
         kron.condense(other.as_view()),
-        Err(gemmstone_sparse::SparseError::Structure(
-            StructureError::PatternMismatch
-        ))
+        Err(SolveError::Structure(StructureError::PatternMismatch))
     ));
     let mut solution = [0.; 2];
     ws.current()
@@ -346,7 +339,7 @@ fn lane_limits_preserve_cancellation_for_factorization() {
                     for exec in [scheduler.fast_executor(), scheduler.efficiency_executor()] {
                         assert!(matches!(
                             ws.factor_with_executor(a.as_view(), exec),
-                            Err(gemmstone_sparse::SparseError::Solve(SolveError::Cancelled))
+                            Err(SolveError::Cancelled)
                         ));
                         assert!(exec.fission(2).all(|child| child.is_cancelled()));
                     }
@@ -359,7 +352,7 @@ fn lane_limits_preserve_cancellation_for_factorization() {
 #[test]
 fn symbolic_analysis_respects_fixed_and_growable_scratch() {
     use gemmstone_sparse::{
-        Executor::Seq, LuOptions, MemBuffer, MemStack, SparseError, StackReq, SymbolicLu,
+        Executor::Seq, LuOptions, MemBuffer, MemStack, StackReq, SymbolicLu,
         max_product_transversal_with_scratch,
     };
 
@@ -371,7 +364,7 @@ fn symbolic_analysis_respects_fixed_and_growable_scratch() {
     let mut buf = MemBuffer::new(StackReq::EMPTY);
     assert!(matches!(
         SymbolicLu::analyze(a.pattern(), opts.symbolic, Seq, MemStack::new(&mut buf)),
-        Err(SparseError::Solve(SolveError::InsufficientScratch { .. }))
+        Err(SolveError::InsufficientScratch { .. })
     ));
     assert!(matches!(
         SymbolicLu::analyze_matrix(a.as_view(), opts.symbolic, Seq, MemStack::new(&mut buf)),

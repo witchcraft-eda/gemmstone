@@ -1,7 +1,7 @@
 //! Symbolic ordering is shared across numeric workspaces. Only a successful update
 //! produces a handle with solve methods.
 use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
-use crate::{CompressedPattern, CompressedView, SparseError, SparseIndex};
+use crate::{CompressedPattern, CompressedView, SparseIndex};
 use gemmstone_core::{
     ConjTrans, Executor, Factorization, KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch,
     SolveError, StackReq, VectorViewMut,
@@ -52,7 +52,7 @@ pub type SparseLuRef<'a, T, I = usize> = &'a SparseLu<T, I>;
 
 impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     /// Analyze a square CSC pattern using the default ordering.
-    pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SparseError> {
+    pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         Self::analyze_with_options(pattern, LuOptions::default())
     }
 
@@ -60,7 +60,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     pub fn analyze_with_options(
         pattern: &CompressedPattern<I>,
         options: LuOptions,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         options.numeric.validate()?;
         let mut scratch = MemBuffer::new(StackReq::EMPTY);
         let symbolic = SymbolicLu::analyze(pattern, options.symbolic, Executor::Seq, &mut scratch)?;
@@ -71,7 +71,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     pub fn analyze_matrix(
         view: CompressedView<'_, T, I>,
         options: LuOptions,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         options.numeric.validate()?;
         let mut scratch = MemBuffer::new(StackReq::EMPTY);
         let symbolic =
@@ -135,7 +135,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     pub fn factor(
         &mut self,
         view: CompressedView<'_, T, I>,
-    ) -> Result<SparseLuRef<'_, T, I>, SparseError> {
+    ) -> Result<SparseLuRef<'_, T, I>, SolveError> {
         self.factor_with_executor(view, Executor::Seq)
     }
 
@@ -146,7 +146,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         view: CompressedView<'_, T, I>,
         rhs: &[T],
         output: &mut [T],
-    ) -> Result<(), SparseError> {
+    ) -> Result<(), SolveError> {
         let exec = Executor::Seq;
         let mut scratch = Scratch::Growable(&mut self.scratch);
         let factor = Self::update(
@@ -165,7 +165,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         &mut self,
         view: CompressedView<'_, T, I>,
         exec: Executor<'_>,
-    ) -> Result<SparseLuRef<'_, T, I>, SparseError> {
+    ) -> Result<SparseLuRef<'_, T, I>, SolveError> {
         Self::update(
             &self.analysis,
             &mut self.numeric,
@@ -183,7 +183,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         view: CompressedView<'_, T, I>,
         exec: Executor<'_>,
         scratch: impl Into<Scratch<'s>>,
-    ) -> Result<SparseLuRef<'a, T, I>, SparseError> {
+    ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
         Self::update(
             &self.analysis,
             &mut self.numeric,
@@ -199,7 +199,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         view: CompressedView<'_, T, I>,
         exec: Executor<'_>,
         mut scratch: Scratch<'_>,
-    ) -> Result<SparseLuRef<'a, T, I>, SparseError> {
+    ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
         exec.check_cancelled()?;
         let symbolic = &analysis.symbolic;
         view.check_pattern(symbolic.pattern())?;

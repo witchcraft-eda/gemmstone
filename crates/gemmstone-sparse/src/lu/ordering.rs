@@ -4,7 +4,7 @@
 //!   elimination.
 //! - [`colamd_order`]: Column Approximate Minimum Degree on the unsymmetric bipartite incidence
 //!   graph with flat contiguous arenas and supercolumn amalgamation.
-use crate::{CompressedPattern, SolveError, SparseError, SparseIndex};
+use crate::{CompressedPattern, SolveError, SparseIndex};
 
 const NONE: usize = usize::MAX;
 
@@ -259,11 +259,9 @@ impl FlatArena {
 ///
 /// Returns a permutation `perm` of `0..n` such that `perm[k]` is the original node placed at
 /// elimination step `k`. Accepts square CSR and CSC patterns.
-pub fn amd_order<I: SparseIndex>(
-    pattern: &CompressedPattern<I>,
-) -> Result<Vec<usize>, SparseError> {
+pub fn amd_order<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Vec<usize>, SolveError> {
     if pattern.nrows() != pattern.ncols() {
-        return Err(SolveError::NonSquare.into());
+        return Err(SolveError::NonSquare);
     }
 
     Ok(amd_order_raw(
@@ -632,7 +630,7 @@ pub(crate) fn amd_order_raw<I: SparseIndex>(n: usize, ptrs: &[I], indices: &[I])
 /// and supercolumn amalgamation.
 pub fn colamd_order<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
-) -> Result<Vec<usize>, SparseError> {
+) -> Result<Vec<usize>, SolveError> {
     super::check_csc(pattern)?;
     let (nrows, ncols) = pattern.shape();
     Ok(colamd_order_raw(

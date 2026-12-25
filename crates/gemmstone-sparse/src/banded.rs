@@ -1,11 +1,16 @@
 //! Patterns and matrices for scalar bands and block chains. For repeated
 //! coefficient updates use BandLuWorkspace or a general SparseLuWorkspace.
-use crate::{BlockCsr, CompressedMat, CompressedPattern, Major, SparseError};
+use crate::{BlockCsr, CompressedMat, CompressedPattern, Major};
 use gemmstone_core::StructureError;
 
 impl CompressedPattern<usize> {
     /// Square band with the specified number of lower and upper diagonals.
-    pub fn banded(major: Major, n: usize, lower: usize, upper: usize) -> Result<Self, SparseError> {
+    pub fn banded(
+        major: Major,
+        n: usize,
+        lower: usize,
+        upper: usize,
+    ) -> Result<Self, StructureError> {
         let (left, right) = match major {
             Major::Row => (lower, upper),
             Major::Col => (upper, lower),
@@ -30,7 +35,7 @@ impl CompressedMat<f64> {
         lower: usize,
         upper: usize,
         mut f: impl FnMut(usize, usize) -> f64,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         let pattern = CompressedPattern::banded(Major::Col, n, lower, upper)?;
         let mut values = Vec::with_capacity(pattern.nnz());
         for j in 0..n {
@@ -47,7 +52,7 @@ impl<const B: usize> BlockCsr<B> {
     pub fn tridiagonal(
         n: usize,
         mut block: impl FnMut(usize, usize) -> [[f64; B]; B],
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         let pattern = CompressedPattern::banded(Major::Row, n, 1, 1)?;
         let mut out = Self::zeros(pattern.clone())?;
         for i in 0..n {

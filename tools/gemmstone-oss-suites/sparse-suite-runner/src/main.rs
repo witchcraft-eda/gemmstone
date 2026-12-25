@@ -5,7 +5,7 @@ use gemmstone::iterative::{BiCgStab, Cg, Gmres, IterativeOptions, Minres};
 use gemmstone::sparse::{
     CholeskyOptions, CompressedMat, ConjTrans, Coo, Ilu0Preconditioner, IlutOptions,
     IlutPreconditioner, JacobiPreconditioner, LuOptions, MixedPcg, MixedPcgPreconditioner,
-    Ordering, SolveError, SparseCholesky, SparseError, SparseLdlt, SparseLu, SymbolicCholesky,
+    Ordering, SolveError, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky,
     SymbolicLu, compressed_norm_1, sparse_componentwise_backward_error,
     sparse_componentwise_backward_error_trans, spmv,
 };
@@ -655,9 +655,9 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                 }
             }
         }
-        Err(SparseError::Solve(SolveError::Numeric(gemmstone::NumericError::Singular {
+        Err(SolveError::Numeric(gemmstone::NumericError::Singular {
             ..
-        }))) => {
+        })) => {
             stats.lu_amd_sing += 1;
         }
         Err(e) => {

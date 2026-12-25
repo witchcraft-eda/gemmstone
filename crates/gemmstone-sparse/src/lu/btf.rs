@@ -5,7 +5,7 @@
 //! - [`btf_decompose`]: maximum transversal followed by iterative Tarjan strongly connected
 //!   components producing block upper triangular `P * A * Q`.
 use crate::compressed::{CompressedView, Major};
-use crate::{CompressedPattern, Scratch, SparseError, SparseIndex};
+use crate::{CompressedPattern, Scratch, SparseIndex};
 use gemmstone_core::Float;
 use gemmstone_core::SolveError;
 use gemmstone_core::scaled::scale_pow2;
@@ -731,7 +731,7 @@ fn max_product_transversal_into<T: KernelScalar, I: SparseIndex>(
 /// `(r, c)` is in the matching (or `UNMATCHED`).
 pub fn max_transversal<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
-) -> Result<(Vec<usize>, Vec<usize>, usize), SparseError> {
+) -> Result<(Vec<usize>, Vec<usize>, usize), SolveError> {
     super::check_square_csc(pattern)?;
     let n = pattern.ncols();
     let mut buf = MemBuffer::new(StackReq::EMPTY);
@@ -1023,7 +1023,7 @@ fn tarjan_btf_from_matching<I: SparseIndex>(
 /// Uses maximum transversal (`max_transversal`) followed by iterative Tarjan SCCs.
 pub fn btf_decompose<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
-) -> Result<BtfDecomposition, SparseError> {
+) -> Result<BtfDecomposition, SolveError> {
     super::check_square_csc(pattern)?;
     let n = pattern.ncols();
     let mut buf = MemBuffer::new(StackReq::EMPTY);

@@ -2,7 +2,7 @@
 use gemmstone_core::StructureError;
 use gemmstone_sparse::{
     Accum, Complex, CompressedMat, ConjTrans, Coo, KernelScalar, MatrixView, MatrixViewMut,
-    SparseError, VectorView, VectorViewMut, spmm, spmv, spmv_real_complex,
+    VectorView, VectorViewMut, spmm, spmv, spmv_real_complex,
 };
 
 fn both_orders<T: KernelScalar>(a: Coo<T, u32>) -> [CompressedMat<T, u32>; 2] {
@@ -41,7 +41,7 @@ fn stamps_reject_foreign_patterns_before_modifying_values() {
         let before = bad.clone();
         assert_eq!(
             bad.try_stamp(slot, 100.0),
-            Err(SparseError::Structure(StructureError::ForeignStampSlot))
+            Err(StructureError::ForeignStampSlot)
         );
         assert_eq!(bad, before);
     }

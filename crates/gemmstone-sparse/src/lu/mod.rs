@@ -3,7 +3,7 @@
 //! left-looking block factorization, parallel BTF block execution via `Executor` fission,
 //! pattern-reusing fast refactorization, and extended-range backward error / refinement.
 
-use crate::{CompressedPattern, Major, SolveError, SparseError, SparseIndex, StructureError};
+use crate::{CompressedPattern, Major, SolveError, SparseIndex, StructureError};
 
 pub mod btf;
 mod numeric;
@@ -29,7 +29,7 @@ pub use numeric::{
 pub use ordering::{amd_order, colamd_order};
 pub use symbolic::SymbolicLu;
 
-fn check_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SparseError> {
+fn check_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SolveError> {
     if pattern.major() != Major::Col {
         return Err(StructureError::WrongMajor {
             expected: Major::Col,
@@ -40,10 +40,10 @@ fn check_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), Spars
     Ok(())
 }
 
-fn check_square_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SparseError> {
+fn check_square_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SolveError> {
     check_csc(pattern)?;
     if pattern.nrows() != pattern.ncols() {
-        return Err(SolveError::NonSquare.into());
+        return Err(SolveError::NonSquare);
     }
     Ok(())
 }

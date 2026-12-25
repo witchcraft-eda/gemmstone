@@ -5,7 +5,7 @@
 //! remain constant, even when nonlinear stamps on the ports change.
 use crate::{
     CompressedPattern, CompressedView, Executor, KernelScalar, Major, MemBuffer, SolveError,
-    SparseError, SparseIndex, SparseLuRef, SparseLuWorkspace,
+    SparseIndex, SparseLuRef, SparseLuWorkspace,
 };
 use gemmstone_core::{MatrixView, ProductAccumulator, StructureError, checked_count};
 use gemmstone_matrix::Mat;
@@ -50,7 +50,7 @@ pub struct KronRef<'a, T: KernelScalar, I: SparseIndex = usize> {
 impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
     /// Analyze a square CSC pattern. Port order determines the order of the
     /// reduced system. Ports must be distinct and in bounds.
-    pub fn analyze(pattern: &CompressedPattern<I>, ports: &[usize]) -> Result<Self, SparseError> {
+    pub fn analyze(pattern: &CompressedPattern<I>, ports: &[usize]) -> Result<Self, SolveError> {
         if pattern.major() != Major::Col {
             return Err(StructureError::WrongMajor {
                 expected: Major::Col,
@@ -60,7 +60,7 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
         }
         let n = pattern.nrows();
         if n != pattern.ncols() {
-            return Err(SolveError::NonSquare.into());
+            return Err(SolveError::NonSquare);
         }
         let p = ports.len();
         let mut port = vec![None; n];
@@ -139,7 +139,7 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
     pub fn condense<'a>(
         &'a mut self,
         view: CompressedView<'a, T, I>,
-    ) -> Result<KronRef<'a, T, I>, SparseError> {
+    ) -> Result<KronRef<'a, T, I>, SolveError> {
         let Self {
             pattern,
             interior,
@@ -153,7 +153,7 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
         view.check_pattern(pattern)?;
         let values = view.values();
         if values.iter().any(|v| !v.is_finite()) {
-            return Err(SolveError::NonFinite.into());
+            return Err(SolveError::NonFinite);
         }
         for (v, &k) in interior_values.iter_mut().zip(&part.ii) {
             *v = values[k];

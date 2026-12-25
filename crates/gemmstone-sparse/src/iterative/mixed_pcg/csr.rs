@@ -36,10 +36,10 @@ impl Fp32Csr {
         values: Vec<f32>,
     ) -> Result<Self, SolveError> {
         if pattern.major() != Major::Row {
-            return Err(crate::SparseError::Structure(StructureError::WrongMajor {
+            return Err(StructureError::WrongMajor {
                 expected: Major::Row,
                 actual: pattern.major(),
-            })
+            }
             .into());
         }
         if pattern.nrows() != pattern.ncols() {

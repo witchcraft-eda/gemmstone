@@ -1,5 +1,5 @@
 use gemmstone_core::StructureError;
-use gemmstone_sparse::{Complex, PatternBuilder, SparseError, SparseLuWorkspace};
+use gemmstone_sparse::{Complex, PatternBuilder, SparseLuWorkspace};
 
 #[test]
 fn frequency_sweeps_share_real_and_complex_structure() {
@@ -43,11 +43,11 @@ fn mismatched_patterns_are_rejected_before_writing() {
     let mut out = q.filled(5.);
     assert_eq!(
         out.try_stamp(m.slot(0), 2.),
-        Err(SparseError::Structure(StructureError::ForeignStampSlot))
+        Err(StructureError::ForeignStampSlot)
     );
     assert_eq!(
         out.zip_linear(&p.filled(2.), 1., &q.filled(1.), 1.),
-        Err(SparseError::Structure(StructureError::PatternMismatch))
+        Err(StructureError::PatternMismatch)
     );
     assert_eq!(out.values(), &[5.]);
     assert!(p.bind(vec![0.; 2]).is_err());

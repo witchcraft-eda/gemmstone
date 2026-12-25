@@ -1,7 +1,5 @@
 //! Compact real band LU with partial pivoting, including across block boundaries.
-use crate::{
-    BlockCsr, CompressedMat, CompressedPattern, SparseError, SparseLuRef, SparseLuWorkspace,
-};
+use crate::{BlockCsr, CompressedMat, CompressedPattern, SparseLuRef, SparseLuWorkspace};
 use gemmstone_core::{
     Accum, ConjTrans, Executor, Factorization, LinOp, MatrixViewMut, MemStack, Scratch, SolveError,
     StackReq, StructureError, VectorView, VectorViewMut,
@@ -100,10 +98,16 @@ impl BandLuWorkspace {
     ) -> Result<BandLu<'_>, SolveError> {
         let n = diagonal.len();
         let m = n.saturating_sub(1);
-        if (lower.len(), upper.len()) != (m, m) {
+        if lower.len() != m {
             return Err(SolveError::DimensionMismatch {
-                expected: (m, m),
-                actual: (lower.len(), upper.len()),
+                expected: (m, 1),
+                actual: (lower.len(), 1),
+            });
+        }
+        if upper.len() != m {
+            return Err(SolveError::DimensionMismatch {
+                expected: (m, 1),
+                actual: (upper.len(), 1),
             });
         }
         self.factor(n, 1, 1, |i, j| match i.cmp(&j) {
@@ -235,7 +239,7 @@ pub struct BlockLuWorkspace<const B: usize> {
 
 impl<const B: usize> BlockLuWorkspace<B> {
     /// Expand the block pattern into scalar CSC coordinates and analyze it once.
-    pub fn analyze(a: &BlockCsr<B>) -> Result<Self, SparseError> {
+    pub fn analyze(a: &BlockCsr<B>) -> Result<Self, SolveError> {
         let matrix = a.to_csc()?;
         let lu = SparseLuWorkspace::analyze(matrix.pattern())?;
         let pattern = a.pattern().clone();
@@ -264,7 +268,7 @@ impl<const B: usize> BlockLuWorkspace<B> {
 
     /// Refactor the current block values. The pattern must match the one passed to
     /// [`Self::analyze`].
-    pub fn factor(&mut self, a: &BlockCsr<B>) -> Result<SparseLuRef<'_, f64>, SparseError> {
+    pub fn factor(&mut self, a: &BlockCsr<B>) -> Result<SparseLuRef<'_, f64>, SolveError> {
         if a.pattern() != &self.pattern {
             return Err(StructureError::PatternMismatch.into());
         }
@@ -368,10 +372,18 @@ impl BlockFactor {
 
     /// Solve for a single right-hand side in flattened block order, writing into `x`.
     pub fn solve_into(&self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolveError> {
-        let expected = (self.dim(), self.dim());
-        let actual = (rhs.len(), x.len());
-        if actual != expected {
-            return Err(SolveError::DimensionMismatch { expected, actual });
+        let dim = self.dim();
+        if rhs.len() != dim {
+            return Err(SolveError::DimensionMismatch {
+                expected: (dim, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+        if x.len() != dim {
+            return Err(SolveError::DimensionMismatch {
+                expected: (dim, 1),
+                actual: (x.len(), 1),
+            });
         }
         match &self.0 {
             Backend::Chain(ws) => {

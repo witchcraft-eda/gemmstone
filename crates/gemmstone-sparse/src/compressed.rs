@@ -3,7 +3,6 @@
 //! All constructed patterns enforce sorted, duplicate-free minor indices per lane.
 //! Transposing flips [`Major::Col`] <-> [`Major::Row`] in O(1) with zero copying.
 use crate::coo::StampSlot;
-use crate::error::SparseError;
 use crate::index::SparseIndex;
 use gemmstone_core::{KernelScalar, SolveError, StructureError};
 use gemmstone_matrix::Mat;
@@ -56,13 +55,13 @@ impl<I: SparseIndex> CompressedPattern<I> {
         ncols: usize,
         ptrs: Vec<I>,
         indices: Vec<I>,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         if nrows > I::MAX_USIZE
             || ncols > I::MAX_USIZE
             || nrows.checked_add(1).is_none()
             || ncols.checked_add(1).is_none()
         {
-            return Err(StructureError::IndexOverflow.into());
+            return Err(StructureError::IndexOverflow);
         }
         let (major_dim, minor_dim) = match major {
             Major::Col => (ncols, nrows),
@@ -75,14 +74,12 @@ impl<I: SparseIndex> CompressedPattern<I> {
             return Err(StructureError::InvalidPointerLength {
                 expected: expected_ptrs,
                 actual: ptrs.len(),
-            }
-            .into());
+            });
         }
         if ptrs[0].to_usize() != 0 {
             return Err(StructureError::FirstPointerNotZero {
                 actual: ptrs[0].to_usize(),
-            }
-            .into());
+            });
         }
 
         for lane in 0..major_dim {
@@ -93,15 +90,13 @@ impl<I: SparseIndex> CompressedPattern<I> {
                     lane,
                     prev: start,
                     next: end,
-                }
-                .into());
+                });
             }
             if end > indices.len() {
                 return Err(StructureError::PointerIndexMismatch {
                     ptr_nnz: end,
                     indices_len: indices.len(),
-                }
-                .into());
+                });
             }
             let mut prev: Option<usize> = None;
             for &idx in &indices[start..end] {
@@ -110,18 +105,15 @@ impl<I: SparseIndex> CompressedPattern<I> {
                     return Err(StructureError::IndexOutOfBounds {
                         index: minor,
                         bound: minor_dim,
-                    }
-                    .into());
+                    });
                 }
                 if let Some(p) = prev {
                     match minor.cmp(&p) {
                         std::cmp::Ordering::Equal => {
-                            return Err(
-                                StructureError::DuplicateIndex { lane, index: minor }.into()
-                            );
+                            return Err(StructureError::DuplicateIndex { lane, index: minor });
                         }
                         std::cmp::Ordering::Less => {
-                            return Err(StructureError::UnsortedIndices { lane }.into());
+                            return Err(StructureError::UnsortedIndices { lane });
                         }
                         std::cmp::Ordering::Greater => {}
                     }
@@ -135,8 +127,7 @@ impl<I: SparseIndex> CompressedPattern<I> {
             return Err(StructureError::PointerIndexMismatch {
                 ptr_nnz,
                 indices_len: indices.len(),
-            }
-            .into());
+            });
         }
 
         let pattern_hash = compute_pattern_hash(&ptrs, &indices);
@@ -288,7 +279,7 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
         ptrs: Vec<I>,
         indices: Vec<I>,
         values: Vec<T>,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         let pattern = CompressedPattern::new(major, nrows, ncols, ptrs, indices)?;
         Self::from_pattern_and_values(pattern, values)
     }
@@ -297,13 +288,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     pub fn from_pattern_and_values(
         pattern: CompressedPattern<I>,
         values: Vec<T>,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         if pattern.nnz() != values.len() {
             return Err(StructureError::PointerValueMismatch {
                 ptr_nnz: pattern.nnz(),
                 values_len: values.len(),
-            }
-            .into());
+            });
         }
         Ok(Self { pattern, values })
     }
@@ -396,12 +386,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     /// 128-bit pattern fingerprint. A mismatch returns [`StructureError::ForeignStampSlot`]
     /// without changing the matrix. The check and the update are allocation-free.
     #[inline]
-    pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), SparseError>
+    pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
     where
         T: AddAssign,
     {
         if !slot.matches(&self.pattern) {
-            return Err(StructureError::ForeignStampSlot.into());
+            return Err(StructureError::ForeignStampSlot);
         }
         self.values[slot.offset()] += delta;
         Ok(())
@@ -466,13 +456,12 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     pub fn from_parts(
         pattern: &'a CompressedPattern<I>,
         values: &'a [T],
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, StructureError> {
         if pattern.nnz() != values.len() {
             return Err(StructureError::PointerValueMismatch {
                 ptr_nnz: pattern.nnz(),
                 values_len: values.len(),
-            }
-            .into());
+            });
         }
         Ok(Self {
             major: pattern.major,
@@ -497,13 +486,12 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
         }
     }
 
-    pub(crate) fn check_pattern(self, pattern: &CompressedPattern<I>) -> Result<(), SparseError> {
+    pub(crate) fn check_pattern(self, pattern: &CompressedPattern<I>) -> Result<(), SolveError> {
         if self.shape() != pattern.shape() {
             return Err(SolveError::DimensionMismatch {
                 expected: pattern.shape(),
                 actual: self.shape(),
-            }
-            .into());
+            });
         }
         if self.major != pattern.major {
             return Err(StructureError::WrongMajor {
@@ -752,7 +740,7 @@ impl<'de, T: serde::Deserialize<'de>, I: SparseIndex + serde::Deserialize<'de>>
 /// borrow the same index arrays and use exactly the same stamp slots.
 ///
 /// ```
-/// use gemmstone_sparse::{Complex,PatternBuilder,SparseError};
+/// use gemmstone_sparse::{Complex, PatternBuilder, StructureError};
 /// let mut builder=PatternBuilder::<u32>::new(1,1);
 /// let node=builder.push(0,0);
 /// let (pattern,map)=builder.compile_csc()?;
@@ -763,7 +751,7 @@ impl<'de, T: serde::Deserialize<'de>, I: SparseIndex + serde::Deserialize<'de>>
 /// let mut y=pattern.filled(Complex::from_cartesian(0.0,0.0));
 /// y.zip_linear(&g,1.0,&c,Complex::from_cartesian(0.0,8.0))?;
 /// assert_eq!(y.values()[0],Complex::from_cartesian(2.0,4.0));
-/// # Ok::<(),SparseError>(())
+/// # Ok::<(), StructureError>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct PatternValues<'a, T, I: SparseIndex = usize> {
@@ -780,7 +768,7 @@ impl<I: SparseIndex> CompressedPattern<I> {
         }
     }
     /// Adopt an existing value vector after validating its length.
-    pub fn bind<T>(&self, values: Vec<T>) -> Result<PatternValues<'_, T, I>, SparseError> {
+    pub fn bind<T>(&self, values: Vec<T>) -> Result<PatternValues<'_, T, I>, StructureError> {
         CompressedView::from_parts(self, &values)?;
         Ok(PatternValues {
             pattern: self,
@@ -811,12 +799,12 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
         CompressedView::from_parts(self.pattern, &self.values).expect("fixed value count")
     }
     /// Add to a slot after checking its originating pattern.
-    pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), SparseError>
+    pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
     where
         T: AddAssign,
     {
         if !slot.matches(self.pattern) {
-            return Err(StructureError::ForeignStampSlot.into());
+            return Err(StructureError::ForeignStampSlot);
         }
         self.values[slot.offset()] += delta;
         Ok(())
@@ -830,7 +818,7 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
         alpha: L,
         b: &PatternValues<'_, B, I>,
         beta: R,
-    ) -> Result<(), SparseError>
+    ) -> Result<(), StructureError>
     where
         L: Copy + std::ops::Mul<A>,
         R: Copy + std::ops::Mul<B>,
@@ -838,7 +826,7 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
     {
         for p in [a.pattern, b.pattern] {
             if !std::ptr::eq(p, self.pattern) && p != self.pattern {
-                return Err(StructureError::PatternMismatch.into());
+                return Err(StructureError::PatternMismatch);
             }
         }
         for ((dst, &a), &b) in self.values.iter_mut().zip(&a.values).zip(&b.values) {

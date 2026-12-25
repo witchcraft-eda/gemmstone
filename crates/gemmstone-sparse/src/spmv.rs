@@ -1,7 +1,6 @@
 //! Allocation-free sparse matrix-vector (`SpMV`) and sparse-dense matrix (`SpMM`) products
 //! supporting CSC & CSR, `ConjTrans::{NoTrans, Trans, ConjTrans}`, `Accum::{Replace, Add}`, and `alpha`.
 use crate::compressed::{CompressedView, Major};
-use crate::error::SparseError;
 use crate::index::SparseIndex;
 use gemmstone_core::Float;
 use gemmstone_core::SolveError;
@@ -37,7 +36,7 @@ fn extended_spmv<A: KernelScalar, T: KernelScalar, I: SparseIndex>(
     alpha: T,
     exec: Executor<'_>,
     lift: impl Fn(A) -> T,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     match a.major() {
         Major::Row => {
             for r in 0..a.nrows() {
@@ -97,7 +96,7 @@ pub fn spmv<T: KernelScalar, I: SparseIndex>(
     y: VectorViewMut<'_, T>,
     accum: Accum,
     alpha: T,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     spmv_with_executor(a, trans, x, y, accum, alpha, Executor::Seq)
 }
 
@@ -109,7 +108,7 @@ pub(crate) fn spmv_with_executor<T: KernelScalar, I: SparseIndex>(
     accum: Accum,
     alpha: T,
     exec: Executor<'_>,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     exec.check_cancelled()?;
     let conj = trans == ConjTrans::ConjTrans;
     spmv_impl(
@@ -134,7 +133,7 @@ pub fn spmv_real_complex<R: KernelReal + gemmstone_core::Coordinate, I: SparseIn
     y: VectorViewMut<'_, Complex<R>>,
     accum: Accum,
     alpha: Complex<R>,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     spmv_impl(
         oriented(a, trans),
         x,
@@ -162,21 +161,19 @@ fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
     exec: Executor<'_>,
     lift: impl Fn(A) -> T,
     mul_add: impl Fn(A, T, T) -> T,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     let (op_rows, op_cols) = a.shape();
     if x.len() != op_cols {
         return Err(SolveError::DimensionMismatch {
             expected: (op_cols, 1),
             actual: (x.len(), 1),
-        }
-        .into());
+        });
     }
     if y.len() != op_rows {
         return Err(SolveError::DimensionMismatch {
             expected: (op_rows, 1),
             actual: (y.len(), 1),
-        }
-        .into());
+        });
     }
 
     if accum == Accum::Replace {
@@ -255,7 +252,7 @@ pub fn spmm<T: KernelScalar, I: SparseIndex>(
     y: MatrixViewMut<'_, T>,
     accum: Accum,
     alpha: T,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     spmm_with_executor(a, trans, x, y, accum, alpha, Executor::Seq)
 }
 
@@ -267,7 +264,7 @@ pub(crate) fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
     accum: Accum,
     alpha: T,
     exec: Executor<'_>,
-) -> Result<(), SparseError> {
+) -> Result<(), SolveError> {
     exec.check_cancelled()?;
     let effective = oriented(a, trans);
     let (op_rows, op_cols) = effective.shape();
@@ -276,15 +273,13 @@ pub(crate) fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
         return Err(SolveError::DimensionMismatch {
             expected: (op_cols, nrhs),
             actual: x.shape(),
-        }
-        .into());
+        });
     }
     if y.shape() != (op_rows, nrhs) {
         return Err(SolveError::DimensionMismatch {
             expected: (op_rows, nrhs),
             actual: y.shape(),
-        }
-        .into());
+        });
     }
 
     if op_rows == 0 || nrhs == 0 {

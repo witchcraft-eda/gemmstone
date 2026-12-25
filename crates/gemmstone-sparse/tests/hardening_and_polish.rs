@@ -18,8 +18,8 @@ use gemmstone_sparse::{
     Accum, AmgScratch, CholeskyOptions, CompressedMat, CompressedPattern, ConjTrans, Coo,
     Fp32AmgPreconditioner, Fp32Csr, Fp32Ic0Preconditioner, IdentityPreconditioner,
     Ilu0Preconditioner, IlutOptions, IlutPreconditioner, LinOp, LuOptions, Major, MixedPcg,
-    MixedPcgPreconditioner, Ordering, Preconditioner, SolveError, SparseCholesky, SparseError,
-    SparseLdlt, SparseLu, SymbolicCholesky, SymbolicLu, compressed_hermitian_norm_1,
+    MixedPcgPreconditioner, Ordering, Preconditioner, SolveError, SparseCholesky, SparseLdlt,
+    SparseLu, SymbolicCholesky, SymbolicLu, compressed_hermitian_norm_1,
     compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
     sparse_componentwise_backward_error, sparse_componentwise_backward_error_trans, spmm, spmv,
     spmv_real_complex,
@@ -573,7 +573,7 @@ fn cholesky_and_ldlt_reject_mixed_triangles_and_accept_1ulp_coo_resistor_stampin
             MemStack::new(&mut [])
         )
         .unwrap_err(),
-        SparseError::Solve(SolveError::NotHermitian)
+        SolveError::NotHermitian
     );
     assert_eq!(
         SymbolicCholesky::analyze_matrix(
@@ -893,40 +893,40 @@ fn compressed_pattern_and_coo_reject_index_overflow() {
     if over_u32 > u32::MAX as usize {
         assert_eq!(
             CompressedPattern::<u32>::new(Major::Col, over_u32, 1, vec![0, 0], vec![]),
-            Err(SparseError::Structure(StructureError::IndexOverflow))
+            Err(StructureError::IndexOverflow)
         );
         assert_eq!(
             CompressedPattern::<u32>::new(Major::Row, 1, over_u32, vec![0, 0], vec![]),
-            Err(SparseError::Structure(StructureError::IndexOverflow))
+            Err(StructureError::IndexOverflow)
         );
         assert_eq!(
             Coo::<f64, u32>::new(over_u32, 1).compile_csc().unwrap_err(),
-            SparseError::Structure(StructureError::IndexOverflow)
+            StructureError::IndexOverflow
         );
         assert_eq!(
             Coo::<f64, u32>::new(1, over_u32).compile_csr().unwrap_err(),
-            SparseError::Structure(StructureError::IndexOverflow)
+            StructureError::IndexOverflow
         );
     }
     assert_eq!(
         CompressedPattern::<usize>::new(Major::Col, usize::MAX, 1, vec![0, 0], vec![]),
-        Err(SparseError::Structure(StructureError::IndexOverflow))
+        Err(StructureError::IndexOverflow)
     );
     assert_eq!(
         CompressedPattern::<usize>::new(Major::Row, usize::MAX, 1, vec![0], vec![]),
-        Err(SparseError::Structure(StructureError::IndexOverflow))
+        Err(StructureError::IndexOverflow)
     );
     assert_eq!(
         Coo::<f64, usize>::new(usize::MAX, 1)
             .compile_csc()
             .unwrap_err(),
-        SparseError::Structure(StructureError::IndexOverflow)
+        StructureError::IndexOverflow
     );
     assert_eq!(
         Coo::<f64, usize>::new(usize::MAX, 1)
             .compile_csr()
             .unwrap_err(),
-        SparseError::Structure(StructureError::IndexOverflow)
+        StructureError::IndexOverflow
     );
 }
 
@@ -1262,12 +1262,12 @@ fn numeric_lu_and_ilu0_report_symbolic_mismatch_vs_dimension_mismatch_accurately
     let mut workspace = lu.clone().into_workspace();
     for bad in [a_csr.as_view(), b_csc.as_view(), c_csc.as_view()] {
         let expected = if bad.major() == Major::Row {
-            SparseError::Structure(StructureError::WrongMajor {
+            SolveError::Structure(StructureError::WrongMajor {
                 expected: Major::Col,
                 actual: Major::Row,
             })
         } else {
-            SparseError::Structure(StructureError::PatternMismatch)
+            SolveError::Structure(StructureError::PatternMismatch)
         };
         assert_eq!(
             SparseLu::factor(
@@ -1278,13 +1278,13 @@ fn numeric_lu_and_ilu0_report_symbolic_mismatch_vs_dimension_mismatch_accurately
                 MemStack::new(&mut buf)
             )
             .unwrap_err(),
-            SolveError::from(expected.clone())
+            expected.clone()
         );
         assert_eq!(
             lu.clone()
                 .refactor(bad, Executor::Seq, MemStack::new(&mut buf))
                 .unwrap_err(),
-            SolveError::from(expected.clone())
+            expected.clone()
         );
         assert_eq!(workspace.factor(bad).unwrap_err(), expected);
         assert!(workspace.current().is_some());

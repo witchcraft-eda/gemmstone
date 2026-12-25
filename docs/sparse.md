@@ -7,9 +7,9 @@ columns (CSC) for LU. Compilation sorts each column and sums duplicate
 coordinates. Analyze the pattern once and factor each new set of values.
 
 ```rust
-use gemmstone::{Coo, SparseError, SparseLuWorkspace};
+use gemmstone::{Coo, SolveError, SparseLuWorkspace};
 
-fn main() -> Result<(), SparseError> {
+fn main() -> Result<(), SolveError> {
     let mut entries = Coo::<f64, u32>::new(2, 2);
     entries.try_push(0, 0, 2.0)?;
     entries.try_push(1, 1, 4.0)?;
@@ -55,7 +55,7 @@ let symbolic = SymbolicLu::with_options(
 let mut workspace = symbolic.workspace(NumericLuOptions::default())?;
 let factor = workspace.factor(a.as_view())?;
 assert_eq!(factor.symbolic().nrows(), 1);
-# Ok::<(), gemmstone::SparseError>(())
+# Ok::<(), gemmstone::SolveError>(())
 ```
 
 A singular pivot identifies the zero-based column of the input matrix,
@@ -68,9 +68,9 @@ buffers. For each angular frequency, form `G + iωC` in the same output buffer.
 Stamp slots belong to the pattern that produced them.
 
 ```rust
-use gemmstone::{Complex64, PatternBuilder, SparseError, SparseLuWorkspace};
+use gemmstone::{Complex64, PatternBuilder, SolveError, SparseLuWorkspace};
 
-fn main() -> Result<(), SparseError> {
+fn main() -> Result<(), SolveError> {
     let mut builder = PatternBuilder::<u32>::new(1, 1);
     let diagonal = builder.try_push(0, 0)?;
     let (pattern, map) = builder.compile_csc()?;

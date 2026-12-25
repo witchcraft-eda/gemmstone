@@ -3,7 +3,6 @@
 //! exact CSC sparsity pattern of the lower triangular factor `L`.
 use crate::cholesky::CholeskyOptions;
 use crate::compressed::{CompressedPattern, CompressedView, Major};
-use crate::error::SparseError;
 use crate::index::SparseIndex;
 use crate::lu::Ordering;
 use crate::lu::ordering::amd_order_raw;
@@ -61,7 +60,6 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             Executor::Seq,
             MemStack::new(&mut []),
         )
-        .map_err(SolveError::from)
     }
 
     /// Analyze a square `CSC` or `CSR` matrix view using [`CholeskyOptions::default()`],
@@ -85,7 +83,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     ///
     /// Supports full symmetric/Hermitian patterns and single-triangle (strictly lower-only or
     /// strictly upper-only) patterns; structurally asymmetric mixed-triangle patterns are
-    /// rejected with `SparseError::Solve(SolveError::NotHermitian)`.
+    /// rejected with `SolveError::NotHermitian`.
     ///
     /// Vertices lacking a structural `(v, v)` slot are automatically treated as dual
     /// saddle-point constraints and deferred behind primal vertices. When zero-diagonal
@@ -96,7 +94,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         options: CholeskyOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         Self::analyze_with_dual_mask(pattern, None, options, exec, stack)
     }
 
@@ -109,10 +107,10 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         options: CholeskyOptions,
         exec: Executor<'_>,
         _stack: &mut MemStack,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
         if pattern.nrows() != pattern.ncols() {
-            return Err(SolveError::NonSquare.into());
+            return Err(SolveError::NonSquare);
         }
         let n = pattern.nrows();
         if let Some(mask) = dual_mask
@@ -121,8 +119,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             return Err(SolveError::DimensionMismatch {
                 expected: (n, 1),
                 actual: (mask.len(), 1),
-            }
-            .into());
+            });
         }
         Self::analyze_raw(pattern.clone(), dual_mask, options, exec)
     }
@@ -156,7 +153,6 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             };
         }
         Self::analyze_raw(mat.to_pattern(), Some(&dual_mask), options, exec)
-            .map_err(SolveError::from)
     }
 
     fn analyze_raw(
@@ -164,7 +160,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         dual_mask: Option<&[bool]>,
         options: CholeskyOptions,
         exec: Executor<'_>,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         let major = coordinates.major();
         let n = coordinates.nrows();
         let ptrs = coordinates.ptrs();
@@ -274,7 +270,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         }
 
         if strict_upper_nnz > 0 && strict_lower_nnz > 0 && strict_upper_nnz != strict_lower_nnz {
-            return Err(SolveError::NotHermitian.into());
+            return Err(SolveError::NotHermitian);
         }
 
         let mut b_col_ptrs = Vec::with_capacity(n + 1);
@@ -310,7 +306,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             || strict_lower_nnz == 0
             || (mirrors.len() == strict_upper_nnz && strict_upper_nnz == strict_lower_nnz);
         if !pattern_valid {
-            return Err(SolveError::NotHermitian.into());
+            return Err(SolveError::NotHermitian);
         }
 
         // Compute exact elimination tree `etree[0..n]` and column nonzeros `l_col_counts[0..n]`

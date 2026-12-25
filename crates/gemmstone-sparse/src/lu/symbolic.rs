@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use crate::compressed::{CompressedPattern, CompressedView, Major};
-use crate::error::SparseError;
 use crate::index::SparseIndex;
 use crate::lu::btf::{
     btf_decompose_weighted_with_scratch, btf_decompose_with_scratch, btf_scratch_req,
@@ -314,7 +313,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
     /// Analyze a square CSC sparsity pattern using [`SymbolicLuOptions::default()`] and an internal
     /// scratch buffer.
-    pub fn new(pattern: &CompressedPattern<I>) -> Result<Self, SparseError> {
+    pub fn new(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         Self::with_options(pattern, SymbolicLuOptions::default())
     }
 
@@ -322,7 +321,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
     pub fn with_options(
         pattern: &CompressedPattern<I>,
         options: SymbolicLuOptions,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         Self::analyze(
             pattern,
             options,
@@ -404,7 +403,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         options: SymbolicLuOptions,
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
         super::check_square_csc(pattern)?;
         let n = pattern.nrows();
@@ -534,7 +533,6 @@ impl<I: SparseIndex> SymbolicLu<I> {
             num_singletons,
             stack,
         )
-        .map_err(SolveError::from)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -552,7 +550,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         structural_rank: usize,
         num_singletons: usize,
         stack: &mut MemStack,
-    ) -> Result<Self, SparseError> {
+    ) -> Result<Self, SolveError> {
         let num_blocks = block_offsets.len() - 1;
         let (mut inv_row, stack) = stack.make_with::<usize>(n, |_| 0);
 

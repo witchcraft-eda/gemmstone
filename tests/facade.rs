@@ -47,20 +47,16 @@ fn matrix_serde_round_trips_logical_entries() -> Result<(), serde_json::Error> {
 #[cfg(feature = "sparse")]
 #[test]
 fn sparse_pointer_errors_keep_the_original_offset() {
-    use gemmstone::{CompressedPattern, Major, SolveError, SparseError, StructureError};
+    use gemmstone::{CompressedPattern, Major, SolveError, StructureError};
     use std::error::Error;
 
     let error = CompressedPattern::<u32>::new(Major::Row, 1, 1, vec![1, 1], vec![0]).unwrap_err();
-    assert_eq!(
-        error,
-        SparseError::Structure(StructureError::FirstPointerNotZero { actual: 1 })
-    );
+    assert_eq!(error, StructureError::FirstPointerNotZero { actual: 1 });
     assert_eq!(
         error.to_string(),
         "first sparse pointer must be zero, got 1"
     );
 
-    assert!(error.source().is_some_and(|e| e.is::<StructureError>()));
     let solve = SolveError::from(error);
     let source = solve.source().unwrap().downcast_ref::<StructureError>();
     assert_eq!(
@@ -72,11 +68,11 @@ fn sparse_pointer_errors_keep_the_original_offset() {
         CompressedPattern::<u32>::new(Major::Col, 1, 2, vec![0, 1, 0], vec![0]).unwrap_err();
     assert!(matches!(
         error,
-        SparseError::Structure(StructureError::NonMonotonicPointers {
+        StructureError::NonMonotonicPointers {
             lane: 1,
             prev: 1,
             next: 0
-        })
+        }
     ));
 }
 

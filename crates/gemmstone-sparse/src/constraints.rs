@@ -1,5 +1,5 @@
 //! Structural Jacobian coloring, fixed-size block assembly and contact solves.
-use crate::{CompressedPattern, CompressedView, Major, SparseError, SparseIndex};
+use crate::{CompressedPattern, CompressedView, Major, SparseIndex};
 use gemmstone_core::{NumericError, SolveError, StructureError};
 
 /// Greedy column groups for a Jacobian in CSC order. Columns of the same
@@ -12,13 +12,12 @@ pub struct ColumnColoring {
 
 impl ColumnColoring {
     /// Color the columns of a CSC pattern in their original order.
-    pub fn new<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Self, SparseError> {
+    pub fn new<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Self, StructureError> {
         if pattern.major() != Major::Col {
             return Err(StructureError::WrongMajor {
                 expected: Major::Col,
                 actual: pattern.major(),
-            }
-            .into());
+            });
         }
         let mut used = vec![Vec::<usize>::new(); pattern.nrows()];
         let mut marks = vec![usize::MAX; pattern.ncols()];
@@ -61,19 +60,18 @@ pub struct BlockCsr<const B: usize> {
 
 impl<const B: usize> BlockCsr<B> {
     /// Allocate a zero-filled `B × B` block for each stored entry in a CSR pattern.
-    pub fn zeros(pattern: CompressedPattern) -> Result<Self, SparseError> {
+    pub fn zeros(pattern: CompressedPattern) -> Result<Self, StructureError> {
         if pattern.major() != Major::Row {
             return Err(StructureError::WrongMajor {
                 expected: Major::Row,
                 actual: pattern.major(),
-            }
-            .into());
+            });
         }
         if B == 0
             || pattern.nrows().checked_mul(B).is_none()
             || pattern.ncols().checked_mul(B).is_none()
         {
-            return Err(StructureError::IndexOverflow.into());
+            return Err(StructureError::IndexOverflow);
         }
         Ok(Self {
             blocks: vec![[[0.0; B]; B]; pattern.nnz()],
@@ -97,11 +95,18 @@ impl<const B: usize> BlockCsr<B> {
     }
 
     /// Overwrite `y` with the product of this matrix and the block vector `x`.
-    pub fn apply(&self, x: &[[f64; B]], y: &mut [[f64; B]]) -> Result<(), SparseError> {
-        let expected = (self.pattern.ncols(), self.pattern.nrows());
-        let actual = (x.len(), y.len());
-        if actual != expected {
-            return Err(SolveError::DimensionMismatch { expected, actual }.into());
+    pub fn apply(&self, x: &[[f64; B]], y: &mut [[f64; B]]) -> Result<(), SolveError> {
+        if x.len() != self.pattern.ncols() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.pattern.ncols(), 1),
+                actual: (x.len(), 1),
+            });
+        }
+        if y.len() != self.pattern.nrows() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.pattern.nrows(), 1),
+                actual: (y.len(), 1),
+            });
         }
         for (i, out) in y.iter_mut().enumerate() {
             out.fill(0.0);
@@ -118,7 +123,7 @@ impl<const B: usize> BlockCsr<B> {
     }
 
     /// Expand into a scalar CSC for symbolic analysis and direct solves.
-    pub fn to_csc(&self) -> Result<crate::CompressedMat<f64>, SparseError> {
+    pub fn to_csc(&self) -> Result<crate::CompressedMat<f64>, StructureError> {
         let mut coo = crate::Coo::new(self.pattern.nrows() * B, self.pattern.ncols() * B);
         for i in 0..self.pattern.nrows() {
             for k in self.pattern.lane_range(i) {

@@ -17,8 +17,8 @@ use gemmstone_krylov::{
 use gemmstone_sparse::{
     Accum, Complex, CompressedPattern, ConjTrans, Coo, Executor, Float, IdentityPreconditioner,
     JacobiPreconditioner, KernelScalar, LuOptions, Major, MemBuffer, MemStack, One, RefactorStatus,
-    RefinementStatus, SolveError, SparseError, SparseIndex, SparseLu, SymbolicLu, VectorView,
-    VectorViewMut, Zero, sparse_componentwise_backward_error, spmm, spmv,
+    RefinementStatus, SolveError, SparseIndex, SparseLu, SymbolicLu, VectorView, VectorViewMut,
+    Zero, sparse_componentwise_backward_error, spmm, spmv,
 };
 
 trait TestField: KernelScalar + gemmstone_dense::GemmScalar {
@@ -56,17 +56,17 @@ fn compressed_pattern_validation_and_zero_copy_transpose() {
     // Reject unsorted indices
     assert_eq!(
         CompressedPattern::<u32>::new(Major::Col, 3, 2, vec![0, 2, 2], vec![2, 0]).unwrap_err(),
-        SparseError::Structure(StructureError::UnsortedIndices { lane: 0 })
+        StructureError::UnsortedIndices { lane: 0 }
     );
     // Reject duplicate indices
     assert_eq!(
         CompressedPattern::<u32>::new(Major::Col, 3, 2, vec![0, 2, 2], vec![1, 1]).unwrap_err(),
-        SparseError::Structure(StructureError::DuplicateIndex { lane: 0, index: 1 })
+        StructureError::DuplicateIndex { lane: 0, index: 1 }
     );
     // Reject out-of-bounds index
     assert_eq!(
         CompressedPattern::<u32>::new(Major::Row, 2, 3, vec![0, 1, 1], vec![3]).unwrap_err(),
-        SparseError::Structure(StructureError::IndexOutOfBounds { index: 3, bound: 3 })
+        StructureError::IndexOutOfBounds { index: 3, bound: 3 }
     );
 
     // COO duplicate merging + StampMap + O(1) zero-copy transpose
@@ -1518,7 +1518,7 @@ fn ordering_and_matching_check_the_pattern_contract() {
     use gemmstone_sparse::{amd_order, btf_decompose, colamd_order, max_transversal};
 
     let csr = CompressedPattern::new(Major::Row, 1, 1, vec![0usize, 1], vec![0]).unwrap();
-    let wrong_major = SparseError::Structure(StructureError::WrongMajor {
+    let wrong_major = SolveError::Structure(StructureError::WrongMajor {
         expected: Major::Col,
         actual: Major::Row,
     });
@@ -1535,7 +1535,7 @@ fn ordering_and_matching_check_the_pattern_contract() {
         vec![0, isize::MAX as usize - 1],
     )
     .unwrap();
-    let rectangular = SparseError::Solve(SolveError::NonSquare);
+    let rectangular = SolveError::NonSquare;
     assert_eq!(amd_order(&tall).unwrap_err(), rectangular);
     assert_eq!(btf_decompose(&tall).unwrap_err(), rectangular);
     assert_eq!(max_transversal(&tall).unwrap_err(), rectangular);

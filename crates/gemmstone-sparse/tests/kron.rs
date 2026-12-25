@@ -1,5 +1,5 @@
 use gemmstone_dense::{Col, Lu};
-use gemmstone_sparse::{Coo, KronWorkspace, SolveError, SparseError};
+use gemmstone_sparse::{Coo, KronWorkspace, SolveError};
 #[test]
 fn nonsymmetric_condensation_and_recovery_match_full_lu() {
     let mut coo = Coo::<f64, u32>::new(4, 4);
@@ -59,6 +59,6 @@ fn ports_only_and_interior_only() {
     assert_eq!(out, [1., 1.]);
     assert!(matches!(
         ws.condense(a.pattern().filled(f64::NAN).as_view()),
-        Err(SparseError::Solve(SolveError::NonFinite))
+        Err(SolveError::NonFinite)
     ));
 }

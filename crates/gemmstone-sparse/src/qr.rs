@@ -101,10 +101,17 @@ impl SparseQr {
 
     /// Solve into caller storage and return the residual 2-norm.
     pub fn solve_into(&self, rhs: &[f64], x: &mut [f64]) -> Result<f64, SolveError> {
-        let expected = (self.rows, self.upper.len());
-        let actual = (rhs.len(), x.len());
-        if expected != actual {
-            return Err(SolveError::DimensionMismatch { expected, actual });
+        if rhs.len() != self.rows {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.rows, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+        if x.len() != self.upper.len() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.upper.len(), 1),
+                actual: (x.len(), 1),
+            });
         }
         if rhs.iter().any(|v| !v.is_finite()) {
             return Err(NumericError::NonFinite.into());

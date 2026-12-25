@@ -35,7 +35,6 @@ pub mod cholesky;
 pub mod compressed;
 pub mod constraints;
 pub mod coo;
-pub mod error;
 pub mod index;
 pub mod iterative;
 pub mod kron;
@@ -53,7 +52,6 @@ pub use cholesky::{
 pub use compressed::{CompressedMat, CompressedPattern, CompressedView, Major, PatternValues};
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, PatternBuilder, StampMap, StampSlot};
-pub use error::SparseError;
 pub use gemmstone_core::{
     Accum, Arithmetic, Complex, ConjTrans, Conjugate, Elementary, Executor, Factorization, Field,
     Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError, Magnitude, MatrixView,

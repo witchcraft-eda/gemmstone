@@ -1,6 +1,5 @@
 //! Triplet (COO) sparse assembly and pattern-locked EDA stamping (`StampMap`, `StampSlot`).
 use crate::compressed::{CompressedMat, CompressedPattern, Major};
-use crate::error::SparseError;
 use crate::index::SparseIndex;
 use gemmstone_core::{KernelScalar, ProductAccumulator, StructureError};
 
@@ -109,7 +108,7 @@ impl StampMap {
 /// let (mut matrix, map) = coo.compile_csc()?;
 /// matrix.try_stamp(map.slot(i), -1.0)?;
 /// assert_eq!(matrix.values(), &[6.0]);
-/// # Ok::<(), gemmstone_sparse::SparseError>(())
+/// # Ok::<(), gemmstone_sparse::StructureError>(())
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coo<T, I: SparseIndex = usize> {
@@ -185,20 +184,18 @@ impl<T, I: SparseIndex> Coo<T, I> {
 
     /// Fallible version of [`Self::push`].
     #[inline]
-    pub fn try_push(&mut self, row: usize, col: usize, value: T) -> Result<usize, SparseError> {
+    pub fn try_push(&mut self, row: usize, col: usize, value: T) -> Result<usize, StructureError> {
         if row >= self.nrows {
             return Err(StructureError::IndexOutOfBounds {
                 index: row,
                 bound: self.nrows,
-            }
-            .into());
+            });
         }
         if col >= self.ncols {
             return Err(StructureError::IndexOutOfBounds {
                 index: col,
                 bound: self.ncols,
-            }
-            .into());
+            });
         }
         let r = I::try_from_usize(row).ok_or(StructureError::IndexOverflow)?;
         let c = I::try_from_usize(col).ok_or(StructureError::IndexOverflow)?;
@@ -210,7 +207,7 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// Compile into a sorted, duplicate-summed CSC [`CompressedMat`] and its [`StampMap`].
-    pub fn compile_csc(self) -> Result<(CompressedMat<T, I>, StampMap), SparseError>
+    pub fn compile_csc(self) -> Result<(CompressedMat<T, I>, StampMap), StructureError>
     where
         T: KernelScalar,
     {
@@ -218,14 +215,14 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// Compile into a sorted, duplicate-summed CSR [`CompressedMat`] and its [`StampMap`].
-    pub fn compile_csr(self) -> Result<(CompressedMat<T, I>, StampMap), SparseError>
+    pub fn compile_csr(self) -> Result<(CompressedMat<T, I>, StampMap), StructureError>
     where
         T: KernelScalar,
     {
         self.compile(Major::Row)
     }
 
-    fn compile(self, major: Major) -> Result<(CompressedMat<T, I>, StampMap), SparseError>
+    fn compile(self, major: Major) -> Result<(CompressedMat<T, I>, StampMap), StructureError>
     where
         T: KernelScalar,
     {
@@ -249,13 +246,13 @@ impl<T, I: SparseIndex> Coo<T, I> {
         &self,
         major: Major,
         mut emit: impl FnMut(&[usize]),
-    ) -> Result<(CompressedPattern<I>, StampMap), SparseError> {
+    ) -> Result<(CompressedPattern<I>, StampMap), StructureError> {
         if self.nrows > I::MAX_USIZE
             || self.ncols > I::MAX_USIZE
             || self.nrows.checked_add(1).is_none()
             || self.ncols.checked_add(1).is_none()
         {
-            return Err(StructureError::IndexOverflow.into());
+            return Err(StructureError::IndexOverflow);
         }
         let (major_dim, _) = match major {
             Major::Col => (self.ncols, self.nrows),
@@ -330,7 +327,7 @@ impl<I: SparseIndex> PatternBuilder<I> {
         Self(Coo::with_capacity(rows, cols, capacity))
     }
     /// Record a location, returning its index in the eventual stamp map.
-    pub fn try_push(&mut self, row: usize, col: usize) -> Result<usize, SparseError> {
+    pub fn try_push(&mut self, row: usize, col: usize) -> Result<usize, StructureError> {
         self.0.try_push(row, col, ())
     }
     /// Record an in-bounds location. Panics for invalid indices.
@@ -338,11 +335,11 @@ impl<I: SparseIndex> PatternBuilder<I> {
         self.0.push(row, col, ())
     }
     /// Compile sorted, duplicate-free columns and a map of every input location.
-    pub fn compile_csc(self) -> Result<(CompressedPattern<I>, StampMap), SparseError> {
+    pub fn compile_csc(self) -> Result<(CompressedPattern<I>, StampMap), StructureError> {
         self.0.compile_structure(Major::Col, |_| {})
     }
     /// Compile sorted, duplicate-free rows and a map of every input location.
-    pub fn compile_csr(self) -> Result<(CompressedPattern<I>, StampMap), SparseError> {
+    pub fn compile_csr(self) -> Result<(CompressedPattern<I>, StampMap), StructureError> {
         self.0.compile_structure(Major::Row, |_| {})
     }
 }
@@ -399,28 +396,22 @@ impl<'de, T: serde::Deserialize<'de>, I: SparseIndex + serde::Deserialize<'de>>
             || raw.nrows.checked_add(1).is_none()
             || raw.ncols.checked_add(1).is_none()
         {
-            return Err(serde::de::Error::custom(SparseError::Structure(
-                StructureError::IndexOverflow,
-            )));
+            return Err(serde::de::Error::custom(StructureError::IndexOverflow));
         }
         for (&r, &c) in raw.rows.iter().zip(&raw.cols) {
             let ru = r.to_usize();
             if ru >= raw.nrows {
-                return Err(serde::de::Error::custom(SparseError::Structure(
-                    StructureError::IndexOutOfBounds {
-                        index: ru,
-                        bound: raw.nrows,
-                    },
-                )));
+                return Err(serde::de::Error::custom(StructureError::IndexOutOfBounds {
+                    index: ru,
+                    bound: raw.nrows,
+                }));
             }
             let cu = c.to_usize();
             if cu >= raw.ncols {
-                return Err(serde::de::Error::custom(SparseError::Structure(
-                    StructureError::IndexOutOfBounds {
-                        index: cu,
-                        bound: raw.ncols,
-                    },
-                )));
+                return Err(serde::de::Error::custom(StructureError::IndexOutOfBounds {
+                    index: cu,
+                    bound: raw.ncols,
+                }));
             }
         }
         Ok(Self {

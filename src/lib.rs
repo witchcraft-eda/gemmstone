@@ -132,5 +132,5 @@ pub mod sparse {
 pub use sparse::{
     BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, CompressedMat,
     CompressedPattern, CompressedView, Coo, PatternBuilder, PatternValues, SparseCholesky,
-    SparseError, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
+    SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
 };

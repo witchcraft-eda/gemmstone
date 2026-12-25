@@ -30,15 +30,7 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedView<'_, T, I> {
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<(), gemmstone_core::SolveError> {
-        Ok(spmv_with_executor(
-            *self,
-            ConjTrans::NoTrans,
-            x,
-            y,
-            accum,
-            alpha,
-            exec,
-        )?)
+        spmv_with_executor(*self, ConjTrans::NoTrans, x, y, accum, alpha, exec)
     }
 
     fn apply_trans(
@@ -51,7 +43,7 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedView<'_, T, I> {
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        Ok(spmv_with_executor(*self, trans, x, y, accum, alpha, exec)?)
+        spmv_with_executor(*self, trans, x, y, accum, alpha, exec)
     }
 
     fn apply_block(
@@ -64,7 +56,7 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedView<'_, T, I> {
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        Ok(spmm_with_executor(*self, trans, x, y, accum, alpha, exec)?)
+        spmm_with_executor(*self, trans, x, y, accum, alpha, exec)
     }
 }
 
@@ -102,15 +94,7 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedMat<T, I> {
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        Ok(spmv_with_executor(
-            self.as_view(),
-            trans,
-            x,
-            y,
-            accum,
-            alpha,
-            exec,
-        )?)
+        spmv_with_executor(self.as_view(), trans, x, y, accum, alpha, exec)
     }
 
     fn apply_block(
@@ -123,15 +107,7 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedMat<T, I> {
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        Ok(spmm_with_executor(
-            self.as_view(),
-            trans,
-            x,
-            y,
-            accum,
-            alpha,
-            exec,
-        )?)
+        spmm_with_executor(self.as_view(), trans, x, y, accum, alpha, exec)
     }
 }
 
