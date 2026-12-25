@@ -322,4 +322,14 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
     pub fn is_positive_definite(&self) -> bool {
         self.numeric.is_positive_definite()
     }
+
+    /// Whether the current factorization used `2 × 2` Bunch–Kaufman pivots.
+    pub fn has_2x2_pivots(&self) -> bool {
+        self.numeric.has_2x2_pivots()
+    }
+
+    /// Number of `2 × 2` Hermitian diagonal pivot blocks in the current factorization.
+    pub fn num_2x2_pivots(&self) -> usize {
+        self.numeric.num_2x2_pivots()
+    }
 }

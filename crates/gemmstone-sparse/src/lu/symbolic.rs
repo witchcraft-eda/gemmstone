@@ -8,7 +8,9 @@ use crate::lu::btf::{
     btf_decompose_weighted_with_scratch, btf_decompose_with_scratch, btf_scratch_req,
     btf_weighted_scratch_req,
 };
-use crate::lu::ordering::{amd_order_raw, colamd_order_raw, rcm_order_raw};
+use crate::lu::ordering::{
+    amd_order_raw, colamd_order_raw, nested_dissection_order_raw, rcm_order_raw,
+};
 use crate::lu::{Ordering, SymbolicLuOptions};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemBuffer, MemStack, SolveError, StackReq, StructureError,
@@ -446,6 +448,9 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 Ordering::Amd => amd_order_raw(rem, &local_ptrs, &local_rows),
                 Ordering::Colamd => colamd_order_raw(rem, rem, &local_ptrs, &local_rows),
                 Ordering::Rcm => rcm_order_raw(rem, &local_ptrs, &local_rows),
+                Ordering::NestedDissection => {
+                    nested_dissection_order_raw(rem, &local_ptrs, &local_rows)
+                }
                 Ordering::Natural => unreachable!(),
             };
             for &pk in &perm {
@@ -793,11 +798,17 @@ impl<I: SparseIndex> SymbolicLu<I> {
                         }
                         block_supernodes[b] = spans;
                     }
-                    Ordering::Amd | Ordering::Colamd | Ordering::Rcm => {
+                    Ordering::Amd
+                    | Ordering::Colamd
+                    | Ordering::Rcm
+                    | Ordering::NestedDissection => {
                         let perm = match options.ordering {
                             Ordering::Amd => amd_order_raw(bs, &local_ptrs, &local_rows),
                             Ordering::Colamd => colamd_order_raw(bs, bs, &local_ptrs, &local_rows),
                             Ordering::Rcm => rcm_order_raw(bs, &local_ptrs, &local_rows),
+                            Ordering::NestedDissection => {
+                                nested_dissection_order_raw(bs, &local_ptrs, &local_rows)
+                            }
                             Ordering::Natural => unreachable!(),
                         };
                         old_rows[..bs].copy_from_slice(&row_perm[start..end]);

@@ -5,9 +5,9 @@
 //!   A nonpositive pivot produces [`gemmstone_core::NumericError::NotPositiveDefinite`].
 //!   Inconsistent triangles or a non-real diagonal produce [`gemmstone_core::NumericError::NotHermitian`].
 //! - [`SparseLdlt`] computes `P A Pᵀ = L D Lᴴ` with unit lower triangular `L`
-//!   and real scalar pivots. It supports quasi-definite and saddle-point
-//!   systems when elimination produces nonzero pivots. Use [`crate::SparseLu`]
-//!   for indefinite systems requiring 2 × 2 pivots.
+//!   and block-diagonal `D` (`1 × 1` real and `2 × 2` Hermitian Bunch–Kaufman pivots),
+//!   supporting positive-definite, quasi-definite, saddle-point, and general symmetric/Hermitian
+//!   indefinite systems.
 
 pub(crate) mod numeric;
 mod workspace;

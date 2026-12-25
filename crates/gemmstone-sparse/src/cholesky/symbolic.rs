@@ -5,7 +5,7 @@ use crate::cholesky::CholeskyOptions;
 use crate::compressed::{CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::Ordering;
-use crate::lu::ordering::{amd_order_raw, rcm_order_raw};
+use crate::lu::ordering::{amd_order_raw, nested_dissection_order_raw, rcm_order_raw};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemStack, SolveError, StackReq, StructureError,
 };
@@ -231,11 +231,24 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                     p
                 }
             }
+            Ordering::NestedDissection => {
+                let raw = nested_dissection_order_raw(n, ptrs, indices);
+                if primal_count == n || primal_count == 0 {
+                    raw
+                } else {
+                    let mut p: Vec<usize> = raw.iter().copied().filter(|&v| is_primal[v]).collect();
+                    p.extend(raw.into_iter().filter(|&v| !is_primal[v]));
+                    p
+                }
+            }
         };
 
-        // When using AMD on a full-primal graph, post-order the elimination tree so every
-        // subtree of `L` occupies contiguous columns for cache-optimal up-looking traversal.
-        if ordering == Ordering::Amd && (primal_count == n || primal_count == 0) && n > 2 {
+        // When using AMD or Nested Dissection on a full-primal graph, post-order the elimination
+        // tree so every subtree of `L` occupies contiguous columns for cache-optimal traversal.
+        if matches!(ordering, Ordering::Amd | Ordering::NestedDissection)
+            && (primal_count == n || primal_count == 0)
+            && n > 2
+        {
             let post = compute_permuted_etree_postorder(n, ptrs, indices, &perm);
             let old_perm = perm;
             perm = post.into_iter().map(|p| old_perm[p]).collect();

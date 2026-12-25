@@ -33,7 +33,7 @@ pub use numeric::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
-pub use ordering::{amd_order, colamd_order, rcm_order};
+pub use ordering::{amd_order, colamd_order, nested_dissection_order, rcm_order};
 pub use staged::{StagedLuPlan, StagedLuWorkspace, StagedSparseLu};
 pub use symbolic::SymbolicLu;
 
@@ -69,6 +69,9 @@ pub enum Ordering {
     Colamd,
     /// Reverse Cuthill–McKee bandwidth-reducing ordering on the symmetrized graph `A + A^T`.
     Rcm,
+    /// Recursive Nested Dissection ordering on the symmetrized graph `A + A^T`
+    /// (minimizes fill-in and maximizes elimination-tree parallelism on 2D/3D PDE meshes).
+    NestedDissection,
 }
 
 /// Ordering choices fixed for the lifetime of a symbolic analysis.

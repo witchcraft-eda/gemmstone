@@ -69,26 +69,40 @@ pub struct SparseCholesky<T: KernelScalar, I: SparseIndex = usize> {
     _marker: std::marker::PhantomData<I>,
 }
 
+/// Dynamic sparse symmetric/Hermitian Bunch–Kaufman `P A Pᵀ = L D Lᴴ` factor with
+/// `1 × 1` and `2 × 2` Hermitian diagonal blocks, used automatically by [`SparseLdlt`]
+/// whenever a zero or numerically unstable `1 × 1` pivot is encountered.
+#[derive(Clone, Debug)]
+struct DynamicBkFactor<T: KernelScalar> {
+    perm: Vec<usize>,
+    l_col_ptrs: Vec<usize>,
+    l_row_indices: Vec<usize>,
+    l_values: Vec<T>,
+    d: Vec<T::Real>,
+    d_off: Vec<T>,
+    pivot_size: Vec<u8>,
+    num_2x2: usize,
+}
+
 /// Direct sparse symmetric/Hermitian `P A Pᵀ = L D Lᴴ` factorization with unit
-/// lower-triangular `L` and real `1 × 1` diagonal `D` supporting SPD/HPD,
-/// symmetric/Hermitian quasi-definite, and KKT / MNA saddle-point systems without heap
-/// allocation during `refactor` or `solve_in_place`.
+/// lower-triangular `L` and block-diagonal `D` (`1 × 1` real and `2 × 2` Hermitian blocks).
 ///
-/// ## `1 × 1` Pivot-Free Requirements
-/// `SparseLdlt` uses static symmetric ordering without dynamic `2 × 2` Bunch–Kaufman
-/// pivoting: every eliminated step `k` requires a nonzero real scalar pivot `D[k] ≠ 0`.
-/// Zero-diagonal saddle-point constraint rows (such as ideal MNA voltage-source or inductor
-/// branches) must receive nonzero Schur-complement fill-in from previously eliminated primal
-/// blocks; use [`SymbolicCholesky::analyze_matrix`] or [`SymbolicCholesky::analyze_with_dual_mask`]
-/// when constraint rows pre-allocate a numerical `0.0` diagonal stamp slot. General symmetric
-/// indefinite matrices requiring `2 × 2` pivots (e.g. `[[0, 1], [1, 0]]` with no nonzero
-/// primal diagonal) return [`SolveError::singular`] and should be factored with [`crate::SparseLu`].
+/// ## Static Fast Path vs. Dynamic `2 × 2` Bunch–Kaufman Pivoting
+/// - On SPD/HPD, quasi-definite, and saddle-point systems whose static elimination produces
+///   well-conditioned `1 × 1` pivots, `SparseLdlt` runs on the static [`SymbolicCholesky`]
+///   CSC structure with **zero heap allocations** in `refactor` and `solve_in_place`.
+/// - When a zero or numerically unstable `1 × 1` pivot is encountered (such as general
+///   indefinite systems, `[[0, 1], [1, 0]]`, or KKT saddle-point systems with singular/zero
+///   primal blocks), `SparseLdlt` automatically falls back to sparse threshold Bunch–Kaufman
+///   pivoting with `1 × 1` and `2 × 2` Hermitian diagonal blocks, exact inertia reporting,
+///   and zero-allocation `solve_in_place`.
 #[derive(Clone, Debug)]
 pub struct SparseLdlt<T: KernelScalar, I: SparseIndex = usize> {
     state: FactorState,
     n: usize,
     d: Vec<T::Real>,
     l_values: Vec<T>,
+    bk: Option<DynamicBkFactor<T>>,
     _marker: std::marker::PhantomData<I>,
 }
 
@@ -533,6 +547,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
             n: symbolic.nrows(),
             d: vec![T::Real::ZERO; symbolic.nrows()],
             l_values: vec![T::ZERO; symbolic.l_nnz()],
+            bk: None,
             _marker: std::marker::PhantomData,
         };
         ldlt.refactor(mat, symbolic, exec, stack)?;
@@ -610,9 +625,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
 
         let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
         let eps_imag_scale = T::Real::EPSILON * imag_scale;
+        let tiny_pivot_tol = T::Real::EPSILON * T::Real::from_f64(1e4);
 
         self.state.valid = false;
-        for k in 0..n {
+        self.bk = None;
+        let mut needs_bk = false;
+
+        'static_path: for k in 0..n {
             if k % 128 == 0 {
                 exec.check_cancelled()?;
             }
@@ -654,7 +673,8 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 let dj = self.d[j];
                 let l_kj = KernelScalar::div_fast(wj.conj(), T::from_real(dj));
                 if !l_kj.is_finite() {
-                    return Err(SolveError::OutOfRange);
+                    needs_bk = true;
+                    break 'static_path;
                 }
                 self.l_values[col_end] = l_kj;
                 col_cursor[j] = col_end + 1;
@@ -667,7 +687,8 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 }
                 d_k -= upd_re;
                 if !d_k.is_finite() {
-                    return Err(SolveError::NonFinite);
+                    needs_bk = true;
+                    break 'static_path;
                 }
             }
 
@@ -682,10 +703,22 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 }
             }
 
-            if d_k == T::Real::ZERO {
-                return Err(SolveError::singular(symbolic.perm()[k]));
+            let has_lower_coupling = symbolic.l_col_ptrs[k + 1] > symbolic.l_col_ptrs[k];
+            let unstable_1x1 = d_k == T::Real::ZERO
+                || (has_lower_coupling
+                    && d_k.abs() <= tiny_pivot_tol * schur_scale.max(max_diag_abs));
+            if unstable_1x1 {
+                needs_bk = true;
+                break 'static_path;
             }
             self.d[k] = d_k;
+        }
+
+        if needs_bk {
+            let bk = factor_sparse_bunch_kaufman(vals, symbolic, eps_imag_scale, exec)?;
+            self.bk = Some(bk);
+            self.state.valid = true;
+            return Ok(());
         }
 
         debug_assert_eq!(&*col_cursor, &symbolic.l_col_ptrs[1..]);
@@ -699,25 +732,111 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         self.state.valid
     }
 
+    /// Returns `true` if the current factorization used `2 × 2` Bunch–Kaufman pivots.
+    #[inline]
+    pub fn has_2x2_pivots(&self) -> bool {
+        self.is_valid() && self.bk.as_ref().is_some_and(|bk| bk.num_2x2 > 0)
+    }
+
+    /// Number of `2 × 2` Hermitian diagonal pivot blocks in the current factorization.
+    #[inline]
+    pub fn num_2x2_pivots(&self) -> usize {
+        if !self.is_valid() {
+            return 0;
+        }
+        self.bk.as_ref().map_or(0, |bk| bk.num_2x2)
+    }
+
     /// Real diagonal pivots `D` of `P A Pᵀ = L D Lᴴ`.
     #[inline]
     pub fn d(&self) -> &[T::Real] {
-        if self.is_valid() { &self.d } else { &[] }
+        if !self.is_valid() {
+            return &[];
+        }
+        match &self.bk {
+            Some(bk) => &bk.d,
+            None => &self.d,
+        }
     }
 
     /// Strict lower-triangular CSC nonzero values of unit-diagonal `L`.
     #[inline]
     pub fn l_values(&self) -> &[T] {
-        if self.is_valid() { &self.l_values } else { &[] }
+        if !self.is_valid() {
+            return &[];
+        }
+        match &self.bk {
+            Some(bk) => &bk.l_values,
+            None => &self.l_values,
+        }
     }
 
-    /// Matrix inertia `(num_positive, num_negative, num_zero)` from Sylvester's law of inertia.
+    /// Matrix inertia `(num_positive, num_negative, num_zero)` from Sylvester's law of inertia,
+    /// accounting for both `1 × 1` and `2 × 2` Hermitian diagonal blocks.
     /// Counts are all zero when no valid pivots are available.
     pub fn inertia(&self) -> (usize, usize, usize) {
+        if !self.is_valid() {
+            return (0, 0, 0);
+        }
+
         let mut pos = 0usize;
         let mut neg = 0usize;
         let mut zero = 0usize;
-        for &di in self.d() {
+
+        if let Some(bk) = &self.bk {
+            let mut k = 0usize;
+            while k < self.n {
+                if bk.pivot_size[k] == 2 {
+                    let d0 = bk.d[k];
+                    let d1 = bk.d[k + 1];
+                    let e = bk.d_off[k];
+                    let scale = d0.abs().max(d1.abs()).max(e.abs());
+                    if scale == T::Real::ZERO {
+                        zero += 2;
+                    } else {
+                        let inv = KernelScalar::div_fast(T::Real::ONE, scale);
+                        let a = d0 * inv;
+                        let b = d1 * inv;
+                        let es = e.scale(inv);
+                        let det = a * b - es.abs_sq();
+                        let tr = a + b;
+                        if det < T::Real::ZERO {
+                            pos += 1;
+                            neg += 1;
+                        } else if det > T::Real::ZERO {
+                            if tr > T::Real::ZERO {
+                                pos += 2;
+                            } else {
+                                neg += 2;
+                            }
+                        } else {
+                            zero += 1;
+                            if tr > T::Real::ZERO {
+                                pos += 1;
+                            } else if tr < T::Real::ZERO {
+                                neg += 1;
+                            } else {
+                                zero += 1;
+                            }
+                        }
+                    }
+                    k += 2;
+                } else {
+                    let di = bk.d[k];
+                    if di > T::Real::ZERO {
+                        pos += 1;
+                    } else if di < T::Real::ZERO {
+                        neg += 1;
+                    } else {
+                        zero += 1;
+                    }
+                    k += 1;
+                }
+            }
+            return (pos, neg, zero);
+        }
+
+        for &di in &self.d {
             if di > T::Real::ZERO {
                 pos += 1;
             } else if di < T::Real::ZERO {
@@ -729,10 +848,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         (pos, neg, zero)
     }
 
-    /// Return `true` if all diagonal pivots `D_k > 0`.
+    /// Return `true` if all eigenvalues of `D` are strictly positive.
     #[inline]
     pub fn is_positive_definite(&self) -> bool {
-        self.is_valid() && self.d.iter().all(|&di| di > T::Real::ZERO)
+        self.is_valid() && self.inertia() == (self.n, 0, 0)
     }
 
     /// Stage 4: Solve `A * X = B` in place across single or multiple right-hand side columns
@@ -763,6 +882,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                     return Err(SolveError::NonFinite);
                 }
             }
+        }
+
+        if let Some(bk) = &self.bk {
+            return solve_bk_in_place(bk, n, rhs, exec, stack);
         }
 
         let perm = symbolic.perm();
@@ -978,6 +1101,478 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
             |_trans, v, sub_stack| self.solve_vec_in_place(symbolic, v, exec, sub_stack),
         )
     }
+}
+
+/// Solve a `2 × 2` Hermitian block `[[d0, conj(e)], [e, d1]] [y0, y1]^T = [z0, z1]^T`
+/// with scaling to avoid intermediate overflow.
+#[inline]
+fn solve_2x2_hermitian_block<T: KernelScalar>(
+    d0: T::Real,
+    d1: T::Real,
+    e: T,
+    z0: T,
+    z1: T,
+) -> Result<(T, T), SolveError> {
+    let scale = d0.abs().max(d1.abs()).max(e.abs());
+    if scale == T::Real::ZERO {
+        return Err(SolveError::singular(0));
+    }
+
+    let inv_s = KernelScalar::div_fast(T::Real::ONE, scale);
+    let a = d0 * inv_s;
+    let b = d1 * inv_s;
+    let es = e.scale(inv_s);
+    let det = a * b - es.abs_sq();
+    if det == T::Real::ZERO || !det.is_finite() {
+        return Err(SolveError::OutOfRange);
+    }
+
+    let num0 = Arithmetic::mul_add(-es.conj(), z1, z0.scale(b));
+    let num1 = Arithmetic::mul_add(-es, z0, z1.scale(a));
+    let det_t = T::from_real(det);
+    let scale_t = T::from_real(scale);
+
+    let y0 = gemmstone_core::checked_div_field(
+        gemmstone_core::checked_div_field(num0, det_t)?,
+        scale_t,
+    )?;
+    let y1 = gemmstone_core::checked_div_field(
+        gemmstone_core::checked_div_field(num1, det_t)?,
+        scale_t,
+    )?;
+
+    Ok((y0, y1))
+}
+
+fn solve_bk_in_place<T: KernelScalar>(
+    bk: &DynamicBkFactor<T>,
+    n: usize,
+    mut rhs: MatrixViewMut<'_, T>,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let nrhs = rhs.ncols();
+    let (mut work, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+    for col in 0..nrhs {
+        exec.check_cancelled()?;
+        for (k, &orig) in bk.perm.iter().enumerate() {
+            work[k] = rhs[(orig, col)];
+        }
+
+        // 1. Forward solve: unit-lower L * Z = P * b.
+        for j in 0..n {
+            if j % 128 == 0 {
+                exec.check_cancelled()?;
+            }
+            let zj = work[j];
+            if zj != T::ZERO {
+                let neg_zj = -zj;
+                for pos in bk.l_col_ptrs[j]..bk.l_col_ptrs[j + 1] {
+                    let i = bk.l_row_indices[pos];
+                    work[i] = Arithmetic::mul_add(bk.l_values[pos], neg_zj, work[i]);
+                }
+            }
+        }
+
+        // 2. Block-diagonal solve: D * Y = Z (1x1 and 2x2 Hermitian blocks).
+        let mut j = 0usize;
+        while j < n {
+            if j.is_multiple_of(128) {
+                exec.check_cancelled()?;
+            }
+            if bk.pivot_size[j] == 2 {
+                let (y0, y1) = solve_2x2_hermitian_block(
+                    bk.d[j],
+                    bk.d[j + 1],
+                    bk.d_off[j],
+                    work[j],
+                    work[j + 1],
+                )?;
+                work[j] = y0;
+                work[j + 1] = y1;
+                j += 2;
+            } else {
+                work[j] = gemmstone_core::checked_div_field(work[j], T::from_real(bk.d[j]))?;
+                j += 1;
+            }
+        }
+
+        // 3. Backward solve: unit-upper L^H * U = Y.
+        for j in (0..n).rev() {
+            if j % 128 == 0 {
+                exec.check_cancelled()?;
+            }
+            let mut sum = work[j];
+            for pos in bk.l_col_ptrs[j]..bk.l_col_ptrs[j + 1] {
+                let i = bk.l_row_indices[pos];
+                sum = Arithmetic::mul_add(-bk.l_values[pos].conj(), work[i], sum);
+            }
+            if !sum.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+            work[j] = sum;
+        }
+
+        for (k, &orig) in bk.perm.iter().enumerate() {
+            rhs[(orig, col)] = work[k];
+        }
+    }
+
+    Ok(())
+}
+
+/// Sparse symmetric/Hermitian threshold Bunch–Kaufman factorization `P A Pᵀ = L D Lᴴ`
+/// starting from `symbolic`'s fill-reducing ordering.
+fn factor_sparse_bunch_kaufman<T: KernelScalar, I: SparseIndex>(
+    vals: &[T],
+    symbolic: &SymbolicCholesky<I>,
+    eps_imag_scale: T::Real,
+    exec: Executor<'_>,
+) -> Result<DynamicBkFactor<T>, SolveError> {
+    let n = symbolic.nrows();
+    let sym_perm = symbolic.perm();
+
+    let mut diag = vec![T::Real::ZERO; n];
+    let mut diag_imag = vec![T::Real::ZERO; n];
+    let mut local_scale = vec![T::Real::ZERO; n];
+    let mut adj: Vec<Vec<(usize, T)>> = vec![Vec::new(); n];
+
+    // Scatter upper-triangle entries of B = P_sym A P_sym^T into full symmetric active adjacency.
+    for col in 0..n {
+        if col % 128 == 0 {
+            exec.check_cancelled()?;
+        }
+        let b_slice = &symbolic.b_entries[symbolic.b_col_ptrs[col]..symbolic.b_col_ptrs[col + 1]];
+        for entry in b_slice {
+            let row = entry.row.to_usize();
+            let v = gather_entry_value(vals, entry);
+            if row == col {
+                diag[col] = v.real();
+                diag_imag[col] = v.imag();
+                local_scale[col] = local_scale[col].max(v.real().abs());
+            } else {
+                // B[row, col] = v (row < col) => A[col, row] = conj(v), A[row, col] = v.
+                let mag = v.abs();
+                local_scale[row] = local_scale[row].max(mag);
+                local_scale[col] = local_scale[col].max(mag);
+                if v != T::ZERO {
+                    adj[row].push((col, v.conj()));
+                    adj[col].push((row, v));
+                }
+            }
+        }
+    }
+
+    for k in 0..n {
+        if diag_imag[k] != T::Real::ZERO {
+            let imag_tol = eps_imag_scale * local_scale[k].max(diag[k].abs());
+            if diag_imag[k].abs() > imag_tol {
+                return Err(SolveError::NotHermitian);
+            }
+        }
+    }
+
+    // Logical elimination order over initial AMD vertex IDs `0..n`.
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut inv_order: Vec<usize> = (0..n).collect();
+    let mut eliminated = vec![false; n];
+    let mut mark = vec![NONE; n];
+
+    let mut raw_l: Vec<Vec<(usize, T)>> = vec![Vec::new(); n];
+    let mut d = vec![T::Real::ZERO; n];
+    let mut d_off = vec![T::ZERO; n];
+    let mut pivot_size = vec![1u8; n];
+    let mut num_2x2 = 0usize;
+
+    // Sparse threshold parameter u ∈ (0, 1): preserves fill-reducing ordering when diagonals
+    // are reasonable while guaranteeing |det| > (1 - u^2) * omega_1^2 for every 2x2 pivot.
+    let u_thresh = T::Real::from_f64(0.01);
+    let mut k = 0usize;
+
+    while k < n {
+        if k.is_multiple_of(64) {
+            exec.check_cancelled()?;
+        }
+
+        let u = order[k];
+        adj[u].retain(|&(v, val)| !eliminated[v] && val != T::ZERO);
+
+        let mut omega1 = T::Real::ZERO;
+        let mut r_vert = NONE;
+        for &(v, val) in &adj[u] {
+            let a = val.abs();
+            if a > omega1 {
+                omega1 = a;
+                r_vert = v;
+            }
+        }
+
+        let d_u = diag[u];
+        if d_u == T::Real::ZERO && omega1 == T::Real::ZERO {
+            return Err(SolveError::singular(sym_perm[u]));
+        }
+
+        let mut use_2x2 = false;
+        let mut piv_u = u;
+        let mut piv_w = NONE;
+
+        if omega1 > T::Real::ZERO && d_u.abs() < u_thresh * omega1 {
+            adj[r_vert].retain(|&(v, val)| !eliminated[v] && val != T::ZERO);
+            let mut omega_r = T::Real::ZERO;
+            for &(_, val) in &adj[r_vert] {
+                let a = val.abs();
+                if a > omega_r {
+                    omega_r = a;
+                }
+            }
+
+            let d_r = diag[r_vert];
+            if d_u.abs() * omega_r >= u_thresh * omega1 * omega1 {
+                // Accept 1x1 pivot at `u`.
+            } else if d_r.abs() >= u_thresh * omega_r {
+                // Swap step `k` with vertex `r_vert` and accept 1x1 pivot at `r_vert`.
+                let pos_r = inv_order[r_vert];
+                order.swap(k, pos_r);
+                inv_order[order[k]] = k;
+                inv_order[order[pos_r]] = pos_r;
+                piv_u = r_vert;
+            } else {
+                // Accept 2x2 pivot `(u, r_vert)` at steps `(k, k + 1)`.
+                let pos_r = inv_order[r_vert];
+                order.swap(k + 1, pos_r);
+                inv_order[order[k + 1]] = k + 1;
+                inv_order[order[pos_r]] = pos_r;
+                piv_u = u;
+                piv_w = r_vert;
+                use_2x2 = true;
+            }
+        }
+
+        if !use_2x2 {
+            // 1x1 elimination of `piv_u`.
+            eliminated[piv_u] = true;
+            let du = diag[piv_u];
+            if du == T::Real::ZERO || !du.is_finite() {
+                return Err(SolveError::singular(sym_perm[piv_u]));
+            }
+            d[k] = du;
+            pivot_size[k] = 1;
+
+            let col_entries = std::mem::take(&mut adj[piv_u]);
+            let mut front: Vec<(usize, T, T)> = Vec::with_capacity(col_entries.len());
+            let du_t = T::from_real(du);
+
+            for (v, a_vu) in col_entries {
+                if eliminated[v] || a_vu == T::ZERO {
+                    continue;
+                }
+                let l_vu = KernelScalar::div_fast(a_vu, du_t);
+                if !l_vu.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                raw_l[k].push((v, l_vu));
+                front.push((v, a_vu, l_vu));
+            }
+
+            // Rank-1 Hermitian Schur update: A[vi, vj] -= l_vi * conj(a_vj).
+            for &(vi, a_vi, l_vi) in &front {
+                diag[vi] -= KernelScalar::mul_fast(l_vi, a_vi.conj()).real();
+                if !diag[vi].is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+            }
+            for (j_idx, &(vj, a_vj, _)) in front.iter().enumerate() {
+                let adj_vj = &mut adj[vj];
+                adj_vj.retain(|&(v, _)| !eliminated[v]);
+                for (slot, &(v, _)) in adj_vj.iter().enumerate() {
+                    mark[v] = slot;
+                }
+
+                let neg_a_vj_conj = -a_vj.conj();
+                for (i_idx, &(vi, _, l_vi)) in front.iter().enumerate() {
+                    if i_idx == j_idx {
+                        continue;
+                    }
+                    let delta = KernelScalar::mul_fast(l_vi, neg_a_vj_conj);
+                    let slot = mark[vi];
+                    if slot != NONE {
+                        adj_vj[slot].1 += delta;
+                    } else if delta != T::ZERO {
+                        mark[vi] = adj_vj.len();
+                        adj_vj.push((vi, delta));
+                    }
+                }
+
+                for &(v, _) in adj_vj.iter() {
+                    mark[v] = NONE;
+                }
+            }
+
+            k += 1;
+        } else {
+            // 2x2 Hermitian elimination of `(piv_u, piv_w)` at steps `(k, k + 1)`.
+            eliminated[piv_u] = true;
+            eliminated[piv_w] = true;
+
+            let d0 = diag[piv_u];
+            let d1 = diag[piv_w];
+            let mut e_wu = T::ZERO;
+            let col_u = std::mem::take(&mut adj[piv_u]);
+            let col_w = std::mem::take(&mut adj[piv_w]);
+
+            for &(v, val) in &col_u {
+                if v == piv_w {
+                    e_wu = val;
+                    break;
+                }
+            }
+
+            let scale = d0.abs().max(d1.abs()).max(e_wu.abs());
+            if scale == T::Real::ZERO {
+                return Err(SolveError::singular(sym_perm[piv_u]));
+            }
+            let inv_s = KernelScalar::div_fast(T::Real::ONE, scale);
+            let a_s = d0 * inv_s;
+            let b_s = d1 * inv_s;
+            let e_s = e_wu.scale(inv_s);
+            let det_s = a_s * b_s - e_s.abs_sq();
+            if det_s == T::Real::ZERO || !det_s.is_finite() {
+                return Err(SolveError::singular(sym_perm[piv_u]));
+            }
+
+            d[k] = d0;
+            d[k + 1] = d1;
+            d_off[k] = e_wu;
+            pivot_size[k] = 2;
+            pivot_size[k + 1] = 0;
+            num_2x2 += 1;
+
+            // Collect union of active neighbors of `piv_u` and `piv_w` with (a_v_u, a_v_w).
+            let mut union_front: Vec<(usize, T, T, T, T)> =
+                Vec::with_capacity(col_u.len() + col_w.len());
+            for (v, val) in col_u {
+                if eliminated[v] || val == T::ZERO {
+                    continue;
+                }
+                mark[v] = union_front.len();
+                union_front.push((v, val, T::ZERO, T::ZERO, T::ZERO));
+            }
+            for (v, val) in col_w {
+                if eliminated[v] || val == T::ZERO {
+                    continue;
+                }
+                let slot = mark[v];
+                if slot != NONE {
+                    union_front[slot].2 = val;
+                } else {
+                    mark[v] = union_front.len();
+                    union_front.push((v, T::ZERO, val, T::ZERO, T::ZERO));
+                }
+            }
+            for &(v, _, _, _, _) in &union_front {
+                mark[v] = NONE;
+            }
+
+            // Compute [L_{v, k}, L_{v, k+1}] = [a_vu, a_vw] * D^{-1}:
+            // L_{v, k}   = (b_s * a_vu - e_s * a_vw) / (scale * det_s)
+            // L_{v, k+1} = (-conj(e_s) * a_vu + a_s * a_vw) / (scale * det_s)
+            let det_t = T::from_real(det_s);
+            let scale_t = T::from_real(scale);
+            for &mut (v, a_vu, a_vw, ref mut l0, ref mut l1) in &mut union_front {
+                let num0 = Arithmetic::mul_add(-e_s, a_vw, a_vu.scale(b_s));
+                let num1 = Arithmetic::mul_add(-e_s.conj(), a_vu, a_vw.scale(a_s));
+                *l0 = KernelScalar::div_fast(KernelScalar::div_fast(num0, det_t), scale_t);
+                *l1 = KernelScalar::div_fast(KernelScalar::div_fast(num1, det_t), scale_t);
+                if !l0.is_finite() || !l1.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                if *l0 != T::ZERO {
+                    raw_l[k].push((v, *l0));
+                }
+                if *l1 != T::ZERO {
+                    raw_l[k + 1].push((v, *l1));
+                }
+            }
+
+            // Rank-2 Hermitian Schur update: A[vi, vj] -= a_vi_u * conj(l_vj_0) + a_vi_w * conj(l_vj_1).
+            for &(vi, a_vi_u, a_vi_w, l_vi_0, l_vi_1) in &union_front {
+                let upd = KernelScalar::mul_fast(a_vi_u, l_vi_0.conj()).real()
+                    + KernelScalar::mul_fast(a_vi_w, l_vi_1.conj()).real();
+                diag[vi] -= upd;
+                if !diag[vi].is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+            }
+            for (j_idx, &(vj, _, _, l_vj_0, l_vj_1)) in union_front.iter().enumerate() {
+                let adj_vj = &mut adj[vj];
+                adj_vj.retain(|&(v, _)| !eliminated[v]);
+                for (slot, &(v, _)) in adj_vj.iter().enumerate() {
+                    mark[v] = slot;
+                }
+
+                let neg_l0_c = -l_vj_0.conj();
+                let neg_l1_c = -l_vj_1.conj();
+                for (i_idx, &(vi, a_vi_u, a_vi_w, _, _)) in union_front.iter().enumerate() {
+                    if i_idx == j_idx {
+                        continue;
+                    }
+                    let delta = Arithmetic::mul_add(
+                        a_vi_u,
+                        neg_l0_c,
+                        KernelScalar::mul_fast(a_vi_w, neg_l1_c),
+                    );
+                    let slot = mark[vi];
+                    if slot != NONE {
+                        adj_vj[slot].1 += delta;
+                    } else if delta != T::ZERO {
+                        mark[vi] = adj_vj.len();
+                        adj_vj.push((vi, delta));
+                    }
+                }
+
+                for &(v, _) in adj_vj.iter() {
+                    mark[v] = NONE;
+                }
+            }
+
+            k += 2;
+        }
+    }
+
+    // Assemble final permuted CSC factor L in finalized elimination coordinates.
+    let mut total_perm = Vec::with_capacity(n);
+    for &v in &order {
+        total_perm.push(sym_perm[v]);
+    }
+
+    let mut l_col_ptrs = Vec::with_capacity(n + 1);
+    let mut l_row_indices = Vec::new();
+    let mut l_values = Vec::new();
+    l_col_ptrs.push(0usize);
+
+    for col_entries in &mut raw_l {
+        for (v, _) in col_entries.iter_mut() {
+            *v = inv_order[*v];
+        }
+        col_entries.sort_unstable_by_key(|&(row, _)| row);
+        for &(row, val) in col_entries.iter() {
+            l_row_indices.push(row);
+            l_values.push(val);
+        }
+        l_col_ptrs.push(l_values.len());
+    }
+
+    Ok(DynamicBkFactor {
+        perm: total_perm,
+        l_col_ptrs,
+        l_row_indices,
+        l_values,
+        d,
+        d_off,
+        pivot_size,
+        num_2x2,
+    })
 }
 
 fn validate_input<T: KernelScalar, I: SparseIndex>(

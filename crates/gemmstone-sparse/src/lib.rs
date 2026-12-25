@@ -6,7 +6,7 @@
 //!   [`SparseLuWorkspace`] can share symbolic analysis across scalar types.
 //! - [`SparseCholesky`] handles positive definite matrices and [`SparseLdlt`]
 //!   handles quasi-definite systems. Supply one triangle or matching entries.
-//! - [`SparseQr`] solves full-column-rank real least squares problems.
+//! - [`SparseQr`] solves full-column-rank real and complex least squares problems.
 //! - [`KronWorkspace`] eliminates interior variables for repeated port solves.
 //! - [`ProjectedGaussSeidel`] handles box constraints. Check [`ContactReport::converged`]
 //!   before accepting the returned iterate.
@@ -77,7 +77,7 @@ pub use lu::{
     TapeTriOp, WeightedTransversal, amd_order, btf_decompose, colamd_order, compressed_norm_1,
     compressed_norm_1_scratch_req, compressed_norm_1_with_scratch, max_product_transversal,
     max_product_transversal_scratch_req, max_product_transversal_with_scratch, max_transversal,
-    rcm_order, sparse_componentwise_backward_error,
+    nested_dissection_order, rcm_order, sparse_componentwise_backward_error,
     sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
@@ -87,7 +87,7 @@ pub use lu::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
 };
-pub use qr::SparseQr;
+pub use qr::{SparseQr, SparseQrWorkspace, SymbolicSparseQr};
 pub use spmv::{
     spmm, spmm_with_executor, spmv, spmv_real_complex, spmv_real_complex_with_executor,
     spmv_with_executor,
