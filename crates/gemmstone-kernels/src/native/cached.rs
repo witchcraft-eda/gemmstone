@@ -89,6 +89,7 @@ fn run<Q: KernelReal, T: KernelReal>(
         return false;
     };
 
+    let mut wrote_output = false;
     for jc in (0..right.ncols()).step_by(nc_max) {
         let nc = nc_max.min(right.ncols() - jc);
         debug_assert!(k * nc.div_ceil(16) * 16 <= cap - a_count);
@@ -105,7 +106,25 @@ fn run<Q: KernelReal, T: KernelReal>(
             )
         };
         if ok == 0 {
-            return false;
+            if !wrote_output {
+                return false;
+            }
+            super::fallback_subblock(
+                left,
+                right,
+                output.reborrow(),
+                |x: Q| x.to_f64(),
+                |x: T| x.to_f64(),
+                0,
+                jc,
+                0,
+                left.nrows(),
+                nc,
+                k,
+                Accum::Replace,
+                1.0,
+            );
+            continue;
         }
         for ic in (0..left.nrows()).step_by(32) {
             let mc = 32.min(left.nrows() - ic);
@@ -133,7 +152,26 @@ fn run<Q: KernelReal, T: KernelReal>(
                 )
             };
             if ok == 0 {
-                return false;
+                if !wrote_output {
+                    return false;
+                }
+                super::fallback_subblock(
+                    left,
+                    right,
+                    output.reborrow(),
+                    |x: Q| x.to_f64(),
+                    |x: T| x.to_f64(),
+                    ic,
+                    jc,
+                    0,
+                    mc,
+                    nc,
+                    k,
+                    Accum::Replace,
+                    1.0,
+                );
+            } else {
+                wrote_output = true;
             }
         }
     }

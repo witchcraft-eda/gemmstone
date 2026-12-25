@@ -97,9 +97,15 @@ fn run<Q: KernelReal, T: KernelReal>(
     let source_a =
         a_row_bytes.is_some() && matches!(acs, 1 | 3) && TypeId::of::<Q>() == TypeId::of::<f64>();
     let scaled_map = move |x: Q| alpha * map(x);
+    let mut wrote_output = false;
     for pc in (0..left.ncols()).step_by(kc_cap) {
         let kc = kc_cap.min(left.ncols() - pc);
-        let acc_flag = usize::from(accum == Accum::Add || pc != 0);
+        let block_accum = if accum == Accum::Add || pc != 0 {
+            Accum::Add
+        } else {
+            Accum::Replace
+        };
+        let acc_flag = usize::from(block_accum == Accum::Add);
         for ic in (0..left.nrows()).step_by(mb_cap * 16) {
             let mc = (mb_cap * 16).min(left.nrows() - ic);
             let descriptor = SourceA {
@@ -146,7 +152,26 @@ fn run<Q: KernelReal, T: KernelReal>(
                 )
             };
             if ok == 0 {
-                return false;
+                if !wrote_output {
+                    return false;
+                }
+                super::fallback_subblock(
+                    left,
+                    right,
+                    output.reborrow(),
+                    map,
+                    |x: T| x.to_f64(),
+                    ic,
+                    0,
+                    pc,
+                    mc,
+                    right.ncols(),
+                    kc,
+                    block_accum,
+                    alpha,
+                );
+            } else {
+                wrote_output = true;
             }
         }
     }

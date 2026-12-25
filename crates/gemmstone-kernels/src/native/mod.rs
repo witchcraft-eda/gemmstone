@@ -28,6 +28,90 @@ mod cached;
 #[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
 mod traversal;
 
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fallback_subblock<Q: KernelReal, T: KernelReal, S: KernelReal>(
+    left: MatrixView<'_, Q>,
+    right: MatrixView<'_, T>,
+    mut output: MatrixViewMut<'_, S>,
+    a: impl Fn(Q) -> S + Copy,
+    b: impl Fn(T) -> S + Copy,
+    ic: usize,
+    jc: usize,
+    pc: usize,
+    mc: usize,
+    nc: usize,
+    kc: usize,
+    accum: Accum,
+    alpha: S,
+) {
+    for i in 0..mc {
+        for j in 0..nc {
+            let mut sum = S::ZERO;
+            for p in 0..kc {
+                sum = a(left[(ic + i, pc + p)]).mul_add(b(right[(pc + p, jc + j)]), sum);
+            }
+            let prod = alpha * sum;
+            match accum {
+                Accum::Replace => output[(ic + i, jc + j)] = prod,
+                Accum::Add => output[(ic + i, jc + j)] += prod,
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+#[allow(clippy::too_many_arguments)]
+fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal, S: KernelReal>(
+    left: MatrixView<'_, Q>,
+    right: MatrixView<'_, T>,
+    tiles: &mut [std::mem::MaybeUninit<[[S; NR]; MR]>],
+    a: impl Fn(Q) -> S + Copy,
+    b: impl Fn(T) -> S + Copy,
+    ic: usize,
+    jc: usize,
+    pc: usize,
+    mc: usize,
+    nc: usize,
+    kc: usize,
+    retain: bool,
+    alpha: S,
+) {
+    let count = nc.div_ceil(NR);
+    let row_panels = mc.div_ceil(MR);
+    for rp in 0..row_panels {
+        let i0 = rp * MR;
+        let mr = MR.min(mc - i0);
+        for cp in 0..count {
+            let j0 = cp * NR;
+            let nr = NR.min(nc - j0);
+            let panel = rp * count + cp;
+            // SAFETY: when `retain == true`, earlier depth blocks initialized `tiles[panel]`;
+            // when `retain == false`, `write` initializes the full tile before reading.
+            let tile = if retain {
+                unsafe { tiles[panel].assume_init_mut() }
+            } else {
+                tiles[panel].write([[S::ZERO; NR]; MR])
+            };
+            for i in 0..mr {
+                for j in 0..nr {
+                    let mut sum = S::ZERO;
+                    for p in 0..kc {
+                        sum = a(left[(ic + i0 + i, pc + p)])
+                            .mul_add(b(right[(pc + p, jc + j0 + j)]), sum);
+                    }
+                    let prod = alpha * sum;
+                    if retain {
+                        tile[i][j] += prod;
+                    } else {
+                        tile[i][j] = prod;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Connects each supported primitive representation (`f32`, `f64`) to its packers and microkernels.
 pub(crate) trait NativeScalar: KernelReal {
     #[cfg(all(
@@ -287,6 +371,7 @@ macro_rules! scalar {
                         let blocks = row_blocks
                             .checked_mul(depth_blocks)
                             .expect("bounded block count");
+                        let mut wrote_output = false;
                         for jc in (0..right.ncols()).step_by(nb_cap * $nr) {
                             let nc = (nb_cap * $nr).min(right.ncols() - jc);
                             let count = nc.div_ceil($nr);
@@ -326,11 +411,13 @@ macro_rules! scalar {
                                     column_stride: bcs,
                                 };
                                 let mut call_flags = b_flags;
+                                let mut used_source_b = false;
                                 let right_pointer = if direct_b {
                                     // SAFETY: exact primitive scalar identity with non-negative strides.
                                     unsafe { right.as_ptr().add(pc * brs + jc).cast::<$ty>() }
                                 } else if packed_pc != pc && source_b {
                                     packed_pc = pc;
+                                    used_source_b = true;
                                     call_flags |= 16;
                                     (&b_descriptor as *const SourceB<$ty>).cast::<$ty>()
                                 } else {
@@ -395,15 +482,55 @@ macro_rules! scalar {
                                     )
                                 };
                                 if ok == 0 {
-                                    return false;
+                                    if used_source_b {
+                                        packed_pc = usize::MAX;
+                                    }
+                                    if !wrote_output && (!retain_c || pb_index == 0) {
+                                        return false;
+                                    }
+                                    if direct_c {
+                                        fallback_subblock(
+                                            left,
+                                            right,
+                                            output.reborrow(),
+                                            a,
+                                            b,
+                                            ic,
+                                            jc,
+                                            pc,
+                                            mc,
+                                            nc,
+                                            kc,
+                                            Accum::Replace,
+                                            alpha,
+                                        );
+                                        wrote_output = true;
+                                        continue;
+                                    }
+                                    fallback_tiles::<$mr, $nr, _, _, _>(
+                                        left,
+                                        right,
+                                        tiles,
+                                        a,
+                                        b,
+                                        ic,
+                                        jc,
+                                        pc,
+                                        mc,
+                                        nc,
+                                        kc,
+                                        retain_c && pc != 0,
+                                        alpha,
+                                    );
                                 }
                                 if direct_c {
+                                    wrote_output = true;
                                     continue;
                                 }
                                 if !retain_c || pb_index + 1 == depth_blocks {
                                     let add_to_c = accum == Accum::Add || (!retain_c && pc != 0);
                                     if stream_scatter {
-                                        // SAFETY: successful SME computation wrote complete dense tiles.
+                                        // SAFETY: successful SME or fallback computation wrote complete dense tiles.
                                         let ok = unsafe {
                                             sme::$scatter(
                                                 tiles.as_ptr().cast(),
@@ -418,10 +545,10 @@ macro_rules! scalar {
                                                 usize::from(add_to_c),
                                             )
                                         };
-                                        if ok == 0 {
-                                            return false;
+                                        if ok != 0 {
+                                            wrote_output = true;
+                                            continue;
                                         }
-                                        continue;
                                     }
                                     // SAFETY: successful call initialized this dense prefix of tiles.
                                     let initialized = unsafe {
@@ -443,6 +570,7 @@ macro_rules! scalar {
                                             add_to_c,
                                         );
                                     }
+                                    wrote_output = true;
                                 }
                             }
                         }
@@ -456,6 +584,7 @@ macro_rules! scalar {
                         right: MatrixView<'_, T>,
                         mut output: MatrixViewMut<'_, $ty>,
                         a: impl Fn(Q) -> $ty + Copy,
+                        b: impl Fn(T) -> $ty + Copy,
                         accum: Accum,
                         alpha: $ty,
                         b_flags: usize,
@@ -490,9 +619,15 @@ macro_rules! scalar {
                         let source_a = matches!(acs, 1 | 3)
                             && source_row_bytes.is_some()
                             && std::any::TypeId::of::<Q>() == std::any::TypeId::of::<$ty>();
+                        let mut wrote_output = false;
                         for pc in (0..left.ncols()).step_by(kc_cap) {
                             let kc = kc_cap.min(left.ncols() - pc);
-                            let acc_flag = usize::from(accum == Accum::Add || pc != 0);
+                            let block_accum = if accum == Accum::Add || pc != 0 {
+                                Accum::Add
+                            } else {
+                                Accum::Replace
+                            };
+                            let acc_flag = usize::from(block_accum == Accum::Add);
                             for jc in (0..right.ncols()).step_by(nc_cap) {
                                 let nc = nc_cap.min(right.ncols() - jc);
                                 let b_descriptor = SourceB {
@@ -505,6 +640,7 @@ macro_rules! scalar {
                                     packed: pb.as_mut_ptr().cast::<$ty>(),
                                     column_stride: 1,
                                 };
+                                let mut b_packed = false;
                                 for ic in (0..left.nrows()).step_by(mc_cap) {
                                     let mc = mc_cap.min(left.nrows() - ic);
                                     let descriptor = SourceA {
@@ -530,11 +666,11 @@ macro_rules! scalar {
                                             0,
                                         )
                                     };
-                                    // The first row block packs B before computing. Later blocks
-                                    // reuse those panels until the next (pc, jc) rectangle.
+                                    // The first successful row block packs B before computing. Later
+                                    // blocks reuse those panels until the next (pc, jc) rectangle.
                                     let (right_pointer, flags) = if blocks.packed_cols.is_none() {
                                         (b_descriptor.source, b_flags)
-                                    } else if ic == 0 {
+                                    } else if !b_packed {
                                         ((&b_descriptor as *const SourceB<$ty>).cast::<$ty>(), 16)
                                     } else {
                                         (b_descriptor.packed.cast_const(), 0)
@@ -554,7 +690,29 @@ macro_rules! scalar {
                                         )
                                     };
                                     if ok == 0 {
-                                        return false;
+                                        if !wrote_output {
+                                            return false;
+                                        }
+                                        fallback_subblock(
+                                            left,
+                                            right,
+                                            output.reborrow(),
+                                            a,
+                                            b,
+                                            ic,
+                                            jc,
+                                            pc,
+                                            mc,
+                                            nc,
+                                            kc,
+                                            block_accum,
+                                            alpha,
+                                        );
+                                    } else {
+                                        wrote_output = true;
+                                        if blocks.packed_cols.is_some() {
+                                            b_packed = true;
+                                        }
                                     }
                                 }
                             }
@@ -594,7 +752,9 @@ macro_rules! scalar {
                             let flags = encoded
                                 | 4
                                 | if $double && sme::sme2_available() { 64 } else { 0 };
-                            return run_direct(left, right, output, a, accum, alpha, flags, stack);
+                            return run_direct(
+                                left, right, output, a, b, accum, alpha, flags, stack,
+                            );
                         }
                         let (kc, nb, mb) = if left.ncols() <= 32 && right.ncols() <= 32 {
                             (32, 32 / $nr, 1)
@@ -675,3 +835,117 @@ mod cached_tests;
 
 #[cfg(test)]
 mod packing_tests;
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::Accum;
+    use gemmstone_core::{MatrixView, MatrixViewMut};
+
+    #[test]
+    fn per_tile_fallback_under_accum_add_never_double_accumulates() {
+        // Simulate tile 0 completing via SME2 and tile 1 falling back per-tile under `Accum::Add`.
+        let m = 4;
+        let k = 3;
+        let n = 4;
+        let a_data: Vec<f64> = (0..m * k).map(|i| (i as f64 + 1.0) * 0.5).collect();
+        let b_data: Vec<f64> = (0..k * n).map(|i| (i as f64 + 2.0) * 0.25).collect();
+        let mut c_data: Vec<f64> = (0..m * n).map(|i| 10.0 + i as f64).collect();
+        let mut expected = c_data.clone();
+
+        let a = MatrixView::from_row_major(&a_data, m, k).unwrap();
+        let b = MatrixView::from_row_major(&b_data, k, n).unwrap();
+        let mut c = MatrixViewMut::from_row_major(&mut c_data, m, n).unwrap();
+        let alpha = 1.5_f64;
+
+        // Tile 0 (rows 0..2, cols 0..4) and Tile 1 (rows 2..4, cols 0..4).
+        fallback_subblock(
+            a,
+            b,
+            c.reborrow(),
+            |x| x,
+            |x| x,
+            0,
+            0,
+            0,
+            2,
+            n,
+            k,
+            Accum::Add,
+            alpha,
+        );
+        fallback_subblock(
+            a,
+            b,
+            c.reborrow(),
+            |x| x,
+            |x| x,
+            2,
+            0,
+            0,
+            2,
+            n,
+            k,
+            Accum::Add,
+            alpha,
+        );
+
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0;
+                for p in 0..k {
+                    sum += a[(i, p)] * b[(p, j)];
+                }
+                expected[i * n + j] += alpha * sum;
+                assert!(
+                    (c_data[i * n + j] - expected[i * n + j]).abs() < 1e-12,
+                    "mismatch at ({i}, {j})"
+                );
+            }
+        }
+
+        // Also test `fallback_tiles` with `retain = false` followed by `retain = true`.
+        let mut tiles = [std::mem::MaybeUninit::<[[f64; 4]; 4]>::uninit(); 1];
+        fallback_tiles::<4, 4, _, _, _>(
+            a,
+            b,
+            &mut tiles,
+            |x| x,
+            |x| x,
+            0,
+            0,
+            0,
+            m,
+            n,
+            2,
+            false,
+            alpha,
+        );
+        fallback_tiles::<4, 4, _, _, _>(
+            a,
+            b,
+            &mut tiles,
+            |x| x,
+            |x| x,
+            0,
+            0,
+            2,
+            m,
+            n,
+            1,
+            true,
+            alpha,
+        );
+        // SAFETY: initialized by `fallback_tiles` with `retain = false` above.
+        let tile = unsafe { tiles[0].assume_init() };
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0;
+                for p in 0..k {
+                    sum += a[(i, p)] * b[(p, j)];
+                }
+                assert!((tile[i][j] - alpha * sum).abs() < 1e-12);
+            }
+        }
+    }
+}
