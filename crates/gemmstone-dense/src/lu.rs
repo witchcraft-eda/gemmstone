@@ -10,6 +10,7 @@ use crate::equilibrate::{
 use crate::error::{ConjTrans, Diag, OpSide, Side, SolveError};
 use crate::mat::Mat;
 use crate::trsm::{trsm, trsm_scratch_req};
+use alloc::{vec, vec::Vec};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Elementary;
 use gemmstone_core::Magnitude;

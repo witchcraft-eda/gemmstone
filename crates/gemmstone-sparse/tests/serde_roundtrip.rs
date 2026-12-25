@@ -1,5 +1,5 @@
-#![cfg(feature = "serde")]
 //! Round-trip and adversarial structural-invariant serde tests for `gemmstone-sparse`.
+#![cfg(feature = "serde")]
 use gemmstone_krylov::IterativeOptions;
 use gemmstone_sparse::{
     CholeskyOptions, Complex, CompressedMat, CompressedPattern, Coo, IlutOptions, LuOptions, Major,

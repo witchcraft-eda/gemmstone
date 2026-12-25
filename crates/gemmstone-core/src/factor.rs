@@ -129,7 +129,8 @@ impl<T: KernelScalar, F: Factorization<T> + ?Sized> Factorization<T> for &F {
     }
 }
 
-impl<T: KernelScalar, F: Factorization<T> + ?Sized> Factorization<T> for Box<F> {
+#[cfg(feature = "alloc")]
+impl<T: KernelScalar, F: Factorization<T> + ?Sized> Factorization<T> for alloc::boxed::Box<F> {
     #[inline]
     fn dim(&self) -> usize {
         (**self).dim()
@@ -186,8 +187,8 @@ impl<F: ?Sized> Clone for Inverse<'_, F> {
 
 impl<F: ?Sized> Copy for Inverse<'_, F> {}
 
-impl<F: std::fmt::Debug + ?Sized> std::fmt::Debug for Inverse<'_, F> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<F: core::fmt::Debug + ?Sized> core::fmt::Debug for Inverse<'_, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("Inverse").field(&self.0).finish()
     }
 }
@@ -245,14 +246,16 @@ impl<T: KernelScalar, F: Factorization<T> + ?Sized> Preconditioner<T> for Invers
 
 /// Reusable temporary storage for direct and iterative solves. A prepared
 /// workspace never grows. Factor storage and user operators remain separate.
+#[cfg(feature = "alloc")]
 pub struct SolveWorkspace<'a> {
     exec: Executor<'a>,
     buffer: crate::MemBuffer,
     fixed: bool,
 }
 
-impl std::fmt::Debug for SolveWorkspace<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+#[cfg(feature = "alloc")]
+impl core::fmt::Debug for SolveWorkspace<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SolveWorkspace")
             .field("exec", &self.exec)
             .field("fixed", &self.fixed)
@@ -261,6 +264,7 @@ impl std::fmt::Debug for SolveWorkspace<'_> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl SolveWorkspace<'static> {
     /// Shorthand for a sequential, growable workspace (`SolveWorkspace::growable(Executor::Seq)`).
     #[inline]
@@ -269,6 +273,7 @@ impl SolveWorkspace<'static> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<'a> SolveWorkspace<'a> {
     /// Start empty and retain storage across solves.
     pub fn growable(exec: Executor<'a>) -> Self {
@@ -387,8 +392,8 @@ impl<'a> SolveWorkspace<'a> {
     }
 }
 
-/// Reusable direct-factorization storage that can be paired with a [`SolveWorkspace`]
-/// inside [`LinearSolver`] for single-object factor-and-solve workflows.
+/// Reusable direct-factorization storage that can be paired with a solve workspace
+/// for single-object factor-and-solve workflows.
 pub trait DirectWorkspace {
     /// Working scalar type of the linear system.
     type Scalar: KernelScalar;
@@ -413,6 +418,7 @@ pub trait DirectWorkspace {
     fn current_factor(&self) -> Option<&Self::Factor>;
 
     /// Pair this workspace with a growable [`SolveWorkspace`] for single-object usage.
+    #[cfg(feature = "alloc")]
     fn into_solver(self, exec: Executor<'_>) -> LinearSolver<'_, Self>
     where
         Self: Sized,
@@ -423,13 +429,15 @@ pub trait DirectWorkspace {
 
 /// Single-object convenience wrapper bundling reusable factor storage (`W`) with a
 /// [`SolveWorkspace`], split-borrowing them cleanly across [`Self::factor`] and solves.
+#[cfg(feature = "alloc")]
 pub struct LinearSolver<'a, W> {
     workspace: W,
     ctx: SolveWorkspace<'a>,
 }
 
-impl<W: std::fmt::Debug> std::fmt::Debug for LinearSolver<'_, W> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+#[cfg(feature = "alloc")]
+impl<W: core::fmt::Debug> core::fmt::Debug for LinearSolver<'_, W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LinearSolver")
             .field("workspace", &self.workspace)
             .field("ctx", &self.ctx)
@@ -437,6 +445,7 @@ impl<W: std::fmt::Debug> std::fmt::Debug for LinearSolver<'_, W> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<W> LinearSolver<'static, W> {
     /// Pair `workspace` with a sequential growable [`SolveWorkspace`].
     #[inline]
@@ -448,6 +457,7 @@ impl<W> LinearSolver<'static, W> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<'a, W> LinearSolver<'a, W> {
     /// Pair `workspace` with a growable [`SolveWorkspace`] using `exec`.
     #[inline]
@@ -502,6 +512,7 @@ impl<'a, W> LinearSolver<'a, W> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<W: DirectWorkspace> LinearSolver<'_, W> {
     /// Update the factorization using the bundled execution policy and scratch storage.
     ///
@@ -611,10 +622,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
     use crate::MemBuffer;
+    use alloc::boxed::Box;
 
     #[derive(Debug)]
     struct ScaleFactor {

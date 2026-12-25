@@ -69,42 +69,62 @@ pub(crate) const AVX512_C32_NR: usize = 16;
 
 /// Runtime check for `x86_64` `AVX2` + `FMA` support, cached in a lock-free `AtomicU8`
 /// (`0 = unprobed`, `1 = unavailable`, `2 = available`) with zero heap allocation.
+///
+/// Under `no_std`, falls back to compile-time `target_feature` detection.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 pub(crate) fn has_avx2_fma() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
 
-    static CACHED: AtomicU8 = AtomicU8::new(0);
+        static CACHED: AtomicU8 = AtomicU8::new(0);
 
-    match CACHED.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let ok = std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma");
-            CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-            ok
+        match CACHED.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma");
+                CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
         }
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(target_feature = "avx2", target_feature = "fma"))
     }
 }
 
 /// Runtime check for `x86_64` `AVX-512F` support, cached in a lock-free `AtomicU8`
 /// (`0 = unprobed`, `1 = unavailable`, `2 = available`) with zero heap allocation.
+///
+/// Under `no_std`, falls back to compile-time `target_feature` detection.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 pub(crate) fn has_avx512f() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
 
-    static CACHED: AtomicU8 = AtomicU8::new(0);
+        static CACHED: AtomicU8 = AtomicU8::new(0);
 
-    match CACHED.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let ok = std::arch::is_x86_feature_detected!("avx512f");
-            CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-            ok
+        match CACHED.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = std::arch::is_x86_feature_detected!("avx512f");
+                CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
         }
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx512f")
     }
 }
 
@@ -889,11 +909,11 @@ mod tests {
         pack_numeric,
         portable::{pb_panel_offset, scatter},
     };
+    use core::mem::MaybeUninit;
     use gemmstone_core::{
         Complex, Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MatrixView, MatrixViewMut,
         MemBuffer, MemStack, StackReq,
     };
-    use std::mem::MaybeUninit;
 
     fn scalar_ref_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
         pa: &[[S; MR]],
@@ -955,7 +975,7 @@ mod tests {
                     assert!(start + kc * NR <= pb_buf.len());
                     // SAFETY: disjoint sub-panel of `kc * NR` elements inside `pb_buf`.
                     let panel = unsafe {
-                        std::slice::from_raw_parts_mut(
+                        core::slice::from_raw_parts_mut(
                             pb_buf[start..start + kc * NR]
                                 .as_mut_ptr()
                                 .cast::<MaybeUninit<[S; NR]>>(),
@@ -981,7 +1001,7 @@ mod tests {
                         let start = pb_panel_offset(j, kc);
                         // SAFETY: initialized by the packing loop above.
                         let pb = unsafe {
-                            std::slice::from_raw_parts(
+                            core::slice::from_raw_parts(
                                 pb_buf.as_ptr().add(start).cast::<[S; NR]>(),
                                 kc,
                             )

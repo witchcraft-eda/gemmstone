@@ -56,7 +56,7 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
     depth: usize,
     rows: usize,
     inner: usize,
-    scratch: &'a mut [std::mem::MaybeUninit<[S; MR]>],
+    scratch: &'a mut [core::mem::MaybeUninit<[S; MR]>],
     map: impl Fn(Q) -> S + Copy,
     neon_alpha: Option<S>,
 ) -> &'a mut [[S; MR]] {
@@ -65,7 +65,7 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
     };
 
     if !source.layout().is_non_negative_strides()
-        || std::any::TypeId::of::<Q>() != std::any::TypeId::of::<S>()
+        || core::any::TypeId::of::<Q>() != core::any::TypeId::of::<S>()
     {
         return pack_numeric::left(source, row, depth, rows, inner, scratch, map);
     }
@@ -98,7 +98,7 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
         if alpha != S::ONE {
             S::scale_packed(scratch.as_mut_ptr().cast(), inner * MR, alpha);
         }
-        std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner)
+        core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner)
     }
 }
 
@@ -110,7 +110,7 @@ pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
     depth: usize,
     rows: usize,
     inner: usize,
-    scratch: &'a mut [std::mem::MaybeUninit<[S; 32]>],
+    scratch: &'a mut [core::mem::MaybeUninit<[S; 32]>],
     map: impl Fn(Q) -> S + Copy,
     neon_alpha: Option<S>,
 ) -> &'a mut [[S; 32]] {
@@ -136,5 +136,5 @@ pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
     }
 
     // SAFETY: every packed micro-panel initialized inner full 32-lane rows.
-    unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), count) }
+    unsafe { core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), count) }
 }

@@ -48,6 +48,6 @@ macro_rules! col {
         $crate::Col::from_elem($n, $elem)
     };
     ($($x:expr),+ $(,)?) => {
-        $crate::Col::from_vec(::std::vec![$($x),+])
+        $crate::Col::from_vec($crate::__alloc::vec![$($x),+])
     };
 }

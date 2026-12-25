@@ -10,13 +10,15 @@
 //!
 //! For thread pools, work-stealing schedulers, `SME2` permit governance, and raw Metal
 //! runtime APIs, depend directly on `cauldrun`.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
 // Exercise the published quickstart as part of the ordinary doctest suite.
-#[cfg(all(doctest, feature = "dense"))]
+#[cfg(all(doctest, feature = "std", feature = "dense"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+#[cfg(feature = "std")]
 mod accel_policy;
 
 /// Common types, macros and extension traits.
@@ -26,31 +28,36 @@ pub mod prelude {
     #[cfg(feature = "matrix")]
     pub use crate::{Col, Mat, col, mat};
     pub use crate::{
-        DirectWorkspace, ExecContext, Executor, Factorization, LinOp, LinearSolver, Preconditioner,
-        Scratch, SolveWorkspace,
+        DirectWorkspace, ExecContext, Executor, Factorization, LinOp, Preconditioner, Scratch,
     };
+    #[cfg(feature = "alloc")]
+    pub use crate::{LinearSolver, SolveWorkspace};
 }
 
 /// Borrowed views, owned storage and checked layouts.
 pub mod views {
+    #[cfg(feature = "alloc")]
+    pub use gemmstone_core::MatrixStorage;
     pub use gemmstone_core::{
-        Layout, LayoutError, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, Shape,
-        ShapeError, Strides, VectorView, VectorViewMut, ViewIter, ViewIterMut, check_shape,
-        checked_count,
+        Layout, LayoutError, MatrixLayout, MatrixView, MatrixViewMut, Shape, ShapeError, Strides,
+        VectorView, VectorViewMut, ViewIter, ViewIterMut, check_shape, checked_count,
     };
 }
 
-/// Linear-algebra execution context, checked scratch, and [`execution::AccelPolicy`] cutoffs.
+/// Linear-algebra execution context, checked scratch, and accelerator dispatch cutoffs.
 ///
 /// Parallel worker pools, `WorkScheduler`, `Sme2Governor`, and `HardwareArbiter` live in
 /// `cauldrun` (not re-exported here).
 pub mod execution {
+    #[cfg(feature = "std")]
     pub use crate::accel_policy::AccelPolicy;
     pub use gemmstone_core::{
         DirectWorkspace, ExecContext, Executor, Fission, KernelPreference, KernelThresholds,
-        LANE_ALIGN, LinearSolver, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-        ParallelBackend, Scratch, SolveWorkspace, StackReq, fission_scratch_req_for_lanes,
+        LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, MemStack, ParallelBackend, Scratch,
+        StackReq, fission_scratch_req_for_lanes,
     };
+    #[cfg(feature = "alloc")]
+    pub use gemmstone_core::{LinearSolver, MemBuffer, SolveWorkspace};
 }
 
 /// Scalar arithmetic and extended-range accumulators.
@@ -65,16 +72,17 @@ pub mod scalar {
 pub use gemmstone_core::{
     Accum, Accuracy, AdditivePreconditioner, Arithmetic, Block2x2Op, Complex, Complex32, Complex64,
     ComposedOp, CompositePreconditioner, Conj, ConjTrans, Conjugate, Diag, DirectWorkspace,
-    Elementary, Equilibration, ExecContext, Executor, Factorization, Field, Float, FnAdjointLinOp,
-    FnLinOp, FnPreconditioner, Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar,
-    Layout, LayoutError, LinOp, LinearSolver, Magnitude, Major, MatrixLayout, MatrixStorage,
-    MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One, OpSide, Preconditioner,
-    Real, RefinementReport, RefinementStatus, Scalar, ScaledOp, ScaledPreconditioner, Scratch,
-    Shape, ShapeError, ShiftedOp, Side, SolveError, SolveWorkspace, StackReq, Strides,
-    StructureError, SumOp, TransposeOp, VectorView, VectorViewMut, Zero,
+    Elementary, ExecContext, Executor, Factorization, Field, Float, FnAdjointLinOp, FnLinOp,
+    FnPreconditioner, Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout,
+    LayoutError, LinOp, Magnitude, Major, MatrixLayout, MatrixView, MatrixViewMut, MemStack,
+    NumericError, One, OpSide, Preconditioner, Real, RefinementReport, RefinementStatus, Scalar,
+    ScaledOp, ScaledPreconditioner, Scratch, Shape, ShapeError, ShiftedOp, Side, SolveError,
+    StackReq, Strides, StructureError, SumOp, TransposeOp, VectorView, VectorViewMut, Zero,
     componentwise_backward_error, estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1,
     reduction, validate_backward_error,
 };
+#[cfg(feature = "alloc")]
+pub use gemmstone_core::{Equilibration, LinearSolver, MatrixStorage, MemBuffer, SolveWorkspace};
 
 #[cfg(feature = "dense")]
 #[doc = include_str!("../docs/dense.md")]

@@ -90,6 +90,29 @@ jobs:
       - name: Run Netlib BLAS-3, Reference LAPACK 3.12.1, and SuiteSparse suites
         run: ./tools/gemmstone-oss-suites/run.sh all
 
+  wasm32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: ./.github/actions/checkout-cauldrun
+        with:
+          cauldrun-ref: ${{ vars.CAULDRUN_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Verify no_std and no_std+alloc crates compile for wasm32-unknown-unknown
+        run: |
+          cargo check --target wasm32-unknown-unknown -p gemmstone-core --no-default-features
+          cargo check --target wasm32-unknown-unknown -p gemmstone-fixed --no-default-features --features core
+          cargo check --target wasm32-unknown-unknown -p gemmstone-kernels --no-default-features
+          cargo check --target wasm32-unknown-unknown -p gemmstone-matrix --no-default-features --features kernels
+          cargo check --target wasm32-unknown-unknown -p gemmstone-krylov --no-default-features
+          cargo check --target wasm32-unknown-unknown -p gemmstone-dense --no-default-features --features mixed-lu
+          cargo check --target wasm32-unknown-unknown -p gemmstone --no-default-features --features "alloc,fixed,dense,iterative"
+
   miri:
     runs-on: ubuntu-latest
     steps:

@@ -17,15 +17,31 @@ workspace = true
 all-features = true
 
 [features]
-default = ["mixed-lu"]
+default = ["std", "mixed-lu"]
+alloc = [
+    "gemmstone-core/alloc",
+    "gemmstone-matrix/alloc",
+    "gemmstone-kernels/alloc",
+    "gemmstone-krylov?/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "thiserror/std",
+    "gemmstone-core/std",
+    "gemmstone-matrix/std",
+    "gemmstone-kernels/std",
+    "gemmstone-krylov?/std",
+    "serde?/std",
+]
 mixed-lu = ["dep:gemmstone-krylov"]
 serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov?/serde", "gemmstone-matrix/serde"]
 
 [dependencies]
 thiserror.workspace = true
-gemmstone-core.workspace = true
-gemmstone-krylov = { workspace = true, optional = true }
-gemmstone-matrix = { workspace = true, features = ["kernels"] }
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-krylov = { workspace = true, optional = true, features = ["alloc"] }
+gemmstone-matrix = { workspace = true, features = ["alloc", "kernels"] }
 gemmstone-kernels = { workspace = true, default-features = false }
 serde = { workspace = true, optional = true, features = ["derive"] }
 

@@ -10,6 +10,7 @@
 //! [`gemmstone_core::FnLinOp`] for shift-invert interior eigenvalue extraction.
 
 use crate::{inner_product as dot_conj, norm2 as vec_norm2};
+use alloc::{vec, vec::Vec};
 use gemmstone_core::{
     Accum, Arithmetic, Complex, Elementary, Executor, Float, Givens, KernelReal, KernelScalar,
     LinOp, Magnitude, MemBuffer, MemStack, One, SolveError, VectorView, VectorViewMut, Zero,
@@ -310,20 +311,20 @@ fn initialize_start_vector<T: KernelScalar>(
 }
 
 #[inline]
-fn cmp_real<R: KernelReal>(a: R, b: R) -> std::cmp::Ordering {
+fn cmp_real<R: KernelReal>(a: R, b: R) -> core::cmp::Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| {
         if a.is_nan() && b.is_nan() {
-            std::cmp::Ordering::Equal
+            core::cmp::Ordering::Equal
         } else if a.is_nan() {
-            std::cmp::Ordering::Greater
+            core::cmp::Ordering::Greater
         } else {
-            std::cmp::Ordering::Less
+            core::cmp::Ordering::Less
         }
     })
 }
 
 #[inline]
-fn compare_real_which<R: KernelReal>(a: R, b: R, which: EigenWhich) -> std::cmp::Ordering {
+fn compare_real_which<R: KernelReal>(a: R, b: R, which: EigenWhich) -> core::cmp::Ordering {
     let key_a = match which {
         EigenWhich::LargestMagnitude => -a.abs(),
         EigenWhich::SmallestMagnitude => a.abs(),
@@ -345,7 +346,7 @@ fn compare_complex_which<R: KernelReal>(
     a: Complex<R>,
     b: Complex<R>,
     which: EigenWhich,
-) -> std::cmp::Ordering {
+) -> core::cmp::Ordering {
     let key_a = match which {
         EigenWhich::LargestMagnitude => -a.abs(),
         EigenWhich::SmallestMagnitude => a.abs(),

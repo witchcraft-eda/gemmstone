@@ -8,7 +8,12 @@ fn memstack_panel_bases_have_cache_line_alignment() {
     assert_eq!(panel.as_ptr().cast::<u8>().align_offset(LANE_ALIGN), 0);
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 #[test]
 fn large_f32_panels_preserve_tails_and_padding_with_limited_scratch() {
     use super::{NativeScalar, sme};

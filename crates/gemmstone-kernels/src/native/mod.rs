@@ -3,30 +3,71 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub(crate) mod neon;
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 mod sme2;
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[allow(unused_imports)]
 use neon::{pack_native_rows, pack_panel};
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 use sme2::{self as sme, SourceA, SourceB};
 
 use crate::Accum;
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 use gemmstone_core::LANE_ALIGN;
 use gemmstone_core::{KernelReal, MatrixView, MatrixViewMut, MemStack, StackReq};
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 mod wide;
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 mod cached;
 
-#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )
+))]
 mod traversal;
 
-#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )
+))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fallback_subblock<Q: KernelReal, T: KernelReal, S: KernelReal>(
     left: MatrixView<'_, Q>,
@@ -58,12 +99,20 @@ pub(super) fn fallback_subblock<Q: KernelReal, T: KernelReal, S: KernelReal>(
     }
 }
 
-#[cfg(any(test, all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )
+))]
 #[allow(clippy::too_many_arguments)]
 fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal, S: KernelReal>(
     left: MatrixView<'_, Q>,
     right: MatrixView<'_, T>,
-    tiles: &mut [std::mem::MaybeUninit<[[S; NR]; MR]>],
+    tiles: &mut [core::mem::MaybeUninit<[[S; NR]; MR]>],
     a: impl Fn(Q) -> S + Copy,
     b: impl Fn(T) -> S + Copy,
     ic: usize,
@@ -129,14 +178,24 @@ pub(crate) trait NativeScalar: KernelReal {
     /// `ptr` must point to `len` initialized writable elements where `len` is a multiple of 4.
     unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self);
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
     #[inline]
     fn wide_scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
         let _ = (rows, depth, cols);
         StackReq::EMPTY
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
     #[inline]
     fn wide_product<Q: KernelReal, T: KernelReal>(
         left: MatrixView<'_, Q>,
@@ -197,11 +256,11 @@ macro_rules! scalar {
 
             fn scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
                 let port = crate::portable::scratch_req::<$ty>(rows, depth, cols);
-                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri))))]
                 {
                     port
                 }
-                #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+                #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri)))]
                 {
                     fn for_orient(m: usize, k: usize, n: usize) -> StackReq {
                         let wide_req = <$ty as NativeScalar>::wide_scratch_req(m, k, n);
@@ -261,12 +320,12 @@ macro_rules! scalar {
                 alpha: Self,
                 stack: &mut MemStack,
             ) -> bool {
-                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", not(miri))))]
+                #[cfg(not(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri))))]
                 {
                     let _ = (left, right, output, a, b, accum, alpha, stack);
                     false
                 }
-                #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+                #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri)))]
                 {
                     fn run_req(kc: usize, nb: usize, mb: usize) -> StackReq {
                         StackReq::new_aligned::<[$ty; $mr]>(kc * mb, LANE_ALIGN)
@@ -310,26 +369,26 @@ macro_rules! scalar {
                         let brs = right.strides().0 as usize;
                         let bcs = right.strides().1 as usize;
                         let b_stride = brs
-                            .checked_mul(std::mem::size_of::<$ty>())
+                            .checked_mul(core::mem::size_of::<$ty>())
                             .and_then(|bytes| bytes.checked_mul(64));
                         let direct_b = bcs == 1
                             && b_stride.is_some()
-                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>();
+                            && core::any::TypeId::of::<T>() == core::any::TypeId::of::<$ty>();
                         let b_flags = (if direct_b { b_stride.unwrap() | 4 } else { 0 })
                             | if $double && sme::sme2_available() { 64 } else { 0 };
                         let ars = left.strides().0 as usize;
                         let acs = left.strides().1 as usize;
-                        let a_row_bytes = ars.checked_mul(std::mem::size_of::<$ty>());
+                        let a_row_bytes = ars.checked_mul(core::mem::size_of::<$ty>());
                         let source_a = matches!(acs, 1 | 3)
                             && a_row_bytes.is_some()
-                            && std::any::TypeId::of::<Q>() == std::any::TypeId::of::<$ty>();
-                        let b_row_bytes = brs.checked_mul(std::mem::size_of::<$ty>());
+                            && core::any::TypeId::of::<Q>() == core::any::TypeId::of::<$ty>();
+                        let b_row_bytes = brs.checked_mul(core::mem::size_of::<$ty>());
                         let source_b = matches!(bcs, 1 | 3)
                             && b_row_bytes.is_some()
-                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>();
+                            && core::any::TypeId::of::<T>() == core::any::TypeId::of::<$ty>();
                         let crs = output.strides().0 as usize;
                         let ccs = output.strides().1 as usize;
-                        let c_row_bytes = crs.checked_mul(std::mem::size_of::<$ty>());
+                        let c_row_bytes = crs.checked_mul(core::mem::size_of::<$ty>());
                         let short_cpu_scatter = $double
                             && left.ncols() <= 32
                             && left.nrows() > 128
@@ -359,8 +418,8 @@ macro_rules! scalar {
                                 depth_blocks,
                                 padded_rows: left.nrows().div_ceil($mr) * $mr,
                                 padded_cols: count * $nr,
-                                input_bytes: std::mem::size_of::<T>(),
-                                scalar_bytes: std::mem::size_of::<$ty>(),
+                                input_bytes: core::mem::size_of::<T>(),
+                                scalar_bytes: core::mem::size_of::<$ty>(),
                                 b_strides: (brs, bcs),
                                 c_strides: (crs, ccs),
                                 direct_b,
@@ -528,7 +587,7 @@ macro_rules! scalar {
                                     }
                                     // SAFETY: successful call initialized this dense prefix of tiles.
                                     let initialized = unsafe {
-                                        std::slice::from_raw_parts(
+                                        core::slice::from_raw_parts(
                                             tiles.as_ptr().cast::<[[$ty; $nr]; $mr]>(),
                                             count * row_panels,
                                         )
@@ -585,16 +644,16 @@ macro_rules! scalar {
                         );
 
                         let rs = output.strides().0 as usize;
-                        let Some(row_bytes) = rs.checked_mul(std::mem::size_of::<$ty>()) else {
+                        let Some(row_bytes) = rs.checked_mul(core::mem::size_of::<$ty>()) else {
                             return false;
                         };
                         let ars = left.strides().0 as usize;
                         let acs = left.strides().1 as usize;
                         let scaled_a = move |x: Q| alpha * a(x);
-                        let source_row_bytes = ars.checked_mul(std::mem::size_of::<$ty>());
+                        let source_row_bytes = ars.checked_mul(core::mem::size_of::<$ty>());
                         let source_a = matches!(acs, 1 | 3)
                             && source_row_bytes.is_some()
-                            && std::any::TypeId::of::<Q>() == std::any::TypeId::of::<$ty>();
+                            && core::any::TypeId::of::<Q>() == core::any::TypeId::of::<$ty>();
                         let mut wrote_output = false;
                         for pc in (0..left.ncols()).step_by(kc_cap) {
                             let kc = kc_cap.min(left.ncols() - pc);
@@ -720,9 +779,9 @@ macro_rules! scalar {
                         }
                         if output.strides().1 == 1
                             && right.strides().1 == 1
-                            && std::any::TypeId::of::<T>() == std::any::TypeId::of::<$ty>()
+                            && core::any::TypeId::of::<T>() == core::any::TypeId::of::<$ty>()
                             && let Some(encoded) = (right.strides().0 as usize)
-                                .checked_mul(std::mem::size_of::<$ty>())
+                                .checked_mul(core::mem::size_of::<$ty>())
                                 .and_then(|bytes| bytes.checked_mul(64))
                         {
                             let flags = encoded
@@ -792,13 +851,13 @@ macro_rules! scalar {
 
 scalar!(f32, 32, 32, f32_kernel, pack_f32, scale_f32, f32_scatter, false;);
 scalar!(f64, 32, 16, f64_kernel, pack_f64, scale_f64, f64_scatter, true;
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri)))]
     #[inline]
     fn wide_scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq {
         wide::scratch_req(rows, depth, cols).or(cached::scratch_req(rows, depth, cols))
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri)))]
     #[inline]
     fn wide_product<Q: KernelReal, T: KernelReal>(
         left: MatrixView<'_, Q>,
@@ -815,10 +874,22 @@ scalar!(f64, 32, 16, f64_kernel, pack_f64, scale_f64, f64_scatter, true;
     }
 );
 
-#[cfg(all(test, target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 mod wide_tests;
 
-#[cfg(all(test, target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
 mod cached_tests;
 
 #[cfg(test)]
@@ -893,7 +964,7 @@ mod fallback_tests {
         }
 
         // Also test `fallback_tiles` with `retain = false` followed by `retain = true`.
-        let mut tiles = [std::mem::MaybeUninit::<[[f64; 4]; 4]>::uninit(); 1];
+        let mut tiles = [core::mem::MaybeUninit::<[[f64; 4]; 4]>::uninit(); 1];
         fallback_tiles::<4, 4, _, _, _>(
             a,
             b,

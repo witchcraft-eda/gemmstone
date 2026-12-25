@@ -18,7 +18,7 @@ all-features = true
 
 [features]
 default = ["std"]
-std = ["broomstick-core/std", "broomstick-sum/std", "thiserror/std"]
+std = ["broomstick-core/std", "broomstick-sum/std", "thiserror/std", "gemmstone-core?/std"]
 core = ["dep:gemmstone-core"]
 
 [dependencies]
@@ -28,4 +28,4 @@ broomstick-sum = { workspace = true, default-features = false }
 gemmstone-core = { workspace = true, optional = true }
 
 [dev-dependencies]
-broomstick-complex.workspace = true
+broomstick-complex = { workspace = true, features = ["std"] }

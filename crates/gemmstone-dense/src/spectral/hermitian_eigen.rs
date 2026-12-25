@@ -15,6 +15,7 @@ use crate::householder::{
     apply_householder_left, apply_wy_block_left, householder_column, wy_scratch_req,
 };
 use crate::mat::Mat;
+use alloc::vec::Vec;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Float;
 use gemmstone_core::Magnitude;

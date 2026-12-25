@@ -17,6 +17,7 @@ use crate::householder::{
     householder_row_conj, wy_scratch_req,
 };
 use crate::mat::Mat;
+use alloc::vec::Vec;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::scaled::Scaled;
@@ -190,7 +191,7 @@ impl<T: KernelScalar> SingularValues<T> {
     }
 }
 
-impl<T: KernelScalar> std::ops::Deref for Svd<T> {
+impl<T: KernelScalar> core::ops::Deref for Svd<T> {
     type Target = SingularValues<T>;
     fn deref(&self) -> &Self::Target {
         &self.values

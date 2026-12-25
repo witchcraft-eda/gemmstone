@@ -204,7 +204,8 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for &A {
     }
 }
 
-impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for Box<A> {
+#[cfg(feature = "alloc")]
+impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for alloc::boxed::Box<A> {
     #[inline]
     fn nrows(&self) -> usize {
         (**self).nrows()
@@ -516,7 +517,8 @@ impl<T: KernelScalar, P: Preconditioner<T> + ?Sized> Preconditioner<T> for &P {
     }
 }
 
-impl<T: KernelScalar, P: Preconditioner<T> + ?Sized> Preconditioner<T> for Box<P> {
+#[cfg(feature = "alloc")]
+impl<T: KernelScalar, P: Preconditioner<T> + ?Sized> Preconditioner<T> for alloc::boxed::Box<P> {
     #[inline]
     fn dim(&self) -> usize {
         (**self).dim()

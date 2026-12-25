@@ -17,7 +17,25 @@ workspace = true
 all-features = true
 
 [features]
-default = []
+default = ["std"]
+alloc = [
+    "cauldrun-core/alloc",
+    "dyn-stack/alloc",
+    "broomstick-core/alloc",
+    "broomstick-views/alloc",
+    "serde?/alloc",
+]
+std = [
+    "alloc",
+    "cauldrun-core/std",
+    "dyn-stack/std",
+    "thiserror/std",
+    "broomstick-core/std",
+    "broomstick-complex/std",
+    "broomstick-sum/std",
+    "broomstick-views/std",
+    "serde?/std",
+]
 serde = ["broomstick-complex/serde", "dep:serde"]
 
 [dependencies]

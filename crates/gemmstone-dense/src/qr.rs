@@ -10,6 +10,7 @@ use crate::householder::{
 };
 use crate::mat::Mat;
 use crate::trsm::{trsm, trsm_scratch_req};
+use alloc::vec::Vec;
 use gemmstone_core::{
     Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq,
     VectorView, Zero,

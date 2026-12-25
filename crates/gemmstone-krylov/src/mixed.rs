@@ -1,6 +1,7 @@
 //! Mixed-precision preconditioner adapter wrapping a lower-precision (`f32` / `Complex<f32>`)
 //! [`Preconditioner`] as a full-precision (`f64` / `Complex<f64>`) [`Preconditioner`] with
 //! overflow/underflow-safe dynamic max-norm scaling and optional symmetric diagonal equilibration.
+use alloc::{boxed::Box, vec::Vec};
 use gemmstone_core::scaled::Scaled;
 use gemmstone_core::{
     Complex, Executor, KernelScalar, LANE_ALIGN, MemStack, Preconditioner, SolveError, StackReq,
@@ -90,7 +91,8 @@ impl DiagonalScaling for Box<[f64]> {
     }
 }
 
-impl DiagonalScaling for std::sync::Arc<[f64]> {
+#[cfg(target_has_atomic = "ptr")]
+impl DiagonalScaling for alloc::sync::Arc<[f64]> {
     #[inline]
     fn as_slice(&self) -> Option<&[f64]> {
         Some(self)

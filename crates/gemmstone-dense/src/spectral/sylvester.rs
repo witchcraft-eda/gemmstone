@@ -6,6 +6,7 @@
 use crate::error::SolveError;
 use crate::mat::Mat;
 use crate::spectral::schur::Schur;
+use alloc::vec::Vec;
 use gemmstone_core::{
     Arithmetic, Complex, Float, KernelReal, KernelScalar, Magnitude, MatrixView, One, Zero,
 };

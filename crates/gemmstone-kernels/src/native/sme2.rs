@@ -20,8 +20,8 @@ pub(in crate::native) struct SourceA<S> {
 
 // All three assembly kernels load alpha at the same byte offset.
 const _: () = {
-    assert!(std::mem::offset_of!(SourceA<f32>, alpha) == 40);
-    assert!(std::mem::offset_of!(SourceA<f64>, alpha) == 40);
+    assert!(core::mem::offset_of!(SourceA<f32>, alpha) == 40);
+    assert!(core::mem::offset_of!(SourceA<f64>, alpha) == 40);
 };
 
 /// ABI shared with `sme_f32.s` / `sme_f64.s` when flag bit 4 is set.
@@ -43,17 +43,17 @@ static FEATURES: OnceLock<Features> = OnceLock::new();
 
 unsafe extern "C" {
     fn sysctlbyname(
-        name: *const std::ffi::c_char,
-        old: *mut std::ffi::c_void,
+        name: *const core::ffi::c_char,
+        old: *mut core::ffi::c_void,
         len: *mut usize,
-        new: *mut std::ffi::c_void,
+        new: *mut core::ffi::c_void,
         new_len: usize,
-    ) -> std::ffi::c_int;
+    ) -> core::ffi::c_int;
 }
 
-fn flag(name: &std::ffi::CStr) -> bool {
+fn flag(name: &core::ffi::CStr) -> bool {
     let mut value = 0u32;
-    let mut len = std::mem::size_of_val(&value);
+    let mut len = core::mem::size_of_val(&value);
     // SAFETY: name is NUL-terminated, value and len are writable for their
     // declared sizes, and a null new pointer requests a read-only query.
     unsafe {
@@ -61,7 +61,7 @@ fn flag(name: &std::ffi::CStr) -> bool {
             name.as_ptr(),
             (&mut value as *mut u32).cast(),
             &mut len,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             0,
         ) == 0
             && len == 4
@@ -334,8 +334,8 @@ mod tests {
                 if !super::available($double) {
                     return;
                 }
-                let a = std::array::from_fn::<_, 5, _>(|p| {
-                    std::array::from_fn::<_, 32, _>(|r| (p + r + 1) as $ty * 0.125)
+                let a = core::array::from_fn::<_, 5, _>(|p| {
+                    core::array::from_fn::<_, 32, _>(|r| (p + r + 1) as $ty * 0.125)
                 });
                 let mut b = [[[0.0 as $ty; $nr]; 5]; 3];
                 let flat = b.as_flattened_mut();
@@ -372,7 +372,7 @@ mod tests {
                                         c[1..].as_mut_ptr(),
                                         3,
                                         n,
-                                        ld * std::mem::size_of::<$ty>(),
+                                        ld * core::mem::size_of::<$ty>(),
                                         m,
                                         usize::from(accumulate),
                                     )
@@ -458,7 +458,7 @@ mod tests {
                             let mut packed = vec![123456.0 as $ty; count + 2];
                             let descriptor = SourceA {
                                 source: a.as_ptr(),
-                                row_bytes: lda * std::mem::size_of::<$ty>(),
+                                row_bytes: lda * core::mem::size_of::<$ty>(),
                                 packed: packed[1..].as_mut_ptr(),
                                 rows: m,
                                 column_stride: cs,
@@ -478,10 +478,10 @@ mod tests {
                                             c[1..].as_mut_ptr(),
                                             k,
                                             n,
-                                            ldc * std::mem::size_of::<$ty>(),
+                                            ldc * core::mem::size_of::<$ty>(),
                                             m,
                                             8 | 4
-                                                | (ldb * std::mem::size_of::<$ty>() * 64)
+                                                | (ldb * core::mem::size_of::<$ty>() * 64)
                                                 | usize::from(accumulate),
                                         )
                                     },
@@ -571,7 +571,7 @@ mod tests {
                                         c[1..].as_mut_ptr(),
                                         k,
                                         n,
-                                        ld * std::mem::size_of::<$ty>(),
+                                        ld * core::mem::size_of::<$ty>(),
                                         m,
                                         32,
                                     )
@@ -604,7 +604,7 @@ mod tests {
                                             c[1..].as_mut_ptr(),
                                             k,
                                             n,
-                                            ld * std::mem::size_of::<$ty>(),
+                                            ld * core::mem::size_of::<$ty>(),
                                             m,
                                             invalid,
                                         )
@@ -663,7 +663,7 @@ mod tests {
                                             tiles.as_ptr(),
                                             c[1..].as_mut_ptr(),
                                             n,
-                                            ld * std::mem::size_of::<$ty>(),
+                                            ld * core::mem::size_of::<$ty>(),
                                             m,
                                             cs,
                                             usize::from(accumulate),
@@ -734,7 +734,7 @@ mod tests {
                             let mut c = vec![<$ty>::NAN; n.div_ceil($nr) * 32 * $nr];
                             let descriptor = SourceB {
                                 source: b.as_ptr(),
-                                row_bytes: ld * std::mem::size_of::<$ty>(),
+                                row_bytes: ld * core::mem::size_of::<$ty>(),
                                 packed: packed[1..].as_mut_ptr(),
                                 column_stride: cs,
                             };

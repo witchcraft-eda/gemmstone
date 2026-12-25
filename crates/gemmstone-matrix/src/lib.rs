@@ -1,5 +1,11 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
+
+#[doc(hidden)]
+pub extern crate alloc as __alloc;
 
 pub mod col;
 pub mod macros;
@@ -11,6 +17,7 @@ mod serialization;
 pub mod solve;
 mod structured;
 
+use alloc::vec::Vec;
 use gemmstone_core::KernelScalar;
 
 pub use col::Col;

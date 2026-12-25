@@ -1,8 +1,8 @@
 //! Closure adapters and zero-allocation combinators for [`LinOp`] and [`Preconditioner`].
 #![forbid(unsafe_code)]
 
-use std::fmt;
-use std::marker::PhantomData;
+use core::fmt;
+use core::marker::PhantomData;
 
 use crate::error::{Accum, SolveError};
 use crate::op::{LinOp, Preconditioner};

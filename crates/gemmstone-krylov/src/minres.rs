@@ -350,7 +350,7 @@ impl Minres {
                 let tmp = gemmstone_core::Arithmetic::mul_add(neg_alpha, v[i], p[i]);
                 v_prev[i] = gemmstone_core::Arithmetic::mul_add(neg_beta, v_prev[i], tmp);
             }
-            std::mem::swap(&mut az_prev, &mut p);
+            core::mem::swap(&mut az_prev, &mut p);
 
             // 3. Apply SPD preconditioner `z_next = M^{-1} v_next` (stored into `z_prev`) and compute `beta_{k+1}`.
             let v_next_norm = norm2(&v_prev);
@@ -520,7 +520,7 @@ impl Minres {
                     last_residual: T::Real::from_f64(f64::NAN),
                 });
             }
-            std::mem::swap(&mut w_prev2, &mut w_prev1);
+            core::mem::swap(&mut w_prev2, &mut w_prev1);
 
             // 6. Check estimated unpreconditioned residual (or invariant-subspace termination)
             //    and always verify true `||b - A * x||_2 <= tol` before declaring convergence.
@@ -573,8 +573,8 @@ impl Minres {
             }
 
             // 7. Advance Lanczos vectors and QR state to step `k + 1`.
-            std::mem::swap(&mut v_prev, &mut v);
-            std::mem::swap(&mut z_prev, &mut z);
+            core::mem::swap(&mut v_prev, &mut v);
+            core::mem::swap(&mut z_prev, &mut z);
             beta_k = beta_next;
             c_prev2 = c_prev1;
             s_prev2 = s_prev1;

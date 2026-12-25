@@ -216,8 +216,8 @@ fn unsupported_layout_flags_decline_before_writes() {
         assert_eq!(
             unsafe {
                 sme::f64_wide_kernel(
-                    std::ptr::dangling(),
-                    std::ptr::dangling(),
+                    core::ptr::dangling(),
+                    core::ptr::dangling(),
                     c.as_mut_ptr(),
                     32,
                     32,

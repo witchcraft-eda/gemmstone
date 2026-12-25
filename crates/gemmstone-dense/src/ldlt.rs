@@ -4,6 +4,7 @@ use crate::{
     ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, Mat, MatrixView,
     MatrixViewMut, Scratch, Side, SolveError, StackReq,
 };
+use alloc::{vec, vec::Vec};
 use gemmstone_core::NumericError;
 
 /// Eigenvalue signs of a nonsingular symmetric matrix, counted with multiplicity.
@@ -159,8 +160,11 @@ impl DirectWorkspace for PivotedLdltWorkspace {
 /// pivot. Its magnitude exceeds both diagonal magnitudes by design.
 fn pair(a: f64, b: f64, c: f64, x: f64, y: f64) -> (f64, f64) {
     let (a, c, x, y) = (a / b, c / b, x / b, y / b);
-    let det = a.mul_add(c, -1.0);
-    (c.mul_add(x, -y) / det, a.mul_add(y, -x) / det)
+    let det = gemmstone_core::Arithmetic::mul_add(a, c, -1.0);
+    (
+        gemmstone_core::Arithmetic::mul_add(c, x, -y) / det,
+        gemmstone_core::Arithmetic::mul_add(a, y, -x) / det,
+    )
 }
 
 impl PivotedLdlt {
@@ -298,7 +302,7 @@ impl PivotedLdlt {
                 for i in j..n {
                     let mut value = m[(i, j)];
                     for l in k..next {
-                        value = (-m[(i, l)]).mul_add(m[(l, j)], value);
+                        value = gemmstone_core::Arithmetic::mul_add(-m[(i, l)], m[(l, j)], value);
                     }
                     m[(i, j)] = value;
                     m[(j, i)] = value;

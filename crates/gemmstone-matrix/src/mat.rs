@@ -1,12 +1,15 @@
 //! Owned dense matrix storage (`Mat<T>`) backed by row-major, column-major, or padded layouts
 //! with zero-allocation buffer reuse across varying smaller dimensions.
 use crate::zeroed_buffer;
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::{Index, IndexMut, Range};
 use gemmstone_core::{
     Float, KernelScalar, Layout, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, One,
     ProductAccumulator, Scaled, ScaledSum, ShapeError, SolveError, VectorView, VectorViewMut, Zero,
     checked_count,
 };
-use std::ops::{Index, IndexMut, Range};
 
 /// Owned dense matrix with general non-negative strides (`Layout`), defaulting to column-major.
 ///
@@ -1081,8 +1084,8 @@ impl<T> IndexMut<(usize, usize)> for Mat<T> {
     }
 }
 
-impl<T: std::fmt::Display> std::fmt::Display for Mat<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: core::fmt::Display> core::fmt::Display for Mat<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (rows, cols) = self.shape();
         if rows == 0 {
             return f.write_str("[]");

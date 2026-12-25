@@ -278,8 +278,8 @@ mod tests {
         ($name:ident,$ty:ty,$bits:ty,$seed:expr,$pack:ident,$mr:literal) => {
             #[test]
             fn $name() {
+                use core::mem::MaybeUninit;
                 use gemmstone_core::MatrixView;
-                use std::mem::MaybeUninit;
                 let data: Vec<$ty> = (0..20000)
                     .map(|i| <$ty>::from_bits((i as $bits).wrapping_mul($seed)))
                     .collect();

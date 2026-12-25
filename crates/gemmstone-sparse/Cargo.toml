@@ -22,15 +22,15 @@ dense = ["dep:gemmstone-dense"]
 serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmstone-matrix/serde"]
 
 [dependencies]
-thiserror.workspace = true
-gemmstone-core.workspace = true
-gemmstone-dense = { workspace = true, optional = true, default-features = false }
-gemmstone-krylov.workspace = true
-gemmstone-matrix = { workspace = true, features = ["kernels"] }
-gemmstone-kernels = { workspace = true, default-features = false }
-serde = { workspace = true, optional = true, features = ["derive"] }
+thiserror = { workspace = true, features = ["std"] }
+gemmstone-core = { workspace = true, features = ["std"] }
+gemmstone-dense = { workspace = true, optional = true, features = ["std"] }
+gemmstone-krylov = { workspace = true, features = ["std"] }
+gemmstone-matrix = { workspace = true, features = ["std", "kernels"] }
+gemmstone-kernels = { workspace = true, features = ["std"] }
+serde = { workspace = true, optional = true, features = ["derive", "std"] }
 
 [dev-dependencies]
 cauldrun-scheduler.workspace = true
-gemmstone-dense = { workspace = true, default-features = false }
+gemmstone-dense = { workspace = true, features = ["std"] }
 serde_json.workspace = true

@@ -4,8 +4,8 @@
 //! For dimensions supplied at runtime, use [`Mat::try_add`], [`Mat::try_sub`],
 //! [`Mat::try_mul`] and [`Mat::try_mul_vec`] to handle shape and allocation errors.
 use crate::{Col, Mat, OpView};
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use gemmstone_core::{Complex, KernelScalar, MatrixView, ShapeError, VectorView, check_shape};
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 // --- Transformed matrices ---
 

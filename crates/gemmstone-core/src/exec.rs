@@ -1,15 +1,22 @@
 //! Execution context and linear-algebra kernel threshold adapters over `cauldrun-core`.
 #![forbid(unsafe_code)]
 
-use crate::{SolveError, SolveWorkspace};
-use dyn_stack::{MemBuffer, MemStack, StackReq};
+use crate::SolveError;
+#[cfg(feature = "alloc")]
+use crate::SolveWorkspace;
+#[cfg(feature = "alloc")]
+use dyn_stack::MemBuffer;
+use dyn_stack::{MemStack, StackReq};
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 pub use cauldrun_core::{
     Cancelled, CoprocessorThresholds, Executor, Fission, KernelPreference, LANE_ALIGN,
     MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, ScratchError,
-    default_matrix_governor, fission_scratch_req_for_lanes, register_default_matrix_governor,
+    fission_scratch_req_for_lanes,
 };
+#[cfg(feature = "std")]
+pub use cauldrun_core::{default_matrix_governor, register_default_matrix_governor};
 
 /// Linear-algebra kernel crossover thresholds combining hardware coprocessor thresholds from
 /// [`Executor`] with matrix/solver cutoffs.
@@ -89,6 +96,7 @@ impl Default for KernelThresholds {
 
 /// Cache `GEMMSTONE_*` environment overrides once per process so hot paths on Windows (where
 /// `std::env::var` heap-allocates a UTF-16 `Vec<u16>`) perform zero heap allocations.
+#[cfg(feature = "std")]
 #[inline]
 fn env_threshold_overrides() -> &'static (Option<usize>, Option<usize>) {
     static OVERRIDES: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
@@ -100,6 +108,13 @@ fn env_threshold_overrides() -> &'static (Option<usize>, Option<usize>) {
     })
 }
 
+#[cfg(not(feature = "std"))]
+#[inline]
+fn env_threshold_overrides() -> &'static (Option<usize>, Option<usize>) {
+    &(None, None)
+}
+
+#[cfg(feature = "std")]
 #[inline]
 fn env_usize(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.trim().parse().ok()
@@ -158,6 +173,7 @@ impl<'a> ExecContext<'a> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<'a> From<&'a mut MemBuffer> for ExecContext<'a> {
     #[inline]
     fn from(buf: &'a mut MemBuffer) -> Self {
@@ -179,6 +195,7 @@ impl<'a> From<Scratch<'a>> for ExecContext<'a> {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<'a> From<&'a mut SolveWorkspace<'_>> for ExecContext<'a> {
     #[inline]
     fn from(ws: &'a mut SolveWorkspace<'_>) -> Self {

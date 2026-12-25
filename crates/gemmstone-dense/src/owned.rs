@@ -1,5 +1,6 @@
 //! Shared validation and fallible storage for allocating solver entry points.
 use crate::{Float, KernelScalar, MatrixView, MemBuffer, ShapeError, SolveError, StackReq};
+use alloc::vec::Vec;
 pub(crate) use gemmstone_matrix::solve::{
     check_rhs, solve, solve_trans, solve_vec, solve_vec_trans,
 };

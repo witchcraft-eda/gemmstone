@@ -1,5 +1,12 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
 
 pub mod equilibrate;
 pub mod error;
@@ -21,22 +28,30 @@ pub use broomstick_core::{
     Real, Scalar, Scaled, Zero,
 };
 pub use broomstick_sum::{ProductAccumulator, ScaledSum};
+#[cfg(feature = "alloc")]
+pub use broomstick_views::MatrixStorage;
 pub use broomstick_views::{
-    MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, VectorView, VectorViewMut, ViewIter,
-    ViewIterMut, view,
+    MatrixLayout, MatrixView, MatrixViewMut, VectorView, VectorViewMut, ViewIter, ViewIterMut, view,
 };
-pub use dyn_stack::{MemBuffer, MemStack, StackReq};
+#[cfg(feature = "alloc")]
+pub use dyn_stack::MemBuffer;
+pub use dyn_stack::{MemStack, StackReq};
+#[cfg(feature = "alloc")]
+pub use equilibrate::Equilibration;
 pub use equilibrate::{
-    Equilibration, RUIZ_MAX_SWEEPS, checked_div_field, checked_div_real, checked_div_scale,
-    checked_mul_scale, div_entry_field, div_entry_scale, rescale_field,
+    RUIZ_MAX_SWEEPS, checked_div_field, checked_div_real, checked_div_scale, checked_mul_scale,
+    div_entry_field, div_entry_scale, rescale_field,
 };
 pub use error::{NumericError, SolveError, StructureError};
 pub use exec::{
     ExecContext, Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN,
-    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, default_matrix_governor,
-    fission_scratch_req_for_lanes, register_default_matrix_governor,
+    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, fission_scratch_req_for_lanes,
 };
-pub use factor::{DirectWorkspace, Factorization, Inverse, LinearSolver, SolveWorkspace};
+#[cfg(feature = "std")]
+pub use exec::{default_matrix_governor, register_default_matrix_governor};
+pub use factor::{DirectWorkspace, Factorization, Inverse};
+#[cfg(feature = "alloc")]
+pub use factor::{LinearSolver, SolveWorkspace};
 pub use givens::{Givens, lanv2_real, lanv2_real_canonical, sym_jacobi_2x2};
 pub use kernel::{KernelReal, KernelScalar};
 pub use layout::{
@@ -67,6 +82,7 @@ pub mod scaled {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
 
     #[test]
     fn sequential_fission_preserves_partition_count() {

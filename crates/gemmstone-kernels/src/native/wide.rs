@@ -2,8 +2,8 @@
 //! All packing storage is carved from caller-supplied `&mut MemStack`.
 use super::{SourceA, pack_panel, sme};
 use crate::Accum;
+use core::any::TypeId;
 use gemmstone_core::{KernelReal, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
-use std::any::TypeId;
 
 fn config_for(rows: usize, depth: usize, cols: usize) -> (usize, usize) {
     if depth <= 32 {

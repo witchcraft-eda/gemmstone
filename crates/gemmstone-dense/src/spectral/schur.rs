@@ -19,6 +19,7 @@ use crate::mat::Mat;
 use crate::spectral::sylvester::{
     schur_blocks, solve_small_complete_pivot, solve_small_complex_2x2_safeguarded,
 };
+use alloc::{vec, vec::Vec};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{

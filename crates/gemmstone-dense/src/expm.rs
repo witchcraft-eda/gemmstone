@@ -150,8 +150,8 @@ pub struct ExpmWorkspace<T: KernelScalar> {
     w: Mat<T>,
 }
 
-impl<T: KernelScalar> std::fmt::Debug for ExpmWorkspace<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: KernelScalar> core::fmt::Debug for ExpmWorkspace<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ExpmWorkspace")
             .field("capacity", &self.b.capacity())
             .finish_non_exhaustive()
@@ -868,7 +868,7 @@ mod tests {
         let e1 = expm(s1.view()).expect("1x1 real expm");
         assert!((e1[(0, 0)] - 2.5_f64.exp()).abs() < 1e-14);
 
-        let c1 = Mat::from_rows([[Complex::new(0.5_f64, std::f64::consts::FRAC_PI_2)]]);
+        let c1 = Mat::from_rows([[Complex::new(0.5_f64, core::f64::consts::FRAC_PI_2)]]);
         let ec1 = expm(c1.view()).expect("1x1 complex expm");
         let want = Complex::new(0.0, 0.5_f64.exp());
         assert!((ec1[(0, 0)] - want).abs() < 1e-14);

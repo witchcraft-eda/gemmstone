@@ -25,7 +25,7 @@ pub(crate) fn tile<S: KernelScalar, const MR: usize, const NR: usize>(
         unsafe {
             let start = pointer.offset(((row + r) as isize) * rs + (col as isize) * cs);
             if cs == 1 {
-                let destination = std::slice::from_raw_parts_mut(start, cols);
+                let destination = core::slice::from_raw_parts_mut(start, cols);
                 for (out, &value) in destination.iter_mut().zip(&values[..cols]) {
                     *out = if add { *out + value } else { value };
                 }

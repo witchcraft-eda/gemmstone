@@ -3,8 +3,8 @@
 //! All packing storage is carved from caller-supplied `&mut MemStack`.
 use super::{SourceA, sme};
 use crate::Accum;
+use core::any::TypeId;
 use gemmstone_core::{KernelReal, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
-use std::any::TypeId;
 
 fn capacity_for(depth: usize, cols: usize) -> usize {
     if depth <= 256 && cols <= 128 {

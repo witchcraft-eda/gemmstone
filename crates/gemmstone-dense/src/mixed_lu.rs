@@ -14,6 +14,7 @@ use crate::error::{ConjTrans, SolveError};
 use crate::lu::Lu;
 use crate::mat::Mat;
 use crate::refine::componentwise_backward_error;
+use alloc::vec::Vec;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::scaled::ProductAccumulator;
 use gemmstone_core::{
@@ -236,7 +237,7 @@ fn sub_scaled_row_product<T: MixedPrecisionScalar>(
         acc.sub_product(aij, x_dr);
         return;
     }
-    let s = T::from_real(dr.sqrt());
+    let s = T::from_real(gemmstone_core::Elementary::sqrt(dr));
     acc.sub_product(
         KernelScalar::div_fast(aij, s),
         KernelScalar::div_fast(xj, s),
@@ -265,7 +266,7 @@ fn add_scaled_row_product<T: MixedPrecisionScalar>(
         acc.add_product(aij, x_dr);
         return;
     }
-    let s = T::from_real(dr.sqrt());
+    let s = T::from_real(gemmstone_core::Elementary::sqrt(dr));
     acc.add_product(
         KernelScalar::div_fast(aij, s),
         KernelScalar::div_fast(xj, s),

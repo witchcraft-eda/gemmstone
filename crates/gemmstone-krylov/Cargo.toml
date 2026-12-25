@@ -17,12 +17,21 @@ workspace = true
 all-features = true
 
 [features]
-default = []
+default = ["std"]
+alloc = ["gemmstone-core/alloc", "gemmstone-matrix/alloc", "serde?/alloc"]
+std = [
+    "alloc",
+    "thiserror/std",
+    "gemmstone-core/std",
+    "broomstick-sum/std",
+    "gemmstone-matrix/std",
+    "serde?/std",
+]
 serde = ["dep:serde", "gemmstone-core/serde"]
 
 [dependencies]
 thiserror.workspace = true
-gemmstone-core.workspace = true
+gemmstone-core = { workspace = true, features = ["alloc"] }
 broomstick-sum.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
-gemmstone-matrix = { workspace = true, default-features = false }
+gemmstone-matrix = { workspace = true, features = ["alloc"] }

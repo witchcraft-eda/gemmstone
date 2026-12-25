@@ -14,6 +14,7 @@ use crate::householder::{
 };
 use crate::mat::Mat;
 use crate::spectral::sylvester::{schur_blocks, solve_small_complex_2x2_safeguarded};
+use alloc::{vec, vec::Vec};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
@@ -54,7 +55,7 @@ pub struct PencilBalance<R: KernelReal> {
     pub col_scale_exp: Vec<i32>,
     /// Number of alternating row/column balancing sweeps executed.
     pub sweeps: usize,
-    _marker: std::marker::PhantomData<R>,
+    _marker: core::marker::PhantomData<R>,
 }
 
 impl<R: KernelReal> PencilBalance<R> {
@@ -131,7 +132,7 @@ pub fn balance_pencil<T: KernelScalar>(
             row_scale_exp,
             col_scale_exp,
             sweeps: 0,
-            _marker: std::marker::PhantomData,
+            _marker: core::marker::PhantomData,
         });
     }
 
@@ -245,7 +246,7 @@ pub fn balance_pencil<T: KernelScalar>(
         row_scale_exp,
         col_scale_exp,
         sweeps,
-        _marker: std::marker::PhantomData,
+        _marker: core::marker::PhantomData,
     })
 }
 
@@ -1104,8 +1105,8 @@ fn small_frob_2x2<T: KernelScalar>(m: [[T; 2]; 2]) -> T::Real {
 
 fn small_frob_rect<R: KernelReal>(
     m: &[[R; 4]; 4],
-    rows: std::ops::Range<usize>,
-    cols: std::ops::Range<usize>,
+    rows: core::ops::Range<usize>,
+    cols: core::ops::Range<usize>,
 ) -> R {
     let mut scale = R::ZERO;
     for row in &m[rows.clone()] {

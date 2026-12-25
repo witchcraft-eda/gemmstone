@@ -7,7 +7,7 @@ use crate::Magnitude;
 
 use crate::Float;
 use crate::{Elementary, KernelReal, KernelScalar, MatrixViewMut, One, Zero};
-use std::ops::Range;
+use core::ops::Range;
 
 /// Givens plane rotation `G = [[c, s], [−conj(s), c]]`.
 /// A unitary rotation has real `c` and satisfies `c² + |s|² = 1`.

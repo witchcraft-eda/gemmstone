@@ -4,8 +4,8 @@
 //! (guarded by `layout.is_non_negative_strides()` and `cs == 1`) with a portable signed-stride
 //! fallback for arbitrary/negative strides and non-aarch64/Miri targets.
 use crate::Accum;
+use core::mem::MaybeUninit;
 use gemmstone_core::{Complex, KernelReal, KernelScalar, MatrixView, MatrixViewMut};
-use std::mem::MaybeUninit;
 
 /// De-interleave `src[row..row+rows, col..col+cols]` into uninitialized contiguous row-major
 /// `re` and `im` slices, optionally conjugating (`im = -v.im`), and return the initialized prefixes.
@@ -27,7 +27,7 @@ pub(super) fn deinterleave<'a, R: KernelReal>(
     {
         if src.layout().is_non_negative_strides() && src.strides().1 == 1 {
             let rs = src.strides().0 as usize;
-            if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>() {
+            if core::any::TypeId::of::<R>() == core::any::TypeId::of::<f32>() {
                 // SAFETY: TypeId proves `R == f32`, `cs == 1`, non-negative strides, checked bounds.
                 unsafe {
                     deinterleave_neon_f32(
@@ -40,12 +40,12 @@ pub(super) fn deinterleave<'a, R: KernelReal>(
                         im.as_mut_ptr().cast::<f32>(),
                     );
                     return (
-                        std::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
-                        std::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
+                        core::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
+                        core::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
                     );
                 }
             }
-            if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f64>() {
+            if core::any::TypeId::of::<R>() == core::any::TypeId::of::<f64>() {
                 // SAFETY: TypeId proves `R == f64`, `cs == 1`, non-negative strides, checked bounds.
                 unsafe {
                     deinterleave_neon_f64(
@@ -58,8 +58,8 @@ pub(super) fn deinterleave<'a, R: KernelReal>(
                         im.as_mut_ptr().cast::<f64>(),
                     );
                     return (
-                        std::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
-                        std::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
+                        core::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
+                        core::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
                     );
                 }
             }
@@ -77,8 +77,8 @@ pub(super) fn deinterleave<'a, R: KernelReal>(
     // SAFETY: loop above wrote every index in `0..len`.
     unsafe {
         (
-            std::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
-            std::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
+            core::slice::from_raw_parts(re.as_ptr().cast::<R>(), len),
+            core::slice::from_raw_parts(im.as_ptr().cast::<R>(), len),
         )
     }
 }
@@ -113,7 +113,7 @@ pub(super) fn reinterleave<R: KernelReal>(
             let rs = dst.strides().0 as usize;
             let add = accum == Accum::Add;
             let neg = neg_unit_alpha;
-            if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f32>() {
+            if core::any::TypeId::of::<R>() == core::any::TypeId::of::<f32>() {
                 // SAFETY: TypeId proves `R == f32`, `cs == 1`, non-negative strides, checked bounds.
                 unsafe {
                     reinterleave_neon_f32(
@@ -129,7 +129,7 @@ pub(super) fn reinterleave<R: KernelReal>(
                 }
                 return;
             }
-            if std::any::TypeId::of::<R>() == std::any::TypeId::of::<f64>() {
+            if core::any::TypeId::of::<R>() == core::any::TypeId::of::<f64>() {
                 // SAFETY: TypeId proves `R == f64`, `cs == 1`, non-negative strides, checked bounds.
                 unsafe {
                     reinterleave_neon_f64(

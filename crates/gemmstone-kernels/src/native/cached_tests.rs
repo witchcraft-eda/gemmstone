@@ -137,7 +137,7 @@ fn invalid_packing_strides_decline_before_accessing_memory() {
     for cs in [0, 2, 4] {
         // SAFETY: unsupported strides decline without dereferencing source.
         assert_eq!(
-            unsafe { sme::pack_b_f64(std::ptr::dangling(), out.as_mut_ptr(), 2, 16, 512, cs) },
+            unsafe { sme::pack_b_f64(core::ptr::dangling(), out.as_mut_ptr(), 2, 16, 512, cs) },
             0
         );
         assert!(out.iter().all(|&v| v == 123456.0));

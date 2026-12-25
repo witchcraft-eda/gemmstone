@@ -7,13 +7,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+use core::any::TypeId;
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
 use gemmstone_core::Complex;
 use gemmstone_core::{
     Accum, Arithmetic, ConjTrans, KernelScalar, MatrixView, MatrixViewMut, ShapeError, VectorView,
     VectorViewMut, check_shape,
 };
-#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
-use std::any::TypeId;
 
 /// Contiguous `y += alpha * x`, in working precision.
 ///
@@ -414,8 +414,8 @@ mod simd_neon {
         if TypeId::of::<T>() == TypeId::of::<Complex<f64>>() {
             const {
                 assert!(size_of::<Complex<f64>>() == 16);
-                assert!(std::mem::offset_of!(Complex<f64>, re) == 0);
-                assert!(std::mem::offset_of!(Complex<f64>, im) == 8);
+                assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
             }
             // SAFETY: `TypeId` proves `T == Complex<f64>`, layout is `#[repr(C)] [f64; 2]`.
             unsafe {
@@ -443,8 +443,8 @@ mod simd_neon {
         if TypeId::of::<T>() == TypeId::of::<Complex<f32>>() {
             const {
                 assert!(size_of::<Complex<f32>>() == 8);
-                assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
-                assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+                assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
             }
             // SAFETY: `TypeId` proves `T == Complex<f32>`, layout is `#[repr(C)] [f32; 2]`.
             unsafe {
@@ -976,8 +976,8 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == f64`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<f64>();
-                let xs = std::slice::from_raw_parts(x.as_ptr().cast::<f64>(), x.len());
-                let ys = std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f64>(), y.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<f64>(), x.len());
+                let ys = core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f64>(), y.len());
                 axpy_f64(a, xs, ys);
             }
             return true;
@@ -986,8 +986,8 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == f32`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<f32>();
-                let xs = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
-                let ys = std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f32>(), y.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
+                let ys = core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f32>(), y.len());
                 axpy_f32(a, xs, ys);
             }
             return true;
@@ -996,9 +996,9 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == Complex<f64>`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<Complex<f64>>();
-                let xs = std::slice::from_raw_parts(x.as_ptr().cast::<Complex<f64>>(), x.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<Complex<f64>>(), x.len());
                 let ys =
-                    std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<Complex<f64>>(), y.len());
+                    core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<Complex<f64>>(), y.len());
                 axpy_c64(a, xs, ys, conj_x);
             }
             return true;
@@ -1007,9 +1007,9 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == Complex<f32>`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<Complex<f32>>();
-                let xs = std::slice::from_raw_parts(x.as_ptr().cast::<Complex<f32>>(), x.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<Complex<f32>>(), x.len());
                 let ys =
-                    std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<Complex<f32>>(), y.len());
+                    core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<Complex<f32>>(), y.len());
                 axpy_c32(a, xs, ys, conj_x);
             }
             return true;
@@ -1062,7 +1062,7 @@ mod simd_x86 {
             unsafe {
                 let a = *(&alpha as *const T).cast::<f64>();
                 let s =
-                    std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<f64>(), slice.len());
+                    core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<f64>(), slice.len());
                 scal_f64(a, s);
             }
             return true;
@@ -1072,7 +1072,7 @@ mod simd_x86 {
             unsafe {
                 let a = *(&alpha as *const T).cast::<f32>();
                 let s =
-                    std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<f32>(), slice.len());
+                    core::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<f32>(), slice.len());
                 scal_f32(a, s);
             }
             return true;
@@ -1274,9 +1274,9 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == f64`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<f64>();
-                let cs = std::slice::from_raw_parts(columns.as_ptr().cast::<f64>(), columns.len());
-                let xv = std::slice::from_raw_parts(xs.as_ptr().cast::<f64>(), xs.len());
-                let yv = std::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f64>(), ys.len());
+                let cs = core::slice::from_raw_parts(columns.as_ptr().cast::<f64>(), columns.len());
+                let xv = core::slice::from_raw_parts(xs.as_ptr().cast::<f64>(), xs.len());
+                let yv = core::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f64>(), ys.len());
                 return gemv_col_f64(cs, m, k, xv, yv, accum, a);
             }
         }
@@ -1284,9 +1284,9 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == f32`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<f32>();
-                let cs = std::slice::from_raw_parts(columns.as_ptr().cast::<f32>(), columns.len());
-                let xv = std::slice::from_raw_parts(xs.as_ptr().cast::<f32>(), xs.len());
-                let yv = std::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f32>(), ys.len());
+                let cs = core::slice::from_raw_parts(columns.as_ptr().cast::<f32>(), columns.len());
+                let xv = core::slice::from_raw_parts(xs.as_ptr().cast::<f32>(), xs.len());
+                let yv = core::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f32>(), ys.len());
                 return gemv_col_f32(cs, m, k, xv, yv, accum, a);
             }
         }
@@ -1294,12 +1294,12 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == Complex<f64>`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<Complex<f64>>();
-                let cs = std::slice::from_raw_parts(
+                let cs = core::slice::from_raw_parts(
                     columns.as_ptr().cast::<Complex<f64>>(),
                     columns.len(),
                 );
-                let xv = std::slice::from_raw_parts(xs.as_ptr().cast::<Complex<f64>>(), xs.len());
-                let yv = std::slice::from_raw_parts_mut(
+                let xv = core::slice::from_raw_parts(xs.as_ptr().cast::<Complex<f64>>(), xs.len());
+                let yv = core::slice::from_raw_parts_mut(
                     ys.as_mut_ptr().cast::<Complex<f64>>(),
                     ys.len(),
                 );
@@ -1310,12 +1310,12 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == Complex<f32>`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<Complex<f32>>();
-                let cs = std::slice::from_raw_parts(
+                let cs = core::slice::from_raw_parts(
                     columns.as_ptr().cast::<Complex<f32>>(),
                     columns.len(),
                 );
-                let xv = std::slice::from_raw_parts(xs.as_ptr().cast::<Complex<f32>>(), xs.len());
-                let yv = std::slice::from_raw_parts_mut(
+                let xv = core::slice::from_raw_parts(xs.as_ptr().cast::<Complex<f32>>(), xs.len());
+                let yv = core::slice::from_raw_parts_mut(
                     ys.as_mut_ptr().cast::<Complex<f32>>(),
                     ys.len(),
                 );
@@ -1401,9 +1401,9 @@ mod simd_x86 {
             // SAFETY: Caller verified `has_avx2_fma()`; `TypeId` proves `T == f64`.
             unsafe {
                 let a = *(&alpha as *const T).cast::<f64>();
-                let rs = std::slice::from_raw_parts(rows.as_ptr().cast::<f64>(), rows.len());
-                let xv = std::slice::from_raw_parts(xs.as_ptr().cast::<f64>(), xs.len());
-                let yv = std::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f64>(), ys.len());
+                let rs = core::slice::from_raw_parts(rows.as_ptr().cast::<f64>(), rows.len());
+                let xv = core::slice::from_raw_parts(xs.as_ptr().cast::<f64>(), xs.len());
+                let yv = core::slice::from_raw_parts_mut(ys.as_mut_ptr().cast::<f64>(), ys.len());
                 return gemv_row_f64(rs, m, k, xv, yv, accum, a);
             }
         }

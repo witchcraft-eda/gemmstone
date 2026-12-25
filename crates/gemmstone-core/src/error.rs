@@ -66,8 +66,9 @@ pub enum SolveError {
     Cancelled,
 
     /// An external matrix-free operator or preconditioner rejected the application.
+    #[cfg(feature = "alloc")]
     #[error("operator failed: {0}")]
-    Operator(Box<str>),
+    Operator(alloc::boxed::Box<str>),
 
     /// A view or storage layout was invalid.
     #[error("{0}")]
@@ -272,7 +273,8 @@ pub enum StructureError {
 #[allow(non_upper_case_globals)]
 impl SolveError {
     /// An external matrix-free operator or preconditioner error message.
-    pub fn operator(message: impl Into<Box<str>>) -> Self {
+    #[cfg(feature = "alloc")]
+    pub fn operator(message: impl Into<alloc::boxed::Box<str>>) -> Self {
         Self::Operator(message.into())
     }
 

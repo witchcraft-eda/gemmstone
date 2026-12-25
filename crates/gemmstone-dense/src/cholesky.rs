@@ -3,6 +3,7 @@
 //! Explicitly requires [`Side`] (`Lower` or `Upper`) and never infers positive definiteness from storage.
 use crate::col::Col;
 use crate::{Mat, Side, SolveError};
+use alloc::{vec, vec::Vec};
 use gemmstone_core::{
     Arithmetic, Elementary, Executor, Float, KernelScalar, MatrixView, MatrixViewMut, MemStack,
     Scaled, ScaledSum, StackReq, VectorView, VectorViewMut, Zero,

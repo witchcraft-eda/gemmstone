@@ -1,10 +1,18 @@
 //! Overflow/underflow-safe row and column equilibration for real and complex matrices.
-use crate::{ConjTrans, SolveError};
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
-use crate::{KernelReal, KernelScalar, MatrixView, MatrixViewMut, One};
+#[cfg(feature = "alloc")]
+use crate::ConjTrans;
+use crate::SolveError;
+
+use crate::{KernelReal, KernelScalar};
+#[cfg(feature = "alloc")]
+use crate::{MatrixView, MatrixViewMut, One};
 
 /// Row and column scaling factors `(D_r, D_c)` such that the equilibrated matrix is
 /// `A_hat = D_r^{-1} A D_c^{-1}`.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Equilibration<R: KernelReal> {
     /// Positive row divisors in original row order (diagonal of `D_r`).
@@ -13,6 +21,7 @@ pub struct Equilibration<R: KernelReal> {
     pub col_scales: Vec<R>,
 }
 
+#[cfg(feature = "alloc")]
 impl<R: KernelReal> Default for Equilibration<R> {
     #[inline]
     fn default() -> Self {
@@ -137,6 +146,7 @@ pub fn div_entry_field<T: KernelScalar>(value: T, divisor: T) -> Result<T, Solve
 /// Using exact powers of two for damped Ruiz steps modifies only IEEE-754 exponent bits
 /// (zero mantissa rounding error across sweeps) and reaches an exact fixed point (`1.0`)
 /// once every row and column infinity norm lies in `(0.5, 2.0)`.
+#[cfg(feature = "alloc")]
 #[inline]
 fn damped_pow2_sqrt<R: KernelReal>(x: R) -> R {
     let xf = x.sqrt().to_f64();
@@ -150,7 +160,7 @@ fn damped_pow2_sqrt<R: KernelReal>(x: R) -> R {
     }
     let exp = biased - 1023;
     let mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023_u64 << 52));
-    let rounded_exp = if mant >= std::f64::consts::SQRT_2 {
+    let rounded_exp = if mant >= core::f64::consts::SQRT_2 {
         exp + 1
     } else {
         exp
@@ -166,6 +176,7 @@ fn damped_pow2_sqrt<R: KernelReal>(x: R) -> R {
 
 /// Apply two positive real divisors `(dr, dc)` to `orig` in the order that avoids
 /// intermediate overflow and underflow.
+#[cfg(feature = "alloc")]
 #[inline]
 fn div_entry_two_scales<T: KernelScalar>(
     orig: T,
@@ -189,6 +200,7 @@ fn div_entry_two_scales<T: KernelScalar>(
 /// Maximum number of row and column scaling sweeps in Ruiz equilibration.
 pub const RUIZ_MAX_SWEEPS: usize = 10;
 
+#[cfg(feature = "alloc")]
 impl<R: KernelReal> Equilibration<R> {
     /// Construct an empty [`Equilibration`] container with **zero heap allocations**.
     #[inline]

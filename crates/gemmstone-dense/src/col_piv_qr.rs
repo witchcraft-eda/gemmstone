@@ -12,6 +12,7 @@ use crate::householder::{
 use crate::mat::Mat;
 use crate::qr::QR_WY_MIN_COLS;
 use crate::trsm::{trsm, trsm_scratch_req};
+use alloc::vec::Vec;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::{
     Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack,

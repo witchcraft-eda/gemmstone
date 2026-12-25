@@ -1,7 +1,7 @@
 //! Convert and transpose 4×4 strips before writing K-major scalar panels.
 //! Supports positive, zero, and negative `(rs, cs)` strides.
+use core::mem::MaybeUninit;
 use gemmstone_core::MatrixView;
-use std::mem::MaybeUninit;
 
 pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
     source: MatrixView<'_, Q>,
@@ -23,7 +23,7 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
     // contains MR contiguous elements. This slice borrows only scratch;
     // every selected element is initialized below.
     let values = unsafe {
-        std::slice::from_raw_parts_mut(
+        core::slice::from_raw_parts_mut(
             panel.as_mut_ptr().cast::<MaybeUninit<S>>(),
             inner.checked_mul(MR).expect("bounded scalar panel"),
         )
@@ -35,7 +35,7 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
             let offset = (row as isize) * rs + ((depth + k) as isize) * cs;
             if rs == 1 {
                 // SAFETY: rs == 1 guarantees `rows` forward-contiguous logical entries.
-                let input = unsafe { std::slice::from_raw_parts(pointer.offset(offset), rows) };
+                let input = unsafe { core::slice::from_raw_parts(pointer.offset(offset), rows) };
                 for (out, &input) in values[..rows].iter_mut().zip(input) {
                     out.write(map(input));
                 }
@@ -78,10 +78,10 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
                 // SAFETY: cs == 1 guarantees `inner` forward-contiguous columns per row.
                 let (a, b, c, d) = unsafe {
                     (
-                        std::slice::from_raw_parts(r0, inner),
-                        std::slice::from_raw_parts(r1, inner),
-                        std::slice::from_raw_parts(r2, inner),
-                        std::slice::from_raw_parts(r3, inner),
+                        core::slice::from_raw_parts(r0, inner),
+                        core::slice::from_raw_parts(r1, inner),
+                        core::slice::from_raw_parts(r2, inner),
+                        core::slice::from_raw_parts(r3, inner),
                     )
                 };
                 for (k, (((a, b), c), d)) in a
@@ -136,7 +136,7 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
             };
             if cs == 1 {
                 // SAFETY: cs == 1 guarantees `inner` forward-contiguous columns in this row.
-                let row_slice = unsafe { std::slice::from_raw_parts(rptr, inner) };
+                let row_slice = unsafe { core::slice::from_raw_parts(rptr, inner) };
                 for (k, &v) in row_slice.iter().enumerate() {
                     values[k * MR + rb].write(map(v));
                 }
@@ -150,7 +150,7 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
         }
     }
     // SAFETY: every depth row has all MR entries initialized, including replicated lanes.
-    unsafe { std::slice::from_raw_parts_mut(panel.as_mut_ptr().cast(), inner) }
+    unsafe { core::slice::from_raw_parts_mut(panel.as_mut_ptr().cast(), inner) }
 }
 
 #[cfg(test)]
@@ -182,7 +182,7 @@ mod tests {
         ] {
             for rows in [1, 3, 16, 31, 32] {
                 for inner in [0, 1, 4, 9] {
-                    let mut scratch = [std::mem::MaybeUninit::new([99.0f64; 32]); 11];
+                    let mut scratch = [core::mem::MaybeUninit::new([99.0f64; 32]); 11];
                     let panel = super::left(source, 2, 3, rows, inner, &mut scratch, |x| {
                         x as f64 * 0.25 + 1.0
                     });
@@ -203,7 +203,7 @@ mod tests {
                                 .all(|&x| x == 99.0)
                         );
                     }
-                    let mut uninitialized = [std::mem::MaybeUninit::uninit(); 11];
+                    let mut uninitialized = [core::mem::MaybeUninit::uninit(); 11];
                     let actual = super::left(source, 2, 3, rows, inner, &mut uninitialized, |x| {
                         x as f64 * 0.25 + 1.0
                     });

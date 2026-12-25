@@ -1,8 +1,8 @@
 //! Exercise public entry points with each feature independently and in combination.
 #[cfg(any(feature = "dense", feature = "sparse"))]
-use gemmstone::{ConjTrans, VectorViewMut};
+use gemmstone::{ConjTrans, MemBuffer, VectorViewMut};
 #[cfg(feature = "kernels")]
-use gemmstone::{Executor, MemBuffer, MemStack};
+use gemmstone::{Executor, MemStack};
 
 #[cfg(feature = "fixed")]
 #[test]
@@ -622,6 +622,9 @@ fn facade_root_gemm_and_error_reexports() {
         Accum, MatrixView, MatrixViewMut, RefinementReport, RefinementStatus, SolveError,
     };
 
+    #[repr(align(128))]
+    struct AlignedScratch([core::mem::MaybeUninit<u8>; 65536]);
+
     // Both `gemmstone::kernels::gemm(...)` function and `gemmstone::kernels::*` module namespace work simultaneously.
     let _ = gemmstone::kernels::Accum::Replace;
     let _ = gemmstone::kernels::gemm_with_options::<f64>;
@@ -646,7 +649,9 @@ fn facade_root_gemm_and_error_reexports() {
         gemm_field_scratch_req_with_shape::<f64>(shape, Executor::Seq),
         gemm_field_scratch_req::<f64>(2, 2, 2, Executor::Seq)
     );
-    let mut buf = MemBuffer::new(req);
+    let mut raw_buf = AlignedScratch([core::mem::MaybeUninit::uninit(); 65536]);
+    assert!(req.size_bytes() <= raw_buf.0.len());
+    let buf: &mut [core::mem::MaybeUninit<u8>] = &mut raw_buf.0;
 
     let av = MatrixView::from_row_major(&a, 2, 2).unwrap();
     let bv = MatrixView::from_row_major(&b, 2, 2).unwrap();
@@ -657,7 +662,7 @@ fn facade_root_gemm_and_error_reexports() {
         Accum::Replace,
         1.0,
         Executor::Seq,
-        MemStack::new(&mut buf),
+        MemStack::new(buf),
     )
     .unwrap();
     assert_eq!(c, [19.0, 22.0, 43.0, 50.0]);
@@ -671,7 +676,7 @@ fn facade_root_gemm_and_error_reexports() {
         Accum::Replace,
         1.0,
         Executor::Seq,
-        MemStack::new(&mut buf),
+        MemStack::new(buf),
     )
     .unwrap();
     assert_eq!(c, [19.0, 22.0, 43.0, 50.0]);
@@ -685,7 +690,7 @@ fn facade_root_gemm_and_error_reexports() {
         Accum::Replace,
         1.0,
         Executor::Seq,
-        MemStack::new(&mut buf),
+        MemStack::new(buf),
     )
     .unwrap();
     assert!((c[0] - 19.0).abs() < 1e-12);
@@ -700,7 +705,7 @@ fn facade_root_gemm_and_error_reexports() {
         Accum::Replace,
         1.0,
         Executor::Seq,
-        MemStack::new(&mut buf),
+        MemStack::new(buf),
     )
     .unwrap();
     assert_eq!(c, [19.0, 22.0, 43.0, 50.0]);
@@ -713,7 +718,7 @@ fn facade_root_gemm_and_error_reexports() {
         Accum::Replace,
         1.0,
         Executor::Seq,
-        MemStack::new(&mut buf),
+        MemStack::new(buf),
     )
     .unwrap();
     assert_eq!(c, [19.0, 22.0, 43.0, 50.0]);
@@ -731,6 +736,7 @@ fn facade_complex_zero_copy_views() {
     assert_eq!(mv[(0, 1)], Complex::new(3.0, -4.0));
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn facade_interoperates_with_cauldrun_parallel_backend() {
     use cauldrun_scheduler::ThreadPool;

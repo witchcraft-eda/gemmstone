@@ -20,16 +20,16 @@ items_after_statements = "warn"
 needless_bool = "warn"
 
 [workspace.dependencies]
-cauldrun-core = { path = "../cauldrun/crates/cauldrun-core", version = "0.1.0" }
+cauldrun-core = { path = "../cauldrun/crates/cauldrun-core", version = "0.1.0", default-features = false }
 cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.1.0" }
 cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.1.0" }
 cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.1.0" }
-broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0" }
-broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0" }
-broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
-broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
-gemmstone-core = { path = "crates/gemmstone-core", version = "0.2.0" }
-gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.2.0" }
+broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0", default-features = false }
+broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0", default-features = false }
+broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0", default-features = false }
+broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0", default-features = false }
+gemmstone-core = { path = "crates/gemmstone-core", version = "0.2.0", default-features = false }
+gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.2.0", default-features = false }
 gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.2.0" }
 gemmstone-hip = { path = "crates/gemmstone-hip", version = "0.2.0" }
 gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.2.0", default-features = false }
@@ -37,9 +37,9 @@ gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.2.0", defa
 gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.2.0", default-features = false }
 gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.2.0", default-features = false }
 gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.2.0", default-features = false }
-dyn-stack = "0.13.2"
-thiserror = "2"
-serde = "1"
+dyn-stack = { version = "0.13.2", default-features = false }
+thiserror = { version = "2", default-features = false }
+serde = { version = "1", default-features = false }
 serde_json = "1"
 
 [package]
@@ -62,16 +62,51 @@ workspace = true
 all-features = true
 
 [features]
-default = ["dense", "sparse"]
+default = ["std", "dense", "sparse"]
+alloc = [
+    "cauldrun-core/alloc",
+    "gemmstone-core/alloc",
+    "gemmstone-matrix?/alloc",
+    "gemmstone-kernels?/alloc",
+    "gemmstone-dense?/alloc",
+    "gemmstone-krylov?/alloc",
+]
+std = [
+    "alloc",
+    "dep:cauldrun-scheduler",
+    "cauldrun-core/std",
+    "gemmstone-core/std",
+    "gemmstone-fixed?/std",
+    "gemmstone-matrix?/std",
+    "gemmstone-kernels?/std",
+    "gemmstone-dense?/std",
+    "gemmstone-krylov?/std",
+]
 fixed = ["dep:gemmstone-fixed", "gemmstone-fixed/core"]
-matrix = ["dep:gemmstone-matrix"]
+matrix = ["alloc", "dep:gemmstone-matrix"]
 kernels = ["dep:gemmstone-kernels", "gemmstone-matrix?/kernels"]
-dense = ["matrix", "kernels", "dep:gemmstone-dense", "gemmstone-dense/mixed-lu", "gemmstone-sparse?/dense", "gemmstone-hip?/dense"]
-iterative = ["dep:gemmstone-krylov"]
-sparse = ["matrix", "kernels", "iterative", "dep:gemmstone-sparse", "gemmstone-metal?/sparse", "gemmstone-hip?/sparse"]
-metal = ["dep:gemmstone-metal"]
-hip = ["dep:gemmstone-hip"]
-full = ["fixed", "dense", "sparse", "metal", "hip"]
+dense = [
+    "alloc",
+    "matrix",
+    "kernels",
+    "dep:gemmstone-dense",
+    "gemmstone-dense/mixed-lu",
+    "gemmstone-sparse?/dense",
+    "gemmstone-hip?/dense",
+]
+iterative = ["alloc", "dep:gemmstone-krylov"]
+sparse = [
+    "std",
+    "matrix",
+    "kernels",
+    "iterative",
+    "dep:gemmstone-sparse",
+    "gemmstone-metal?/sparse",
+    "gemmstone-hip?/sparse",
+]
+metal = ["std", "dep:gemmstone-metal"]
+hip = ["std", "dep:gemmstone-hip"]
+full = ["std", "fixed", "dense", "sparse", "metal", "hip"]
 serde = [
     "gemmstone-core/serde",
     "gemmstone-matrix?/serde",
@@ -83,7 +118,7 @@ serde = [
 
 [dependencies]
 cauldrun-core.workspace = true
-cauldrun-scheduler.workspace = true
+cauldrun-scheduler = { workspace = true, optional = true }
 gemmstone-core.workspace = true
 gemmstone-fixed = { workspace = true, optional = true }
 gemmstone-matrix = { workspace = true, optional = true }

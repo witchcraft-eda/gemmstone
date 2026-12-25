@@ -1,7 +1,7 @@
 //! Specialize the public `T: KernelScalar` entry points for the four kernel types.
 //! The same mapping selects scratch sizes and the kernel using that scratch.
+use core::any::Any;
 use gemmstone_core::{KernelScalar, MatrixView, MatrixViewMut};
-use std::any::Any;
 
 // Keep concrete kernel bounds private so callers can use any T: KernelScalar.
 // The type comparisons are constant after monomorphization. The checked
@@ -14,7 +14,7 @@ macro_rules! with_kernel {
         with_kernel!($field, $kernel, [f32, f64, gemmstone_core::Complex<f32>, gemmstone_core::Complex<f64>], $body)
     };
     ($field:ty, $kernel:ident, [$($ty:ty),+], $body:expr) => {{
-        use std::any::TypeId;
+        use core::any::TypeId;
         $(
             if TypeId::of::<$field>() == TypeId::of::<$ty>() {
                 type $kernel = $ty;

@@ -1,11 +1,13 @@
 //! Owned dense column vector (`Col<T>`) backed by `Vec<T>` with zero-allocation buffer reuse,
 //! overflow-safe Euclidean norm, and extended-range `ProductAccumulator` inner products.
 use crate::{Mat, ShapeError, zeroed_buffer};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::{Index, IndexMut};
 use gemmstone_core::{
     Float, KernelScalar, MatrixView, MatrixViewMut, One, ProductAccumulator, Scaled, ScaledSum,
     SolveError, VectorView, VectorViewMut, Zero,
 };
-use std::ops::{Index, IndexMut};
 
 /// Owned dense column vector backed by `Vec<T>`, interoperating zero-cost with [`VectorView`]
 /// and single-column [`MatrixView`].
@@ -216,13 +218,13 @@ impl<T> Col<T> {
 
     /// Shared element iterator.
     #[inline]
-    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
         self.data.iter()
     }
 
     /// Mutable element iterator.
     #[inline]
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
         self.data.iter_mut()
     }
 }
@@ -440,7 +442,7 @@ impl<T> IndexMut<usize> for Col<T> {
 
 impl<T> IntoIterator for Col<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
+    type IntoIter = alloc::vec::IntoIter<T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -450,7 +452,7 @@ impl<T> IntoIterator for Col<T> {
 
 impl<'a, T> IntoIterator for &'a Col<T> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter = core::slice::Iter<'a, T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -460,7 +462,7 @@ impl<'a, T> IntoIterator for &'a Col<T> {
 
 impl<'a, T> IntoIterator for &'a mut Col<T> {
     type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
+    type IntoIter = core::slice::IterMut<'a, T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
@@ -468,8 +470,8 @@ impl<'a, T> IntoIterator for &'a mut Col<T> {
     }
 }
 
-impl<T: std::fmt::Display> std::fmt::Display for Col<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: core::fmt::Display> core::fmt::Display for Col<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("[")?;
         for (i, item) in self.data.iter().enumerate() {
             if i > 0 {

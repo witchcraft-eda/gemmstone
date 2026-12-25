@@ -7,11 +7,11 @@
 //! All panel buffers are carved from caller-supplied `&mut MemStack`.
 use crate::{Accum, pack_numeric};
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+use core::any::TypeId;
+use core::mem::MaybeUninit;
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
 use gemmstone_core::Complex;
 use gemmstone_core::{KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
-#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
-use std::any::TypeId;
-use std::mem::MaybeUninit;
 
 pub(crate) mod scatter;
 
@@ -373,7 +373,7 @@ fn pack_left_fast<'a, Q: Copy + 'static, S: KernelScalar, const MR: usize>(
                     inner,
                     scratch.as_mut_ptr().cast::<f64>(),
                 );
-                return std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
             }
         }
         if TypeId::of::<S>() == TypeId::of::<f32>() {
@@ -391,7 +391,7 @@ fn pack_left_fast<'a, Q: Copy + 'static, S: KernelScalar, const MR: usize>(
                     inner,
                     scratch.as_mut_ptr().cast::<f32>(),
                 );
-                return std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
             }
         }
     }
@@ -437,7 +437,7 @@ fn blocked<
                 // SAFETY: NC is a multiple of NR; pb_buf has KC*NC elements aligned to 128 bytes.
                 // The selected kc*NR slots form kc complete aligned disjoint panels.
                 let panel = unsafe {
-                    std::slice::from_raw_parts_mut(
+                    core::slice::from_raw_parts_mut(
                         pb_buf[start..start + kc * NR]
                             .as_mut_ptr()
                             .cast::<MaybeUninit<[S; NR]>>(),
@@ -463,7 +463,10 @@ fn blocked<
                     let start = pb_panel_offset(j, kc);
                     // SAFETY: this depth block initialized every complete B micro-panel.
                     let pb = unsafe {
-                        std::slice::from_raw_parts(pb_buf.as_ptr().add(start).cast::<[S; NR]>(), kc)
+                        core::slice::from_raw_parts(
+                            pb_buf.as_ptr().add(start).cast::<[S; NR]>(),
+                            kc,
+                        )
                     };
                     accumulate_microtile::<S, MR, NR>(pa, pb, &mut c, force_scalar);
                     if !unit_alpha {
@@ -517,9 +520,9 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
         }
         if MR == 4 && NR == 4 && TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
             const {
-                assert!(std::mem::size_of::<Complex<f64>>() == 16);
-                assert!(std::mem::offset_of!(Complex<f64>, re) == 0);
-                assert!(std::mem::offset_of!(Complex<f64>, im) == 8);
+                assert!(core::mem::size_of::<Complex<f64>>() == 16);
+                assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
             }
             // SAFETY: `Complex<f64>` is `#[repr(C)] { re: f64, im: f64 }`, and compile-time
             // `MR == 4`, `NR == 4`, and `TypeId` verify exact layout and panel bounds.
@@ -535,9 +538,9 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
         }
         if MR == 8 && NR == 4 && TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
             const {
-                assert!(std::mem::size_of::<Complex<f32>>() == 8);
-                assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
-                assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+                assert!(core::mem::size_of::<Complex<f32>>() == 8);
+                assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
             }
             // SAFETY: `Complex<f32>` is `#[repr(C)] { re: f32, im: f32 }`, and compile-time
             // `MR == 8`, `NR == 4`, and `TypeId` verify exact layout and panel bounds.
@@ -593,8 +596,8 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
             {
                 const {
                     assert!(size_of::<Complex<f64>>() == 16);
-                    assert!(std::mem::offset_of!(Complex<f64>, re) == 0);
-                    assert!(std::mem::offset_of!(Complex<f64>, im) == 8);
+                    assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                    assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
                 }
                 // SAFETY: runtime `has_avx512f()` verified `avx512f`; `Complex<f64>` is `repr(C)`.
                 unsafe {
@@ -613,8 +616,8 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
             {
                 const {
                     assert!(size_of::<Complex<f32>>() == 8);
-                    assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
-                    assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+                    assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                    assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
                 }
                 // SAFETY: runtime `has_avx512f()` verified `avx512f`; `Complex<f32>` is `repr(C)`.
                 unsafe {
@@ -667,8 +670,8 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
             {
                 const {
                     assert!(size_of::<Complex<f64>>() == 16);
-                    assert!(std::mem::offset_of!(Complex<f64>, re) == 0);
-                    assert!(std::mem::offset_of!(Complex<f64>, im) == 8);
+                    assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                    assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
                 }
                 // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f64>` is `repr(C)`.
                 unsafe {
@@ -687,8 +690,8 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
             {
                 const {
                     assert!(size_of::<Complex<f32>>() == 8);
-                    assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
-                    assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+                    assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                    assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
                 }
                 // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f32>` is `repr(C)`.
                 unsafe {

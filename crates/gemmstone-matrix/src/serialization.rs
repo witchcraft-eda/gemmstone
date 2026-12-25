@@ -1,5 +1,7 @@
 //! Serialize logical entries independently of layout and padding.
 use crate::{Col, Mat};
+use alloc::format;
+use alloc::vec::Vec;
 use gemmstone_core::MatrixView;
 
 struct LogicalMatData<'a, T>(MatrixView<'a, T>);

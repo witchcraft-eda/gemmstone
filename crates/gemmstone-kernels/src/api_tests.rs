@@ -707,8 +707,8 @@ fn gemm_256_on_work_scheduler_completes_under_cancelled_ambient_context() {
     use cauldrun_scheduler::{
         CancelToken, JobPriority, SchedulerPolicy, WorkScheduler, with_ambient_context,
     };
+    use core::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
 
     let (m, k, n) = (256usize, 256usize, 256usize);
     let a: Vec<f64> = (0..m * k)

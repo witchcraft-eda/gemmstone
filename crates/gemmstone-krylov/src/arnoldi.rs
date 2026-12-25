@@ -8,6 +8,7 @@ use crate::{
     Gmres, IterativeOptions, IterativeOutcome, TerminationReason, inner_product as dot_conj,
     norm2 as vec_norm2,
 };
+use alloc::vec;
 use gemmstone_core::{
     Accum, Arithmetic, Elementary, Executor, Float, Givens, KernelReal, KernelScalar, LANE_ALIGN,
     LinOp, MatrixView, MemStack, One, Preconditioner, Scratch, SolveError, StackReq, VectorView,
@@ -158,7 +159,7 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
         // (zero heap allocations, 4× less bandwidth on `w`). Runs the second reorthogonalization
         // pass whenever `||w_1||_2 < 1/√2 * ||w_0||_2`, preserving machine-precision orthogonality.
         const CHUNK: usize = 128;
-        let dgks_eta = T::Real::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+        let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
         let mut dh = [T::ZERO; CHUNK];
         let mut h_next = T::Real::ZERO;
 
