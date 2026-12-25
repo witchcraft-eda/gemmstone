@@ -74,13 +74,15 @@ pub mod scalar {
 }
 
 pub use gemmstone_core::{
-    Accum, Accuracy, Arithmetic, Complex, Complex32, Complex64, Conj, ConjTrans, Conjugate, Diag,
-    DirectWorkspace, Elementary, Equilibration, ExecContext, Executor, Factorization, Field, Float,
-    Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp,
-    LinearSolver, Magnitude, Major, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut,
-    MemBuffer, MemStack, NumericError, One, OpSide, Preconditioner, Real, RefinementReport,
-    RefinementStatus, Scalar, Scratch, Shape, ShapeError, Side, SolveError, SolveWorkspace,
-    StackReq, Strides, StructureError, VectorView, VectorViewMut, Zero,
+    Accum, Accuracy, AdditivePreconditioner, Arithmetic, Block2x2Op, Complex, Complex32, Complex64,
+    ComposedOp, CompositePreconditioner, Conj, ConjTrans, Conjugate, Diag, DirectWorkspace,
+    Elementary, Equilibration, ExecContext, Executor, Factorization, Field, Float, FnAdjointLinOp,
+    FnLinOp, FnPreconditioner, Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar,
+    Layout, LayoutError, LinOp, LinearSolver, Magnitude, Major, MatrixLayout, MatrixStorage,
+    MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One, OpSide, Preconditioner,
+    Real, RefinementReport, RefinementStatus, Scalar, ScaledOp, ScaledPreconditioner, Scratch,
+    Shape, ShapeError, ShiftedOp, Side, SolveError, SolveWorkspace, StackReq, Strides,
+    StructureError, SumOp, TransposeOp, VectorView, VectorViewMut, Zero,
     componentwise_backward_error, estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1,
     reduction, validate_backward_error,
 };

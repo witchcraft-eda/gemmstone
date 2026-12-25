@@ -10,6 +10,7 @@ pub mod givens;
 mod kernel;
 pub mod layout;
 pub mod op;
+mod op_combinators;
 pub mod product;
 pub mod rcond;
 pub mod reduction;
@@ -43,7 +44,11 @@ pub use layout::{
     Accum, Conj, ConjTrans, Diag, Layout, LayoutError, Major, OpSide, Shape, ShapeError, Side,
     Strides, check_shape, checked_count,
 };
-pub use op::{IdentityPreconditioner, LinOp, Preconditioner};
+pub use op::{
+    AdditivePreconditioner, Block2x2Op, ComposedOp, CompositePreconditioner, FnAdjointLinOp,
+    FnLinOp, FnPreconditioner, IdentityPreconditioner, LinOp, Preconditioner, ScaledOp,
+    ScaledPreconditioner, ShiftedOp, SumOp, TransposeOp,
+};
 pub use rcond::{
     estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, rcond_estimate_scratch_req,
 };

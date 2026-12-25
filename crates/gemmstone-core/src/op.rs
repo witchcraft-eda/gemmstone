@@ -13,6 +13,11 @@ use crate::{
 
 use crate::product::{extended_row, needs_extended};
 
+pub use crate::op_combinators::{
+    AdditivePreconditioner, Block2x2Op, ComposedOp, CompositePreconditioner, FnAdjointLinOp,
+    FnLinOp, FnPreconditioner, ScaledOp, ScaledPreconditioner, ShiftedOp, SumOp, TransposeOp,
+};
+
 /// Matrix-free linear operator interface consumed by Krylov, adjoint, and block solvers.
 ///
 /// Check cancellation before writing output and periodically during long operations.
