@@ -116,3 +116,8 @@ required-features = ["sparse", "scheduler"]
 name = "mixed_precision_gpu_bench"
 harness = false
 required-features = ["dense", "sparse", "scheduler", "metal"]
+
+[[bench]]
+name = "spice_workloads_bench"
+harness = false
+required-features = ["dense", "sparse", "scheduler"]
