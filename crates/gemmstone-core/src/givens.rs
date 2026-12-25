@@ -87,6 +87,11 @@ impl<T: KernelScalar> Givens<T> {
     /// ```
     #[inline]
     pub fn lartg(f: T, g: T) -> (Self, T) {
+        if f.real().is_nan() || f.imag().is_nan() || g.real().is_nan() || g.imag().is_nan() {
+            let nan = T::Real::from_f64(f64::NAN);
+            let nan_t = T::from_real(nan);
+            return (Self { c: nan, s: nan_t }, nan_t);
+        }
         if g == T::ZERO {
             return (Self::IDENTITY, f);
         }
@@ -244,6 +249,11 @@ pub fn lanv2_real_canonical<R: KernelReal>(
     let four = R::from_f64(4.0);
     let eps = R::EPSILON;
 
+    if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
+        let nan = R::from_f64(f64::NAN);
+        return (Givens::new(nan, nan), nan, nan, nan, nan);
+    }
+
     if c == R::ZERO {
         return (Givens::IDENTITY, a, b, R::ZERO, d);
     }
@@ -254,6 +264,20 @@ pub fn lanv2_real_canonical<R: KernelReal>(
     if a == d && !same_sign_bc {
         return (Givens::IDENTITY, a, b, c, d);
     }
+
+    // Power-of-two scaling prevents overflow in `a - d`, `b + c`, `a + d`, and `2×2`
+    // similarity products when entries exceed `MAX / 8`, with zero mantissa rounding error.
+    let max_abs = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+    let eighth = R::from_f64(0.125);
+    let rescale = if max_abs > R::MAX * eighth && max_abs.is_finite() {
+        a *= eighth;
+        b *= eighth;
+        c *= eighth;
+        d *= eighth;
+        R::from_f64(8.0)
+    } else {
+        R::ONE
+    };
 
     let mut temp = a - d;
     let p = half * temp;
@@ -279,7 +303,13 @@ pub fn lanv2_real_canonical<R: KernelReal>(
         let sn = KernelScalar::div_fast(c, tau);
         b -= c;
         c = R::ZERO;
-        return (Givens::new(cs, sn), a, b, c, d);
+        return (
+            Givens::new(cs, sn),
+            a * rescale,
+            b * rescale,
+            c,
+            d * rescale,
+        );
     }
 
     // Complex conjugate or near-coincident real pair: equalize diagonal `a == d`.
@@ -309,7 +339,13 @@ pub fn lanv2_real_canonical<R: KernelReal>(
     let tau = sigma.hypot(temp);
     if tau == R::ZERO {
         let mid = a.midpoint(d);
-        return (Givens::IDENTITY, mid, b, c, mid);
+        return (
+            Givens::IDENTITY,
+            mid * rescale,
+            b * rescale,
+            c * rescale,
+            mid * rescale,
+        );
     }
     let mut cs = (half * (R::ONE + KernelScalar::div_fast(sigma.abs(), tau))).sqrt();
     let sn_mag = KernelScalar::div_fast(-p_scaled, tau * cs);
@@ -327,7 +363,7 @@ pub fn lanv2_real_canonical<R: KernelReal>(
     c = -aa * sn + cc * cs;
     d = -bb * sn + dd * cs;
 
-    let mid = half * (a + d);
+    let mid = a.midpoint(d);
     a = mid;
     d = mid;
 
@@ -362,7 +398,13 @@ pub fn lanv2_real_canonical<R: KernelReal>(
         }
     }
 
-    (Givens::new(cs, sn), a, b, c, d)
+    (
+        Givens::new(cs, sn),
+        a * rescale,
+        b * rescale,
+        c * rescale,
+        d * rescale,
+    )
 }
 
 /// Compute orthogonal Givens rotation standardizing real `2 × 2` block `[[a, b], [c, d]]`
@@ -381,20 +423,102 @@ pub fn lanv2_real<R: KernelReal>(a: R, b: R, c: R, d: R) -> (Givens<R>, bool) {
 /// (`[s, c]^T`) to the eigenvalue near `m22`.
 #[inline]
 pub fn sym_jacobi_2x2<R: KernelReal>(m11: R, m12: R, m22: R) -> Givens<R> {
+    if m11.is_nan() || m12.is_nan() || m22.is_nan() {
+        let nan = R::from_f64(f64::NAN);
+        return Givens::new(nan, nan);
+    }
     if m12 == R::ZERO {
         return Givens::IDENTITY;
     }
-    let tau = KernelScalar::div_fast(m22 - m11, R::from_f64(2.0) * m12);
+    let half = R::from_f64(0.5);
+    let quarter_max = R::MAX * R::from_f64(0.25);
+    let max_abs = m11.abs().max(m12.abs()).max(m22.abs());
+    // Avoid overflow in `m22 - m11` and `2 * m12` when entries exceed `MAX / 4`.
+    let (diff, two_m12) = if max_abs > quarter_max && max_abs.is_finite() {
+        (m22 * half - m11 * half, m12)
+    } else {
+        (m22 - m11, R::from_f64(2.0) * m12)
+    };
+    let tau = KernelScalar::div_fast(diff, two_m12);
     let t_ang = if tau.is_finite() {
-        if tau >= R::ZERO {
+        if tau.abs() > quarter_max {
+            KernelScalar::div_fast(half, tau)
+        } else if tau >= R::ZERO {
             KernelScalar::div_fast(R::ONE, tau + R::ONE.hypot(tau))
         } else {
             KernelScalar::div_fast(-R::ONE, -tau + R::ONE.hypot(tau))
         }
     } else {
-        KernelScalar::div_fast(m12, m22 - m11)
+        KernelScalar::div_fast(half * two_m12, diff)
     };
     let c = KernelScalar::div_fast(R::ONE, R::ONE.hypot(t_ang));
     let s = t_ang * c;
     Givens::new(c, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Complex;
+
+    #[test]
+    fn lartg_propagates_nan_inputs_instead_of_identity() {
+        for (f, g) in [
+            (f64::NAN, f64::NAN),
+            (0.0_f64, f64::NAN),
+            (f64::NAN, 0.0_f64),
+            (f64::NAN, 1.0_f64),
+        ] {
+            let (rot, r) = Givens::lartg(f, g);
+            assert!(
+                rot.c.is_nan() && rot.s.is_nan() && r.is_nan(),
+                "lartg({f}, {g}) must propagate NaN, got ({rot:?}, {r})"
+            );
+        }
+
+        let (rot_c, r_c) =
+            Givens::lartg(Complex::new(0.0_f64, 0.0), Complex::new(0.0_f64, f64::NAN));
+        assert!(rot_c.c.is_nan() && rot_c.s.is_nan() && r_c.is_nan());
+    }
+
+    #[test]
+    fn sym_jacobi_2x2_does_not_overflow_above_half_max() {
+        let s = 0.8 * f64::MAX;
+        let rot = sym_jacobi_2x2(-s, s, s);
+        assert!(rot.c.is_finite() && rot.s.is_finite());
+        assert!((rot.c * rot.c + rot.s * rot.s - 1.0).abs() < 1e-14);
+        // Scale-invariant reference on [[-1, 1], [1, 1]].
+        let expected = sym_jacobi_2x2(-1.0_f64, 1.0, 1.0);
+        assert!((rot.c - expected.c).abs() < 1e-14);
+        assert!((rot.s - expected.s).abs() < 1e-14);
+
+        let s32 = 0.8 * f32::MAX;
+        let rot32 = sym_jacobi_2x2(0.0_f32, s32, s32);
+        let exp32 = sym_jacobi_2x2(0.0_f32, 1.0, 1.0);
+        assert!((rot32.c - exp32.c).abs() < 1e-6);
+        assert!((rot32.s - exp32.s).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lanv2_real_canonical_does_not_overflow_above_half_max() {
+        // Real-eigenvalue 2x2 block with entries > MAX / 2 whose eigenvalues stay < MAX.
+        let s = 0.4 * f64::MAX;
+        let (rot, aa, bb, cc, dd) = lanv2_real_canonical(2.0 * s, s, s, -2.0 * s);
+        assert!(rot.c.is_finite() && rot.s.is_finite());
+        assert!(aa.is_finite() && bb.is_finite() && cc == 0.0 && dd.is_finite());
+        let (erot, eaa, ebb, ecc, edd) = lanv2_real_canonical(2.0_f64, 1.0, 1.0, -2.0);
+        assert!((rot.c - erot.c).abs() < 1e-14 && (rot.s - erot.s).abs() < 1e-14);
+        assert!((aa / s - eaa).abs() < 1e-14);
+        assert!((bb / s - ebb).abs() < 1e-14);
+        assert_eq!(ecc, 0.0);
+        assert!((dd / s - edd).abs() < 1e-14);
+
+        // Complex-conjugate 2x2 block with entries > MAX / 2 (previously overflowed `a + d` and `b + c`).
+        let s2 = 0.6 * f64::MAX;
+        let (rot2, a2, b2, c2, d2) = lanv2_real_canonical(1.25 * s2, s2, -s2, s2);
+        assert!(rot2.c.is_finite() && rot2.s.is_finite());
+        assert!(a2.is_finite() && b2.is_finite() && c2.is_finite() && d2.is_finite());
+        assert_eq!(a2, d2);
+        assert!(b2 * c2 < 0.0);
+    }
 }
