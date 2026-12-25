@@ -147,7 +147,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
         let (mut s_stack, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut col_cursor, _) = stack.make_with::<usize>(n, |j| symbolic.l_col_ptrs[j]);
 
-        let is_complex = std::mem::size_of::<T>() != std::mem::size_of::<T::Real>();
+        let is_complex = !T::IS_REAL;
         if is_complex {
             for k in 0..n {
                 if k % 128 == 0 {
@@ -579,7 +579,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         let (mut s_stack, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut col_cursor, _) = stack.make_with::<usize>(n, |j| symbolic.l_col_ptrs[j]);
 
-        let is_complex = std::mem::size_of::<T>() != std::mem::size_of::<T::Real>();
+        let is_complex = !T::IS_REAL;
         if is_complex {
             for k in 0..n {
                 if k % 128 == 0 {

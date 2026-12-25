@@ -85,7 +85,10 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
             return Err(SolveError::NonSquare);
         }
         if !diag_shift.is_finite() || diag_shift < T::Real::ZERO {
-            return Err(SolveError::NonFinite);
+            return Err(SolveError::InvalidOption {
+                name: "diag_shift",
+                requirement: "finite and nonnegative",
+            });
         }
         let n = mat.nrows();
         let input_major = mat.major();
@@ -482,12 +485,17 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        if !options.drop_tol.is_finite()
-            || options.drop_tol < 0.0
-            || !options.diag_shift.is_finite()
-            || options.diag_shift < 0.0
-        {
-            return Err(SolveError::NonFinite);
+        if !options.drop_tol.is_finite() || options.drop_tol < 0.0 {
+            return Err(SolveError::InvalidOption {
+                name: "drop_tol",
+                requirement: "finite and nonnegative",
+            });
+        }
+        if !options.diag_shift.is_finite() || options.diag_shift < 0.0 {
+            return Err(SolveError::InvalidOption {
+                name: "diag_shift",
+                requirement: "finite and nonnegative",
+            });
         }
         let n = mat.nrows();
         if n == 0 {

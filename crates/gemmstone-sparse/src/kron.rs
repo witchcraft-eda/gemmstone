@@ -124,7 +124,7 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
         Ok(Self {
             pattern: pattern.clone(),
             interior,
-            scratch: MemBuffer::new(lu.symbolic().solve_scratch_req::<T>(1, Executor::Seq)),
+            scratch: MemBuffer::new(lu.factor_scratch_req(Executor::Seq)),
             interior_values: vec![T::ZERO; part.ii.len()],
             part,
             lu,
@@ -158,7 +158,10 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
         for (v, &k) in interior_values.iter_mut().zip(&part.ii) {
             *v = values[k];
         }
-        let factor = lu.factor(CompressedView::from_parts(interior, interior_values)?)?;
+        let factor = lu.factor(
+            CompressedView::from_parts(interior, interior_values)?,
+            &mut *scratch,
+        )?;
         schur.as_buffer_mut().fill(T::ZERO);
         for &(i, j, k) in &part.pp {
             schur[(i, j)] = values[k];

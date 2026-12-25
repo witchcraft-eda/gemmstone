@@ -1,8 +1,8 @@
 //! Compact real band LU with partial pivoting, including across block boundaries.
-use crate::{BlockCsr, CompressedMat, CompressedPattern, SparseLuRef, SparseLuWorkspace};
+use crate::{BlockCsr, CompressedMat, CompressedPattern, SparseLu, SparseLuRef, SparseLuWorkspace};
 use gemmstone_core::{
-    Accum, ConjTrans, Executor, Factorization, LinOp, MatrixViewMut, MemStack, Scratch, SolveError,
-    StackReq, StructureError, VectorView, VectorViewMut,
+    Accum, ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, LinOp, MatrixViewMut,
+    MemStack, Scratch, SolveError, StackReq, StructureError, VectorView, VectorViewMut,
 };
 
 /// Reusable storage for scalar bands and block chains. Tridiagonal systems
@@ -13,12 +13,30 @@ pub struct BandLuWorkspace {
     swaps: Vec<usize>,
     lower: usize,
     width: usize,
+    valid: bool,
 }
 
 /// Borrowed, completed factor. Refactorization requires releasing this borrow.
 pub struct BandLu<'a>(&'a BandLuWorkspace);
 
 impl BandLuWorkspace {
+    /// Create empty band storage with **zero heap allocations**.
+    pub const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            swaps: Vec::new(),
+            lower: 0,
+            width: 0,
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<BandLu<'_>> {
+        self.valid.then_some(BandLu(self))
+    }
+
     /// Factor a band without constructing a sparse pattern. The callback is
     /// called once per entry in the original band, including structural zeros.
     pub fn factor(
@@ -38,6 +56,7 @@ impl BandLuWorkspace {
         self.data
             .try_reserve(len.saturating_sub(self.data.len()))
             .map_err(|_| SolveError::OutOfRange)?;
+        self.valid = false;
         self.data.resize(len, 0.);
         self.data.fill(0.);
         self.swaps.resize(n, 0);
@@ -86,6 +105,7 @@ impl BandLuWorkspace {
                 }
             }
         }
+        self.valid = true;
         Ok(BandLu(self))
     }
 
@@ -266,16 +286,49 @@ impl<const B: usize> BlockLuWorkspace<B> {
         })
     }
 
-    /// Refactor the current block values. The pattern must match the one passed to
-    /// [`Self::analyze`].
-    pub fn factor(&mut self, a: &BlockCsr<B>) -> Result<SparseLuRef<'_, f64>, SolveError> {
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<SparseLuRef<'_, f64>> {
+        self.lu.current()
+    }
+
+    /// Scratch required for [`Self::factor`] followed by sequential vector solves.
+    pub fn factor_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.lu.factor_scratch_req(exec)
+    }
+
+    /// Refactor the current block values using `ctx` (`&mut SolveWorkspace`, `&mut MemBuffer`,
+    /// `&mut MemStack`, or `(Executor, scratch)`). The pattern must match [`Self::analyze`].
+    pub fn factor<'a, 'c>(
+        &'a mut self,
+        a: &BlockCsr<B>,
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<SparseLuRef<'a, f64>, SolveError> {
         if a.pattern() != &self.pattern {
             return Err(StructureError::PatternMismatch.into());
         }
         for (v, &i) in a.blocks().iter().flatten().flatten().zip(&self.scatter) {
             self.matrix.values_mut()[i] = *v;
         }
-        self.lu.factor(self.matrix.as_view())
+        self.lu.factor(self.matrix.as_view(), ctx)
+    }
+}
+
+impl<const B: usize> DirectWorkspace for BlockLuWorkspace<B> {
+    type Scalar = f64;
+    type Input<'a> = &'a BlockCsr<B>;
+    type Factor = SparseLu<f64>;
+
+    fn factor_with_context(
+        &mut self,
+        input: &BlockCsr<B>,
+        ctx: ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError> {
+        self.factor(input, ctx)
+    }
+
+    fn current_factor(&self) -> Option<&Self::Factor> {
+        self.current()
     }
 }
 

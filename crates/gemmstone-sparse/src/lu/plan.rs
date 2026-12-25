@@ -3,8 +3,8 @@
 use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
 use crate::{CompressedPattern, CompressedView, SparseIndex};
 use gemmstone_core::{
-    ConjTrans, Executor, Factorization, KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch,
-    SolveError, StackReq, VectorViewMut,
+    ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelScalar, MatrixViewMut,
+    MemBuffer, MemStack, Scratch, SolveError, StackReq, VectorViewMut,
 };
 use std::sync::Arc;
 
@@ -24,6 +24,9 @@ struct Analysis<I: SparseIndex> {
 /// `cargo run --release -p gemmstone-sparse --example block_dispatch` to compare
 /// timings against a scalar-only scratch budget.
 ///
+/// Pair with a shared [`gemmstone_core::SolveWorkspace`] for multi-solver scratch reuse, or call
+/// [`DirectWorkspace::into_solver`] for single-object factor-and-solve ergonomics.
+///
 /// Only a successful factorization provides solve methods.
 ///
 /// ```compile_fail
@@ -36,7 +39,6 @@ struct Analysis<I: SparseIndex> {
 pub struct SparseLuWorkspace<T: KernelScalar, I: SparseIndex = usize> {
     analysis: Arc<Analysis<I>>,
     numeric: Option<SparseLu<T, I>>,
-    scratch: MemBuffer,
 }
 
 /// Successful sparse LU factorization with its exact ordering and pivot policy.
@@ -64,7 +66,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         options.numeric.validate()?;
         let mut scratch = MemBuffer::new(StackReq::EMPTY);
         let symbolic = SymbolicLu::analyze(pattern, options.symbolic, Executor::Seq, &mut scratch)?;
-        Ok(Self::with_analysis(options.numeric, symbolic, scratch))
+        Ok(Self::with_analysis(options.numeric, symbolic))
     }
 
     /// Analyze a CSC matrix with value-aware matching before the first factorization.
@@ -76,18 +78,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         let mut scratch = MemBuffer::new(StackReq::EMPTY);
         let symbolic =
             SymbolicLu::analyze_matrix(view, options.symbolic, Executor::Seq, &mut scratch)?;
-        Ok(Self::with_analysis(options.numeric, symbolic, scratch))
+        Ok(Self::with_analysis(options.numeric, symbolic))
     }
 
-    fn with_analysis(
-        options: NumericLuOptions,
-        symbolic: SymbolicLu<I>,
-        scratch: MemBuffer,
-    ) -> Self {
+    fn with_analysis(options: NumericLuOptions, symbolic: SymbolicLu<I>) -> Self {
         Self {
             analysis: Arc::new(Analysis { symbolic, options }),
             numeric: None,
-            scratch,
         }
     }
 
@@ -96,7 +93,6 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         SparseLuWorkspace {
             analysis: self.analysis.clone(),
             numeric: None,
-            scratch: MemBuffer::new(StackReq::EMPTY),
         }
     }
 
@@ -106,11 +102,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         options: NumericLuOptions,
     ) -> Result<Self, SolveError> {
         options.validate()?;
-        Ok(Self::with_analysis(
-            options,
-            symbolic,
-            MemBuffer::new(StackReq::EMPTY),
-        ))
+        Ok(Self::with_analysis(options, symbolic))
     }
 
     /// Inspect the ordering and structural diagnostics.
@@ -130,67 +122,19 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
             .or(symbolic.solve_scratch_req::<T>(1, Executor::Seq))
     }
 
-    /// Factor a matrix with the analyzed CSC pattern, reusing pivots and buffers when possible.
-    /// A rejected pattern leaves the previous numeric factor intact.
-    pub fn factor(
-        &mut self,
-        view: CompressedView<'_, T, I>,
-    ) -> Result<SparseLuRef<'_, T, I>, SolveError> {
-        self.factor_with_executor(view, Executor::Seq)
-    }
-
-    /// Update the factors and solve, reusing one buffer across both operations.
-    /// The output may be reused on the following call.
-    pub fn factor_and_solve_into(
-        &mut self,
-        view: CompressedView<'_, T, I>,
-        rhs: &[T],
-        output: &mut [T],
-    ) -> Result<(), SolveError> {
-        let exec = Executor::Seq;
-        let mut scratch = Scratch::Growable(&mut self.scratch);
-        let factor = Self::update(
-            &self.analysis,
-            &mut self.numeric,
-            view,
-            exec,
-            scratch.reborrow(),
-        )?;
-        factor.solve_slice_into(rhs, output, exec, scratch)?;
-        Ok(())
-    }
-
-    /// Factor with the given lane budget. All scratch growth happens before parallel work.
-    pub fn factor_with_executor(
-        &mut self,
-        view: CompressedView<'_, T, I>,
-        exec: Executor<'_>,
-    ) -> Result<SparseLuRef<'_, T, I>, SolveError> {
-        Self::update(
-            &self.analysis,
-            &mut self.numeric,
-            view,
-            exec,
-            Scratch::Growable(&mut self.scratch),
-        )
-    }
-
-    /// Use caller-provided scratch, releasing it as soon as the update completes.
-    /// A short fixed stack fails before changing the factors.
+    /// Factor a matrix with the analyzed CSC pattern using `ctx` (`&mut SolveWorkspace`,
+    /// `&mut MemBuffer`, `&mut MemStack`, or `(Executor, scratch)`), reusing pivots and
+    /// buffers when possible.
+    ///
+    /// A rejected pattern or short fixed stack fails before changing the factors.
     /// Persistent factor storage can still grow on first use or repivoting.
-    pub fn factor_with_scratch<'a, 's>(
+    pub fn factor<'a, 'c>(
         &'a mut self,
         view: CompressedView<'_, T, I>,
-        exec: Executor<'_>,
-        scratch: impl Into<Scratch<'s>>,
+        ctx: impl Into<ExecContext<'c>>,
     ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
-        Self::update(
-            &self.analysis,
-            &mut self.numeric,
-            view,
-            exec,
-            scratch.into(),
-        )
+        let ExecContext { exec, scratch } = ctx.into();
+        Self::update(&self.analysis, &mut self.numeric, view, exec, scratch)
     }
 
     fn update<'a>(
@@ -223,6 +167,24 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     /// Borrow the last completed factor, if no subsequent update invalidated it.
     pub fn current(&self) -> Option<SparseLuRef<'_, T, I>> {
         self.numeric.as_ref().filter(|factor| factor.lu.valid)
+    }
+}
+
+impl<T: KernelScalar, I: SparseIndex> DirectWorkspace for SparseLuWorkspace<T, I> {
+    type Scalar = T;
+    type Input<'a> = CompressedView<'a, T, I>;
+    type Factor = SparseLu<T, I>;
+
+    fn factor_with_context(
+        &mut self,
+        input: CompressedView<'_, T, I>,
+        ctx: ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError> {
+        self.factor(input, ctx)
+    }
+
+    fn current_factor(&self) -> Option<&Self::Factor> {
+        self.current()
     }
 }
 
@@ -279,7 +241,6 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         SparseLuWorkspace {
             analysis: self.analysis.clone(),
             numeric: Some(self),
-            scratch: MemBuffer::new(StackReq::EMPTY),
         }
     }
 

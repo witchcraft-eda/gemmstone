@@ -48,20 +48,33 @@ fn direct_factors_share_checked_solves_and_preconditioning() {
     coo.push(0, 0, 2.);
     coo.push(1, 1, 3.);
     let (a, _) = coo.compile_csc().unwrap();
-    let mut lu = SparseLuWorkspace::analyze(a.pattern()).unwrap();
-    verify(lu.factor(a.as_view()).unwrap());
-    let sym = SymbolicCholesky::new(a.pattern()).unwrap();
     let mut b = MemBuffer::new(StackReq::EMPTY);
+    let mut lu = SparseLuWorkspace::analyze(a.pattern()).unwrap();
+    verify(lu.factor(a.as_view(), &mut b).unwrap());
+    let sym = SymbolicCholesky::new(a.pattern()).unwrap();
     verify(
         SparseCholeskyWorkspace::new(&sym)
-            .factor(a.as_view(), Seq, &mut b)
+            .factor(a.as_view(), (Seq, &mut b))
             .unwrap(),
     );
     verify(
         SparseLdltWorkspace::new(&sym)
-            .factor(a.as_view(), Seq, &mut b)
+            .factor(a.as_view(), (Seq, &mut b))
             .unwrap(),
     );
+
+    // SparseLdlt::new handles zero-diagonal saddle-point / MNA systems automatically.
+    let mut saddle = Coo::<f64, u32>::new(2, 2);
+    saddle.push(0, 0, 2.0);
+    saddle.push(0, 1, 1.0);
+    saddle.push(1, 0, 1.0);
+    saddle.push(1, 1, 0.0);
+    let (saddle, _) = saddle.compile_csc().unwrap();
+    let ldlt = gemmstone::sparse::SparseLdlt::new(saddle.as_view()).unwrap();
+    let x = ldlt
+        .solve_vec(gemmstone::VectorView::from_slice(&[3.0, 1.0]))
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-13 && (x[1] - 1.0).abs() < 1e-13);
 }
 
 #[test]

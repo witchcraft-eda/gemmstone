@@ -38,12 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Analyze the topology and warm the numeric buffers.
     let mut ws = SparseLuWorkspace::analyze(mat.pattern())?;
-    ws.factor(mat.as_view())?;
+    let mut scratch = gemmstone::MemBuffer::new(gemmstone::StackReq::EMPTY);
+    ws.factor(mat.as_view(), &mut scratch)?;
 
     let rhs = [g_src * 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
     // Reuse the stamp slots and pivot order for five Newton updates.
-    let mut scratch = gemmstone::MemBuffer::new(gemmstone::StackReq::EMPTY);
     for step in 0..5 {
         let g_nl = 1e-3 * (1.0 + 0.5 * step as f64);
         mat.values_mut().copy_from_slice(&base_values);
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mat.try_stamp(slot, g_nl)?;
         }
 
-        let lu = ws.factor(mat.as_view())?;
+        let lu = ws.factor(mat.as_view(), &mut scratch)?;
         let status = lu.status().unwrap();
         let mut x = rhs;
         lu.solve_slice_in_place(&mut x, gemmstone::Executor::Seq, &mut scratch)?;

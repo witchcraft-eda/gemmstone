@@ -294,9 +294,10 @@ fn same_order_btf_blocks_dispatch_by_fill_and_reuse_pivots() {
     let mut ws = gemmstone_sparse::SparseLuWorkspace::analyze(a.pattern()).unwrap();
     assert_eq!(ws.symbolic().num_blocks(), 2);
     assert_eq!(ws.symbolic().num_supernodal_blocks(), 1);
+    let mut scratch = MemBuffer::new(StackReq::EMPTY);
     let mut x = vec![0.; n];
     for status in [None, Some(RefactorStatus::Reused)] {
-        let factor = ws.factor(a.as_view()).unwrap();
+        let factor = ws.factor(a.as_view(), &mut scratch).unwrap();
         assert_eq!(factor.status(), status);
         factor.solve_into(&rhs, &mut x).unwrap();
         assert!(x.iter().all(|v| (v - 1.).abs() < 1e-12));

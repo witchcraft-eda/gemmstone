@@ -1063,7 +1063,9 @@ fn freeze_then_refactor_and_pattern_mismatch_are_safe() {
     assert_eq!(st, RefactorStatus::Reused);
     num.freeze();
     let mut workspace = num.into_workspace();
-    let num = workspace.factor(m1.as_view()).unwrap();
+    let num = workspace
+        .factor(m1.as_view(), MemStack::new(&mut buf))
+        .unwrap();
     let mut rhs = [1.0, 2.0, 3.0, 4.0];
     let orig_rhs = rhs;
     num.solve_vec_in_place(

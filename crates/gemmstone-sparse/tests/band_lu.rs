@@ -62,21 +62,25 @@ fn cross_block_pivot_and_scatter_reuse() {
         }
     })
     .unwrap();
-    let mut ws = BandLuWorkspace::default();
+    let mut ws = BandLuWorkspace::new();
+    assert!(ws.current().is_none());
     let mut general = BlockLuWorkspace::analyze(&a).unwrap();
+    let mut scratch = MemBuffer::new(StackReq::EMPTY);
     for scale in [1., 2.] {
         let mut rhs = [2., 3., 2. * scale, 3.];
         a.blocks_mut()[2][0][0] = 2. * scale;
         let mut y = [0.; 4];
         general
-            .factor(&a)
+            .factor(&a, &mut scratch)
             .unwrap()
             .solve_into(&rhs, &mut y)
             .unwrap();
+        assert!(general.current().is_some());
         ws.block_chain(&a)
             .unwrap()
             .solve_in_place(&mut rhs)
             .unwrap();
+        assert!(ws.current().is_some());
         assert_eq!(rhs, [1.; 4]);
         assert_eq!(rhs, y);
     }

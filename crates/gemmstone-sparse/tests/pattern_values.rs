@@ -16,15 +16,15 @@ fn frequency_sweeps_share_real_and_complex_structure() {
         c.try_stamp(map.slot(slot), 0.25).unwrap();
     }
     let mut y = pattern.filled(Complex::from_cartesian(0., 0.));
-    let mut dc = SparseLuWorkspace::analyze(&pattern).unwrap();
-    dc.factor(g.as_view()).unwrap();
-    let mut ac = dc.fork();
     let mut scratch = gemmstone_sparse::MemBuffer::new(gemmstone_sparse::StackReq::EMPTY);
+    let mut dc = SparseLuWorkspace::analyze(&pattern).unwrap();
+    dc.factor(g.as_view(), &mut scratch).unwrap();
+    let mut ac = dc.fork();
     for w in [0., 1., 1e4, 1e9] {
         y.zip_linear(&g, 1., &c, Complex::from_cartesian(0., w))
             .unwrap();
         let mut x = [Complex::from_cartesian(1., 0.); 2];
-        ac.factor(y.as_view())
+        ac.factor(y.as_view(), &mut scratch)
             .unwrap()
             .solve_slice_in_place(&mut x, gemmstone_sparse::Executor::Seq, &mut scratch)
             .unwrap();

@@ -1,13 +1,17 @@
 //! Typed workspaces for symmetric sparse solvers.
 use super::numeric;
-use crate::{CompressedView, SparseIndex, SymbolicCholesky};
+use crate::{CholeskyOptions, CompressedPattern, CompressedView, SparseIndex, SymbolicCholesky};
 use gemmstone_core::{
-    ConjTrans, Executor, Factorization, KernelScalar, MatrixViewMut, Scratch, SolveError, StackReq,
+    ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelScalar, MatrixViewMut,
+    MemStack, Scratch, SolveError, StackReq,
 };
 
 macro_rules! symmetric_workspace {
     ($workspace:ident,$borrowed:ident,$factor:ident) => {
         /// Buffers tied to one immutable symbolic ordering.
+        ///
+        /// Pair with a shared [`gemmstone_core::SolveWorkspace`] for multi-solver scratch reuse,
+        /// or call [`DirectWorkspace::into_solver`] for single-object factor-and-solve ergonomics.
         pub struct $workspace<T: KernelScalar, I: SparseIndex = usize> {
             symbolic: SymbolicCholesky<I>,
             storage: Option<$factor<T, I>>,
@@ -24,24 +28,91 @@ macro_rules! symmetric_workspace {
         pub type $borrowed<'a, T, I = usize> = &'a $factor<T, I>;
 
         impl<T: KernelScalar, I: SparseIndex> $workspace<T, I> {
-            /// Share the immutable symbolic ordering across updates.
-            pub fn new(symbolic: &SymbolicCholesky<I>) -> Self {
+            /// Analyze a square symmetric/Hermitian CSC or CSR pattern using
+            /// [`CholeskyOptions::default()`].
+            pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
+                Self::analyze_with_options(pattern, CholeskyOptions::default())
+            }
+
+            /// Analyze a square symmetric/Hermitian pattern with custom [`CholeskyOptions`].
+            pub fn analyze_with_options(
+                pattern: &CompressedPattern<I>,
+                options: CholeskyOptions,
+            ) -> Result<Self, SolveError> {
+                let symbolic = SymbolicCholesky::analyze(
+                    pattern,
+                    options,
+                    Executor::Seq,
+                    MemStack::new(&mut []),
+                )?;
+                Ok(Self::from_symbolic(symbolic))
+            }
+
+            /// Analyze a matrix view, deferring both structurally missing and numerically zero
+            /// diagonal rows behind primal variables (useful for quasi-definite / saddle-point
+            /// systems).
+            pub fn analyze_matrix(
+                mat: CompressedView<'_, T, I>,
+                options: CholeskyOptions,
+            ) -> Result<Self, SolveError> {
+                let symbolic = SymbolicCholesky::analyze_matrix(
+                    mat,
+                    options,
+                    Executor::Seq,
+                    MemStack::new(&mut []),
+                )?;
+                Ok(Self::from_symbolic(symbolic))
+            }
+
+            /// Reuse an existing immutable symbolic ordering with fresh numeric storage.
+            pub fn from_symbolic(symbolic: SymbolicCholesky<I>) -> Self {
                 Self {
-                    symbolic: symbolic.clone(),
+                    symbolic,
                     storage: None,
                 }
             }
 
-            /// Return the completed factor only after a successful update.
-            pub fn factor<'s>(
-                &mut self,
+            /// Share the immutable symbolic ordering across updates.
+            pub fn new(symbolic: &SymbolicCholesky<I>) -> Self {
+                Self::from_symbolic(symbolic.clone())
+            }
+
+            /// Create an independent numeric workspace sharing the same symbolic ordering.
+            pub fn fork<U: KernelScalar>(&self) -> $workspace<U, I> {
+                $workspace {
+                    symbolic: self.symbolic.clone(),
+                    storage: None,
+                }
+            }
+
+            /// Inspect the immutable symbolic ordering and elimination tree.
+            pub fn symbolic(&self) -> &SymbolicCholesky<I> {
+                &self.symbolic
+            }
+
+            /// Scratch required for [`Self::factor`] followed by sequential vector solves.
+            pub fn factor_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+                self.symbolic
+                    .factor_scratch_req::<T>(exec)
+                    .or(self.symbolic.refactor_scratch_req::<T>(exec))
+                    .or(self.symbolic.solve_scratch_req::<T>(1, Executor::Seq))
+            }
+
+            /// Borrow the last completed factor, if no subsequent update invalidated it.
+            pub fn current(&self) -> Option<$borrowed<'_, T, I>> {
+                self.storage.as_ref().filter(|f| f.numeric.is_valid())
+            }
+
+            /// Return the completed factor only after a successful update using `ctx`
+            /// (`&mut SolveWorkspace`, `&mut MemBuffer`, `&mut MemStack`, or `(Executor, scratch)`).
+            pub fn factor<'a, 'c>(
+                &'a mut self,
                 mat: CompressedView<'_, T, I>,
-                exec: Executor<'_>,
-                scratch: impl Into<Scratch<'s>>,
-            ) -> Result<$borrowed<'_, T, I>, SolveError> {
+                ctx: impl Into<ExecContext<'c>>,
+            ) -> Result<$borrowed<'a, T, I>, SolveError> {
+                let ExecContext { exec, mut scratch } = ctx.into();
                 exec.check_cancelled()?;
                 mat.check_pattern(self.symbolic.pattern())?;
-                let mut scratch = scratch.into();
                 let stack = scratch.try_as_stack(self.symbolic.factor_scratch_req::<T>(exec))?;
                 match &mut self.storage {
                     Some(f) => {
@@ -55,18 +126,25 @@ macro_rules! symmetric_workspace {
             }
         }
 
-        impl<T: KernelScalar, I: SparseIndex> $factor<T, I> {
-            /// Analyze and factor with default ordering.
-            pub fn new(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
-                let sym = SymbolicCholesky::new(&mat.to_pattern())?;
-                Self::factor(
-                    mat,
-                    &sym,
-                    Executor::Seq,
-                    &mut crate::MemBuffer::new(StackReq::EMPTY),
-                )
+        impl<T: KernelScalar, I: SparseIndex> DirectWorkspace for $workspace<T, I> {
+            type Scalar = T;
+            type Input<'a> = CompressedView<'a, T, I>;
+            type Factor = $factor<T, I>;
+
+            fn factor_with_context(
+                &mut self,
+                input: CompressedView<'_, T, I>,
+                ctx: ExecContext<'_>,
+            ) -> Result<&Self::Factor, SolveError> {
+                self.factor(input, ctx)
             }
 
+            fn current_factor(&self) -> Option<&Self::Factor> {
+                self.current()
+            }
+        }
+
+        impl<T: KernelScalar, I: SparseIndex> $factor<T, I> {
             /// Factor a matrix against an existing ordering.
             pub fn factor<'s>(
                 mat: CompressedView<'_, T, I>,
@@ -82,6 +160,14 @@ macro_rules! symmetric_workspace {
                     symbolic: symbolic.clone(),
                     numeric: numeric::$factor::factor(mat, symbolic, exec, stack)?,
                 })
+            }
+
+            /// Transfer the factor buffers into a reusable workspace without copying them.
+            pub fn into_workspace(self) -> $workspace<T, I> {
+                $workspace {
+                    symbolic: self.symbolic.clone(),
+                    storage: Some(self),
+                }
             }
 
             /// Reuse storage for an updated matrix with the same pattern.
@@ -192,6 +278,17 @@ symmetric_workspace!(SparseCholeskyWorkspace, SparseCholeskyRef, SparseCholesky)
 symmetric_workspace!(SparseLdltWorkspace, SparseLdltRef, SparseLdlt);
 
 impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
+    /// Analyze and factor a symmetric/Hermitian positive-definite matrix with default ordering.
+    pub fn new(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
+        let sym = SymbolicCholesky::new(&mat.to_pattern())?;
+        Self::factor(
+            mat,
+            &sym,
+            Executor::Seq,
+            &mut crate::MemBuffer::new(StackReq::EMPTY),
+        )
+    }
+
     /// Diagonal entries of the lower triangular factor.
     pub fn l_diag(&self) -> &[T::Real] {
         self.numeric.l_diag()
@@ -199,6 +296,18 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
 }
 
 impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
+    /// Analyze and factor with default ordering, automatically deferring structurally missing
+    /// or numerically zero diagonal rows behind primal variables.
+    pub fn new(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
+        let sym = SymbolicCholesky::from_matrix(mat)?;
+        Self::factor(
+            mat,
+            &sym,
+            Executor::Seq,
+            &mut crate::MemBuffer::new(StackReq::EMPTY),
+        )
+    }
+
     /// Diagonal entries of D in pivot order.
     pub fn d(&self) -> &[T::Real] {
         self.numeric.d()

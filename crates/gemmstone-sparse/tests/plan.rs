@@ -9,13 +9,16 @@ fn plan_owns_pattern_and_invalidates_only_failed_numeric_updates() {
     coo.push(1, 1, 4.);
     let (a, _) = coo.compile_csc().unwrap();
     let mut plan = SparseLuWorkspace::analyze(a.pattern()).unwrap();
+    let mut ctx = gemmstone_sparse::SolveWorkspace::seq();
     let mut x = [-1.; 2];
     let b = [6., 8.];
     let mut other = plan.fork::<f32>();
     assert!(std::ptr::eq(plan.symbolic(), other.symbolic()));
     let pattern = a.pattern().clone();
-    other.factor(pattern.filled(2.).as_view()).unwrap();
-    let f = plan.factor(a.as_view()).unwrap();
+    other
+        .factor(pattern.filled(2.).as_view(), &mut ctx)
+        .unwrap();
+    let f = plan.factor(a.as_view(), &mut ctx).unwrap();
     assert_eq!(f.status(), None);
     drop(a);
     assert!(f.solve_into(&[1.], &mut x).is_err());
@@ -24,18 +27,18 @@ fn plan_owns_pattern_and_invalidates_only_failed_numeric_updates() {
     assert_eq!(x, [3., 2.]);
     assert!(pattern.bind(vec![3.]).is_err());
     assert_eq!(
-        plan.factor(pattern.bind(vec![3., 2.]).unwrap().as_view())
+        plan.factor(pattern.bind(vec![3., 2.]).unwrap().as_view(), &mut ctx)
             .unwrap()
             .status(),
         Some(RefactorStatus::Reused)
     );
     assert!(
-        plan.factor(pattern.bind(vec![0., 2.]).unwrap().as_view())
+        plan.factor(pattern.bind(vec![0., 2.]).unwrap().as_view(), &mut ctx)
             .is_err()
     );
     assert_eq!(x, [3., 2.]);
     let f = plan
-        .factor(pattern.bind(vec![3., 2.]).unwrap().as_view())
+        .factor(pattern.bind(vec![3., 2.]).unwrap().as_view(), &mut ctx)
         .unwrap();
     assert_eq!(f.status(), Some(RefactorStatus::Repivoted));
     f.solve_into(&b, &mut x).unwrap();
@@ -53,7 +56,8 @@ fn shared_plan_preflights_workspace_and_solves_transposed_blocks() {
     coo.push(1, 1, 4.);
     let (a, _) = coo.compile_csc().unwrap();
     let mut plan = SparseLuWorkspace::analyze(a.pattern()).unwrap();
-    let factor = plan.factor(a.as_view()).unwrap();
+    let mut factor_buf = MemBuffer::new(StackReq::EMPTY);
+    let factor = plan.factor(a.as_view(), &mut factor_buf).unwrap();
     let mut rhs = [4., 7., 8., 12.];
     let mut buf = MemBuffer::new(StackReq::EMPTY);
     let solve = |rhs: &mut [f64], scratch| {
@@ -91,7 +95,8 @@ fn cancelled_scheduler_leaves_the_right_hand_side_untouched() {
     coo.push(0, 0, 2.);
     let (a, _) = coo.compile_csc().unwrap();
     let mut plan = SparseLuWorkspace::analyze(a.pattern()).unwrap();
-    let factor = plan.factor(a.as_view()).unwrap();
+    let mut factor_buf = MemBuffer::new(StackReq::EMPTY);
+    let factor = plan.factor(a.as_view(), &mut factor_buf).unwrap();
     let mut policy = SchedulerPolicy::default_for_host().clone();
     policy.fast_lanes = 2;
     policy.efficiency_lanes = 0;
@@ -179,7 +184,7 @@ fn weighted_factor_checks_fixed_scratch_before_touching_pivots() {
         .or(ws.symbolic().rcond_scratch_req::<f64>(exec));
     let mut buf = MemBuffer::new(req);
     let fac = ws
-        .factor_with_scratch(a.as_view(), exec, MemStack::new(&mut buf))
+        .factor(a.as_view(), (exec, MemStack::new(&mut buf)))
         .unwrap();
     assert!(
         fac.estimate_rcond_1(
@@ -191,15 +196,14 @@ fn weighted_factor_checks_fixed_scratch_before_touching_pivots() {
             > 0.
     );
     assert!(matches!(
-        ws.factor_with_scratch(
+        ws.factor(
             a.pattern().filled(0.).as_view(),
-            exec,
-            MemStack::new(&mut [])
+            (exec, MemStack::new(&mut [])),
         ),
         Err(SolveError::InsufficientScratch { .. })
     ));
     let fac = ws
-        .factor_with_scratch(a.as_view(), exec, MemStack::new(&mut buf))
+        .factor(a.as_view(), (exec, MemStack::new(&mut buf)))
         .unwrap();
     assert_eq!(fac.status(), Some(RefactorStatus::Reused));
     let mut x = [5., 5.];
@@ -263,13 +267,14 @@ fn cancellation_during_numeric_update_requires_a_fresh_factorization() {
     }
     let (a, _) = coo.compile_csc().unwrap();
     let mut ws = SparseLuWorkspace::analyze(a.pattern()).unwrap();
-    ws.factor(a.as_view()).unwrap();
+    let mut buf = gemmstone_core::MemBuffer::new(gemmstone_core::StackReq::EMPTY);
+    ws.factor(a.as_view(), &mut buf).unwrap();
     let backend = CancelAfter(0.into());
     assert!(matches!(
-        ws.factor_with_executor(a.as_view(), Executor::Backend(&backend)),
+        ws.factor(a.as_view(), (Executor::Backend(&backend), &mut buf)),
         Err(SolveError::Cancelled)
     ));
-    let f = ws.factor(a.as_view()).unwrap();
+    let f = ws.factor(a.as_view(), &mut buf).unwrap();
     assert_eq!(f.status(), Some(RefactorStatus::Repivoted));
     let mut rhs = vec![2.; n];
     rhs[0] = 3.;
@@ -295,11 +300,12 @@ fn same_nnz_different_coordinates_cannot_change_the_system() {
     let other = matrix(1);
     let equivalent = matrix(0);
     let mut ws = SparseLuWorkspace::analyze(diagonal.pattern()).unwrap();
+    let mut ctx = gemmstone_sparse::SolveWorkspace::seq();
     let mut kron = gemmstone_sparse::KronWorkspace::analyze(diagonal.pattern(), &[1]).unwrap();
     assert_eq!(diagonal.values(), other.values());
-    ws.factor(equivalent.as_view()).unwrap();
+    ws.factor(equivalent.as_view(), &mut ctx).unwrap();
     assert!(matches!(
-        ws.factor(other.as_view()),
+        ws.factor(other.as_view(), &mut ctx),
         Err(SolveError::Structure(StructureError::PatternMismatch))
     ));
     assert!(matches!(
@@ -330,6 +336,7 @@ fn lane_limits_preserve_cancellation_for_factorization() {
     coo.push(0, 0, 1.);
     let (a, _) = coo.compile_csc().unwrap();
     let mut ws = SparseLuWorkspace::analyze(a.pattern()).unwrap();
+    let mut buf = gemmstone_sparse::MemBuffer::new(gemmstone_sparse::StackReq::EMPTY);
     with_ambient_context(
         JobPriority::Interactive,
         CancelToken::flag(Arc::new(AtomicBool::new(true))),
@@ -338,7 +345,7 @@ fn lane_limits_preserve_cancellation_for_factorization() {
                 with_lane_cap(cap, || {
                     for exec in [scheduler.fast_executor(), scheduler.efficiency_executor()] {
                         assert!(matches!(
-                            ws.factor_with_executor(a.as_view(), exec),
+                            ws.factor(a.as_view(), (exec, &mut buf)),
                             Err(SolveError::Cancelled)
                         ));
                         assert!(exec.fission(2).all(|child| child.is_cancelled()));
@@ -483,5 +490,101 @@ fn symbolic_lu_accepts_only_valid_numeric_policies() {
         ));
     }
     let mut workspace = symbolic.workspace(defaults).unwrap();
-    workspace.factor(a.as_view()).unwrap();
+    let mut ctx = gemmstone_sparse::SolveWorkspace::seq();
+    workspace.factor(a.as_view(), &mut ctx).unwrap();
+}
+
+#[test]
+fn symmetric_sparse_workspaces_match_lu_parity_and_ilu_option_validation() {
+    use gemmstone_sparse::{
+        CholeskyOptions, DirectWorkspace, Executor::Seq, Ilu0Preconditioner, IlutOptions,
+        IlutPreconditioner, SolveWorkspace, SparseCholeskyWorkspace, SparseLdltWorkspace,
+    };
+
+    let mut coo = Coo::<f64, u32>::new(2, 2);
+    coo.push(0, 0, 2.0);
+    coo.push(0, 1, 1.0);
+    coo.push(1, 0, 1.0);
+    coo.push(1, 1, 0.0);
+    let (saddle, _) = coo.compile_csc().unwrap();
+
+    let mut ldlt_ws =
+        SparseLdltWorkspace::analyze_matrix(saddle.as_view(), CholeskyOptions::default()).unwrap();
+    assert!(ldlt_ws.current().is_none());
+    let ldlt_f32 = ldlt_ws.fork::<f32>();
+    assert_eq!(ldlt_f32.symbolic().nrows(), 2);
+    let mut ctx = SolveWorkspace::seq();
+    let factor = ldlt_ws.factor(saddle.as_view(), &mut ctx).unwrap();
+    let mut x = [0.0; 2];
+    ctx.solve_into(factor, &[3.0, 1.0], &mut x).unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-13 && (x[1] - 1.0).abs() < 1e-13);
+    assert!(ldlt_ws.current().is_some());
+
+    // Forked workspace solves independently in f32 via DirectWorkspace::into_solver.
+    let mut saddle32 = Coo::<f32, u32>::new(2, 2);
+    saddle32.push(0, 0, 2.0);
+    saddle32.push(0, 1, 1.0);
+    saddle32.push(1, 0, 1.0);
+    saddle32.push(1, 1, 0.0);
+    let (saddle32, _) = saddle32.compile_csc().unwrap();
+    let mut x32 = [0.0_f32; 2];
+    ldlt_f32
+        .into_solver(Seq)
+        .factor_and_solve_into(saddle32.as_view(), &[3.0, 1.0], &mut x32)
+        .unwrap();
+    assert!((x32[0] - 1.0).abs() < 1e-5 && (x32[1] - 1.0).abs() < 1e-5);
+
+    // SparseCholeskyWorkspace invalidates current() on failed numeric update.
+    let mut spd = Coo::<f64, u32>::new(2, 2);
+    spd.push(0, 0, 4.0);
+    spd.push(1, 1, 4.0);
+    let (spd, _) = spd.compile_csc().unwrap();
+    let mut chol_ws = SparseCholeskyWorkspace::analyze(spd.pattern()).unwrap();
+    chol_ws.factor(spd.as_view(), &mut ctx).unwrap();
+    assert!(chol_ws.current().is_some());
+    assert!(
+        chol_ws
+            .factor(spd.pattern().filled(-1.0).as_view(), &mut ctx)
+            .is_err()
+    );
+    assert!(chol_ws.current().is_none());
+
+    // ILU0 / ILUT negative or non-finite shift/drop tolerances return InvalidOption.
+    for bad in [-0.1_f64, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            Ilu0Preconditioner::factor_with_diag_shift(spd.as_view(), bad).unwrap_err(),
+            SolveError::InvalidOption {
+                name: "diag_shift",
+                requirement: "finite and nonnegative",
+            }
+        );
+        assert_eq!(
+            IlutPreconditioner::factor(
+                spd.as_view(),
+                IlutOptions {
+                    drop_tol: bad,
+                    ..IlutOptions::default()
+                },
+            )
+            .unwrap_err(),
+            SolveError::InvalidOption {
+                name: "drop_tol",
+                requirement: "finite and nonnegative",
+            }
+        );
+        assert_eq!(
+            IlutPreconditioner::factor(
+                spd.as_view(),
+                IlutOptions {
+                    diag_shift: bad,
+                    ..IlutOptions::default()
+                },
+            )
+            .unwrap_err(),
+            SolveError::InvalidOption {
+                name: "diag_shift",
+                requirement: "finite and nonnegative",
+            }
+        );
+    }
 }

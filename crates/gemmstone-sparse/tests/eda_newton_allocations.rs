@@ -182,7 +182,8 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
     }
     let (system, _) = coo.compile_csc().unwrap();
     let mut plan = gemmstone_sparse::SparseLuWorkspace::analyze(system.pattern()).unwrap();
-    plan.factor(system.as_view()).unwrap();
+    let mut plan_buf = MemBuffer::new(plan.factor_scratch_req(Executor::Seq));
+    plan.factor(system.as_view(), &mut plan_buf).unwrap();
     let mut solve_buf = MemBuffer::new(plan.symbolic().solve_scratch_req::<f64>(1, Executor::Seq));
     let mut solution = [4., 3.];
     let g = system.pattern().bind(system.values().to_vec()).unwrap();
@@ -191,7 +192,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
     let mut kron = gemmstone_sparse::KronWorkspace::analyze(system.pattern(), &[0]).unwrap();
     kron.condense(g.as_view()).unwrap();
     TRACK.store(true, SeqCst);
-    let factor = plan.factor(system.as_view()).unwrap();
+    let factor = plan.factor(system.as_view(), &mut plan_buf).unwrap();
     assert_eq!(factor.status(), Some(RefactorStatus::Reused));
     factor
         .solve_slice_in_place(&mut solution, Executor::Seq, MemStack::new(&mut solve_buf))
@@ -860,14 +861,19 @@ fn check_amg_allocations(n: usize) {
 }
 
 fn check_repeated_solve() {
+    use gemmstone_sparse::DirectWorkspace;
+
     let mut a = Coo::<f64, u32>::new(2, 2);
     a.try_push(0, 0, 2.).unwrap();
     a.try_push(1, 1, 4.).unwrap();
     let (a, _) = a.compile_csc().unwrap();
-    let mut ws = gemmstone_sparse::SparseLuWorkspace::analyze(a.pattern()).unwrap();
+    let mut solver = gemmstone_sparse::SparseLuWorkspace::analyze(a.pattern())
+        .unwrap()
+        .into_solver(Executor::Seq);
     let mut x = [0.; 2];
     let mut solve = || {
-        ws.factor_and_solve_into(a.as_view(), &[6., 8.], &mut x)
+        solver
+            .factor_and_solve_into(a.as_view(), &[6., 8.], &mut x)
             .unwrap()
     };
     solve();

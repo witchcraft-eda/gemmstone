@@ -705,20 +705,12 @@ fn bench_sme2_scalar_overlap(fast_cores: usize, total_cpus: usize) {
                                 acc += out[0] + out[4];
                             }
                             local_bsim += 256;
-                            lu1.factor_with_scratch(
-                                m1.as_view(),
-                                Executor::Seq,
-                                MemStack::new(&mut buf1),
-                            )
-                            .unwrap();
+                            lu1.factor(m1.as_view(), (Executor::Seq, MemStack::new(&mut buf1)))
+                                .unwrap();
                             local_1k += 1;
                             if iter.is_multiple_of(4) {
-                                lu5.factor_with_scratch(
-                                    m5.as_view(),
-                                    Executor::Seq,
-                                    MemStack::new(&mut buf5),
-                                )
-                                .unwrap();
+                                lu5.factor(m5.as_view(), (Executor::Seq, MemStack::new(&mut buf5)))
+                                    .unwrap();
                                 local_5k += 1;
                             }
                             iter += 1;
@@ -1051,12 +1043,8 @@ fn bench_three_tier_scaling(topo: &HardwareTopology) {
                     pool.run(n_blocks, dyn_q, |_, b| {
                         let mut g = block_lus[b].lock().unwrap();
                         let (lu, buf) = &mut *g;
-                        lu.factor_with_scratch(
-                            block_mat.as_view(),
-                            Executor::Seq,
-                            MemStack::new(buf),
-                        )
-                        .unwrap();
+                        lu.factor(block_mat.as_view(), (Executor::Seq, MemStack::new(buf)))
+                            .unwrap();
                     });
                     lats.push(t0.elapsed().as_secs_f64() * 1e6);
                 }
@@ -1129,12 +1117,8 @@ fn bench_three_tier_scaling(topo: &HardwareTopology) {
                     pool.run(n_freqs, dyn_q, |wid, fi| {
                         let mut g = per_lane_state[wid].lock().unwrap();
                         let (lu, buf, rhs) = &mut *g;
-                        lu.factor_with_scratch(
-                            freqs[fi].as_view(),
-                            Executor::Seq,
-                            MemStack::new(buf),
-                        )
-                        .unwrap();
+                        lu.factor(freqs[fi].as_view(), (Executor::Seq, MemStack::new(buf)))
+                            .unwrap();
                         rhs.fill(Complex::from_cartesian(1.0, 0.0));
                         lu.current()
                             .unwrap()
@@ -1209,12 +1193,8 @@ fn bench_three_tier_scaling(topo: &HardwareTopology) {
                             for d in 0..128 {
                                 acc += eval_synthetic_bsim(d + ci * 13 + it, 0.65, 1.2, -0.1)[0];
                             }
-                            lu.factor_with_scratch(
-                                base_ac.as_view(),
-                                Executor::Seq,
-                                MemStack::new(buf),
-                            )
-                            .unwrap();
+                            lu.factor(base_ac.as_view(), (Executor::Seq, MemStack::new(buf)))
+                                .unwrap();
                             rhs.fill(1.0 + acc * 1e-6);
                             lu.current()
                                 .unwrap()

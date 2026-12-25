@@ -201,7 +201,7 @@ fn main() {
             .into_workspace();
             let factor_ms = t1.elapsed().as_secs_f64() * 1e3;
             let refactor_ms = bench_ms(5, || {
-                lu.factor_with_scratch(mat.as_view(), Executor::Seq, MemStack::new(&mut sbuf))
+                lu.factor(mat.as_view(), (Executor::Seq, MemStack::new(&mut sbuf)))
                     .unwrap();
             });
             let lu = lu.current().unwrap();
@@ -347,7 +347,7 @@ fn main() {
         let sc_factor_ms = t_sf.elapsed().as_secs_f64() * 1e3;
         let sc_refac_ms = bench_ms(3, || {
             lu_sc
-                .factor_with_scratch(mat.as_view(), Executor::Seq, MemStack::new(&mut sc_buf))
+                .factor(mat.as_view(), (Executor::Seq, MemStack::new(&mut sc_buf)))
                 .unwrap();
         });
 
@@ -369,7 +369,7 @@ fn main() {
         let sn_factor_ms = t_nf.elapsed().as_secs_f64() * 1e3;
         let sn_refac_ms = bench_ms(3, || {
             lu_sn
-                .factor_with_scratch(mat.as_view(), Executor::Seq, MemStack::new(&mut sn_buf))
+                .factor(mat.as_view(), (Executor::Seq, MemStack::new(&mut sn_buf)))
                 .unwrap();
         });
 

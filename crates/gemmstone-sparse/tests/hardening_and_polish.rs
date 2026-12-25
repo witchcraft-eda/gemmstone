@@ -1286,7 +1286,10 @@ fn numeric_lu_and_ilu0_report_symbolic_mismatch_vs_dimension_mismatch_accurately
                 .unwrap_err(),
             expected.clone()
         );
-        assert_eq!(workspace.factor(bad).unwrap_err(), expected);
+        assert_eq!(
+            workspace.factor(bad, MemStack::new(&mut buf)).unwrap_err(),
+            expected
+        );
         assert!(workspace.current().is_some());
     }
 

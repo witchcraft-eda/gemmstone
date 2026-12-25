@@ -53,11 +53,11 @@ pub use compressed::{CompressedMat, CompressedPattern, CompressedView, Major, Pa
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, PatternBuilder, StampMap, StampSlot};
 pub use gemmstone_core::{
-    Accum, Arithmetic, Complex, ConjTrans, Conjugate, Elementary, Executor, Factorization, Field,
-    Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError, Magnitude, MatrixView,
-    MatrixViewMut, MemBuffer, MemStack, NumericError, One, Real, RefinementReport,
-    RefinementStatus, Scalar, Scratch, Shape, ShapeError, SolveError, StackReq, Strides,
-    StructureError, VectorView, VectorViewMut, Zero,
+    Accum, Arithmetic, Complex, ConjTrans, Conjugate, DirectWorkspace, Elementary, ExecContext,
+    Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,
+    LinearSolver, Magnitude, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One,
+    Real, RefinementReport, RefinementStatus, Scalar, Scratch, Shape, ShapeError, SolveError,
+    SolveWorkspace, StackReq, Strides, StructureError, VectorView, VectorViewMut, Zero,
 };
 pub use gemmstone_matrix::{Col, Mat};
 pub use index::SparseIndex;
