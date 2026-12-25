@@ -483,7 +483,7 @@ where
 
     let fast_lanes = core.fast_lanes();
     let eff_bg = core.eff_bg();
-    let arbiter = crate::arbiter::HardwareArbiter::global();
+    let arbiter = core.arbiter();
     let arbiter_leased_batch =
         opts.priority == JobPriority::Batch && arbiter.is_interactive_lease_active();
     let reserved_super = if arbiter_leased_batch {
@@ -712,7 +712,7 @@ where
 }
 
 /// Zero-allocation lane-capped scheduler partition implementing [`ParallelBackend`].
-pub(super) struct SchedulerPartition {
+pub struct SchedulerPartition {
     core: Arc<SchedulerCore>,
     table_base: *const SchedulerPartition,
     lanes: usize,
@@ -765,6 +765,12 @@ impl Drop for SchedulerPartitionTable {
 }
 
 impl SchedulerPartition {
+    /// Total execution lanes in this partition (calling thread + background workers).
+    #[inline]
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
     pub(super) fn build_table(
         core: &Arc<SchedulerCore>,
         bg_lanes: usize,
@@ -827,8 +833,8 @@ impl ParallelBackend for SchedulerPartition {
     }
 
     #[inline]
-    fn kernel_thresholds(&self) -> gemmstone_core::KernelThresholds {
-        self.core.policy.kernel_thresholds()
+    fn matrix_governor(&self) -> Option<&dyn gemmstone_core::MatrixUnitGovernor> {
+        Some(self.core.governor())
     }
 
     #[inline]

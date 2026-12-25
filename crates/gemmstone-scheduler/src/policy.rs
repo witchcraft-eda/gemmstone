@@ -1,10 +1,12 @@
 //! Benchmark-calibrated [`SchedulerPolicy`] derived from [`HardwareTopology`]
 //! and empirical Apple Silicon `SME2` / core-tier contention measurements.
 //!
-//! Environment overrides (for deterministic testing and A/B benchmarking):
-//! - `EDA_SME2_UNITS`: override `max_concurrent_sme2` (`>= 1`)
-//! - `EDA_FAST_LANES`: override `fast_lanes` (`>= 1`)
-//! - `EDA_ECORE_BATCH`: `0` / `false` disables E-core batch assistance, `1` / `true` enables it
+//! Environment overrides (for deterministic testing and A/B benchmarking; `GEMMSTONE_*`
+//! takes precedence over legacy `EDA_*` aliases):
+//! - `GEMMSTONE_SME2_UNITS` (legacy alias `EDA_SME2_UNITS`): override `max_concurrent_sme2` (`>= 1`)
+//! - `GEMMSTONE_FAST_LANES` (legacy alias `EDA_FAST_LANES`): override `fast_lanes` (`>= 1`)
+//! - `GEMMSTONE_ECORE_BATCH` (legacy alias `EDA_ECORE_BATCH`): `0` / `false` disables E-core
+//!   batch assistance, `1` / `true` enables it
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use crate::topology::HardwareTopology;
@@ -43,10 +45,11 @@ pub struct SchedulerPolicy {
     pub neon_spillover_max_flops: usize,
     /// Initial per-worker 128-byte-aligned `MemBuffer` scratch arena capacity in bytes.
     pub worker_arena_bytes: usize,
-    /// Minimum nonlinear device count before parallelizing intra-Newton device evaluation.
-    pub min_parallel_devices: usize,
-    /// Minimum symbolic work (`sum block_dim^2` or estimated flops) before parallelizing BTF blocks.
-    pub min_parallel_btf_work: usize,
+    /// Minimum homogeneous work-item count before dispatching a fine-grained parallel loop.
+    pub min_parallel_items: usize,
+    /// Minimum estimated block work (`sum block_dim^2` or estimated flops) before parallelizing
+    /// independent diagonal blocks.
+    pub min_parallel_block_work: usize,
     /// Minimum right-hand sides (`nrhs`) to trigger batched multi-RHS dense/sparse solves.
     pub multi_rhs_batch_min: usize,
     /// Column block width (`16` or `32`) for batched multi-RHS solves.
@@ -78,7 +81,8 @@ impl SchedulerPolicy {
     }
 
     /// Derive a [`SchedulerPolicy`] from the supplied [`HardwareTopology`], applying
-    /// `EDA_SME2_UNITS`, `EDA_FAST_LANES`, and `EDA_ECORE_BATCH` environment overrides.
+    /// `GEMMSTONE_SME2_UNITS`, `GEMMSTONE_FAST_LANES`, and `GEMMSTONE_ECORE_BATCH`
+    /// (plus legacy `EDA_*` fallback aliases) environment overrides.
     pub fn from_hardware(topo: &HardwareTopology) -> Self {
         let mut policy = Self::from_hardware_base(topo);
         policy.apply_env_overrides();
@@ -91,7 +95,7 @@ impl SchedulerPolicy {
     /// Apple Silicon (2-Super + 4-Perf + 6-Eff + SME2):
     /// - `max_concurrent_sme2` (`K_sme2*`): `3` on 6-fast-core SME2 silicon (`(fast_cores / 2).clamp(2, 4)`),
     ///   matching the `3..4`-stream SME2 saturation knee (`550-575 GF/s`) while reserving `fast_cores - K_sme2*`
-    ///   cores for conflict-free NEON spillover (`612.4 GF/s` peak at `[3S+3N]`) and BSIM/sparse-LU overlap.
+    ///   cores for conflict-free NEON spillover (`612.4 GF/s` peak at `[3S+3N]`) and scalar/sparse-LU overlap.
     /// - `intra_gemm_min_flops`: `8_388_608` real multiply-adds (`203^3` real `f64`, `128^3` `Complex<f64>`
     ///   with 4M factor), eliminating the `1.5-6x` single-GEMM split regression measured for `N <= 192` real.
     /// - `max_intra_gemm_lanes`: `2` on SME2 silicon (`<= K_sme2*`), keeping sibling fast cores free.
@@ -100,7 +104,7 @@ impl SchedulerPolicy {
     ///   (`143 us`) and boosts 6-core throughput by `+8.7%..+14.9%` over all-SME2 `[6S+0N]`.
     /// - E-core batch assistance (`ecore_min_task_us = 200`, `ecore_min_batch_items = fast_lanes * 2`):
     ///   strictly enabled for dynamic 1-item `Batch` sweeps (Regime B `4.75x`, Regime C `4.41x`) and
-    ///   excluded from tight `< 100 us` Newton/BTF barriers (Regime A where All-12 regressed `2-3x`).
+    ///   excluded from tight `< 100 us` synchronous micro-barriers (Regime A where All-12 regressed `2-3x`).
     pub fn from_hardware_base(topo: &HardwareTopology) -> Self {
         let fast_lanes = topo.fast_cores.max(1);
         let super_lanes = if topo.super_cores > 0 {
@@ -144,39 +148,30 @@ impl SchedulerPolicy {
             neon_spillover_max_dim,
             neon_spillover_max_flops,
             worker_arena_bytes: 4 * 1024 * 1024,
-            min_parallel_devices: 64,
-            min_parallel_btf_work: 16_384,
+            min_parallel_items: 64,
+            min_parallel_block_work: 16_384,
             multi_rhs_batch_min: 8,
             multi_rhs_block_cols: 16,
         }
     }
 
-    /// Apply supported environment overrides (`EDA_FAST_LANES`, `EDA_SME2_UNITS`, `EDA_ECORE_BATCH`).
+    /// Apply supported environment overrides (`GEMMSTONE_FAST_LANES`, `GEMMSTONE_SME2_UNITS`,
+    /// `GEMMSTONE_ECORE_BATCH`, falling back to legacy `EDA_*` aliases).
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(val) = std::env::var("EDA_FAST_LANES")
-            && let Ok(parsed) = val.trim().parse::<usize>()
-        {
+        if let Some(parsed) = first_env_usize(["GEMMSTONE_FAST_LANES", "EDA_FAST_LANES"]) {
             self.fast_lanes = parsed.max(1);
             self.super_lanes = self.super_lanes.min(self.fast_lanes).max(1);
             self.max_intra_gemm_lanes = self.max_intra_gemm_lanes.min(self.fast_lanes).max(1);
         }
-        if let Ok(val) = std::env::var("EDA_SME2_UNITS")
-            && let Ok(parsed) = val.trim().parse::<usize>()
-        {
+        if let Some(parsed) = first_env_usize(["GEMMSTONE_SME2_UNITS", "EDA_SME2_UNITS"]) {
             self.max_concurrent_sme2 = parsed.max(1);
             self.max_intra_gemm_lanes = self
                 .max_intra_gemm_lanes
                 .min(self.max_concurrent_sme2)
                 .max(1);
         }
-        if let Ok(val) = std::env::var("EDA_ECORE_BATCH") {
-            match val.trim().to_ascii_lowercase().as_str() {
-                "0" | "false" | "off" | "no" => self.use_ecores_for_coarse_batch = false,
-                "1" | "true" | "on" | "yes" => {
-                    self.use_ecores_for_coarse_batch = self.efficiency_lanes > 0
-                }
-                _ => {}
-            }
+        if let Some(enabled) = first_env_bool(["GEMMSTONE_ECORE_BATCH", "EDA_ECORE_BATCH"]) {
+            self.use_ecores_for_coarse_batch = enabled && self.efficiency_lanes > 0;
         }
     }
 
@@ -193,7 +188,7 @@ impl SchedulerPolicy {
     /// Human-readable one-line summary for diagnostics.
     pub fn summary_line(&self) -> String {
         format!(
-            "fast_lanes={}, super_lanes={}, eff_lanes={} (batch_ecores={}, min_items={}, min_us={}), K_sme2={}, intra_gemm_min_flops={}, max_intra_gemm_lanes={}, neon_spill_max_dim={}, min_par_devices={}, min_par_btf_work={}, multi_rhs_min={}, multi_rhs_blk={}",
+            "fast_lanes={}, super_lanes={}, eff_lanes={} (batch_ecores={}, min_items={}, min_us={}), K_sme2={}, intra_gemm_min_flops={}, max_intra_gemm_lanes={}, neon_spill_max_dim={}, min_par_items={}, min_par_block_work={}, multi_rhs_min={}, multi_rhs_blk={}",
             self.fast_lanes,
             self.super_lanes,
             self.efficiency_lanes,
@@ -204,12 +199,30 @@ impl SchedulerPolicy {
             self.intra_gemm_min_flops,
             self.max_intra_gemm_lanes,
             self.neon_spillover_max_dim,
-            self.min_parallel_devices,
-            self.min_parallel_btf_work,
+            self.min_parallel_items,
+            self.min_parallel_block_work,
             self.multi_rhs_batch_min,
             self.multi_rhs_block_cols,
         )
     }
+}
+
+#[inline]
+fn first_env_usize<const N: usize>(keys: [&str; N]) -> Option<usize> {
+    keys.into_iter()
+        .find_map(|key| std::env::var(key).ok()?.trim().parse().ok())
+}
+
+#[inline]
+fn first_env_bool<const N: usize>(keys: [&str; N]) -> Option<bool> {
+    keys.into_iter().find_map(|key| {
+        let val = std::env::var(key).ok()?;
+        match val.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => Some(false),
+            "1" | "true" | "on" | "yes" => Some(true),
+            _ => None,
+        }
+    })
 }
 
 impl fmt::Display for SchedulerPolicy {
@@ -279,5 +292,63 @@ mod tests {
         );
         assert!(!p.should_use_ecores(4, 100));
         assert!(p.should_use_ecores(45, 5_000));
+    }
+
+    #[test]
+    fn gemmstone_env_overrides_take_precedence_over_legacy_aliases() {
+        if std::env::var("GEMMSTONE_POLICY_ENV_CHILD").as_deref() == Ok("1") {
+            let topo = HardwareTopology::from_levels(
+                "Test Silicon",
+                8,
+                vec![
+                    PerfLevel {
+                        index: 0,
+                        name: "Performance".into(),
+                        kind: PerfTierKind::Performance,
+                        physical_cpus: 4,
+                        logical_cpus: 4,
+                        cpus_per_l2: 4,
+                        l2_cache_bytes: 16 * 1024 * 1024,
+                        l1d_cache_bytes: 128 * 1024,
+                        l1i_cache_bytes: 192 * 1024,
+                    },
+                    PerfLevel {
+                        index: 1,
+                        name: "Efficiency".into(),
+                        kind: PerfTierKind::Efficiency,
+                        physical_cpus: 4,
+                        logical_cpus: 4,
+                        cpus_per_l2: 4,
+                        l2_cache_bytes: 4 * 1024 * 1024,
+                        l1d_cache_bytes: 64 * 1024,
+                        l1i_cache_bytes: 128 * 1024,
+                    },
+                ],
+                true,
+                true,
+                true,
+            );
+            let p = SchedulerPolicy::from_hardware(&topo);
+            assert_eq!(p.fast_lanes, 5);
+            assert_eq!(p.max_concurrent_sme2, 3);
+            assert!(!p.use_ecores_for_coarse_batch);
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new(exe)
+            .env("GEMMSTONE_POLICY_ENV_CHILD", "1")
+            .env("GEMMSTONE_FAST_LANES", "5")
+            .env("EDA_FAST_LANES", "2")
+            .env_remove("GEMMSTONE_SME2_UNITS")
+            .env("EDA_SME2_UNITS", "3")
+            .env("GEMMSTONE_ECORE_BATCH", "0")
+            .env("EDA_ECORE_BATCH", "1")
+            .args([
+                "--exact",
+                "policy::tests::gemmstone_env_overrides_take_precedence_over_legacy_aliases",
+            ])
+            .status()
+            .expect("spawn child test");
+        assert!(status.success(), "GEMMSTONE_* policy env override failed");
     }
 }

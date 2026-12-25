@@ -18,7 +18,7 @@ use gemmstone_core::{
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 thread_local! {
@@ -44,11 +44,19 @@ pub struct Sme2StatsSnapshot {
     pub sme2_waited: u64,
 }
 
+#[derive(Debug)]
+enum ArbiterBinding {
+    None,
+    Global,
+    Local(Arc<HardwareArbiter>),
+}
+
 /// Lock-free permit limiter governing concurrent `SME2` (`smstart`) streams.
 #[derive(Debug)]
 pub struct Sme2Governor {
     max_permits: usize,
-    use_global_arbiter: bool,
+    thresholds: KernelThresholds,
+    arbiter: ArbiterBinding,
     available: CachePadded<AtomicUsize>,
     waiters: CachePadded<AtomicUsize>,
     wait_mu: Mutex<()>,
@@ -67,25 +75,55 @@ impl Sme2Governor {
     #[inline]
     pub fn global() -> &'static Self {
         let gov = GLOBAL_SME2_GOVERNOR.get_or_init(|| {
-            Self::with_limit_inner(
-                SchedulerPolicy::default_for_host().max_concurrent_sme2,
-                true,
+            let policy = SchedulerPolicy::default_for_host();
+            Self::new_inner(
+                policy.max_concurrent_sme2,
+                policy.kernel_thresholds(),
+                ArbiterBinding::Global,
             )
         });
         register_default_matrix_governor(gov);
         gov
     }
 
-    /// Construct an isolated [`Sme2Governor`] allowing at most `max_permits` (`>= 1`) concurrent holders.
+    /// Construct an isolated [`Sme2Governor`] allowing at most `max_permits` (`>= 1`) concurrent
+    /// holders without touching any process-wide singleton.
     pub fn with_limit(max_permits: usize) -> Self {
-        Self::with_limit_inner(max_permits, false)
+        Self::new_inner(max_permits, KernelThresholds::DEFAULT, ArbiterBinding::None)
     }
 
-    fn with_limit_inner(max_permits: usize, use_global_arbiter: bool) -> Self {
+    /// Construct an isolated [`Sme2Governor`] configured from `policy` without touching any
+    /// process-wide singleton.
+    pub fn with_policy(policy: &SchedulerPolicy) -> Self {
+        Self::new_inner(
+            policy.max_concurrent_sme2,
+            policy.kernel_thresholds(),
+            ArbiterBinding::None,
+        )
+    }
+
+    /// Construct an isolated [`Sme2Governor`] bound to an isolated [`HardwareArbiter`].
+    pub(crate) fn with_policy_and_arbiter(
+        policy: &SchedulerPolicy,
+        arbiter: Arc<HardwareArbiter>,
+    ) -> Self {
+        Self::new_inner(
+            policy.max_concurrent_sme2,
+            policy.kernel_thresholds(),
+            ArbiterBinding::Local(arbiter),
+        )
+    }
+
+    fn new_inner(
+        max_permits: usize,
+        thresholds: KernelThresholds,
+        arbiter: ArbiterBinding,
+    ) -> Self {
         let cap = max_permits.max(1);
         Self {
             max_permits: cap,
-            use_global_arbiter,
+            thresholds,
+            arbiter,
             available: CachePadded::new(AtomicUsize::new(cap)),
             waiters: CachePadded::new(AtomicUsize::new(0)),
             wait_mu: Mutex::new(()),
@@ -139,10 +177,12 @@ impl Sme2Governor {
     /// Non-blocking attempt to acquire an `SME2` permit for explicit `priority`.
     #[inline]
     pub fn try_acquire_for(&self, priority: JobPriority) -> Option<Sme2Permit<'_>> {
-        if self.use_global_arbiter {
-            self.try_acquire_with_arbiter(priority, HardwareArbiter::global())
-        } else {
-            self.try_acquire_with_reserved(0)
+        match &self.arbiter {
+            ArbiterBinding::None => self.try_acquire_with_reserved(0),
+            ArbiterBinding::Global => {
+                self.try_acquire_with_arbiter(priority, HardwareArbiter::global())
+            }
+            ArbiterBinding::Local(arbiter) => self.try_acquire_with_arbiter(priority, arbiter),
         }
     }
 
@@ -215,10 +255,14 @@ impl Sme2Governor {
 
     /// Acquire an `SME2` permit for explicit `priority`.
     pub fn acquire_or_yield_for(&self, priority: JobPriority) -> Sme2Permit<'_> {
-        if self.use_global_arbiter {
-            self.acquire_or_yield_with_arbiter(priority, HardwareArbiter::global())
-        } else {
-            self.acquire_or_yield_inner(|| self.try_acquire_with_reserved(0), || false)
+        match &self.arbiter {
+            ArbiterBinding::None => {
+                self.acquire_or_yield_inner(|| self.try_acquire_with_reserved(0), || false)
+            }
+            ArbiterBinding::Global => {
+                self.acquire_or_yield_with_arbiter(priority, HardwareArbiter::global())
+            }
+            ArbiterBinding::Local(arbiter) => self.acquire_or_yield_with_arbiter(priority, arbiter),
         }
     }
 
@@ -378,7 +422,7 @@ impl MatrixUnitGovernor for Sme2Governor {
 
     #[inline]
     fn thresholds(&self) -> KernelThresholds {
-        SchedulerPolicy::default_for_host().kernel_thresholds()
+        self.thresholds
     }
 
     #[inline]
@@ -391,8 +435,7 @@ impl MatrixUnitGovernor for Sme2Governor {
         if let Some(permit) = Sme2Governor::try_acquire(self) {
             return Some(permit.into_lease());
         }
-        let policy = SchedulerPolicy::default_for_host();
-        if work_flops <= policy.neon_spillover_max_flops {
+        if work_flops <= self.thresholds.neon_spillover_max_flops {
             self.record_neon_spill();
             return None;
         }
@@ -656,5 +699,37 @@ mod tests {
         });
 
         assert_eq!(gov.available_permits(), 2);
+    }
+
+    #[test]
+    fn isolated_constructors_do_not_initialize_global_singletons_subprocess() {
+        if std::env::var("GEMMSTONE_ISOLATION_CHILD").as_deref() == Ok("1") {
+            let mut policy = SchedulerPolicy::default_for_host().clone();
+            policy.fast_lanes = 2;
+            policy.efficiency_lanes = 0;
+            let arb = HardwareArbiter::with_policy(policy.clone());
+            let _ = arb.stats();
+            let gov = Sme2Governor::with_limit(2);
+            let _p = gov.try_acquire().expect("isolated permit");
+            let pool = crate::ThreadPool::new(2);
+            assert_eq!(pool.lanes(), 2);
+            let sched = crate::WorkScheduler::with_policy(policy);
+            let _ = sched.stats();
+            assert!(
+                gemmstone_core::default_matrix_governor().is_none(),
+                "isolated constructors must not register the global matrix governor"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new(exe)
+            .env("GEMMSTONE_ISOLATION_CHILD", "1")
+            .args([
+                "--exact",
+                "sme2::tests::isolated_constructors_do_not_initialize_global_singletons_subprocess",
+            ])
+            .status()
+            .expect("spawn isolation child");
+        assert!(status.success(), "isolated singleton child check failed");
     }
 }

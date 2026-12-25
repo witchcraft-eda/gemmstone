@@ -17,13 +17,14 @@ pub use context::{
     current_lane_cap, global_lane_cap, is_ambient_cancelled, is_in_parallel_scope,
     set_global_lane_cap, with_ambient_context, with_lane_cap, with_serial_scope,
 };
+pub use deque::SchedulerPartition;
 pub use worker::try_yield_one_pending_task;
 
+use crate::arbiter::HardwareArbiter;
 use crate::policy::SchedulerPolicy;
+use crate::sme2::Sme2Governor;
 use context::{SchedulerStats, prewarm_driver_arena_tls, touch_ambient_tls};
-use deque::{
-    JobSlot, SLOTS_PER_LANE, SchedulerPartition, SchedulerPartitionTable, par_for_each_core,
-};
+use deque::{JobSlot, SLOTS_PER_LANE, SchedulerPartitionTable, par_for_each_core};
 use gemmstone_core::{Executor, LANE_ALIGN, MemStack, ParallelBackend, StackReq};
 use std::cell::UnsafeCell;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -31,8 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use worker::{
-    SchedulerCore, WorkerWakeSlot, format_info_human, format_info_json, touch_scheduler_tls,
-    worker_loop,
+    ArbiterRef, GovernorRef, SchedulerCore, WorkerWakeSlot, format_info_human, format_info_json,
+    touch_scheduler_tls, worker_loop,
 };
 
 /// Provenance-preserving `Send + Sync` mutable raw pointer wrapper for disjoint parallel writes.
@@ -97,12 +98,18 @@ impl WorkScheduler {
     /// Return the process-wide persistent [`WorkScheduler`] configured from
     /// [`SchedulerPolicy::default_for_host`].
     pub fn global() -> &'static Self {
-        GLOBAL_SCHEDULER
-            .get_or_init(|| Self::with_policy(SchedulerPolicy::default_for_host().clone()))
+        GLOBAL_SCHEDULER.get_or_init(|| {
+            Self::with_policy_inner(SchedulerPolicy::default_for_host().clone(), true)
+        })
     }
 
-    /// Construct an isolated [`WorkScheduler`] with a custom [`SchedulerPolicy`] (ideal for tests).
+    /// Construct an isolated [`WorkScheduler`] with a custom [`SchedulerPolicy`] and its own
+    /// private [`HardwareArbiter`] and [`Sme2Governor`] (ideal for tests and isolated pools).
     pub fn with_policy(policy: SchedulerPolicy) -> Self {
+        Self::with_policy_inner(policy, false)
+    }
+
+    fn with_policy_inner(policy: SchedulerPolicy, is_global: bool) -> Self {
         let fast_lanes = policy.fast_lanes.max(1);
         let fast_bg = fast_lanes.saturating_sub(1);
         let eff_bg = if policy.use_ecores_for_coarse_batch {
@@ -111,9 +118,23 @@ impl WorkScheduler {
             0
         };
 
-        // Resolve host policy at construction so even the first executor
-        // dispatch can consult the arbiter without allocating.
-        crate::arbiter::HardwareArbiter::global();
+        let (arbiter, governor) = if is_global {
+            (
+                ArbiterRef::Global(HardwareArbiter::global()),
+                GovernorRef::Global(Sme2Governor::global()),
+            )
+        } else {
+            let local_arbiter = Arc::new(HardwareArbiter::with_policy(policy.clone()));
+            let local_governor = Arc::new(Sme2Governor::with_policy_and_arbiter(
+                &policy,
+                Arc::clone(&local_arbiter),
+            ));
+            local_arbiter.attach_governor(Arc::downgrade(&local_governor));
+            (
+                ArbiterRef::Local(local_arbiter),
+                GovernorRef::Local(local_governor),
+            )
+        };
         let interactive_slots: Box<[JobSlot; SLOTS_PER_LANE]> = (0..SLOTS_PER_LANE)
             .map(|_| JobSlot::new(fast_lanes + eff_bg))
             .collect::<Vec<_>>()
@@ -139,6 +160,8 @@ impl WorkScheduler {
         let arena_bytes = policy.worker_arena_bytes.max(LANE_ALIGN);
         let core = Arc::new(SchedulerCore {
             policy,
+            arbiter,
+            governor,
             interactive_slots,
             batch_slots,
             interactive_mask: CachePadded::new(AtomicU64::new(0)),
@@ -170,8 +193,6 @@ impl WorkScheduler {
                 thread::yield_now();
             }
         }
-        let _ = crate::sme2::Sme2Governor::global();
-        let _ = crate::HardwareArbiter::global();
         touch_ambient_tls();
         touch_scheduler_tls();
 
@@ -230,6 +251,18 @@ impl WorkScheduler {
         &self.core.policy
     }
 
+    /// Return the [`HardwareArbiter`] coordinating interactive/batch reservations for this scheduler.
+    #[inline]
+    pub fn arbiter(&self) -> &HardwareArbiter {
+        self.core.arbiter()
+    }
+
+    /// Return the [`Sme2Governor`] governing hardware matrix-unit permits for this scheduler.
+    #[inline]
+    pub fn sme2_governor(&self) -> &Sme2Governor {
+        self.core.governor()
+    }
+
     /// Number of fast lanes including the driver, before applying lane caps.
     #[inline]
     pub fn fast_lanes(&self) -> usize {
@@ -257,7 +290,7 @@ impl WorkScheduler {
         }
         let mut base = self.fast_lanes();
         if current_ambient_priority() == Some(JobPriority::Batch) {
-            let arbiter = crate::arbiter::HardwareArbiter::global();
+            let arbiter = self.core.arbiter();
             if arbiter.is_interactive_lease_active() {
                 base = base.min(arbiter.batch_fast_lane_cap_for(&self.core.policy));
             }
@@ -276,7 +309,7 @@ impl WorkScheduler {
         }
         let mut base = self.total_lanes();
         if current_ambient_priority() == Some(JobPriority::Batch) {
-            let arbiter = crate::arbiter::HardwareArbiter::global();
+            let arbiter = self.core.arbiter();
             if let Some(cap) =
                 arbiter.effective_lane_cap_for(&self.core.policy, JobPriority::Batch, false)
             {
@@ -319,12 +352,12 @@ impl WorkScheduler {
         }
     }
 
-    /// Read scheduler counters and add process-wide SME2 governor statistics.
+    /// Read scheduler counters combined with this scheduler's [`Sme2Governor`] statistics.
     /// Workers publish task counts in batches, so recent work may still be pending.
     #[inline]
     pub fn stats(&self) -> SchedulerStatsSnapshot {
         let mut snap = self.core.stats.snapshot();
-        let gov = crate::sme2::Sme2Governor::global().stats();
+        let gov = self.core.governor().stats();
         snap.sme2_permits_acquired = snap.sme2_permits_acquired.saturating_add(gov.sme2_acquired);
         snap.neon_spillovers = snap.neon_spillovers.saturating_add(gov.neon_spilled);
         snap.sme2_batched_solves = snap.sme2_batched_solves.saturating_add(gov.sme2_batched);
@@ -720,8 +753,8 @@ impl ParallelBackend for WorkScheduler {
     }
 
     #[inline]
-    fn kernel_thresholds(&self) -> gemmstone_core::KernelThresholds {
-        self.core.policy.kernel_thresholds()
+    fn matrix_governor(&self) -> Option<&dyn gemmstone_core::MatrixUnitGovernor> {
+        Some(self.core.governor())
     }
 
     #[inline]
@@ -911,5 +944,63 @@ pub(super) mod tests {
             )
             .unwrap();
         assert_eq!(mapped, (0..64).map(|i| i * 3).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn isolated_schedulers_do_not_share_arbiter_or_governor_state() {
+        let mut pol_a = test_policy(6, 0);
+        pol_a.super_lanes = 2;
+        pol_a.max_concurrent_sme2 = 2;
+        pol_a.intra_gemm_min_flops = 111_111;
+        pol_a.neon_spillover_max_flops = 4_096;
+
+        let mut pol_b = test_policy(6, 0);
+        pol_b.super_lanes = 2;
+        pol_b.max_concurrent_sme2 = 3;
+        pol_b.intra_gemm_min_flops = 222_222;
+        pol_b.neon_spillover_max_flops = 8_192;
+
+        let sched_a = WorkScheduler::with_policy(pol_a);
+        let sched_b = WorkScheduler::with_policy(pol_b);
+
+        assert_eq!(
+            sched_a
+                .fast_executor()
+                .kernel_thresholds()
+                .intra_gemm_min_flops,
+            111_111
+        );
+        assert_eq!(
+            sched_b
+                .fast_executor()
+                .kernel_thresholds()
+                .intra_gemm_min_flops,
+            222_222
+        );
+
+        let lease_a = sched_a
+            .arbiter()
+            .acquire_interactive_lease("client-a", std::time::Duration::from_secs(2));
+        with_ambient_context(JobPriority::Batch, CancelToken::None, || {
+            assert_eq!(sched_a.effective_fast_lanes(), 4);
+            assert_eq!(sched_b.effective_fast_lanes(), 6);
+        });
+
+        let exec_a = sched_a.fast_executor();
+        exec_a.record_batch();
+        assert_eq!(sched_a.stats().sme2_batched_solves, 1);
+        assert_eq!(sched_b.stats().sme2_batched_solves, 0);
+
+        // Hold 1 permit on sched_a; while lease_a is active (max_permits=2, reserved=1),
+        // Batch cannot acquire the 2nd permit on sched_a, and dropping lease_a wakes a waiter.
+        let p_a = sched_a
+            .sme2_governor()
+            .try_acquire_for(JobPriority::Batch)
+            .expect("first batch permit on sched_a");
+        assert_eq!(sched_a.arbiter().stats().sme2_available_permits, 1);
+        assert_eq!(sched_b.arbiter().stats().sme2_available_permits, 3);
+        drop(p_a);
+        drop(lease_a);
+        assert_eq!(sched_a.arbiter().stats().sme2_available_permits, 2);
     }
 }

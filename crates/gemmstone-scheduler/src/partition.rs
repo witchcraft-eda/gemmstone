@@ -1,4 +1,4 @@
-//! Lane boundaries and scratch layout shared by the two executor backends.
+//! Lane boundaries and 128-byte-aligned scratch slicing for [`crate::scheduler::SchedulerPartition`].
 
 use gemmstone_core::{LANE_ALIGN, MemStack};
 use std::mem::MaybeUninit;

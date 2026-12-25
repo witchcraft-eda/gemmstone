@@ -840,7 +840,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
     }
 
     /// Estimated aggregate factorization work across all BTF blocks (`sum(max(size^2, block_nnz))`),
-    /// compared against `SchedulerPolicy::min_parallel_btf_work` to gate parallel BTF dispatch.
+    /// compared against `SchedulerPolicy::min_parallel_block_work` to gate parallel BTF dispatch.
     #[inline]
     pub fn total_btf_work(&self) -> usize {
         self.blocks

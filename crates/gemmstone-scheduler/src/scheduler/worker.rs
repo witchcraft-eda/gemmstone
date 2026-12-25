@@ -10,7 +10,9 @@ use super::deque::{
     INFLIGHT_MASK, JobSlot, SLOT_FREE, SLOT_RESERVED, SLOTS_PER_LANE, STATE_MASK,
     is_slot_active_on_current_thread,
 };
+use crate::arbiter::HardwareArbiter;
 use crate::policy::SchedulerPolicy;
+use crate::sme2::Sme2Governor;
 use crate::topology::{HardwareTopology, ThreadQos, set_current_thread_qos};
 use gemmstone_core::{LANE_ALIGN, MemBuffer, StackReq};
 use std::cell::{Cell, RefCell};
@@ -47,8 +49,40 @@ impl WorkerWakeSlot {
     }
 }
 
+pub(super) enum ArbiterRef {
+    Global(&'static HardwareArbiter),
+    Local(Arc<HardwareArbiter>),
+}
+
+impl ArbiterRef {
+    #[inline]
+    pub(super) fn as_ref(&self) -> &HardwareArbiter {
+        match self {
+            Self::Global(a) => a,
+            Self::Local(a) => a,
+        }
+    }
+}
+
+pub(super) enum GovernorRef {
+    Global(&'static Sme2Governor),
+    Local(Arc<Sme2Governor>),
+}
+
+impl GovernorRef {
+    #[inline]
+    pub(super) fn as_ref(&self) -> &Sme2Governor {
+        match self {
+            Self::Global(g) => g,
+            Self::Local(g) => g,
+        }
+    }
+}
+
 pub(super) struct SchedulerCore {
     pub(super) policy: SchedulerPolicy,
+    pub(super) arbiter: ArbiterRef,
+    pub(super) governor: GovernorRef,
     pub(super) interactive_slots: Box<[JobSlot; SLOTS_PER_LANE]>,
     pub(super) batch_slots: Box<[JobSlot; SLOTS_PER_LANE]>,
     pub(super) interactive_mask: CachePadded<AtomicU64>,
@@ -61,6 +95,15 @@ pub(super) struct SchedulerCore {
 }
 
 impl SchedulerCore {
+    #[inline]
+    pub(super) fn arbiter(&self) -> &HardwareArbiter {
+        self.arbiter.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn governor(&self) -> &Sme2Governor {
+        self.governor.as_ref()
+    }
     #[inline]
     pub(super) fn fast_lanes(&self) -> usize {
         1 + self.fast_wakers.len()
@@ -134,8 +177,7 @@ impl SchedulerCore {
             }
         }
         if is_fast_core && lane_id > 0 {
-            let reserved =
-                crate::arbiter::HardwareArbiter::global().reserved_super_lanes_for(&self.policy);
+            let reserved = self.arbiter().reserved_super_lanes_for(&self.policy);
             if reserved > 0 && lane_id <= reserved {
                 return false;
             }
@@ -182,12 +224,11 @@ impl SchedulerCore {
         }
 
         // 2. Check Lane 1 Batch (or E-core-eligible batch mask for Efficiency workers).
-        // When `HardwareArbiter::global()` holds an active interactive lease, reserve the first
+        // When this scheduler's arbiter holds an active interactive lease, reserve the first
         // `reserved_super` FastPool worker lanes (`lane_id = 1..=reserved_super`) exclusively for
         // `Lane 0 Interactive` so interactive solves never queue behind batch chunks.
         if is_fast_core && lane_id > 0 {
-            let reserved =
-                crate::arbiter::HardwareArbiter::global().reserved_super_lanes_for(&self.policy);
+            let reserved = self.arbiter().reserved_super_lanes_for(&self.policy);
             if reserved > 0 && lane_id <= reserved {
                 return 0;
             }
@@ -503,12 +544,12 @@ pub(super) fn format_info_human(
     );
     let _ = writeln!(
         out,
-        "Scheduler Policy  : fast_lanes={} super_lanes={} eff_lanes={} min_parallel_devices={} min_parallel_btf_work={} intra_gemm_min_flops={} arena={} KiB",
+        "Scheduler Policy  : fast_lanes={} super_lanes={} eff_lanes={} min_parallel_items={} min_parallel_block_work={} intra_gemm_min_flops={} arena={} KiB",
         p.fast_lanes,
         p.super_lanes,
         p.efficiency_lanes,
-        p.min_parallel_devices,
-        p.min_parallel_btf_work,
+        p.min_parallel_items,
+        p.min_parallel_block_work,
         p.intra_gemm_min_flops,
         p.worker_arena_bytes / 1024
     );
@@ -602,7 +643,7 @@ pub(super) fn format_info_json(
     }
     let _ = write!(
         out,
-        "]}},\"policy\":{{\"fast_lanes\":{},\"super_lanes\":{},\"efficiency_lanes\":{},\"ecores_spawned\":{},\"use_ecores_for_coarse_batch\":{},\"ecore_min_task_us\":{},\"ecore_min_batch_items\":{},\"max_concurrent_sme2\":{},\"intra_gemm_min_flops\":{},\"max_intra_gemm_lanes\":{},\"neon_spillover_max_dim\":{},\"min_parallel_devices\":{},\"min_parallel_btf_work\":{},\"worker_arena_bytes\":{}}},\"stats\":{{\"fast_tasks\":{},\"ecore_tasks\":{},\"sme2_permits_acquired\":{},\"neon_spillovers\":{},\"sme2_batched_solves\":{},\"cancelled_jobs\":{}",
+        "]}},\"policy\":{{\"fast_lanes\":{},\"super_lanes\":{},\"efficiency_lanes\":{},\"ecores_spawned\":{},\"use_ecores_for_coarse_batch\":{},\"ecore_min_task_us\":{},\"ecore_min_batch_items\":{},\"max_concurrent_sme2\":{},\"intra_gemm_min_flops\":{},\"max_intra_gemm_lanes\":{},\"neon_spillover_max_dim\":{},\"min_parallel_items\":{},\"min_parallel_block_work\":{},\"worker_arena_bytes\":{}}},\"stats\":{{\"fast_tasks\":{},\"ecore_tasks\":{},\"sme2_permits_acquired\":{},\"neon_spillovers\":{},\"sme2_batched_solves\":{},\"cancelled_jobs\":{}",
         p.fast_lanes,
         p.super_lanes,
         p.efficiency_lanes,
@@ -614,8 +655,8 @@ pub(super) fn format_info_json(
         p.intra_gemm_min_flops,
         p.max_intra_gemm_lanes,
         p.neon_spillover_max_dim,
-        p.min_parallel_devices,
-        p.min_parallel_btf_work,
+        p.min_parallel_items,
+        p.min_parallel_block_work,
         p.worker_arena_bytes,
         s.fast_tasks,
         s.ecore_tasks,

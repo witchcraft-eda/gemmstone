@@ -23,7 +23,7 @@ pub use policy::SchedulerPolicy;
 pub use pool::{PoolPartition, ThreadPool, recommended_performance_lanes};
 pub use scheduler::{
     CachePadded, CancelToken, Cancelled, DispatchOptions, GenerationEpoch, JobPriority,
-    SchedulerStatsSnapshot, TaskContext, WorkScheduler, current_ambient_cancel,
+    SchedulerPartition, SchedulerStatsSnapshot, TaskContext, WorkScheduler, current_ambient_cancel,
     current_ambient_priority, current_lane_cap, global_lane_cap, is_ambient_cancelled,
     is_in_parallel_scope, set_global_lane_cap, try_yield_one_pending_task, with_ambient_context,
     with_lane_cap, with_serial_scope,

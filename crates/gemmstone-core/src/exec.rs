@@ -42,41 +42,18 @@ pub trait ParallelBackend: Sync + std::fmt::Debug {
         false
     }
 
-    /// Record one batched triangular operation.
-    fn record_batch(&self) {
-        if let Some(g) = default_matrix_governor() {
-            g.record_batch();
-        }
+    /// Optional hardware matrix-unit governor and threshold provider bound to this backend.
+    ///
+    /// Returning `None` falls back to [`default_matrix_governor`] (and [`KernelThresholds::DEFAULT`]
+    /// if no process-wide governor is registered).
+    #[inline]
+    fn matrix_governor(&self) -> Option<&dyn MatrixUnitGovernor> {
+        None
     }
 
     /// Override kernel dispatch for this execution.
     fn kernel_preference(&self) -> KernelPreference {
         KernelPreference::Auto
-    }
-
-    /// Host-calibrated kernel crossover thresholds for this backend.
-    #[inline]
-    fn kernel_thresholds(&self) -> KernelThresholds {
-        default_matrix_governor().map_or(KernelThresholds::DEFAULT, MatrixUnitGovernor::thresholds)
-    }
-
-    /// Non-blocking attempt to acquire a shared hardware matrix-unit lease.
-    #[inline]
-    fn try_acquire_matrix_unit(&self) -> Option<MatrixUnitLease<'_>> {
-        match default_matrix_governor() {
-            Some(gov) => gov.try_acquire(),
-            None => Some(MatrixUnitLease::unthrottled()),
-        }
-    }
-
-    /// Acquire a shared hardware matrix-unit lease, or return `None` if saturated and
-    /// `work_flops` should spill onto per-core SIMD.
-    #[inline]
-    fn acquire_matrix_unit_or_spill(&self, work_flops: usize) -> Option<MatrixUnitLease<'_>> {
-        match default_matrix_governor() {
-            Some(gov) => gov.acquire_or_spill(work_flops),
-            None => Some(MatrixUnitLease::unthrottled()),
-        }
     }
 
     /// Compute the [`StackReq`] needed for [`Self::fission_for_each`] or [`Self::join_raw`]
@@ -208,15 +185,22 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Notify the backend of a batched triangular operation.
-    pub fn record_batch(self) {
+    /// Return the hardware matrix-unit governor bound to this executor, falling back to the
+    /// process-wide [`default_matrix_governor`].
+    #[inline]
+    pub fn matrix_governor(self) -> Option<&'a (dyn MatrixUnitGovernor + 'a)> {
         match self {
-            Self::Seq => {
-                if let Some(g) = default_matrix_governor() {
-                    g.record_batch();
-                }
-            }
-            Self::Backend(b) => b.record_batch(),
+            Self::Seq => default_matrix_governor().map(|g| g as &'a (dyn MatrixUnitGovernor + 'a)),
+            Self::Backend(b) => b.matrix_governor().or_else(|| {
+                default_matrix_governor().map(|g| g as &'a (dyn MatrixUnitGovernor + 'a))
+            }),
+        }
+    }
+
+    /// Notify the backend's governor of a batched triangular operation.
+    pub fn record_batch(self) {
+        if let Some(g) = self.matrix_governor() {
+            g.record_batch();
         }
     }
 
@@ -232,22 +216,16 @@ impl<'a> Executor<'a> {
     /// Return calibrated kernel crossover thresholds for this executor.
     #[inline]
     pub fn kernel_thresholds(self) -> KernelThresholds {
-        match self {
-            Self::Seq => default_matrix_governor()
-                .map_or(KernelThresholds::DEFAULT, MatrixUnitGovernor::thresholds),
-            Self::Backend(b) => b.kernel_thresholds(),
-        }
+        self.matrix_governor()
+            .map_or(KernelThresholds::DEFAULT, MatrixUnitGovernor::thresholds)
     }
 
     /// Non-blocking attempt to acquire a shared hardware matrix-unit lease.
     #[inline]
     pub fn try_acquire_matrix_unit(self) -> Option<MatrixUnitLease<'a>> {
-        match self {
-            Self::Seq => match default_matrix_governor() {
-                Some(gov) => gov.try_acquire(),
-                None => Some(MatrixUnitLease::unthrottled()),
-            },
-            Self::Backend(b) => b.try_acquire_matrix_unit(),
+        match self.matrix_governor() {
+            Some(gov) => gov.try_acquire(),
+            None => Some(MatrixUnitLease::unthrottled()),
         }
     }
 
@@ -255,12 +233,9 @@ impl<'a> Executor<'a> {
     /// `work_flops` should spill onto per-core vector SIMD.
     #[inline]
     pub fn acquire_matrix_unit_or_spill(self, work_flops: usize) -> Option<MatrixUnitLease<'a>> {
-        match self {
-            Self::Seq => match default_matrix_governor() {
-                Some(gov) => gov.acquire_or_spill(work_flops),
-                None => Some(MatrixUnitLease::unthrottled()),
-            },
-            Self::Backend(b) => b.acquire_matrix_unit_or_spill(work_flops),
+        match self.matrix_governor() {
+            Some(gov) => gov.acquire_or_spill(work_flops),
+            None => Some(MatrixUnitLease::unthrottled()),
         }
     }
 
@@ -469,5 +444,84 @@ mod tests {
         let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
         let (a, b) = exec.join(MemStack::new(&mut buf), |_, _| 19usize, |_, _| 23usize);
         assert_eq!(a + b, 42);
+    }
+
+    #[test]
+    fn backend_matrix_governor_capability_routes_thresholds_and_leases() {
+        #[derive(Debug)]
+        struct LocalGov {
+            batches: AtomicUsize,
+            releases: AtomicUsize,
+            thresholds: KernelThresholds,
+        }
+        impl MatrixUnitGovernor for LocalGov {
+            fn record_batch(&self) {
+                self.batches.fetch_add(1, Ordering::Relaxed);
+            }
+            fn release(&self, _reentrant: bool) {
+                self.releases.fetch_add(1, Ordering::Relaxed);
+            }
+            fn thresholds(&self) -> KernelThresholds {
+                self.thresholds
+            }
+            fn try_acquire(&self) -> Option<MatrixUnitLease<'_>> {
+                Some(MatrixUnitLease::new(self, false))
+            }
+            fn acquire_or_spill(&self, work_flops: usize) -> Option<MatrixUnitLease<'_>> {
+                (work_flops > self.thresholds.neon_spillover_max_flops)
+                    .then(|| MatrixUnitLease::new(self, false))
+            }
+        }
+        #[derive(Debug)]
+        struct GovernedBackend(LocalGov);
+        impl ParallelBackend for GovernedBackend {
+            fn lanes(&self) -> usize {
+                1
+            }
+            fn matrix_governor(&self) -> Option<&dyn MatrixUnitGovernor> {
+                Some(&self.0)
+            }
+            fn fission_part(&self, _: usize, _: usize) -> Option<&dyn ParallelBackend> {
+                None
+            }
+            fn fission_for_each(
+                &self,
+                n: usize,
+                stack: &mut MemStack,
+                f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+            ) {
+                for i in 0..n {
+                    f(i, Executor::from_backend(self), stack);
+                }
+            }
+            fn join_raw(
+                &self,
+                stack: &mut MemStack,
+                left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+                right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+            ) {
+                left(Executor::from_backend(self), stack);
+                right(Executor::from_backend(self), stack);
+            }
+        }
+
+        let mut custom = KernelThresholds::DEFAULT;
+        custom.intra_gemm_min_flops = 123_456;
+        custom.neon_spillover_max_flops = 1000;
+        let backend = GovernedBackend(LocalGov {
+            batches: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+            thresholds: custom,
+        });
+        let exec = Executor::from_backend(&backend);
+        assert_eq!(exec.kernel_thresholds().intra_gemm_min_flops, 123_456);
+        exec.record_batch();
+        assert_eq!(backend.0.batches.load(Ordering::Relaxed), 1);
+        assert!(exec.acquire_matrix_unit_or_spill(500).is_none());
+        {
+            let _lease = exec.acquire_matrix_unit_or_spill(2000).expect("lease");
+            let _lease2 = exec.try_acquire_matrix_unit().expect("lease2");
+        }
+        assert_eq!(backend.0.releases.load(Ordering::Relaxed), 2);
     }
 }

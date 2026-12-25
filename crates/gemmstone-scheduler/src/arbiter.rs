@@ -24,7 +24,7 @@ use crate::scheduler::{CachePadded, JobPriority};
 use crate::sme2::Sme2Governor;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Default sliding TTL for an interactive activity lease (`150 ms`).
@@ -124,13 +124,19 @@ struct LeaseEntry {
     ttl_ms: u64,
 }
 
+#[derive(Debug)]
+enum GovernorBinding {
+    Global,
+    Local(OnceLock<Weak<Sme2Governor>>),
+}
+
 /// Process-wide (or test-isolated) hardware arbiter unifying CPU `Super`/`Perf`/`Eff`
 /// lane reservation, `Sme2Governor` interactive permit reservation, and `<= 2.0 ms`
 /// time-sliced `Metal` GPU compute scheduling.
 #[derive(Debug)]
 pub struct HardwareArbiter {
     policy: SchedulerPolicy,
-    is_global: bool,
+    governor: GovernorBinding,
     metal_slice_budget_us: AtomicU64,
     metal_slice_pace_us: AtomicU64,
     /// Lock-free fast-path maximum expiry timestamp (nanoseconds since `MONO_EPOCH`).
@@ -177,21 +183,32 @@ impl HardwareArbiter {
     /// empirical [`SchedulerPolicy`].
     #[inline]
     pub fn global() -> &'static Self {
-        let host = GLOBAL_HARDWARE_ARBITER
-            .get_or_init(|| Self::new_inner(SchedulerPolicy::default_for_host().clone(), true));
+        let host = GLOBAL_HARDWARE_ARBITER.get_or_init(|| {
+            Self::new_inner(
+                SchedulerPolicy::default_for_host().clone(),
+                GovernorBinding::Global,
+            )
+        });
         gemmstone_core::accelerator::register_device_scheduler(host);
         host
     }
 
-    /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing.
+    /// Construct an isolated [`HardwareArbiter`] for deterministic unit & stress testing
+    /// without touching any process-wide singleton.
     pub fn with_policy(policy: SchedulerPolicy) -> Self {
-        Self::new_inner(policy, false)
+        Self::new_inner(policy, GovernorBinding::Local(OnceLock::new()))
     }
 
-    fn new_inner(policy: SchedulerPolicy, is_global: bool) -> Self {
+    pub(crate) fn attach_governor(&self, governor: Weak<Sme2Governor>) {
+        if let GovernorBinding::Local(slot) = &self.governor {
+            let _ = slot.set(governor);
+        }
+    }
+
+    fn new_inner(policy: SchedulerPolicy, governor: GovernorBinding) -> Self {
         Self {
             policy,
-            is_global,
+            governor,
             metal_slice_budget_us: AtomicU64::new(DEFAULT_METAL_SLICE_BUDGET_US),
             metal_slice_pace_us: AtomicU64::new(DEFAULT_METAL_SLICE_PACE_US),
             max_lease_expiry_ns: CachePadded::new(AtomicU64::new(0)),
@@ -274,8 +291,15 @@ impl HardwareArbiter {
         self.active_lease_count.store(count, Ordering::Release);
         drop(guard);
 
-        if count == 0 && self.is_global {
-            Sme2Governor::global().notify_all_waiters();
+        if count == 0 {
+            match &self.governor {
+                GovernorBinding::Global => Sme2Governor::global().notify_all_waiters(),
+                GovernorBinding::Local(slot) => {
+                    if let Some(gov) = slot.get().and_then(Weak::upgrade) {
+                        gov.notify_all_waiters();
+                    }
+                }
+            }
         }
         removed
     }
@@ -540,16 +564,21 @@ impl HardwareArbiter {
             0
         };
         let remaining_ms = self.interactive_lease_remaining_ms();
-        let sme2_stats = Sme2Governor::global().stats();
-        let sme2_max = if self.is_global {
-            sme2_stats.max_permits
-        } else {
-            self.policy.max_concurrent_sme2
-        };
-        let sme2_avail = if self.is_global {
-            sme2_stats.available_permits
-        } else {
-            self.policy.max_concurrent_sme2
+        let (sme2_max, sme2_avail) = match &self.governor {
+            GovernorBinding::Global => {
+                let sme2_stats = Sme2Governor::global().stats();
+                (sme2_stats.max_permits, sme2_stats.available_permits)
+            }
+            GovernorBinding::Local(slot) => match slot.get().and_then(Weak::upgrade) {
+                Some(gov) => {
+                    let sme2_stats = gov.stats();
+                    (sme2_stats.max_permits, sme2_stats.available_permits)
+                }
+                None => (
+                    self.policy.max_concurrent_sme2,
+                    self.policy.max_concurrent_sme2,
+                ),
+            },
         };
         ArbiterStatsSnapshot {
             mode,
