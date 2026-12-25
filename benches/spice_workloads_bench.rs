@@ -16,8 +16,8 @@ use gemmstone::kernels::Accum;
 use gemmstone::sparse::{
     BatchRefactorTape, BtfQzOptions, CompressedMat, Coo, DEFAULT_TAPE_MIN_PIVOT,
     IdentityPreconditioner, Ilu0Options, Ilu0Preconditioner, LinOp, LuOptions, Ordering,
-    Preconditioner, SparseLu, SparseLuWorkspace, SymbolicLu, btf_qz, spmm_with_executor,
-    spmv_with_executor,
+    PatternSlots, Preconditioner, SparseLu, SparseLuWorkspace, SymbolicLu, btf_qz,
+    spmm_with_executor, spmv_with_executor,
 };
 use gemmstone::{Complex64, Executor, MemBuffer, MemStack, VectorView, VectorViewMut};
 use std::hint::black_box;
@@ -202,6 +202,44 @@ fn bench_sparse_lu_real() {
                 .unwrap();
         });
 
+        // Compare external gather + factor (legacy KLU pattern) vs direct zero-copy `factor_slots`.
+        let nnz = mat.nnz();
+        let stride_slots = nnz * 2;
+        let primary_slots: Vec<usize> = (0..nnz).map(|k| ((k * 37) % nnz) * 2 + 1).collect();
+        let mut slot_arena = vec![0.0_f64; stride_slots];
+        for (k, &s) in primary_slots.iter().enumerate() {
+            slot_arena[s] = mat.values()[k];
+        }
+        let slot_map = PatternSlots::from_primary_slots(mat.pattern(), primary_slots).unwrap();
+        let mut gathered = CompressedMat::zeros_with_pattern(mat.pattern().clone());
+        let mut ws_slots =
+            SparseLuWorkspace::<f64, u32>::from_symbolic(sym.clone(), opts.numeric).unwrap();
+        ws_slots
+            .factor_slots(
+                &slot_arena,
+                &slot_map,
+                (Executor::Seq, MemStack::new(&mut buf)),
+            )
+            .unwrap();
+
+        let gather_and_refac_us = median_us(9, 10, || {
+            slot_map
+                .gather_into_mat(&slot_arena, &mut gathered)
+                .unwrap();
+            ws.factor(gathered.as_view(), (Executor::Seq, MemStack::new(&mut buf)))
+                .unwrap();
+        });
+
+        let slots_refac_us = median_us(9, 10, || {
+            ws_slots
+                .factor_slots(
+                    &slot_arena,
+                    &slot_map,
+                    (Executor::Seq, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+        });
+
         let lu = ws.current().unwrap();
         let mut rhs = vec![1.0_f64; n];
 
@@ -242,7 +280,7 @@ fn bench_sparse_lu_real() {
         });
 
         println!(
-            "  {label:18} (n={n:4}, blks={:3}, lu_nnz={:6}): refactor={refac_us:8.1} us | solve_nt={solve_nt_us:6.1} us | solve_tr={solve_tr_us:6.1} us | multi({nrhs})={solve_multi_us:8.1} us",
+            "  {label:18} (n={n:4}, blks={:3}, lu_nnz={:6}): refactor={refac_us:7.1} us | gather+ref={gather_and_refac_us:7.1} us | slots_ref={slots_refac_us:7.1} us | solve_nt={solve_nt_us:5.1} us | solve_tr={solve_tr_us:5.1} us | multi({nrhs})={solve_multi_us:7.1} us",
             sym.num_blocks(),
             lu.l_nnz() + lu.u_nnz()
         );
@@ -727,7 +765,18 @@ fn bench_btf_qz() {
     println!("  8x16 BTF-QZ (n={n}): seq={seq_us:8.1} us | par={par_us:8.1} us");
 }
 
+fn warmup_p_cores() {
+    let mut acc = 1.0001_f64;
+
+    for i in 0..2_000_000_u64 {
+        acc = acc.mul_add(1.0000001, (i & 7) as f64 * 1e-9);
+    }
+
+    black_box(acc);
+}
+
 fn main() {
+    warmup_p_cores();
     bench_sparse_lu_real();
     bench_sparse_lu_complex();
     bench_dense_lu();

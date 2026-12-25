@@ -185,6 +185,21 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
     let mut plan = gemmstone_sparse::SparseLuWorkspace::analyze(system.pattern()).unwrap();
     let mut plan_buf = MemBuffer::new(plan.factor_scratch_req(Executor::Seq));
     plan.factor(system.as_view(), &mut plan_buf).unwrap();
+
+    // Pre-warm direct PatternSlots workspace (unique 1-to-1 slots, zero intermediate copy).
+    let slot_perm: Vec<usize> = (0..system.nnz()).rev().collect();
+    let slot_map =
+        gemmstone_sparse::PatternSlots::from_primary_slots(system.pattern(), slot_perm).unwrap();
+    let mut slot_arena = vec![0.0_f64; system.nnz()];
+    for (k, &src) in slot_map.primary_slots().iter().enumerate() {
+        slot_arena[src] = system.values()[k];
+    }
+    let mut slot_plan = gemmstone_sparse::SparseLuWorkspace::analyze(system.pattern()).unwrap();
+    let mut slot_buf = MemBuffer::new(slot_plan.factor_scratch_req(Executor::Seq));
+    slot_plan
+        .factor_slots(&slot_arena, &slot_map, &mut slot_buf)
+        .unwrap();
+
     let mut solve_buf = MemBuffer::new(plan.symbolic().solve_scratch_req::<f64>(1, Executor::Seq));
     let mut solution = [4., 3.];
     let g = system.pattern().bind(system.values().to_vec()).unwrap();
@@ -196,6 +211,16 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
     let factor = plan.factor(system.as_view(), &mut plan_buf).unwrap();
     assert_eq!(factor.status(), Some(RefactorStatus::Reused));
     factor
+        .solve_slice_in_place(&mut solution, Executor::Seq, MemStack::new(&mut solve_buf))
+        .unwrap();
+    assert_eq!(solution, [1., 1.]);
+
+    let slot_factor = slot_plan
+        .factor_slots(&slot_arena, &slot_map, &mut slot_buf)
+        .unwrap();
+    assert_eq!(slot_factor.status(), Some(RefactorStatus::Reused));
+    solution = [4., 3.];
+    slot_factor
         .solve_slice_in_place(&mut solution, Executor::Seq, MemStack::new(&mut solve_buf))
         .unwrap();
     assert_eq!(solution, [1., 1.]);

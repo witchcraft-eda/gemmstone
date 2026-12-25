@@ -18,6 +18,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         col_ptrs: &[usize],
         local_rows: &[I],
         src_indices: &[usize],
+        source_id: u64,
         mat_values: &[T],
         options: NumericLuOptions,
         exec: Executor<'_>,
@@ -220,7 +221,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             *idx = I::try_from_usize(piv_r).ok_or(SolveError::OutOfRange)?;
         }
 
-        self.compile_refactor_tape(local_rows, src_indices);
+        self.compile_refactor_tape(local_rows, src_indices, source_id);
         Ok(())
     }
 
@@ -233,6 +234,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         col_ptrs: &[usize],
         local_rows: &[I],
         src_indices: &[usize],
+        source_id: u64,
         supernodes: &[(usize, usize)],
         mat_values: &[T],
         options: NumericLuOptions,
@@ -251,6 +253,9 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                     self.inv_row_perm[orig_r] = k;
                 }
             }
+        }
+        if self.tape.valid && self.tape.source_id != source_id {
+            self.compile_refactor_tape(local_rows, src_indices, source_id);
         }
 
         let piv_tol = T::Real::from_f64(options.pivot_tolerance);
@@ -276,6 +281,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                         col_ptrs,
                         local_rows,
                         src_indices,
+                        source_id,
                         supernodes,
                         mat_values,
                         options,
@@ -312,6 +318,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 col_ptrs,
                 local_rows,
                 src_indices,
+                source_id,
                 supernodes,
                 mat_values,
                 options,

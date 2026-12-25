@@ -49,6 +49,7 @@ pub(super) fn gemm_l21_u_tile<T: KernelScalar>(
 #[derive(Clone, Debug, Default)]
 pub(super) struct RefactorTape {
     pub(super) scatter_pairs: Vec<(u32, u32)>,
+    pub(super) source_id: u64,
     pub(super) valid: bool,
 }
 
@@ -99,9 +100,15 @@ pub(super) struct SupernodalRefactorPlan<T: KernelScalar> {
 
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     /// Build pre-resolved branchless [`RefactorTape`] after `factor_block` establishes `inv_row_perm`.
-    pub(super) fn compile_refactor_tape(&mut self, local_rows: &[I], src_indices: &[usize]) {
+    pub(super) fn compile_refactor_tape(
+        &mut self,
+        local_rows: &[I],
+        src_indices: &[usize],
+        source_id: u64,
+    ) {
         let n = self.size;
         self.tape.scatter_pairs.clear();
+        self.tape.source_id = source_id;
         self.tape.valid = false;
         if n > u32::MAX as usize {
             return;

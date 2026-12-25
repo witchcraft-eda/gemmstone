@@ -3,6 +3,15 @@ use crate::compressed::{CompressedMat, CompressedPattern, Major, PatternValues};
 use crate::index::SparseIndex;
 use gemmstone_core::{KernelScalar, ProductAccumulator, SolveError, StructureError};
 use std::ops::AddAssign;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_PATTERN_SLOTS_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_pattern_slots_id() -> u64 {
+    NEXT_PATTERN_SLOTS_ID.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 // The pointer/index hash is unchanged by a zero-copy transpose and does
 // not encode the minor dimension. Check both the layout and shape too.
@@ -100,13 +109,27 @@ impl StampMap {
 ///
 /// Entries with a single contributor copy in one linear pass (`dst[k] = src[primary[k]]`),
 /// while duplicate coordinates mapped to the same compressed slot accumulate via `extra_slots`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PatternSlots<I: SparseIndex = usize> {
+    slots_id: u64,
     pattern: CompressedPattern<I>,
-    primary_slots: Vec<usize>,
-    extra_slots: Vec<(usize, usize)>,
+    primary_slots: Arc<[usize]>,
+    extra_slots: Arc<[(usize, usize)]>,
     min_src_len: usize,
 }
+
+impl<I: SparseIndex> PartialEq for PatternSlots<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.min_src_len == other.min_src_len
+            && self.pattern == other.pattern
+            && (Arc::ptr_eq(&self.primary_slots, &other.primary_slots)
+                || *self.primary_slots == *other.primary_slots)
+            && (Arc::ptr_eq(&self.extra_slots, &other.extra_slots)
+                || *self.extra_slots == *other.extra_slots)
+    }
+}
+
+impl<I: SparseIndex> Eq for PatternSlots<I> {}
 
 impl<I: SparseIndex> PatternSlots<I> {
     /// Build a reusable gather/stamp plan mapping each triplet `k` in `map` to `src_slots[k]`.
@@ -148,9 +171,44 @@ impl<I: SparseIndex> PatternSlots<I> {
             return Err(StructureError::PatternMismatch);
         }
         Ok(Self {
+            slots_id: next_pattern_slots_id(),
             pattern: pattern.clone(),
-            primary_slots,
-            extra_slots,
+            primary_slots: primary_slots.into(),
+            extra_slots: extra_slots.into(),
+            min_src_len,
+        })
+    }
+
+    /// Build a unique 1-to-1 gather/stamp plan where compressed nonzero `pos` reads directly
+    /// from `src[primary_slots[pos]]` (zero duplicate contributors).
+    pub fn from_primary_slots(
+        pattern: &CompressedPattern<I>,
+        primary_slots: Vec<usize>,
+    ) -> Result<Self, StructureError> {
+        if primary_slots.len() != pattern.nnz() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: pattern.nnz(),
+                values_len: primary_slots.len(),
+            });
+        }
+
+        let mut min_src_len = 0usize;
+
+        for &src_slot in &primary_slots {
+            let next_len = src_slot
+                .checked_add(1)
+                .ok_or(StructureError::IndexOverflow)?;
+
+            if next_len > min_src_len {
+                min_src_len = next_len;
+            }
+        }
+
+        Ok(Self {
+            slots_id: next_pattern_slots_id(),
+            pattern: pattern.clone(),
+            primary_slots: primary_slots.into(),
+            extra_slots: Vec::new().into(),
             min_src_len,
         })
     }
@@ -162,6 +220,32 @@ impl<I: SparseIndex> PatternSlots<I> {
     ) -> Result<Self, StructureError> {
         let src_slots: Vec<usize> = (0..map.len()).collect();
         Self::from_stamp_map(pattern, map, &src_slots)
+    }
+
+    /// Unique internal cache tag identifying this immutable slot binding.
+    #[inline]
+    pub(crate) fn slots_id(&self) -> u64 {
+        self.slots_id
+    }
+
+    /// Returns `true` when every compressed entry maps to exactly one source slot (no additive
+    /// duplicate entries in [`Self::extra_slots`]).
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        self.extra_slots.is_empty()
+    }
+
+    /// Primary source slot index for each compressed nonzero position (`0..self.nnz()`).
+    #[inline]
+    pub fn primary_slots(&self) -> &[usize] {
+        &self.primary_slots
+    }
+
+    /// Additional `(compressed_pos, src_slot)` additive contributors when multiple source slots
+    /// map to the same `(row, col)` entry.
+    #[inline]
+    pub fn extra_slots(&self) -> &[(usize, usize)] {
+        &self.extra_slots
     }
 
     /// Immutable sparsity pattern bound to this gather plan.
@@ -205,7 +289,7 @@ impl<I: SparseIndex> PatternSlots<I> {
         for (d, &slot) in dst.iter_mut().zip(self.primary_slots.iter()) {
             *d = src[slot];
         }
-        for &(pos, slot) in &self.extra_slots {
+        for &(pos, slot) in self.extra_slots.iter() {
             dst[pos] += src[slot];
         }
         Ok(())
@@ -261,7 +345,7 @@ impl<I: SparseIndex> PatternSlots<I> {
         for (d, &slot) in dst.iter_mut().zip(self.primary_slots.iter()) {
             *d += deltas[slot];
         }
-        for &(pos, slot) in &self.extra_slots {
+        for &(pos, slot) in self.extra_slots.iter() {
             dst[pos] += deltas[slot];
         }
         Ok(())

@@ -48,6 +48,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         col_ptrs: &[usize],
         local_rows: &[I],
         src_indices: &[usize],
+        source_id: u64,
         symbolic_supernodes: &[(usize, usize)],
         mat_values: &[T],
         options: NumericLuOptions,
@@ -540,7 +541,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             }
         }
 
-        self.compile_refactor_tape(local_rows, src_indices);
+        self.compile_refactor_tape(local_rows, src_indices, source_id);
         self.compile_supernodal_refactor_plan(snodes, &col_to_snode);
         Ok(())
     }

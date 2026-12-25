@@ -1,7 +1,8 @@
 //! Symbolic ordering is shared across numeric workspaces. Only a successful update
 //! produces a handle with solve methods.
+use super::numeric::{BoundLuSlots, ValueSource};
 use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
-use crate::{CompressedPattern, CompressedView, SparseIndex};
+use crate::{CompressedPattern, CompressedView, PatternSlots, SparseIndex, StructureError};
 use gemmstone_core::{
     Complex, ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelReal,
     KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch, SolveError, StackReq, VectorViewMut,
@@ -36,9 +37,15 @@ struct Analysis<I: SparseIndex> {
 ///     ws.solve_in_place(&mut [0.0]).unwrap();
 /// }
 /// ```
+enum CachedSlotBinding<T> {
+    Unique(BoundLuSlots),
+    WithDuplicates { slots_id: u64, gather_buf: Vec<T> },
+}
+
 pub struct SparseLuWorkspace<T: KernelScalar, I: SparseIndex = usize> {
     analysis: Arc<Analysis<I>>,
     numeric: Option<SparseLu<T, I>>,
+    slot_binding: Option<CachedSlotBinding<T>>,
 }
 
 /// Successful sparse LU factorization with its exact ordering and pivot policy.
@@ -85,6 +92,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         Self {
             analysis: Arc::new(Analysis { symbolic, options }),
             numeric: None,
+            slot_binding: None,
         }
     }
 
@@ -93,6 +101,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         SparseLuWorkspace {
             analysis: self.analysis.clone(),
             numeric: None,
+            slot_binding: None,
         }
     }
 
@@ -135,6 +144,135 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
         let ExecContext { exec, scratch } = ctx.into();
         Self::update(&self.analysis, &mut self.numeric, view, exec, scratch)
+    }
+
+    /// Factor or refactor directly from an external flat value arena `slots` mapped to this
+    /// workspace's pattern via [`PatternSlots`].
+    ///
+    /// When `map.is_unique()` (no duplicate contributors), values are read directly from `slots`
+    /// through pre-composed block and refactor-tape indices with **zero intermediate gather copy**
+    /// and **zero heap allocations** on warm updates. When duplicate contributors exist, they are
+    /// accumulated into a reused internal buffer with zero heap allocations on warm updates.
+    pub fn factor_slots<'a, 'c>(
+        &'a mut self,
+        slots: &[T],
+        map: &PatternSlots<I>,
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
+        let ExecContext { exec, mut scratch } = ctx.into();
+        exec.check_cancelled()?;
+
+        let symbolic = &self.analysis.symbolic;
+
+        if map.pattern() != symbolic.pattern() {
+            return Err(SolveError::SymbolicMismatch);
+        }
+
+        if slots.len() < map.min_source_len() {
+            return Err(StructureError::IndexOutOfBounds {
+                index: map.min_source_len() - 1,
+                bound: slots.len(),
+            }
+            .into());
+        }
+
+        let stack = SparseLu::<T, I>::update_stack(symbolic, exec, &mut scratch)?;
+        let slots_id = map.slots_id();
+
+        if map.is_unique() {
+            let needs_compile = !matches!(
+                &self.slot_binding,
+                Some(CachedSlotBinding::Unique(bound)) if bound.slots_id == slots_id
+            );
+
+            if needs_compile {
+                self.slot_binding = Some(CachedSlotBinding::Unique(BoundLuSlots::compile(
+                    symbolic, map,
+                )));
+            }
+
+            let Some(CachedSlotBinding::Unique(bound)) = self.slot_binding.as_ref() else {
+                unreachable!("unique slot binding initialized above");
+            };
+
+            return Self::update_values(
+                &self.analysis,
+                &mut self.numeric,
+                slots,
+                ValueSource::Bound(bound),
+                exec,
+                stack,
+            );
+        }
+
+        let needs_buf = !matches!(
+            &self.slot_binding,
+            Some(CachedSlotBinding::WithDuplicates {
+                slots_id: cached_id,
+                gather_buf,
+            }) if *cached_id == slots_id && gather_buf.len() == map.nnz()
+        );
+
+        if needs_buf {
+            self.slot_binding = Some(CachedSlotBinding::WithDuplicates {
+                slots_id,
+                gather_buf: vec![T::ZERO; map.nnz()],
+            });
+        }
+
+        let Some(CachedSlotBinding::WithDuplicates { gather_buf, .. }) = self.slot_binding.as_mut()
+        else {
+            unreachable!("duplicate gather buffer initialized above");
+        };
+
+        map.gather_into_slice(slots, gather_buf)?;
+
+        Self::update_values(
+            &self.analysis,
+            &mut self.numeric,
+            gather_buf,
+            ValueSource::Pattern,
+            exec,
+            stack,
+        )
+    }
+
+    fn update_values<'a>(
+        analysis: &Arc<Analysis<I>>,
+        numeric: &'a mut Option<SparseLu<T, I>>,
+        vals: &[T],
+        source: ValueSource<'_>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<SparseLuRef<'a, T, I>, SolveError> {
+        let symbolic = &analysis.symbolic;
+
+        match numeric {
+            Some(factor) => {
+                let status = factor.lu.refactor_values(
+                    vals,
+                    source,
+                    symbolic,
+                    analysis.options,
+                    exec,
+                    stack,
+                )?;
+                factor.status = Some(status);
+                Ok(factor)
+            }
+            slot @ None => Ok(slot.insert(SparseLu {
+                lu: NumericLu::factor_values(
+                    vals,
+                    source,
+                    symbolic,
+                    analysis.options,
+                    exec,
+                    stack,
+                )?,
+                analysis: analysis.clone(),
+                status: None,
+            })),
+        }
     }
 
     fn update<'a>(
@@ -269,6 +407,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         SparseLuWorkspace {
             analysis: self.analysis.clone(),
             numeric: Some(self),
+            slot_binding: None,
         }
     }
 

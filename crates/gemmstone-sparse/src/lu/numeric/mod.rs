@@ -22,6 +22,7 @@ pub use diagnostics::{
 use std::sync::Arc;
 
 use crate::compressed::CompressedView;
+use crate::coo::PatternSlots;
 use crate::index::SparseIndex;
 use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
 use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
@@ -161,6 +162,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.row_perm.clone_from(&src.row_perm);
         self.inv_row_perm.clone_from(&src.inv_row_perm);
         self.tape.scatter_pairs.clone_from(&src.tape.scatter_pairs);
+        self.tape.source_id = src.tape.source_id;
         self.tape.valid = src.tape.valid;
         self.snode_plan.clone_from(&src.snode_plan);
     }
@@ -171,6 +173,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         col_ptrs: &[usize],
         local_rows: &[I],
         src_indices: &[usize],
+        source_id: u64,
         supernodes: &[(usize, usize)],
         mat_values: &[T],
         options: NumericLuOptions,
@@ -194,6 +197,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                     col_ptrs,
                     local_rows,
                     src_indices,
+                    source_id,
                     supernodes,
                     mat_values,
                     options,
@@ -207,11 +211,89 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             col_ptrs,
             local_rows,
             src_indices,
+            source_id,
             mat_values,
             options,
             exec,
             stack,
         )
+    }
+}
+
+/// Composed per-block source indices mapping directly into an external flat value arena
+/// (`PatternSlots`) without an intermediate `CompressedMat` gather pass.
+#[derive(Clone, Debug)]
+pub(crate) enum BoundBlockSlots {
+    Singleton(Option<usize>),
+    Block(Vec<usize>),
+}
+
+/// Pre-composed direct value-arena index binding for a `(SymbolicLu, PatternSlots)` pair
+/// with unique 1-to-1 slots.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundLuSlots {
+    pub(crate) slots_id: u64,
+    pub(crate) off_slot_indices: Vec<usize>,
+    pub(crate) block_slots: Vec<BoundBlockSlots>,
+}
+
+impl BoundLuSlots {
+    /// Compose `symbolic`'s internal value offsets through `map.primary_slots()`.
+    pub(crate) fn compile<I: SparseIndex>(symbolic: &SymbolicLu<I>, map: &PatternSlots<I>) -> Self {
+        debug_assert!(map.is_unique());
+        let primary = map.primary_slots();
+
+        let off_slot_indices = symbolic
+            .off_src_indices
+            .iter()
+            .map(|&s| primary[s])
+            .collect();
+
+        let block_slots = symbolic
+            .blocks
+            .iter()
+            .map(|sb| match sb {
+                BlockSymbolic::Singleton { diag_src, .. } => {
+                    BoundBlockSlots::Singleton(diag_src.map(|s| primary[s]))
+                }
+                BlockSymbolic::Block { src_indices, .. } => {
+                    BoundBlockSlots::Block(src_indices.iter().map(|&s| primary[s]).collect())
+                }
+            })
+            .collect();
+
+        Self {
+            slots_id: map.slots_id(),
+            off_slot_indices,
+            block_slots,
+        }
+    }
+}
+
+/// Source indexing mode for [`NumericLu`] factorization and refactorization.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ValueSource<'a> {
+    /// Values come directly from a pattern-aligned `CompressedView` (`0..nnz`).
+    Pattern,
+    /// Values come directly from an external flat slot arena via pre-composed indices.
+    Bound(&'a BoundLuSlots),
+}
+
+impl<'a> ValueSource<'a> {
+    #[inline]
+    fn source_id(self) -> u64 {
+        match self {
+            Self::Pattern => 0,
+            Self::Bound(b) => b.slots_id,
+        }
+    }
+
+    #[inline]
+    fn block_slots(self) -> Option<&'a [BoundBlockSlots]> {
+        match self {
+            Self::Pattern => None,
+            Self::Bound(b) => Some(&b.block_slots),
+        }
     }
 }
 
@@ -240,6 +322,7 @@ fn par_for_blocks<T, I, F>(
     exec: Executor<'_>,
     stack: &mut MemStack,
     sym_blocks: &[BlockSymbolic<I>],
+    bound_blocks: Option<&[BoundBlockSlots]>,
     num_blocks: &mut [BlockNumeric<T, I>],
     f: &F,
 ) -> Result<bool, SolveError>
@@ -248,6 +331,7 @@ where
     I: SparseIndex,
     F: Fn(
             &BlockSymbolic<I>,
+            Option<&BoundBlockSlots>,
             &mut BlockNumeric<T, I>,
             Executor<'_>,
             &mut MemStack,
@@ -256,10 +340,13 @@ where
 {
     if exec.lanes() <= 1 || num_blocks.len() <= 1 {
         let mut any_flag = false;
-        for (sb, nb) in sym_blocks.iter().zip(num_blocks.iter_mut()) {
+
+        for (idx, (sb, nb)) in sym_blocks.iter().zip(num_blocks.iter_mut()).enumerate() {
             exec.check_cancelled()?;
-            any_flag |= f(sb, nb, exec, stack)?;
+            let bb = bound_blocks.map(|bs| &bs[idx]);
+            any_flag |= f(sb, bb, nb, exec, stack)?;
         }
+
         return Ok(any_flag);
     }
 
@@ -277,11 +364,18 @@ where
     }
 
     let (sl, sr) = sym_blocks.split_at(mid);
+    let (bl, br) = match bound_blocks {
+        Some(bs) => {
+            let (l, r) = bs.split_at(mid);
+            (Some(l), Some(r))
+        }
+        None => (None, None),
+    };
     let (nl, nr) = num_blocks.split_at_mut(mid);
     let (rl, rr) = exec.join(
         stack,
-        |le, ls| par_for_blocks(le, ls, sl, nl, f),
-        |re, rs| par_for_blocks(re, rs, sr, nr, f),
+        |le, ls| par_for_blocks(le, ls, sl, bl, nl, f),
+        |re, rs| par_for_blocks(re, rs, sr, br, nr, f),
     );
     Ok(rl? | rr?)
 }
@@ -291,6 +385,26 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
     /// (parallelized across independent BTF diagonal blocks when `exec.lanes() > 1`).
     pub fn factor(
         mat: CompressedView<'_, T, I>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        validate_square_pattern(mat, symbolic)?;
+        Self::factor_values(
+            mat.values(),
+            ValueSource::Pattern,
+            symbolic,
+            options,
+            exec,
+            stack,
+        )
+    }
+
+    /// Stage 2 directly from a validated value slice and [`ValueSource`].
+    pub(crate) fn factor_values(
+        vals: &[T],
+        source: ValueSource<'_>,
         symbolic: &SymbolicLu<I>,
         options: NumericLuOptions,
         exec: Executor<'_>,
@@ -316,7 +430,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             blocks,
             off_values: vec![T::ZERO; symbolic.off_src_indices.len()],
         };
-        lu.factor_into(mat, symbolic, options, exec, stack)?;
+        lu.factor_into_values(vals, source, symbolic, options, exec, stack)?;
         Ok(lu)
     }
 
@@ -373,6 +487,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
 
     /// Re-run full Stage 2 factorization using the original symbolic plan or a clone.
     /// A failure after mutation invalidates the factors until the next successful build.
+    #[cfg(test)]
     pub fn factor_into(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -381,36 +496,64 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        self.check_plan(symbolic)?;
         validate_square_pattern(mat, symbolic)?;
+        self.factor_into_values(
+            mat.values(),
+            ValueSource::Pattern,
+            symbolic,
+            options,
+            exec,
+            stack,
+        )
+    }
+
+    pub(crate) fn factor_into_values(
+        &mut self,
+        vals: &[T],
+        source: ValueSource<'_>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.check_plan(symbolic)?;
         exec.check_cancelled()?;
         self.valid = false;
 
-        let vals = mat.values();
-        for (dst, &src) in self
-            .off_values
-            .iter_mut()
-            .zip(symbolic.off_src_indices.iter())
-        {
+        let off_indices: &[usize] = match source {
+            ValueSource::Pattern => &symbolic.off_src_indices,
+            ValueSource::Bound(b) => &b.off_slot_indices,
+        };
+
+        for (dst, &src) in self.off_values.iter_mut().zip(off_indices.iter()) {
             let v = vals[src];
+
             if !v.is_finite() {
                 return Err(SolveError::NonFinite);
             }
+
             *dst = v;
         }
 
+        let source_id = source.source_id();
         let min_piv = T::Real::from_f64(options.min_pivot_abs);
+
         par_for_blocks(
             exec,
             stack,
             &symbolic.blocks,
+            source.block_slots(),
             &mut self.blocks,
-            &|sb, nb, block_exec, s| match (sb, nb) {
+            &|sb, bb, nb, block_exec, s| match (sb, nb) {
                 (
                     BlockSymbolic::Singleton { offset, diag_src },
                     BlockNumeric::Singleton { diag, inv_diag },
                 ) => {
-                    let Some(src) = *diag_src else {
+                    let active_diag = match bb {
+                        Some(BoundBlockSlots::Singleton(slot)) => *slot,
+                        _ => *diag_src,
+                    };
+                    let Some(src) = active_diag else {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
                         ));
@@ -439,15 +582,13 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                     },
                     BlockNumeric::Factor(bf),
                 ) => {
+                    let active_src: &[usize] = match bb {
+                        Some(BoundBlockSlots::Block(slots)) => slots,
+                        _ => src_indices,
+                    };
                     bf.factor_block(
-                        col_ptrs,
-                        local_rows,
-                        src_indices,
-                        supernodes,
-                        vals,
-                        options,
-                        block_exec,
-                        s,
+                        col_ptrs, local_rows, active_src, source_id, supernodes, vals, options,
+                        block_exec, s,
                     )
                     .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))?;
                     Ok(false)
@@ -476,42 +617,70 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<RefactorStatus, SolveError> {
+        validate_square_pattern(mat, symbolic)?;
+        self.refactor_values(
+            mat.values(),
+            ValueSource::Pattern,
+            symbolic,
+            options,
+            exec,
+            stack,
+        )
+    }
+
+    pub(crate) fn refactor_values(
+        &mut self,
+        vals: &[T],
+        source: ValueSource<'_>,
+        symbolic: &SymbolicLu<I>,
+        options: NumericLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<RefactorStatus, SolveError> {
         // A failed update can leave partially written blocks and stale tapes.
         // Never replay them, even if the previous pivot order would work again.
         if !self.valid {
-            self.factor_into(mat, symbolic, options, exec, stack)?;
+            self.factor_into_values(vals, source, symbolic, options, exec, stack)?;
             return Ok(RefactorStatus::Repivoted);
         }
         self.check_plan(symbolic)?;
-        validate_square_pattern(mat, symbolic)?;
         exec.check_cancelled()?;
         self.valid = false;
 
-        let vals = mat.values();
-        for (dst, &src) in self
-            .off_values
-            .iter_mut()
-            .zip(symbolic.off_src_indices.iter())
-        {
+        let off_indices: &[usize] = match source {
+            ValueSource::Pattern => &symbolic.off_src_indices,
+            ValueSource::Bound(b) => &b.off_slot_indices,
+        };
+
+        for (dst, &src) in self.off_values.iter_mut().zip(off_indices.iter()) {
             let v = vals[src];
+
             if !v.is_finite() {
                 return Err(SolveError::NonFinite);
             }
+
             *dst = v;
         }
 
+        let source_id = source.source_id();
         let min_piv = T::Real::from_f64(options.min_pivot_abs);
+
         let any_repivoted = par_for_blocks(
             exec,
             stack,
             &symbolic.blocks,
+            source.block_slots(),
             &mut self.blocks,
-            &|sb, nb, block_exec, s| match (sb, nb) {
+            &|sb, bb, nb, block_exec, s| match (sb, nb) {
                 (
                     BlockSymbolic::Singleton { offset, diag_src },
                     BlockNumeric::Singleton { diag, inv_diag },
                 ) => {
-                    let Some(src) = *diag_src else {
+                    let active_diag = match bb {
+                        Some(BoundBlockSlots::Singleton(slot)) => *slot,
+                        _ => *diag_src,
+                    };
+                    let Some(src) = active_diag else {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
                         ));
@@ -539,18 +708,17 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         ..
                     },
                     BlockNumeric::Factor(bf),
-                ) => bf
-                    .refactor_block(
-                        col_ptrs,
-                        local_rows,
-                        src_indices,
-                        supernodes,
-                        vals,
-                        options,
-                        block_exec,
-                        s,
+                ) => {
+                    let active_src: &[usize] = match bb {
+                        Some(BoundBlockSlots::Block(slots)) => slots,
+                        _ => src_indices,
+                    };
+                    bf.refactor_block(
+                        col_ptrs, local_rows, active_src, source_id, supernodes, vals, options,
+                        block_exec, s,
                     )
-                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize())),
+                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))
+                }
                 _ => Err(SolveError::NonSquare),
             },
         )?;
