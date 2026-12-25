@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+pub mod batched_dense_lu;
 pub mod kernels;
 pub mod metal;
+
+pub use batched_dense_lu::{BatchedDenseLuReport, BatchedDensePrecision, MetalBatchedDenseLu};
 
 pub use kernels::{
     AxpbyParams, CsrSpmvParams, DS_FLOAT2_MSL_HEADER, MetalCoreKernels, SmoothParams,
