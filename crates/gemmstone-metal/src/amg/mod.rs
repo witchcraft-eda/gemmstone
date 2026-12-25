@@ -18,12 +18,18 @@ use gemmstone_core::{
     Accum, Executor, LinOp, Major, MemBuffer, MemStack, Preconditioner, Scratch, SolveError,
     StackReq, VectorView, VectorViewMut,
 };
-use gemmstone_sparse::{AmgOptions, AmgPreconditioner, CompressedView};
+use gemmstone_sparse::{
+    AmgOptions, AmgPreconditioner, CompressedView, MixedPcgWorkspace, SparseIndex, SpdMethod,
+    SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
+};
 
 mod hierarchy;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
 
-use crate::{MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, validate_csr_u32};
+use crate::{
+    MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, metal_disabled_by_env,
+    validate_csr_u32,
+};
 
 /// Unified-Memory `Metal` GPU `FP32` CSR matrix wrapper for direct GPU SpMV & dot products.
 pub struct MetalCsrMatrix {
@@ -382,5 +388,218 @@ impl Preconditioner<f32> for MetalAmgAdapter<'_> {
         amg.try_apply_with_executor(&input, &mut output, exec)?;
         z.copy_from(VectorView::from_slice(&output))?;
         Ok(())
+    }
+}
+
+struct MetalAmgState<'a, I: SparseIndex> {
+    mat: CompressedView<'a, f64, I>,
+    inv_sqrt: Vec<f64>,
+    amg: MetalAmgPreconditioner,
+    workspace: MixedPcgWorkspace,
+    options: SpdSolverOptions,
+}
+
+enum MetalSpdBackend<'a, I: SparseIndex> {
+    Cpu(Box<SpdSolver<'a, I>>),
+    MetalAmg(Box<MetalAmgState<'a, I>>),
+}
+
+/// Unified sparse SPD solver routing large systems (`n >= metal_min_rows`) onto Unified-Memory
+/// `Metal` GPU [`MetalAmgPreconditioner`] + `FP64` [`MixedPcg`](gemmstone_sparse::MixedPcg) and
+/// seamlessly falling back to CPU [`SpdSolver`] (`Cholesky`, `IC(0)`, or CPU `AMG`) below the
+/// cutoff or when Metal is disabled/unavailable.
+pub struct MetalSpdSolver<'a, I: SparseIndex = usize> {
+    dim: usize,
+    backend: MetalSpdBackend<'a, I>,
+}
+
+impl<I: SparseIndex> std::fmt::Debug for MetalSpdSolver<'_, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalSpdSolver")
+            .field("dim", &self.dim)
+            .field("method", &self.method())
+            .field("used_metal", &self.used_metal())
+            .finish()
+    }
+}
+
+impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
+    /// Default minimum row count routed to Unified-Memory Metal AMG (matches
+    /// `AccelPolicy::default_for_host().metal_spmv_min_rows`).
+    pub const DEFAULT_METAL_MIN_ROWS: usize = 32_768;
+
+    /// Prepare a solver using [`Self::DEFAULT_METAL_MIN_ROWS`] as the Metal dispatch cutoff.
+    pub fn prepare(
+        mat: CompressedView<'a, f64, I>,
+        options: SpdSolverOptions,
+    ) -> Result<Self, SolveError> {
+        Self::prepare_with_metal_cutoff(mat, options, Self::DEFAULT_METAL_MIN_ROWS)
+    }
+
+    /// Prepare a solver with an explicit `metal_min_rows` threshold (for example,
+    /// `policy.metal_spmv_min_rows` from `gemmstone_scheduler::AccelPolicy`).
+    pub fn prepare_with_metal_cutoff(
+        mat: CompressedView<'a, f64, I>,
+        options: SpdSolverOptions,
+        metal_min_rows: usize,
+    ) -> Result<Self, SolveError> {
+        options.validate()?;
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let dim = mat.nrows();
+        let wants_metal = match options.method {
+            SpdMethod::Auto => dim > options.direct_max_dim && dim >= metal_min_rows,
+            SpdMethod::MixedPcgAmg => dim >= metal_min_rows,
+            SpdMethod::Cholesky | SpdMethod::CgIc0 | SpdMethod::MixedPcgIc0 => false,
+        } && dim > 0
+            && !metal_disabled_by_env()
+            && MetalContext::is_available();
+
+        if wants_metal {
+            let (csr32, inv_sqrt) = equilibrate_spd_fp32(mat)?;
+            let level_cutoff =
+                MetalAmgPreconditioner::DEFAULT_GPU_MIN_LEVEL_NODES.min(metal_min_rows.max(1));
+            let amg = MetalAmgPreconditioner::build_with_options(
+                csr32.as_view(),
+                options.amg,
+                level_cutoff,
+            )?;
+            return Ok(Self {
+                dim,
+                backend: MetalSpdBackend::MetalAmg(Box::new(MetalAmgState {
+                    mat,
+                    inv_sqrt,
+                    amg,
+                    workspace: MixedPcgWorkspace::default(),
+                    options,
+                })),
+            });
+        }
+
+        Ok(Self {
+            dim,
+            backend: MetalSpdBackend::Cpu(Box::new(SpdSolver::prepare(mat, options)?)),
+        })
+    }
+
+    /// System dimension `n`.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Concrete SPD method bound to this solver.
+    #[inline]
+    pub fn method(&self) -> SpdMethod {
+        match &self.backend {
+            MetalSpdBackend::Cpu(cpu) => cpu.method(),
+            MetalSpdBackend::MetalAmg(_) => SpdMethod::MixedPcgAmg,
+        }
+    }
+
+    /// Returns `true` when the active AMG hierarchy runs fine/intermediate levels on Metal GPU.
+    #[inline]
+    pub fn used_metal(&self) -> bool {
+        matches!(&self.backend, MetalSpdBackend::MetalAmg(state) if state.amg.is_using_metal())
+    }
+
+    /// Number of AMG levels executing on the Metal GPU (`0` for CPU backends).
+    #[inline]
+    pub fn num_gpu_levels(&self) -> usize {
+        match &self.backend {
+            MetalSpdBackend::Cpu(_) => 0,
+            MetalSpdBackend::MetalAmg(state) => state.amg.num_gpu_levels(),
+        }
+    }
+
+    /// Total number of Metal GPU AMG V-cycles executed across solves on this instance.
+    #[inline]
+    pub fn gpu_vcycles_executed(&self) -> usize {
+        match &self.backend {
+            MetalSpdBackend::Cpu(_) => 0,
+            MetalSpdBackend::MetalAmg(state) => state.amg.gpu_vcycles_executed(),
+        }
+    }
+
+    /// Solve `A x = rhs` in place using `x` as initial guess (for iterative backends) and `exec`
+    /// for CPU parallelism / cooperative cancellation.
+    pub fn solve_with_executor(
+        &mut self,
+        rhs: VectorView<'_, f64>,
+        x: VectorViewMut<'_, f64>,
+        exec: Executor<'_>,
+    ) -> Result<SpdSolveReport, SolveError> {
+        match &mut self.backend {
+            MetalSpdBackend::Cpu(cpu) => cpu.solve_with_executor(rhs, x, exec),
+            MetalSpdBackend::MetalAmg(state) => {
+                let MetalAmgState {
+                    mat,
+                    inv_sqrt,
+                    amg,
+                    workspace,
+                    options,
+                } = state.as_mut();
+                let mut precond_err: Option<SolveError> = None;
+                let outcome = workspace.solve_with_fp32_precond_and_executor(
+                    *mat,
+                    inv_sqrt,
+                    rhs,
+                    x,
+                    options.iterative,
+                    exec,
+                    |r32, z32| {
+                        if precond_err.is_some() {
+                            z32.fill(f32::NAN);
+                            return;
+                        }
+                        if let Err(err) = amg.try_apply_with_executor(r32, z32, exec) {
+                            precond_err = Some(err);
+                            z32.fill(f32::NAN);
+                        }
+                    },
+                )?;
+                if let Some(err) = precond_err {
+                    return Err(err);
+                }
+                Ok(SpdSolveReport {
+                    method: SpdMethod::MixedPcgAmg,
+                    outcome: Some(outcome),
+                })
+            }
+        }
+    }
+
+    /// Sequential counterpart of [`Self::solve_with_executor`].
+    #[inline]
+    pub fn solve_in_place(
+        &mut self,
+        rhs: VectorView<'_, f64>,
+        x: VectorViewMut<'_, f64>,
+    ) -> Result<SpdSolveReport, SolveError> {
+        self.solve_with_executor(rhs, x, Executor::Seq)
+    }
+
+    /// Slice convenience wrapper around [`Self::solve_in_place`].
+    #[inline]
+    pub fn solve_slices(
+        &mut self,
+        rhs: &[f64],
+        x: &mut [f64],
+    ) -> Result<SpdSolveReport, SolveError> {
+        self.solve_in_place(VectorView::from_slice(rhs), VectorViewMut::from_slice(x))
+    }
+
+    /// Allocate a zero-initialized solution vector `x`, solve `A x = rhs`, and return `(x, report)`.
+    pub fn solve(&mut self, rhs: &[f64]) -> Result<(Vec<f64>, SpdSolveReport), SolveError> {
+        if rhs.len() != self.dim {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.dim, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+        let mut x = vec![0.0_f64; self.dim];
+        let report = self.solve_slices(rhs, &mut x)?;
+        Ok((x, report))
     }
 }

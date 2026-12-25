@@ -5,6 +5,7 @@ mod ic0;
 mod ilu;
 mod mixed_pcg;
 mod spd;
+mod spd_solver;
 
 pub use amg::{AmgLevel, AmgOptions, AmgPreconditioner};
 pub use ic0::{Ic0Options, Ic0Preconditioner, Ic0Workspace};
@@ -13,3 +14,4 @@ pub use ilu::{
 };
 pub use mixed_pcg::{MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg};
 pub use spd::equilibrate_spd_fp32;
+pub use spd_solver::{SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions};

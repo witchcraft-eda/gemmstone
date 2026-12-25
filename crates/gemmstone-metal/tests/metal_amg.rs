@@ -475,3 +475,69 @@ fn metal_csr_matrix_spmv_prevalidated_fast_path_and_mutated_dim_guard() {
         gemmstone_metal::MetalError::InvalidArgument { .. }
     ));
 }
+
+#[test]
+fn metal_spd_solver_routes_between_cpu_and_metal_amg() {
+    use gemmstone_krylov::StoppingNorm;
+    use gemmstone_metal::MetalSpdSolver;
+    use gemmstone_sparse::{SpdMethod, SpdSolver, SpdSolverOptions};
+
+    let (mat, rhs) = build_2d_skewed_power_grid(24, 24); // n = 576
+
+    // Reference direct Cholesky solution.
+    let mut cpu_ref = SpdSolver::prepare(
+        mat.as_view(),
+        SpdSolverOptions::default().with_method(SpdMethod::Cholesky),
+    )
+    .expect("cpu cholesky");
+    let (x_ref, _) = cpu_ref.solve(&rhs).expect("ref solve");
+
+    // 1. Below metal cutoff: routes to CPU Cholesky when direct_max_dim >= n.
+    let mut cpu_routed = MetalSpdSolver::prepare_with_metal_cutoff(
+        mat.as_view(),
+        SpdSolverOptions::default().with_direct_max_dim(1024),
+        4096,
+    )
+    .expect("cpu routed");
+    assert_eq!(cpu_routed.method(), SpdMethod::Cholesky);
+    assert!(!cpu_routed.used_metal());
+    let (x_cpu, rep_cpu) = cpu_routed.solve(&rhs).expect("cpu solve");
+    rep_cpu.ensure_converged().expect("cpu converged");
+    for (&a, &b) in x_cpu.iter().zip(&x_ref) {
+        assert!((a - b).abs() <= 1e-11 * b.abs().max(1.0));
+    }
+
+    // 2. Above metal cutoff: routes to Metal AMG + FP64 MixedPcg (or CPU fallback when disabled)
+    //    with LInf stopping criterion and repeated RHS reuse.
+    let opts = SpdSolverOptions::default()
+        .with_direct_max_dim(64)
+        .with_amg_min_dim(256)
+        .with_rtol(1e-10)
+        .with_max_iterations(400)
+        .with_norm(StoppingNorm::LInf);
+    let mut gpu_routed =
+        MetalSpdSolver::prepare_with_metal_cutoff(mat.as_view(), opts, 256).expect("metal routed");
+    assert_eq!(gpu_routed.method(), SpdMethod::MixedPcgAmg);
+    let (x_gpu, rep_gpu) = gpu_routed.solve(&rhs).expect("gpu solve");
+    rep_gpu.ensure_converged().expect("gpu converged");
+    if MetalContext::is_available() {
+        assert!(gpu_routed.used_metal(), "expected active Metal AMG levels");
+        assert!(gpu_routed.num_gpu_levels() >= 1);
+        assert!(gpu_routed.gpu_vcycles_executed() >= 1);
+    }
+    for (&a, &b) in x_gpu.iter().zip(&x_ref) {
+        assert!(
+            (a - b).abs() <= 1e-8 * b.abs().max(1.0),
+            "MetalSpdSolver mismatch: {a} vs {b}"
+        );
+    }
+
+    // Second RHS reuses the prepared Metal AMG hierarchy.
+    let rhs2: Vec<f64> = rhs.iter().map(|v| 0.5 * v - 0.1).collect();
+    let (x_ref2, _) = cpu_ref.solve(&rhs2).expect("ref2");
+    let (x_gpu2, rep_gpu2) = gpu_routed.solve(&rhs2).expect("gpu2");
+    rep_gpu2.ensure_converged().expect("gpu2 converged");
+    for (&a, &b) in x_gpu2.iter().zip(&x_ref2) {
+        assert!((a - b).abs() <= 1e-8 * b.abs().max(1.0));
+    }
+}

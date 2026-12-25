@@ -1,7 +1,7 @@
 //! Triplet (COO) sparse assembly and pattern-locked EDA stamping (`StampMap`, `StampSlot`).
 use crate::compressed::{CompressedMat, CompressedPattern, Major, PatternValues};
 use crate::index::SparseIndex;
-use gemmstone_core::{KernelScalar, ProductAccumulator, StructureError};
+use gemmstone_core::{KernelScalar, ProductAccumulator, SolveError, StructureError};
 use std::ops::AddAssign;
 
 // The pointer/index hash is unchanged by a zero-copy transpose and does
@@ -295,6 +295,42 @@ impl<I: SparseIndex> PatternSlots<I> {
     }
 }
 
+/// Reduced sparse linear system produced by [`Coo::compile_dirichlet_csr`] or
+/// [`Coo::compile_dirichlet_csc`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirichletSystem<T, I: SparseIndex = usize> {
+    /// Reduced sparse matrix over the free (non-eliminated) unknowns.
+    pub matrix: CompressedMat<T, I>,
+    /// Reduced right-hand side `rhs[orig] - sum_{j eliminated} A[orig, j] * known_values[j]`.
+    pub rhs: Vec<T>,
+    /// Mapping `free_to_orig[u]` from reduced unknown `u` back to its original index.
+    pub free_to_orig: Vec<usize>,
+}
+
+impl<T: Copy, I: SparseIndex> DirichletSystem<T, I> {
+    /// Reconstruct the full solution vector by starting from `known_values` and scattering
+    /// `x_free[u]` into `result[free_to_orig[u]]`.
+    pub fn scatter_solution(&self, x_free: &[T], known_values: &[T]) -> Result<Vec<T>, SolveError> {
+        let n_free = self.free_to_orig.len();
+        if x_free.len() != n_free {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n_free, 1),
+                actual: (x_free.len(), 1),
+            });
+        }
+        let mut full = known_values.to_vec();
+        let full_len = full.len();
+        for (&orig, &val) in self.free_to_orig.iter().zip(x_free.iter()) {
+            let slot = full.get_mut(orig).ok_or(StructureError::IndexOutOfBounds {
+                index: orig,
+                bound: full_len,
+            })?;
+            *slot = val;
+        }
+        Ok(full)
+    }
+}
+
 /// Coordinate (triplet) builder for assembling sparse matrices and compiling to CSC/CSR.
 ///
 /// Compilation sums duplicates in insertion order with extended-range compensation.
@@ -421,6 +457,174 @@ impl<T, I: SparseIndex> Coo<T, I> {
         T: KernelScalar,
     {
         self.compile(Major::Row)
+    }
+
+    /// Filter out every row and column marked `eliminated[i] == true` from a square triplet
+    /// matrix and compile the remaining free submatrix into CSR storage.
+    ///
+    /// Returns `(reduced_mat, free_to_orig)` where `free_to_orig[u]` gives the original row/column
+    /// index corresponding to reduced index `u`.
+    pub fn compile_eliminated_csr(
+        self,
+        eliminated: &[bool],
+    ) -> Result<(CompressedMat<T, I>, Vec<usize>), SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.compile_eliminated(Major::Row, eliminated)
+    }
+
+    /// Filter out every row and column marked `eliminated[i] == true` from a square triplet
+    /// matrix and compile the remaining free submatrix into CSC storage.
+    ///
+    /// Returns `(reduced_mat, free_to_orig)` where `free_to_orig[u]` gives the original row/column
+    /// index corresponding to reduced index `u`.
+    pub fn compile_eliminated_csc(
+        self,
+        eliminated: &[bool],
+    ) -> Result<(CompressedMat<T, I>, Vec<usize>), SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.compile_eliminated(Major::Col, eliminated)
+    }
+
+    /// Enforce Dirichlet boundary conditions `x[j] = known_values[j]` for every index with
+    /// `eliminated[j] == true` on the square linear system `A x = rhs`, compiling the reduced
+    /// free-unknown submatrix into CSR storage in a single pass.
+    ///
+    /// For each free unknown `u` (`orig = free_to_orig[u]`), the reduced right-hand side is
+    /// accumulated with extended-range compensation as:
+    ///
+    /// `reduced_rhs[u] = rhs[orig] - sum_{j eliminated} A[orig, j] * known_values[j]`.
+    pub fn compile_dirichlet_csr(
+        self,
+        eliminated: &[bool],
+        known_values: &[T],
+        rhs: &[T],
+    ) -> Result<DirichletSystem<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.compile_dirichlet(Major::Row, eliminated, known_values, rhs)
+    }
+
+    /// CSC-ordered counterpart of [`Self::compile_dirichlet_csr`].
+    pub fn compile_dirichlet_csc(
+        self,
+        eliminated: &[bool],
+        known_values: &[T],
+        rhs: &[T],
+    ) -> Result<DirichletSystem<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.compile_dirichlet(Major::Col, eliminated, known_values, rhs)
+    }
+
+    fn build_elimination_map(
+        &self,
+        eliminated: &[bool],
+    ) -> Result<(Vec<usize>, Vec<usize>), SolveError> {
+        if self.nrows != self.ncols {
+            return Err(SolveError::NonSquare);
+        }
+        let n = self.nrows;
+        if eliminated.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (eliminated.len(), 1),
+            });
+        }
+        let mut orig_to_free = vec![usize::MAX; n];
+        let mut free_to_orig = Vec::with_capacity(n);
+        for (i, &is_elim) in eliminated.iter().enumerate() {
+            if !is_elim {
+                orig_to_free[i] = free_to_orig.len();
+                free_to_orig.push(i);
+            }
+        }
+        Ok((orig_to_free, free_to_orig))
+    }
+
+    fn compile_eliminated(
+        self,
+        major: Major,
+        eliminated: &[bool],
+    ) -> Result<(CompressedMat<T, I>, Vec<usize>), SolveError>
+    where
+        T: KernelScalar,
+    {
+        let (orig_to_free, free_to_orig) = self.build_elimination_map(eliminated)?;
+        let n_free = free_to_orig.len();
+        let mut reduced = Coo::<T, I>::with_capacity(n_free, n_free, self.len());
+        for ((&r, &c), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
+            let ur = orig_to_free[r.to_usize()];
+            let uc = orig_to_free[c.to_usize()];
+            if ur != usize::MAX && uc != usize::MAX {
+                reduced.try_push(ur, uc, v)?;
+            }
+        }
+        let (mat, _) = reduced.compile(major)?;
+        Ok((mat, free_to_orig))
+    }
+
+    fn compile_dirichlet(
+        self,
+        major: Major,
+        eliminated: &[bool],
+        known_values: &[T],
+        rhs: &[T],
+    ) -> Result<DirichletSystem<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        let (orig_to_free, free_to_orig) = self.build_elimination_map(eliminated)?;
+        let n = self.nrows;
+        if known_values.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (known_values.len(), 1),
+            });
+        }
+        if rhs.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+        let n_free = free_to_orig.len();
+        let mut rhs_acc = Vec::with_capacity(n_free);
+        for &orig in &free_to_orig {
+            let mut acc = ProductAccumulator::new();
+            acc.add_term(rhs[orig]);
+            rhs_acc.push(acc);
+        }
+        let mut reduced = Coo::<T, I>::with_capacity(n_free, n_free, self.len());
+        for ((&r, &c), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
+            let ru = r.to_usize();
+            let cu = c.to_usize();
+            let ur = orig_to_free[ru];
+            if ur == usize::MAX {
+                continue;
+            }
+            let uc = orig_to_free[cu];
+            if uc != usize::MAX {
+                reduced.try_push(ur, uc, v)?;
+            } else {
+                rhs_acc[ur].add_product(-v, known_values[cu]);
+            }
+        }
+        let (matrix, _) = reduced.compile(major)?;
+        let reduced_rhs = rhs_acc
+            .into_iter()
+            .map(ProductAccumulator::rounded)
+            .collect();
+        Ok(DirichletSystem {
+            matrix,
+            rhs: reduced_rhs,
+            free_to_orig,
+        })
     }
 
     fn compile(self, major: Major) -> Result<(CompressedMat<T, I>, StampMap), StructureError>

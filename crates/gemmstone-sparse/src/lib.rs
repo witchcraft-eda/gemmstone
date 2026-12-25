@@ -53,7 +53,7 @@ pub use compressed::{
     CompressedIter, CompressedMat, CompressedPattern, CompressedView, Major, PatternValues,
 };
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
-pub use coo::{Coo, PatternBuilder, PatternSlots, StampMap, StampSlot};
+pub use coo::{Coo, DirichletSystem, PatternBuilder, PatternSlots, StampMap, StampSlot};
 pub use gemmstone_core::{
     Accum, Arithmetic, Complex, ConjTrans, Conjugate, DirectWorkspace, Elementary, ExecContext,
     Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,
@@ -66,7 +66,8 @@ pub use index::SparseIndex;
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
     Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
-    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, equilibrate_spd_fp32,
+    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, SpdMethod,
+    SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{

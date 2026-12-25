@@ -17,4 +17,6 @@ pub use metal::{
 #[cfg(feature = "sparse")]
 pub mod amg;
 #[cfg(feature = "sparse")]
-pub use amg::{MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix};
+pub use amg::{
+    MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdSolver,
+};
