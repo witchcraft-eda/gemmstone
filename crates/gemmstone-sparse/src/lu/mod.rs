@@ -10,6 +10,7 @@ mod numeric;
 mod plan;
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};
 pub mod ordering;
+mod staged;
 mod symbolic;
 
 pub use btf::{
@@ -27,6 +28,7 @@ pub use numeric::{
     sparse_componentwise_backward_error_with_scratch,
 };
 pub use ordering::{amd_order, colamd_order};
+pub use staged::{StagedLuPlan, StagedLuWorkspace, StagedSparseLu};
 pub use symbolic::SymbolicLu;
 
 fn check_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SolveError> {

@@ -907,4 +907,53 @@ fn check_repeated_solve() {
     TRACK.store(false, SeqCst);
     assert_eq!(ALLOCATIONS.load(SeqCst), 0);
     assert_eq!(x, [3., 2.]);
+
+    // Verify warm `StagedLuWorkspace::factor_mutable` + `solve_slice_in_place` is zero-allocation.
+    let mut scoo = Coo::<f64, u32>::new(8, 8);
+    for i in 0..8 {
+        scoo.try_push(i, i, 4.0 + i as f64 * 0.2).unwrap();
+        if i + 1 < 8 {
+            scoo.try_push(i, i + 1, -0.8).unwrap();
+            scoo.try_push(i + 1, i, -0.6).unwrap();
+        }
+    }
+    let (mut smat, _) = scoo.compile_csc().unwrap();
+    let mask = [false, false, false, false, false, true, true, true];
+    let mut staged = gemmstone_sparse::StagedLuWorkspace::<f64, u32>::analyze(
+        smat.pattern(),
+        &mask,
+        LuOptions::default(),
+    )
+    .unwrap();
+    let mut sbuf = MemBuffer::new(gemmstone_sparse::StackReq::EMPTY);
+    staged.factor_full(smat.as_view(), &mut sbuf).unwrap();
+    let req = staged.mutable_factor_scratch_req(Executor::Seq);
+    let mut fixed_buf = MemBuffer::new(req);
+    // Warm up one mutable refactor + solve.
+    {
+        let fac = staged
+            .factor_mutable(smat.as_view(), MemStack::new(&mut fixed_buf))
+            .unwrap();
+        let mut rhs = [1.0_f64; 8];
+        fac.solve_slice_in_place(&mut rhs, Executor::Seq, MemStack::new(&mut fixed_buf))
+            .unwrap();
+    }
+    ALLOCATIONS.store(0, SeqCst);
+    TRACK.store(true, SeqCst);
+    for step in 1..=20 {
+        *smat.get_mut(5, 5).unwrap() = 5.0 + 0.05 * step as f64;
+        *smat.get_mut(7, 7).unwrap() = 6.0 + 0.05 * step as f64;
+        let fac = staged
+            .factor_mutable(smat.as_view(), MemStack::new(&mut fixed_buf))
+            .unwrap();
+        let mut rhs = [1.0_f64; 8];
+        fac.solve_slice_in_place(&mut rhs, Executor::Seq, MemStack::new(&mut fixed_buf))
+            .unwrap();
+    }
+    TRACK.store(false, SeqCst);
+    assert_eq!(
+        ALLOCATIONS.load(SeqCst),
+        0,
+        "warm StagedLuWorkspace::factor_mutable + solve allocated on heap"
+    );
 }

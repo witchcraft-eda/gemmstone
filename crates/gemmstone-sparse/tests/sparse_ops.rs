@@ -976,3 +976,264 @@ fn sparse_lu_real_factors_solve_complex_rhs_and_reset_pivots_from() {
         Err(SolveError::SymbolicMismatch)
     );
 }
+
+#[test]
+fn pinned_pivot_prefix_and_staged_static_mutable_sparse_lu() {
+    use gemmstone_core::{DirectWorkspace, Factorization, MatrixViewMut, StackReq};
+    use gemmstone_sparse::{RefactorStatus, StagedLuWorkspace};
+
+    // 1. Pinned pivot prefix: 6x6 system with two 0-diagonal saddle constraints (0, 4) & (4, 0)
+    //    and (1, 5) & (5, 1) pinned at the front.
+    let mut saddle = Coo::<f64, u32>::new(6, 6);
+    // Constraint 1: x_0 = v_0 (row 4 has +1 at col 0, row 0 has +1 at col 4)
+    saddle.push(4, 0, 1.0);
+    saddle.push(0, 4, 1.0);
+    // Constraint 2: x_1 = v_1 (row 5 has +1 at col 1, row 1 has +1 at col 5)
+    saddle.push(5, 1, 1.0);
+    saddle.push(1, 5, 1.0);
+    // Resistive interior network on nodes 0..4
+    for i in 0..4 {
+        saddle.push(i, i, 3.0 + 0.5 * i as f64);
+        if i + 1 < 4 {
+            saddle.push(i, i + 1, -1.0);
+            saddle.push(i + 1, i, -1.0);
+        }
+    }
+    let (s_csc, _) = saddle.clone().compile_csc().unwrap();
+    let (s_csr, _) = saddle.compile_csr().unwrap();
+    let pinned = [(4, 0), (0, 4), (5, 1), (1, 5)];
+
+    for mat in [&s_csc, &s_csr] {
+        let sym =
+            SymbolicLu::with_pinned_pivots(mat.pattern(), &pinned, SymbolicLuOptions::default())
+                .unwrap();
+        assert_eq!(sym.pinned_prefix_len(), 4);
+        assert_eq!(&sym.row_perm()[..4], &[4, 0, 5, 1]);
+        assert_eq!(&sym.col_perm()[..4], &[0, 4, 1, 5]);
+        let mut buf = MemBuffer::new(
+            sym.factor_scratch_req::<f64>(Executor::Seq)
+                .or(sym.solve_scratch_req::<f64>(1, Executor::Seq)),
+        );
+        let lu = SparseLu::factor(
+            mat.as_view(),
+            &sym,
+            LuOptions::default().numeric,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        let rhs = [0.5, -0.25, 1.0, 2.0, 3.3, 1.8];
+        let mut x = [0.0; 6];
+        lu.solve_into(&rhs, &mut x).unwrap();
+        assert!((x[0] - 3.3).abs() < 1e-13);
+        assert!((x[1] - 1.8).abs() < 1e-13);
+    }
+
+    // Invalid pinned pivot (structurally absent) returns InvalidOption.
+    assert!(matches!(
+        SymbolicLu::with_pinned_pivots(s_csc.pattern(), &[(4, 5)], SymbolicLuOptions::default()),
+        Err(SolveError::InvalidOption {
+            name: "pinned_pivots",
+            ..
+        })
+    ));
+
+    // 2. Staged static/mutable sparse LU: 24-node passive static chain (with pinned source at
+    //    indices 0, 1) coupled to 6 mutable nonlinear nodes (indices 18..24).
+    let n = 24usize;
+    let mutable_mask: Vec<bool> = (0..n).map(|i| i >= 18).collect();
+    let mut coo = Coo::<f64, u32>::new(n, n);
+    // Static pinned constraint between 0 and 1
+    coo.push(0, 1, 1.0);
+    coo.push(1, 0, 1.0);
+    coo.push(0, 0, 2.0);
+    // Static chain 2..18 coupled to node 0 and boundary mutable nodes 18, 19
+    for i in 2..18 {
+        coo.push(i, i, 4.5 + 0.1 * i as f64);
+        if i > 2 {
+            coo.push(i, i - 1, -1.1);
+            coo.push(i - 1, i, -0.9);
+        } else {
+            coo.push(2, 0, -0.5);
+            coo.push(0, 2, -0.5);
+        }
+    }
+    // Coupling between static (16, 17) and mutable (18, 19)
+    coo.push(16, 18, -0.8);
+    coo.push(18, 16, -0.6);
+    coo.push(17, 19, -0.7);
+    coo.push(19, 17, -0.5);
+    // Mutable submatrix 18..24
+    for i in 18..24 {
+        coo.push(i, i, 5.0 + 0.25 * (i - 18) as f64);
+        if i + 1 < 24 {
+            coo.push(i, i + 1, -1.0);
+            coo.push(i + 1, i, -0.85);
+        }
+    }
+    let (mut mat_csc, _) = coo.clone().compile_csc().unwrap();
+    let (mat_csr, _) = coo.compile_csr().unwrap();
+
+    // Test both CSC and CSR inputs with pinned static pivots.
+    for mat_init in [&mat_csc, &mat_csr] {
+        let mut ws = StagedLuWorkspace::<f64, u32>::analyze_with_pinned(
+            mat_init.pattern(),
+            &mutable_mask,
+            &[(0, 1), (1, 0)],
+            LuOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(ws.plan().static_dim(), 18);
+        assert_eq!(ws.plan().mutable_dim(), 6);
+        assert_eq!(ws.plan().active_coupling_cols(), 2);
+        assert!(!ws.is_static_valid());
+
+        let mut buf = MemBuffer::new(StackReq::EMPTY);
+        // `factor_mutable` before `factor_static` returns `InvalidFactorization`.
+        assert_eq!(
+            ws.factor_mutable(mat_init.as_view(), &mut buf).unwrap_err(),
+            SolveError::InvalidFactorization
+        );
+
+        ws.factor_full(mat_init.as_view(), &mut buf).unwrap();
+        assert!(ws.is_static_valid());
+        let fac = ws.current().unwrap();
+
+        // Compare StagedSparseLu against full SparseLu across NoTrans, Trans, ConjTrans & 3 RHS.
+        let full_lu = SparseLu::new(mat_init.as_view()).unwrap();
+        for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+            let mut rhs_staged: Vec<f64> = (0..n * 3)
+                .map(|k| ((k * 13 + 7) % 29) as f64 * 0.25 - 3.0)
+                .collect();
+            let mut rhs_full = rhs_staged.clone();
+            let mut fbuf = MemBuffer::new(full_lu.solve_scratch_req(3, Executor::Seq));
+            full_lu
+                .solve_in_place(
+                    MatrixViewMut::from_row_major(&mut rhs_full, n, 3).unwrap(),
+                    mode,
+                    Executor::Seq,
+                    &mut fbuf,
+                )
+                .unwrap();
+            fac.solve_in_place(
+                MatrixViewMut::from_row_major(&mut rhs_staged, n, 3).unwrap(),
+                mode,
+                Executor::Seq,
+                &mut buf,
+            )
+            .unwrap();
+            for k in 0..n * 3 {
+                assert!(
+                    (rhs_staged[k] - rhs_full[k]).abs() < 1e-11,
+                    "mode={mode:?} k={k}: staged={} full={}",
+                    rhs_staged[k],
+                    rhs_full[k]
+                );
+            }
+        }
+    }
+
+    // Mutate ONLY entries inside A_MM across 5 simulated Newton iterations and verify
+    // `factor_mutable` hits `RefactorStatus::Reused` and matches fresh full LU!
+    let mut ws = StagedLuWorkspace::<f64, u32>::analyze(
+        mat_csc.pattern(),
+        &mutable_mask,
+        LuOptions::default(),
+    )
+    .unwrap();
+    let mut buf = MemBuffer::new(StackReq::EMPTY);
+    ws.factor_full(mat_csc.as_view(), &mut buf).unwrap();
+
+    for iter in 1..=5 {
+        for i in 18..24 {
+            *mat_csc.get_mut(i, i).unwrap() = 5.0 + 0.5 * iter as f64 + 0.2 * (i - 18) as f64;
+        }
+        let fac = ws.factor_mutable(mat_csc.as_view(), &mut buf).unwrap();
+        assert_eq!(fac.schur_status(), Some(RefactorStatus::Reused));
+
+        let rhs: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).cos()).collect();
+        let mut x_staged = vec![0.0; n];
+        let mut x_full = vec![0.0; n];
+        fac.solve_into(&rhs, &mut x_staged).unwrap();
+        SparseLu::new(mat_csc.as_view())
+            .unwrap()
+            .solve_into(&rhs, &mut x_full)
+            .unwrap();
+        for i in 0..n {
+            assert!((x_staged[i] - x_full[i]).abs() < 1e-11, "iter={iter} i={i}");
+        }
+    }
+
+    // `invalidate_static` + `DirectWorkspace::into_solver` works seamlessly!
+    ws.invalidate_static();
+    assert!(!ws.is_static_valid());
+    let mut solver = ws.into_solver(Executor::Seq);
+    let rhs: Vec<f64> = (0..n).map(|i| (i + 1) as f64).collect();
+    let mut x = vec![0.0; n];
+    solver
+        .factor_and_solve_into(mat_csc.as_view(), &rhs, &mut x)
+        .unwrap();
+    let mut ax = vec![0.0; n];
+    spmv(
+        mat_csc.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x),
+        VectorViewMut::from_slice(&mut ax),
+        Accum::Replace,
+        1.0,
+    )
+    .unwrap();
+    for i in 0..n {
+        assert!((ax[i] - rhs[i]).abs() < 1e-11);
+    }
+
+    // Complex<f64> staged LU with ConjTrans verification.
+    let c = Complex::from_cartesian;
+    let mut ccoo = Coo::<Complex<f64>, u32>::new(6, 6);
+    for i in 0..6 {
+        ccoo.push(i, i, c(4.0 + i as f64, 0.5 + 0.1 * i as f64));
+        if i + 1 < 6 {
+            ccoo.push(i, i + 1, c(-0.7, 0.3));
+            ccoo.push(i + 1, i, c(-0.5, -0.4));
+        }
+    }
+    let (cmat, _) = ccoo.compile_csc().unwrap();
+    let mut cws = StagedLuWorkspace::<Complex<f64>, u32>::analyze(
+        cmat.pattern(),
+        &[false, false, false, true, true, true],
+        LuOptions::default(),
+    )
+    .unwrap();
+    let mut cbuf = MemBuffer::new(StackReq::EMPTY);
+    let cfac = cws.factor(cmat.as_view(), &mut cbuf).unwrap();
+    let mut crhs = vec![
+        c(1.0, 0.5),
+        c(-2.0, 1.0),
+        c(0.5, -1.5),
+        c(3.0, 0.25),
+        c(-1.0, 2.0),
+        c(0.75, -0.5),
+    ];
+    let crhs_orig = crhs.clone();
+    cfac.solve_vec_in_place(
+        VectorViewMut::from_slice(&mut crhs),
+        ConjTrans::ConjTrans,
+        Executor::Seq,
+        &mut cbuf,
+    )
+    .unwrap();
+    let mut cahx = vec![c(0.0, 0.0); 6];
+    spmv(
+        cmat.as_view(),
+        ConjTrans::ConjTrans,
+        VectorView::from_slice(&crhs),
+        VectorViewMut::from_slice(&mut cahx),
+        Accum::Replace,
+        c(1.0, 0.0),
+    )
+    .unwrap();
+    for i in 0..6 {
+        let diff = cahx[i] - crhs_orig[i];
+        assert!(diff.re.hypot(diff.im) < 1e-12);
+    }
+}

@@ -285,6 +285,7 @@ pub struct SymbolicLu<I: SparseIndex = usize> {
     use_btf: bool,
     structural_rank: usize,
     num_singletons: usize,
+    pinned_prefix_len: usize,
     unmatched_rows: Arc<[usize]>,
     unmatched_cols: Arc<[usize]>,
     /// `row_perm[k]` is the original row placed at ordered BTF position `k`.
@@ -337,6 +338,158 @@ impl<I: SparseIndex> SymbolicLu<I> {
         )
     }
 
+    /// Analyze a square CSC or CSR pattern sequentially with caller-selected ordering and a
+    /// pinned prefix of `(row, col)` pivot pairs eliminated first in exact caller order.
+    pub fn with_pinned_pivots(
+        pattern: &CompressedPattern<I>,
+        pinned_pivots: &[(usize, usize)],
+        options: SymbolicLuOptions,
+    ) -> Result<Self, SolveError> {
+        Self::analyze_with_pinned_pivots(
+            pattern,
+            pinned_pivots,
+            options,
+            Executor::Seq,
+            &mut MemBuffer::new(StackReq::EMPTY),
+        )
+    }
+
+    /// Analyze a square CSC or CSR pattern placing `pinned_pivots` (`(orig_row, orig_col)` pairs)
+    /// at the front of the elimination order (`0..pinned_pivots.len()`), then applying
+    /// `options.ordering` to the remaining unpinned rows and columns.
+    ///
+    /// When `pinned_pivots` is empty, delegates directly to [`Self::analyze`].
+    pub fn analyze_with_pinned_pivots<'s>(
+        pattern: &CompressedPattern<I>,
+        pinned_pivots: &[(usize, usize)],
+        options: SymbolicLuOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        if pinned_pivots.is_empty() {
+            return Self::analyze(pattern, options, exec, scratch);
+        }
+        exec.check_cancelled()?;
+        if pattern.nrows() != pattern.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let n = pattern.nrows();
+        let k = pinned_pivots.len();
+        if k > n {
+            return Err(SolveError::InvalidOption {
+                name: "pinned_pivots",
+                requirement: "at most matrix dimension distinct (row, col) pairs",
+            });
+        }
+
+        let (csc_pattern, src_remap) = pattern.to_major_with_perm(Major::Col)?;
+        let ptrs = csc_pattern.ptrs();
+        let indices = csc_pattern.indices();
+
+        let mut row_used = vec![false; n];
+        let mut col_used = vec![false; n];
+        let mut row_perm = Vec::with_capacity(n);
+        let mut col_perm = Vec::with_capacity(n);
+        for &(r, c) in pinned_pivots {
+            if r >= n || c >= n || row_used[r] || col_used[c] {
+                return Err(SolveError::InvalidOption {
+                    name: "pinned_pivots",
+                    requirement: "distinct in-bounds (row, col) pairs",
+                });
+            }
+            if csc_pattern.find_offset(c, r).is_none() {
+                return Err(SolveError::InvalidOption {
+                    name: "pinned_pivots",
+                    requirement: "each pinned (row, col) must be structurally present in pattern",
+                });
+            }
+            row_used[r] = true;
+            col_used[c] = true;
+            row_perm.push(r);
+            col_perm.push(c);
+        }
+
+        let rem = n - k;
+        let mut rem_rows = Vec::with_capacity(rem);
+        let mut rem_cols = Vec::with_capacity(rem);
+        for i in 0..n {
+            if !row_used[i] {
+                rem_rows.push(i);
+            }
+            if !col_used[i] {
+                rem_cols.push(i);
+            }
+        }
+
+        // Apply fill-reducing ordering to the unpinned suffix (`rem × rem`) while keeping the
+        // pinned prefix strictly in caller order at `0..k`.
+        if rem > 2 && options.ordering != Ordering::Natural {
+            let mut inv_rem_row = vec![usize::MAX; n];
+            for (local_r, &orig_r) in rem_rows.iter().enumerate() {
+                inv_rem_row[orig_r] = local_r;
+            }
+            let mut local_ptrs = Vec::with_capacity(rem + 1);
+            let mut local_rows = Vec::new();
+            local_ptrs.push(0usize);
+            for &orig_c in &rem_cols {
+                let p_start = ptrs[orig_c].to_usize();
+                let p_end = ptrs[orig_c + 1].to_usize();
+                for &r_i in &indices[p_start..p_end] {
+                    let lr = inv_rem_row[r_i.to_usize()];
+                    if lr != usize::MAX {
+                        local_rows.push(lr);
+                    }
+                }
+                local_ptrs.push(local_rows.len());
+            }
+            let perm = match options.ordering {
+                Ordering::Amd => amd_order_raw(rem, &local_ptrs, &local_rows),
+                Ordering::Colamd => colamd_order_raw(rem, rem, &local_ptrs, &local_rows),
+                Ordering::Natural => unreachable!(),
+            };
+            for &pk in &perm {
+                row_perm.push(rem_rows[pk]);
+                col_perm.push(rem_cols[pk]);
+            }
+        } else {
+            row_perm.extend_from_slice(&rem_rows);
+            col_perm.extend_from_slice(&rem_cols);
+        }
+
+        let req = Self::analyze_scratch_req(n, exec);
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(req)?;
+
+        // Build as a single block with `Ordering::Natural` inside `build_from_btf` so the pinned
+        // prefix and ordered suffix permutations are preserved verbatim.
+        let inner_opts = SymbolicLuOptions {
+            ordering: Ordering::Natural,
+            use_btf: false,
+        };
+        let mut plan = Self::build_from_btf(
+            exec.kernel_thresholds().supernode_min_cols,
+            n,
+            pattern.nnz(),
+            pattern.clone(),
+            ptrs,
+            indices,
+            src_remap.as_deref(),
+            inner_opts,
+            row_perm,
+            col_perm,
+            vec![0, n],
+            n,
+            usize::from(n == 1),
+            Vec::new(),
+            Vec::new(),
+            None,
+            stack,
+        )?;
+        plan.ordering = options.ordering;
+        plan.pinned_prefix_len = k;
+        Ok(plan)
+    }
+
     /// Analyze a square CSC matrix with value-aware MC64 matching and default ordering.
     pub fn from_matrix<T: KernelScalar>(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         Self::from_matrix_with_options(mat, SymbolicLuOptions::default())
@@ -386,6 +539,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             use_btf: options.use_btf,
             structural_rank: 0,
             num_singletons: 0,
+            pinned_prefix_len: 0,
             unmatched_rows: Vec::new().into(),
             unmatched_cols: Vec::new().into(),
             row_perm: Vec::new().into(),
@@ -800,6 +954,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             use_btf: options.use_btf,
             structural_rank,
             num_singletons,
+            pinned_prefix_len: 0,
             unmatched_rows: unmatched_rows.into(),
             unmatched_cols: unmatched_cols.into(),
             row_perm: row_perm.into(),
@@ -876,6 +1031,13 @@ impl<I: SparseIndex> SymbolicLu<I> {
     #[inline]
     pub fn unmatched_indices(&self) -> (&[usize], &[usize]) {
         (&self.unmatched_rows, &self.unmatched_cols)
+    }
+
+    /// Number of leading pinned `(row, col)` pivot pairs fixed by
+    /// [`Self::analyze_with_pinned_pivots`] (`0` for standard analysis).
+    #[inline]
+    pub fn pinned_prefix_len(&self) -> usize {
+        self.pinned_prefix_len
     }
 
     /// Number of diagonal blocks, including singletons.

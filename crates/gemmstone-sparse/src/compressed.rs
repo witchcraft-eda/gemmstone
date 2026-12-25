@@ -275,6 +275,21 @@ impl<I: SparseIndex> CompressedPattern<I> {
         }
     }
 
+    /// Iterate over all `(row, col, offset)` structural entries in compressed storage order.
+    pub(crate) fn iter_coords(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        (0..self.major_dim()).flat_map(move |lane| {
+            let start = self.ptrs[lane].to_usize();
+            let end = self.ptrs[lane + 1].to_usize();
+            (start..end).map(move |offset| {
+                let minor = self.indices[offset].to_usize();
+                match self.major {
+                    Major::Col => (minor, lane, offset),
+                    Major::Row => (lane, minor, offset),
+                }
+            })
+        })
+    }
+
     /// Convert this pattern to the requested storage orientation (`Major::Col` for CSC,
     /// `Major::Row` for CSR) while preserving the logical `(row, col)` coordinates.
     ///

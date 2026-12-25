@@ -71,9 +71,10 @@ pub use iterative::{
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
     BtfDecomposition, LuOptions, NumericLuOptions, Ordering, RefactorStatus, SparseLu, SparseLuRef,
-    SparseLuWorkspace, SymbolicLu, SymbolicLuOptions, WeightedTransversal, amd_order,
-    btf_decompose, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
-    compressed_norm_1_with_scratch, max_product_transversal, max_product_transversal_scratch_req,
+    SparseLuWorkspace, StagedLuPlan, StagedLuWorkspace, StagedSparseLu, SymbolicLu,
+    SymbolicLuOptions, WeightedTransversal, amd_order, btf_decompose, colamd_order,
+    compressed_norm_1, compressed_norm_1_scratch_req, compressed_norm_1_with_scratch,
+    max_product_transversal, max_product_transversal_scratch_req,
     max_product_transversal_with_scratch, max_transversal, sparse_componentwise_backward_error,
     sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
     sparse_componentwise_backward_error_trans_with_scratch,
