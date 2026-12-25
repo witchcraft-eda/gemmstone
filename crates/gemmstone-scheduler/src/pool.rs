@@ -9,6 +9,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -249,14 +250,56 @@ impl Drop for Worker {
 }
 
 /// Persistent worker pool implementing [`ParallelBackend`].
-#[derive(Debug)]
 pub struct ThreadPool {
-    // Declared before `workers` so precomputed views drop before workers shut down.
-    partitions: Box<[PoolPartition]>,
-    workers: Box<[Worker]>,
+    // Raw heap allocations avoid `Box<[T]>` `Unique` retagging that would invalidate
+    // `PoolPartition`'s `table_base` / `workers_base` pointers when `ThreadPool` moves.
+    // `Drop` frees `partitions` before `workers` so precomputed views drop before workers shut down.
+    partitions: NonNull<[PoolPartition]>,
+    workers: NonNull<[Worker]>,
+}
+
+// SAFETY: `ThreadPool` exclusively owns both heap slices; `Worker` and `PoolPartition` are `Send + Sync`.
+unsafe impl Send for ThreadPool {}
+unsafe impl Sync for ThreadPool {}
+
+impl std::fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("partitions", &self.partitions_slice())
+            .field("workers", &self.workers_slice())
+            .finish()
+    }
+}
+
+impl Drop for ThreadPool {
+    fn drop(&mut self) {
+        // SAFETY: `partitions` and `workers` were created via `Box::into_raw` and are exclusively
+        // owned by `self`. Drop `partitions` before `workers` so no views outlive workers.
+        unsafe {
+            drop(Box::from_raw(self.partitions.as_ptr()));
+            drop(Box::from_raw(self.workers.as_ptr()));
+        }
+    }
 }
 
 impl ThreadPool {
+    #[inline]
+    fn partitions_slice(&self) -> &[PoolPartition] {
+        // SAFETY: `self.partitions` is a valid heap slice for the lifetime of `&self`.
+        unsafe { self.partitions.as_ref() }
+    }
+
+    #[inline]
+    fn workers_slice(&self) -> &[Worker] {
+        // SAFETY: `self.workers` is a valid heap slice for the lifetime of `&self`.
+        unsafe { self.workers.as_ref() }
+    }
+
+    #[inline]
+    fn workers_base_ptr(&self) -> *const Worker {
+        self.workers.as_ptr().cast::<Worker>()
+    }
+
     /// Spawn a thread pool with `lanes` total execution lanes (the calling thread plus
     /// `lanes.saturating_sub(1)` persistent background worker threads).
     ///
@@ -266,11 +309,13 @@ impl ThreadPool {
     pub fn new(lanes: usize) -> Self {
         let _ = crate::sme2::Sme2Governor::global();
         let bg = lanes.saturating_sub(1);
-        let workers: Box<[Worker]> = (0..bg)
-            .map(|_| Worker::spawn())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let workers_base = workers.as_ptr();
+        let workers_raw: *mut [Worker] = Box::into_raw(
+            (0..bg)
+                .map(|_| Worker::spawn())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let workers_base: *const Worker = workers_raw.cast::<Worker>();
 
         // Every contiguous worker range has a stable, borrowable view.
         // This keeps nested fission allocation-free for large pools as well.
@@ -286,15 +331,23 @@ impl ThreadPool {
                 });
             }
         }
-        let mut partitions = views.into_boxed_slice();
-        let table_base = partitions.as_ptr();
-        for part in partitions.iter_mut() {
-            part.table_base = table_base;
+        let parts_raw: *mut [PoolPartition] = Box::into_raw(views.into_boxed_slice());
+        let parts_len = parts_raw.len();
+        let table_base: *mut PoolPartition = parts_raw.cast::<PoolPartition>();
+        for i in 0..parts_len {
+            // SAFETY: `i < parts_len`, we exclusively own `parts_raw`, and writing through a
+            // raw pointer derived from `parts_raw` preserves `table_base`'s provenance without
+            // creating an intermediate `&mut [PoolPartition]`.
+            unsafe {
+                let entry = table_base.add(i);
+                std::ptr::addr_of_mut!((*entry).table_base).write(table_base.cast_const());
+            }
         }
 
+        // SAFETY: `Box::into_raw` never returns null.
         Self {
-            partitions,
-            workers,
+            partitions: unsafe { NonNull::new_unchecked(parts_raw) },
+            workers: unsafe { NonNull::new_unchecked(workers_raw) },
         }
     }
 
@@ -313,7 +366,7 @@ impl ThreadPool {
     #[inline]
     fn root_partition(&self) -> Option<&PoolPartition> {
         let bg = self.workers.len();
-        (bg > 0).then(|| &self.partitions[partition_table_index(bg, 0, bg)])
+        (bg > 0).then(|| &self.partitions_slice()[partition_table_index(bg, 0, bg)])
     }
 
     /// Borrow an [`Executor`] spanning all lanes of this pool.
@@ -334,7 +387,7 @@ impl ParallelBackend for ThreadPool {
 
     #[inline]
     fn is_in_parallel_scope(&self) -> bool {
-        PoolScope::contains(self.workers.as_ptr())
+        PoolScope::contains(self.workers_base_ptr())
     }
 
     #[inline]
