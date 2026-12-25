@@ -4,7 +4,8 @@ use gemmstone_core::{
     VectorViewMut,
 };
 use gemmstone_krylov::{
-    BiCgStab, Cg, Fgmres, FlexibleCg, Gmres, IterativeOptions, KrylovMethod, Minres,
+    BiCgStab, Cg, Fgmres, FlexibleCg, Gmres, IterativeOptions, KrylovMethod, Lsmr, Lsqr,
+    LsqrOptions, Minres,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -115,7 +116,9 @@ fn warm_krylov_solves_do_not_allocate_across_all_methods_real_and_complex() {
             &precond,
             opts.restart,
             exec,
-        ));
+        ))
+        .or(Lsqr::scratch_req(&a_real_view, exec))
+        .or(Lsmr::scratch_req(&a_real_view, exec));
     for plan in &real_plans {
         req_real = req_real.or(plan.scratch_req(exec));
     }
@@ -136,7 +139,9 @@ fn warm_krylov_solves_do_not_allocate_across_all_methods_real_and_complex() {
             &precond,
             opts.restart,
             exec,
-        ));
+        ))
+        .or(Lsqr::scratch_req(&a_cplx_view, exec))
+        .or(Lsmr::scratch_req(&a_cplx_view, exec));
     for plan in &cplx_plans {
         req_cplx = req_cplx.or(plan.scratch_req(exec));
     }
@@ -264,6 +269,33 @@ fn warm_krylov_solves_do_not_allocate_across_all_methods_real_and_complex() {
         opts,
         exec,
         MemStack::new(&mut buf_real),
+    )
+    .unwrap()
+    .ensure_converged()
+    .unwrap();
+
+    let lsqr_opts = LsqrOptions::<f64>::default()
+        .with_tol(1e-11)
+        .with_max_iterations(200);
+    Lsqr::solve_in_place(
+        &a_real_view,
+        VectorView::from_slice(&b_real),
+        VectorViewMut::from_slice(&mut x_real),
+        lsqr_opts,
+        exec,
+        MemStack::new(&mut buf_real),
+    )
+    .unwrap()
+    .ensure_converged()
+    .unwrap();
+
+    Lsmr::solve_in_place(
+        &a_cplx_view,
+        VectorView::from_slice(&b_cplx),
+        VectorViewMut::from_slice(&mut x_cplx),
+        lsqr_opts,
+        exec,
+        MemStack::new(&mut buf_cplx),
     )
     .unwrap()
     .ensure_converged()
