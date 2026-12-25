@@ -16,11 +16,14 @@ use crate::householder::{
     householder_small_real, wy_scratch_req,
 };
 use crate::mat::Mat;
+use crate::spectral::sylvester::{
+    schur_blocks, solve_small_complete_pivot, solve_small_complex_2x2_safeguarded,
+};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
-    Complex, Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
-    StackReq, Zero,
+    Complex, Elementary, Executor, Float, KernelReal, KernelScalar, LANE_ALIGN, MatrixView,
+    MemStack, One, StackReq, Zero,
 };
 
 const SCHUR_WY_BLOCK: usize = 32;
@@ -281,6 +284,579 @@ impl<T: KernelScalar> Schur<T> {
     pub fn complex_eigenvalues(&self) -> Vec<Complex<T::Real>> {
         self.eigenvalues()
     }
+
+    /// Compute unit-norm right eigenvectors `V` (`A V = V Λ`) from the Schur decomposition
+    /// (`TREVC`), returning an `n × n` complex matrix whose column `j` corresponds to eigenvalue
+    /// `j` from [`Self::eigenvalues`].
+    pub fn right_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
+        schur_right_eigenvectors(self.q.view(), self.t.view())
+    }
+
+    /// Compute unit-norm left eigenvectors `U` (`Uᴴ A = Λ Uᴴ`, equivalently `Aᴴ U = U Λᴴ`)
+    /// from the Schur decomposition (`TREVC`), returning an `n × n` complex matrix whose column
+    /// `j` corresponds to eigenvalue `j` from [`Self::eigenvalues`].
+    pub fn left_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
+        schur_left_eigenvectors(self.q.view(), self.t.view())
+    }
+
+    /// Reorder the Schur decomposition (`TRSEN`) so that every eigenvalue for which `select`
+    /// returns `true` appears in the leading `m × m` diagonal block while preserving
+    /// `Q T Qᴴ = A` to machine precision.
+    ///
+    /// For real `T`, conjugate eigenvalue pairs in `2 × 2` blocks stay together and are selected
+    /// if `select` returns `true` for either conjugate member. Returns `(reordered_schur, m)`.
+    pub fn reorder(
+        &self,
+        mut select: impl FnMut(Complex<T::Real>) -> bool,
+    ) -> Result<(Self, usize), SolveError> {
+        let mut q = self.q.clone();
+        let mut t = self.t.clone();
+        let m = reorder_schur_in_place(&mut t, &mut q, &mut select)?;
+
+        Ok((Self { q, t }, m))
+    }
+}
+
+#[inline]
+fn to_complex<T: KernelScalar>(x: T) -> Complex<T::Real> {
+    Complex::from_cartesian(x.real(), x.imag())
+}
+
+fn normalize_complex_vec<R: KernelReal>(v: &mut [Complex<R>]) {
+    let mut max_abs = R::ZERO;
+    for &x in v.iter() {
+        let a = x.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == R::ZERO || !max_abs.is_finite() {
+        return;
+    }
+
+    let mut sum_sq = R::ZERO;
+    for &x in v.iter() {
+        let sr = KernelScalar::div_fast(x.re, max_abs);
+        let si = KernelScalar::div_fast(x.im, max_abs);
+        sum_sq += sr * sr + si * si;
+    }
+    let scale = max_abs * sum_sq.sqrt();
+    if scale > R::ZERO && scale.is_finite() {
+        for x in v.iter_mut() {
+            *x = Complex::from_cartesian(
+                KernelScalar::div_fast(x.re, scale),
+                KernelScalar::div_fast(x.im, scale),
+            );
+        }
+    }
+}
+
+fn solve_2x2_nullvector<R: KernelReal>(
+    m00: Complex<R>,
+    m01: Complex<R>,
+    m10: Complex<R>,
+    m11: Complex<R>,
+) -> [Complex<R>; 2] {
+    let r0 = m00.abs() + m01.abs();
+    let r1 = m10.abs() + m11.abs();
+    let mut v = if r0 >= r1 {
+        if r0 == R::ZERO {
+            [Complex::ONE, Complex::ZERO]
+        } else {
+            [m01, -m00]
+        }
+    } else {
+        [m11, -m10]
+    };
+    normalize_complex_vec(&mut v);
+    v
+}
+
+fn schur_right_eigenvectors<T: KernelScalar>(
+    q: MatrixView<'_, T>,
+    t: MatrixView<'_, T>,
+) -> Result<Mat<Complex<T::Real>>, SolveError> {
+    let n = t.nrows();
+    if n == 0 {
+        return Ok(Mat::zeros(0, 0));
+    }
+
+    let blocks = schur_blocks(t);
+    let eigs: Vec<Complex<T::Real>> = SchurEigenvalues {
+        t,
+        idx: 0,
+        pending: None,
+    }
+    .collect();
+    let scale = Mat::from_view(t).norm_max().max(T::Real::ONE);
+    let smin = (T::Real::EPSILON * scale).max(T::Real::MIN_POSITIVE);
+    let overflow_cap = T::Real::from_f64(1e100);
+    let mut out = Mat::<Complex<T::Real>>::zeros(n, n);
+    let mut y = vec![Complex::<T::Real>::ZERO; n];
+    let mut col_vec = vec![Complex::<T::Real>::ZERO; n];
+
+    for (b_idx, &(j, nb)) in blocks.iter().enumerate() {
+        let lam = eigs[j];
+        let j_end = j + nb;
+        y[..j_end].fill(Complex::ZERO);
+
+        if nb == 1 {
+            y[j] = Complex::ONE;
+        } else {
+            let v2 = solve_2x2_nullvector(
+                to_complex(t[(j, j)]) - lam,
+                to_complex(t[(j, j + 1)]),
+                to_complex(t[(j + 1, j)]),
+                to_complex(t[(j + 1, j + 1)]) - lam,
+            );
+            y[j] = v2[0];
+            y[j + 1] = v2[1];
+        }
+
+        for &(k, nk) in blocks[..b_idx].iter().rev() {
+            if nk == 1 {
+                let mut rhs = Complex::<T::Real>::ZERO;
+                for (m, &ym) in y.iter().enumerate().take(j_end).skip(k + 1) {
+                    rhs = Arithmetic::mul_add(-to_complex(t[(k, m)]), ym, rhs);
+                }
+                let mut diag = to_complex(t[(k, k)]) - lam;
+                if diag.abs() < smin {
+                    diag = Complex::from_cartesian(smin, T::Real::ZERO);
+                }
+                y[k] = KernelScalar::div_fast(rhs, diag);
+            } else {
+                let mut rhs = [Complex::<T::Real>::ZERO; 2];
+                for (m, &ym) in y.iter().enumerate().take(j_end).skip(k + 2) {
+                    rhs[0] = Arithmetic::mul_add(-to_complex(t[(k, m)]), ym, rhs[0]);
+                    rhs[1] = Arithmetic::mul_add(-to_complex(t[(k + 1, m)]), ym, rhs[1]);
+                }
+                let sys = [
+                    [to_complex(t[(k, k)]) - lam, to_complex(t[(k, k + 1)])],
+                    [
+                        to_complex(t[(k + 1, k)]),
+                        to_complex(t[(k + 1, k + 1)]) - lam,
+                    ],
+                ];
+                let sol = solve_small_complex_2x2_safeguarded(sys, rhs, smin)?;
+                y[k] = sol[0];
+                y[k + 1] = sol[1];
+            }
+
+            let mut max_y = T::Real::ZERO;
+            for &val in &y[k..j_end] {
+                max_y = max_y.max(val.abs());
+            }
+            if max_y > overflow_cap {
+                for val in &mut y[k..j_end] {
+                    *val = Complex::from_cartesian(
+                        KernelScalar::div_fast(val.re, max_y),
+                        KernelScalar::div_fast(val.im, max_y),
+                    );
+                }
+            }
+        }
+
+        // Back-transform v = Q * y and normalize.
+        for (r, dst) in col_vec.iter_mut().enumerate().take(n) {
+            let mut sum = Complex::<T::Real>::ZERO;
+            for (m, &ym) in y.iter().enumerate().take(j_end) {
+                sum = Arithmetic::mul_add(to_complex(q[(r, m)]), ym, sum);
+            }
+            *dst = sum;
+        }
+        normalize_complex_vec(&mut col_vec);
+
+        for (r, &val) in col_vec.iter().enumerate().take(n) {
+            out[(r, j)] = val;
+            if nb == 2 {
+                out[(r, j + 1)] = val.conj();
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn schur_left_eigenvectors<T: KernelScalar>(
+    q: MatrixView<'_, T>,
+    t: MatrixView<'_, T>,
+) -> Result<Mat<Complex<T::Real>>, SolveError> {
+    let n = t.nrows();
+    if n == 0 {
+        return Ok(Mat::zeros(0, 0));
+    }
+
+    let blocks = schur_blocks(t);
+    let eigs: Vec<Complex<T::Real>> = SchurEigenvalues {
+        t,
+        idx: 0,
+        pending: None,
+    }
+    .collect();
+    let scale = Mat::from_view(t).norm_max().max(T::Real::ONE);
+    let smin = (T::Real::EPSILON * scale).max(T::Real::MIN_POSITIVE);
+    let overflow_cap = T::Real::from_f64(1e100);
+    let mut out = Mat::<Complex<T::Real>>::zeros(n, n);
+    let mut w = vec![Complex::<T::Real>::ZERO; n];
+    let mut col_vec = vec![Complex::<T::Real>::ZERO; n];
+
+    for (b_idx, &(j, nb)) in blocks.iter().enumerate() {
+        let lam_c = eigs[j].conj();
+        w[j..n].fill(Complex::ZERO);
+
+        if nb == 1 {
+            w[j] = Complex::ONE;
+        } else {
+            // (T_jj^T - conj(lambda) I) w = 0
+            let w2 = solve_2x2_nullvector(
+                to_complex(t[(j, j)]) - lam_c,
+                to_complex(t[(j + 1, j)]),
+                to_complex(t[(j, j + 1)]),
+                to_complex(t[(j + 1, j + 1)]) - lam_c,
+            );
+            w[j] = w2[0];
+            w[j + 1] = w2[1];
+        }
+
+        for &(k, nk) in &blocks[b_idx + 1..] {
+            if nk == 1 {
+                let mut rhs = Complex::<T::Real>::ZERO;
+                for (m, &wm) in w.iter().enumerate().take(k).skip(j) {
+                    rhs = Arithmetic::mul_add(-to_complex(t[(m, k)]).conj(), wm, rhs);
+                }
+                let mut diag = to_complex(t[(k, k)]).conj() - lam_c;
+                if diag.abs() < smin {
+                    diag = Complex::from_cartesian(smin, T::Real::ZERO);
+                }
+                w[k] = KernelScalar::div_fast(rhs, diag);
+            } else {
+                let mut rhs = [Complex::<T::Real>::ZERO; 2];
+                for (m, &wm) in w.iter().enumerate().take(k).skip(j) {
+                    rhs[0] = Arithmetic::mul_add(-to_complex(t[(m, k)]).conj(), wm, rhs[0]);
+                    rhs[1] = Arithmetic::mul_add(-to_complex(t[(m, k + 1)]).conj(), wm, rhs[1]);
+                }
+                let sys = [
+                    [
+                        to_complex(t[(k, k)]).conj() - lam_c,
+                        to_complex(t[(k + 1, k)]).conj(),
+                    ],
+                    [
+                        to_complex(t[(k, k + 1)]).conj(),
+                        to_complex(t[(k + 1, k + 1)]).conj() - lam_c,
+                    ],
+                ];
+                let sol = solve_small_complex_2x2_safeguarded(sys, rhs, smin)?;
+                w[k] = sol[0];
+                w[k + 1] = sol[1];
+            }
+
+            let mut max_w = T::Real::ZERO;
+            for &val in &w[j..k + nk] {
+                max_w = max_w.max(val.abs());
+            }
+            if max_w > overflow_cap {
+                for val in &mut w[j..k + nk] {
+                    *val = Complex::from_cartesian(
+                        KernelScalar::div_fast(val.re, max_w),
+                        KernelScalar::div_fast(val.im, max_w),
+                    );
+                }
+            }
+        }
+
+        // Back-transform u = Q * w and normalize.
+        for (r, dst) in col_vec.iter_mut().enumerate().take(n) {
+            let mut sum = Complex::<T::Real>::ZERO;
+            for (m, &wm) in w.iter().enumerate().take(n).skip(j) {
+                sum = Arithmetic::mul_add(to_complex(q[(r, m)]), wm, sum);
+            }
+            *dst = sum;
+        }
+        normalize_complex_vec(&mut col_vec);
+
+        for (r, &val) in col_vec.iter().enumerate().take(n) {
+            out[(r, j)] = val;
+            if nb == 2 {
+                out[(r, j + 1)] = val.conj();
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn swap_adjacent_schur_blocks<T: KernelScalar>(
+    t: &mut Mat<T>,
+    q: &mut Mat<T>,
+    j1: usize,
+    n1: usize,
+    n2: usize,
+) -> Result<(), SolveError> {
+    let n = t.nrows();
+
+    // (1, 1) swap works uniformly for real and complex via a single unitary Givens similarity.
+    if n1 == 1 && n2 == 1 {
+        let t00 = t[(j1, j1)];
+        let t01 = t[(j1, j1 + 1)];
+        let t11 = t[(j1 + 1, j1 + 1)];
+        let (rot, _) = Givens::lartg(t01, t11 - t00);
+
+        rot.apply_rows(t.view_mut(), j1, j1 + 1, j1..n);
+        let rot_h = rot.adjoint();
+        rot_h.apply_cols(t.view_mut(), j1, j1 + 1, 0..(j1 + 2));
+        rot_h.apply_cols(q.view_mut(), j1, j1 + 1, 0..n);
+        t[(j1 + 1, j1)] = T::ZERO;
+
+        return Ok(());
+    }
+
+    // Real (1, 2), (2, 1), or (2, 2) block swap via Sylvester equation + small Householder QR.
+    let m = n1 + n2;
+    let d = n1 * n2;
+    let mut sys = [[T::ZERO; 4]; 4];
+    let mut rhs = [T::ZERO; 4];
+    let mut local_max = T::Real::ZERO;
+
+    for r in 0..m {
+        for c in 0..m {
+            local_max = local_max.max(t[(j1 + r, j1 + c)].abs());
+        }
+    }
+    let tol = T::Real::EPSILON * local_max.max(T::Real::ONE) * T::Real::from_f64(16.0);
+
+    for q_idx in 0..n2 {
+        for p_idx in 0..n1 {
+            let row = q_idx * n1 + p_idx;
+            rhs[row] = t[(j1 + p_idx, j1 + n1 + q_idx)];
+            for rr in 0..n1 {
+                sys[row][q_idx * n1 + rr] += t[(j1 + p_idx, j1 + rr)];
+            }
+            for ss in 0..n2 {
+                sys[row][ss * n1 + p_idx] -= t[(j1 + n1 + ss, j1 + n1 + q_idx)];
+            }
+        }
+    }
+
+    let x_vec =
+        solve_small_complete_pivot(sys, rhs, d, tol).map_err(|_| SolveError::ConvergenceFailure)?;
+
+    // Build W = [X; -I_{n2}] of shape m × n2 and normalize so entries are O(1).
+    let mut w = [[T::Real::ZERO; 2]; 4];
+    let mut w_max = T::Real::ONE;
+    for q_idx in 0..n2 {
+        for p_idx in 0..n1 {
+            let v = x_vec[q_idx * n1 + p_idx].real();
+            w[p_idx][q_idx] = v;
+            w_max = w_max.max(v.abs());
+        }
+        w[n1 + q_idx][q_idx] = -T::Real::ONE;
+    }
+    for row in w.iter_mut().take(m) {
+        for entry in row.iter_mut().take(n2) {
+            *entry = KernelScalar::div_fast(*entry, w_max);
+        }
+    }
+
+    // Householder QR of W -> explicit orthogonal m × m matrix U whose first n2 columns span W.
+    let mut u = [[T::Real::ZERO; 4]; 4];
+    for (i, row) in u.iter_mut().enumerate().take(m) {
+        row[i] = T::Real::ONE;
+    }
+    for col in 0..n2 {
+        let mut norm_sq = T::Real::ZERO;
+        for row in w.iter().take(m).skip(col) {
+            norm_sq += row[col] * row[col];
+        }
+        let norm = norm_sq.sqrt();
+        if norm == T::Real::ZERO {
+            continue;
+        }
+        let sign = if w[col][col] >= T::Real::ZERO {
+            T::Real::ONE
+        } else {
+            -T::Real::ONE
+        };
+        let mut v = [T::Real::ZERO; 4];
+        v[col] = w[col][col] + sign * norm;
+        let mut v_sq = v[col] * v[col];
+        for r in (col + 1)..m {
+            v[r] = w[r][col];
+            v_sq += v[r] * v[r];
+        }
+        if v_sq == T::Real::ZERO {
+            continue;
+        }
+        let beta = KernelScalar::div_fast(T::Real::from_f64(2.0), v_sq);
+
+        // Reflect remaining columns of W: W = (I - beta v v^T) W.
+        for c in col..n2 {
+            let mut dot = T::Real::ZERO;
+            for r in col..m {
+                dot += v[r] * w[r][c];
+            }
+            let s = beta * dot;
+            for r in col..m {
+                w[r][c] -= s * v[r];
+            }
+        }
+        // Accumulate U = U * (I - beta v v^T).
+        for row in u.iter_mut().take(m) {
+            let mut dot = T::Real::ZERO;
+            for r in col..m {
+                dot += row[r] * v[r];
+            }
+            let s = beta * dot;
+            for r in col..m {
+                row[r] -= s * v[r];
+            }
+        }
+    }
+
+    // Verify swapped sub-block residual on a local m × m copy before committing to T and Q.
+    let mut local = [[T::Real::ZERO; 4]; 4];
+    for i in 0..m {
+        for j in 0..m {
+            let mut acc = T::Real::ZERO;
+            for p in 0..m {
+                for r in 0..m {
+                    acc += u[p][i] * t[(j1 + p, j1 + r)].real() * u[r][j];
+                }
+            }
+            local[i][j] = acc;
+        }
+    }
+    let mut sub_err = T::Real::ZERO;
+    for row in local.iter().take(m).skip(n2) {
+        for &val in row.iter().take(n2) {
+            sub_err = sub_err.max(val.abs());
+        }
+    }
+    if sub_err > T::Real::EPSILON * local_max.max(T::Real::ONE) * T::Real::from_f64(100.0) {
+        return Err(SolveError::ConvergenceFailure);
+    }
+
+    // Apply U^T on the left to rows j1..j1+m of T (cols j1..n).
+    for c in j1..n {
+        let mut tmp = [T::ZERO; 4];
+        for (i, dst) in tmp.iter_mut().enumerate().take(m) {
+            let mut acc = T::ZERO;
+            for (p, u_row) in u.iter().enumerate().take(m) {
+                acc = Arithmetic::mul_add(T::from_real(u_row[i]), t[(j1 + p, c)], acc);
+            }
+            *dst = acc;
+        }
+        for (i, &val) in tmp.iter().enumerate().take(m) {
+            t[(j1 + i, c)] = val;
+        }
+    }
+    // Apply U on the right to cols j1..j1+m of T (rows 0..j1+m).
+    for r in 0..(j1 + m) {
+        let mut tmp = [T::ZERO; 4];
+        for (j, dst) in tmp.iter_mut().enumerate().take(m) {
+            let mut acc = T::ZERO;
+            for (p, u_row) in u.iter().enumerate().take(m) {
+                acc = Arithmetic::mul_add(t[(r, j1 + p)], T::from_real(u_row[j]), acc);
+            }
+            *dst = acc;
+        }
+        for (j, &val) in tmp.iter().enumerate().take(m) {
+            t[(r, j1 + j)] = val;
+        }
+    }
+    // Apply U on the right to cols j1..j1+m of Q (rows 0..n).
+    for r in 0..n {
+        let mut tmp = [T::ZERO; 4];
+        for (j, dst) in tmp.iter_mut().enumerate().take(m) {
+            let mut acc = T::ZERO;
+            for (p, u_row) in u.iter().enumerate().take(m) {
+                acc = Arithmetic::mul_add(q[(r, j1 + p)], T::from_real(u_row[j]), acc);
+            }
+            *dst = acc;
+        }
+        for (j, &val) in tmp.iter().enumerate().take(m) {
+            q[(r, j1 + j)] = val;
+        }
+    }
+
+    // Explicitly zero the subdiagonal block below the moved leading block.
+    for r in n2..m {
+        for c in 0..n2 {
+            t[(j1 + r, j1 + c)] = T::ZERO;
+        }
+    }
+
+    if T::IS_REAL {
+        if n2 == 2 {
+            standardize_real_2x2(t, q, j1, n);
+        }
+        if n1 == 2 {
+            standardize_real_2x2(t, q, j1 + n2, n);
+        }
+    }
+
+    Ok(())
+}
+
+fn reorder_schur_in_place<T: KernelScalar>(
+    t: &mut Mat<T>,
+    q: &mut Mat<T>,
+    select: &mut impl FnMut(Complex<T::Real>) -> bool,
+) -> Result<usize, SolveError> {
+    let n = t.nrows();
+    if n == 0 {
+        return Ok(0);
+    }
+
+    let initial_blocks = schur_blocks(t.view());
+    let eigs: Vec<Complex<T::Real>> = SchurEigenvalues {
+        t: t.view(),
+        idx: 0,
+        pending: None,
+    }
+    .collect();
+
+    // Track (start_idx, block_size, is_selected) for each diagonal block.
+    let mut blocks: Vec<(usize, usize, bool)> = initial_blocks
+        .into_iter()
+        .map(|(start, sz)| {
+            let sel = if sz == 2 {
+                select(eigs[start]) || select(eigs[start + 1])
+            } else {
+                select(eigs[start])
+            };
+            (start, sz, sel)
+        })
+        .collect();
+
+    let mut target_block = 0usize;
+    let mut selected_dim = 0usize;
+
+    for b in 0..blocks.len() {
+        if !blocks[b].2 {
+            continue;
+        }
+
+        let mut cur = b;
+        while cur > target_block {
+            let prev = cur - 1;
+            let j1 = blocks[prev].0;
+            let n1 = blocks[prev].1;
+            let n2 = blocks[cur].1;
+
+            swap_adjacent_schur_blocks(t, q, j1, n1, n2)?;
+
+            let prev_sel = blocks[prev].2;
+            let cur_sel = blocks[cur].2;
+            blocks[prev] = (j1, n2, cur_sel);
+            blocks[cur] = (j1 + n2, n1, prev_sel);
+            cur = prev;
+        }
+
+        selected_dim += blocks[target_block].1;
+        target_block += 1;
+    }
+
+    Ok(selected_dim)
 }
 
 /// Francis double-shift implicit QR iteration (`dlahqr`) on real upper-Hessenberg `h`.

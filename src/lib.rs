@@ -98,7 +98,7 @@ pub mod dense {
 pub use dense::{
     BatchedLu, Cholesky, CholeskyWorkspace, ColPivQr, DenseSolve, HermitianEigen, Lu, LuOptions,
     LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur, SingularValues,
-    Svd, SvdJob,
+    Svd, SvdJob, solve_lyapunov, solve_sylvester,
 };
 
 #[cfg(feature = "fixed")]

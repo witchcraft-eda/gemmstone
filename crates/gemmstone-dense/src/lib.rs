@@ -117,5 +117,6 @@ pub use refine::{
     componentwise_backward_error_trans, validate_backward_error,
 };
 pub use schur::{RealSchur, Schur, SchurRef, SchurWorkspace};
-pub use spectral::{hermitian_eigen, qz, schur, svd};
+pub use spectral::{hermitian_eigen, qz, schur, svd, sylvester};
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
+pub use sylvester::{solve_lyapunov, solve_sylvester};
