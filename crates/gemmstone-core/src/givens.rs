@@ -313,7 +313,7 @@ pub fn lanv2_real_canonical<R: KernelReal>(
     }
 
     // Complex conjugate or near-coincident real pair: equalize diagonal `a == d`.
-    let safmn2 = if std::mem::size_of::<R>() <= 4 {
+    let safmn2 = if R::IS_F32 {
         // 2^floor(log2(f32::MIN_POSITIVE / f32::EPSILON) / 2) = 2^-52
         R::from_f64(f64::from_bits(((1023 - 52) as u64) << 52))
     } else {

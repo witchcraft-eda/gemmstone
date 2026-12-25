@@ -217,7 +217,7 @@ impl<T: KernelScalar> Schur<T> {
 
         // 2. Implicit QR iteration: Francis double-shift (`dlahqr`) for real `T`,
         //    or single-shift complex Wilkinson QR (`zlahqr`) for complex `T`.
-        let is_real_field = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Real>();
+        let is_real_field = T::IS_REAL;
         if is_real_field {
             schur_iterate_real(h, q, max_abs, exec)?;
         } else {
@@ -696,7 +696,7 @@ impl<T: KernelScalar> Iterator for SchurEigenvalues<'_, T> {
         if i >= n {
             return None;
         }
-        if std::any::TypeId::of::<T>() != std::any::TypeId::of::<T::Real>() {
+        if !T::IS_REAL {
             self.idx = i + 1;
             let diag = self.t[(i, i)];
             return Some(Complex::from_cartesian(diag.real(), diag.imag()));
@@ -777,13 +777,7 @@ fn standardize_real_2x2<T: KernelScalar>(h: &mut Mat<T>, q: &mut Mat<T>, k: usiz
 
 #[inline]
 fn make_complex_field<T: KernelScalar>(re: T::Real, im: T::Real) -> T {
-    let mut out = T::from_real(re);
-    if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f32>>() {
-        c.im = im.to_f64() as f32;
-    } else if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f64>>() {
-        c.im = im.to_f64();
-    }
-    out
+    T::from_real_imag(re, im)
 }
 
 #[inline]

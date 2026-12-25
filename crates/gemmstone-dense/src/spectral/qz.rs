@@ -151,7 +151,7 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
         self.q.try_resize_identity(n)?;
         self.z.try_resize_identity(n)?;
 
-        let is_real_field = std::mem::size_of::<T>() == std::mem::size_of::<T::Real>();
+        let is_real_field = T::IS_REAL;
         if triangular {
             // Already in Schur form. A common scale or a deflation threshold
             // could turn a small, isolated finite eigenvalue into (0, 0).
@@ -1568,13 +1568,7 @@ fn frob_est<T: KernelScalar>(m: &Mat<T>) -> T::Real {
 
 #[inline]
 fn make_complex_field<T: KernelScalar>(re: T::Real, im: T::Real) -> T {
-    let mut out = T::from_real(re);
-    if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f32>>() {
-        c.im = im.to_f64() as f32;
-    } else if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f64>>() {
-        c.im = im.to_f64();
-    }
-    out
+    T::from_real_imag(re, im)
 }
 
 #[inline]

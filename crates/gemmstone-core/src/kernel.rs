@@ -22,6 +22,12 @@ mod private {
 /// }
 /// ```
 pub trait KernelScalar: private::Sealed + Arithmetic<Real: KernelReal> + ProductElement {
+    /// `true` for real kernel scalars (`f32`, `f64`), `false` for complex (`Complex32`, `Complex64`).
+    const IS_REAL: bool;
+
+    /// Construct a scalar from real and imaginary components (ignoring `im` for real scalars).
+    fn from_real_imag(re: Self::Real, im: Self::Real) -> Self;
+
     /// Direct product for inner loops. Prefer `*` for complex values near overflow.
     fn mul_fast(self, rhs: Self) -> Self;
 
@@ -30,11 +36,25 @@ pub trait KernelScalar: private::Sealed + Arithmetic<Real: KernelReal> + Product
 }
 
 /// The two supported real kernel precisions.
-pub trait KernelReal: Float + private::Sealed + ComplexFactor {}
-impl KernelReal for f32 {}
-impl KernelReal for f64 {}
+pub trait KernelReal: Float + private::Sealed + ComplexFactor {
+    /// `true` for `f32`, `false` for `f64`.
+    const IS_F32: bool;
+}
+impl KernelReal for f32 {
+    const IS_F32: bool = true;
+}
+impl KernelReal for f64 {
+    const IS_F32: bool = false;
+}
 
 impl<T: KernelReal> KernelScalar for T {
+    const IS_REAL: bool = true;
+
+    #[inline]
+    fn from_real_imag(re: Self::Real, _im: Self::Real) -> Self {
+        re
+    }
+
     #[inline]
     fn mul_fast(self, rhs: Self) -> Self {
         self * rhs
@@ -47,6 +67,13 @@ impl<T: KernelReal> KernelScalar for T {
 }
 
 impl<T: KernelReal> KernelScalar for Complex<T> {
+    const IS_REAL: bool = false;
+
+    #[inline]
+    fn from_real_imag(re: Self::Real, im: Self::Real) -> Self {
+        Complex { re, im }
+    }
+
     #[inline]
     fn mul_fast(self, rhs: Self) -> Self {
         let re = self.re.mul_add(rhs.re, -(self.im * rhs.im));

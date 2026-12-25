@@ -179,7 +179,7 @@ where
         ));
     }
 
-    let is_real_field = std::mem::size_of::<T>() == std::mem::size_of::<T::Real>();
+    let is_real_field = T::IS_REAL;
     let n_real = T::Real::from_usize(n).ok_or(SolveError::OutOfRange)?;
     let inv_n_scaled = T::from_real(KernelScalar::div_fast(rhs_scale, n_real));
 
@@ -334,11 +334,7 @@ fn pow2_sqrt_scale<R: KernelReal>(a_norm_1: R) -> R {
         biased - 1023
     };
     let half_exp = exp >> 1;
-    let max_half_exp = if std::mem::size_of::<R>() <= 4 {
-        60
-    } else {
-        500
-    };
+    let max_half_exp = if R::IS_F32 { 60 } else { 500 };
     let clamped = half_exp.clamp(-max_half_exp, max_half_exp);
     R::from_f64(f64::from_bits(((clamped + 1023) as u64) << 52))
 }

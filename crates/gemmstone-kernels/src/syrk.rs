@@ -593,7 +593,7 @@ fn rk_base<T: KernelScalar>(
     let k = b.ncols();
     debug_assert!(n <= SYRK_BASE && n == c.nrows() && n == c.ncols() && k > 0);
     let (rs, cs) = b.strides();
-    let is_real = std::any::TypeId::of::<T>() == std::any::TypeId::of::<T::Real>();
+    let is_real = T::IS_REAL;
 
     // Fast path 1: contiguous rows (`cs == 1`) — SIMD-friendly contiguous slice dot products.
     if cs == 1 {

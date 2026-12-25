@@ -82,13 +82,7 @@ fn check_rcond_extreme_scale<T: KernelScalar>(n: usize, scale: T::Real) {
 
 #[inline]
 fn make_complex<T: KernelScalar>(re: T::Real, im: T::Real) -> T {
-    let mut out = T::from_real(re);
-    if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f32>>() {
-        c.im = im.to_f64() as f32;
-    } else if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f64>>() {
-        c.im = im.to_f64();
-    }
-    out
+    T::from_real_imag(re, im)
 }
 
 #[test]

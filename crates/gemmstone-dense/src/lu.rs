@@ -9,8 +9,8 @@ use crate::mat::Mat;
 use crate::trsm::{trsm, trsm_scratch_req};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::{
-    Complex, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, One,
-    Scaled, StackReq, VectorView, VectorViewMut, Zero,
+    Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, One, Scaled,
+    StackReq, VectorView, VectorViewMut, Zero,
 };
 use gemmstone_kernels::{Accum, gemm, gemm_scratch_req};
 
@@ -337,14 +337,7 @@ impl<T: KernelScalar> Lu<T> {
 
         let re = Scaled::new(phase.real()).product(mag).rounded();
         let im = Scaled::new(phase.imag()).product(mag).rounded();
-        let mut out = T::from_real(re);
-        if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f32>>() {
-            c.im = im.to_f64() as f32;
-        } else if let Some(c) = (&mut out as &mut dyn std::any::Any).downcast_mut::<Complex<f64>>()
-        {
-            c.im = im.to_f64();
-        }
-        out
+        T::from_real_imag(re, im)
     }
 }
 
