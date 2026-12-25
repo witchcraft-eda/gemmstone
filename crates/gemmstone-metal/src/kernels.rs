@@ -46,6 +46,9 @@ inline float2 ds_two_sum(float a, float b) {
 
 inline float2 ds_two_prod(float a, float b) {
     float p = a * b;
+    if (!metal::isfinite(p)) {
+        return float2(p, 0.0f);
+    }
     float e = metal::fma(a, b, -p);
     return float2(p, e);
 }
@@ -65,8 +68,15 @@ inline float2 ds_sub(float2 a, float2 b) {
 
 inline float2 ds_mul(float2 a, float2 b) {
     float2 p = ds_two_prod(a.x, b.x);
+    if (!metal::isfinite(p.x)) {
+        return float2(p.x, 0.0f);
+    }
     float c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p.y));
-    return ds_quick_two_sum(p.x, c);
+    float2 r = ds_quick_two_sum(p.x, c);
+    if (!metal::isfinite(r.x)) {
+        return float2(r.x, 0.0f);
+    }
+    return r;
 }
 
 inline float2 ds_div(float2 a, float2 b) {
@@ -249,11 +259,15 @@ kernel void dot_reduce_f32(
     float v = (gid < n) ? (a[gid] * b[gid]) : 0.0f;
     smem[lid] = v;
     metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {
-        if (lid < stride) {
-            smem[lid] += smem[lid + stride];
+    uint active = tg_size;
+    while (active > 1) {
+        uint half_active = active >> 1;
+        uint odd = active & 1u;
+        if (lid < half_active) {
+            smem[lid] += smem[lid + half_active + odd];
         }
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        active = half_active + odd;
     }
     if (lid == 0) {
         partials[tg_id] = smem[0];
@@ -484,6 +498,16 @@ fn check_elements(buffer: &SharedMetalBuffer, n: usize) -> Result<(), MetalError
         return Err(invalid_buffer());
     }
     Ok(())
+}
+
+/// Round `max_threads.min(256)` down to the largest power of two `<= max_threads`.
+#[inline]
+fn dot_reduce_threadgroup_size(max_threads: usize) -> usize {
+    let capped = max_threads.min(256);
+    if capped == 0 {
+        return 0;
+    }
+    1usize << (usize::BITS - 1 - capped.leading_zeros())
 }
 
 /// Validate a square `n x n` `u32`-indexed CSR matrix pattern before uploading or dispatching on GPU.
@@ -721,21 +745,53 @@ impl MetalCoreKernels {
         if n == 0 {
             return Ok(());
         }
-        check_elements(x, n)?;
-        check_elements(y, n)?;
         check_elements(row_ptr, n.saturating_add(1))?;
         let rows = row_ptr.as_slice::<u32>(n + 1);
         let nnz = rows[n] as usize;
         check_elements(col_idx, nnz)?;
         check_elements(values, nnz)?;
         validate_csr_u32(n, rows, col_idx.as_slice::<u32>(nnz), nnz)?;
+        // SAFETY: `validate_csr_u32` verified `row_ptr`, `col_idx`, and `values` for dimension `n`
+        // above, and the buffers are shared-borrowed for the synchronous dispatch.
+        unsafe {
+            self.run_csr_spmv_f32_prevalidated(ctx, row_ptr, col_idx, values, x, y, n, alpha, beta)
+        }
+    }
+
+    /// Pre-validated `O(1)` fast path for `y = alpha * A * x + beta * y` when `(row_ptr, col_idx,
+    /// values)` were validated once at upload and kept private/immutable.
+    ///
+    /// # Safety
+    /// `(row_ptr, col_idx, values)` must represent a valid `n x n` `u32` CSR matrix (as checked by
+    /// [`validate_csr_u32`]) whose backing buffers hold at least `n + 1` row pointers and `nnz`
+    /// column indices/values and are not mutated concurrently during dispatch.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(feature = "sparse"), allow(dead_code))]
+    pub(crate) unsafe fn run_csr_spmv_f32_prevalidated(
+        &self,
+        ctx: &MetalContext,
+        row_ptr: &SharedMetalBuffer,
+        col_idx: &SharedMetalBuffer,
+        values: &SharedMetalBuffer,
+        x: &SharedMetalBuffer,
+        y: &mut SharedMetalBuffer,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), MetalError> {
+        if n == 0 {
+            return Ok(());
+        }
+        check_elements(x, n)?;
+        check_elements(y, n)?;
         let params = CsrSpmvParams {
             n: n as u32,
             alpha,
             beta,
             _pad: 0,
         };
-        // SAFETY: The validated CSR addresses only these inputs. y is exclusively borrowed.
+        // SAFETY: Caller guarantees validated CSR buffers for dimension `n`, `x`/`y` hold at least
+        // `n` elements, and `y` is exclusively borrowed through GPU completion.
         unsafe {
             ctx.dispatch_1d(
                 &self.csr_spmv_f32,
@@ -809,11 +865,16 @@ impl MetalCoreKernels {
         }
         check_elements(a, n)?;
         check_elements(b, n)?;
-        let tg = 256usize.min(self.dot_reduce_f32.max_threads_per_threadgroup().max(32));
+        let tg = dot_reduce_threadgroup_size(self.dot_reduce_f32.max_threads_per_threadgroup());
+        if tg == 0 {
+            return Err(MetalError::InvalidArgument {
+                message: "dot_reduce_f32 pipeline reports zero max threads per threadgroup".into(),
+            });
+        }
         let num_groups = n.div_ceil(tg);
         let partials = arena.lease::<f32>(num_groups)?;
         let n_u32 = n as u32;
-        let smem_bytes = tg * std::mem::size_of::<f32>();
+        let smem_bytes = (tg * std::mem::size_of::<f32>()).next_multiple_of(16);
         // SAFETY: The kernel bounds reads by n and writes one float per group to a private lease.
         unsafe {
             arena.context().execute_batch(&[MetalDispatchSpec {
@@ -848,10 +909,27 @@ impl MetalCoreKernels {
         omega_0: f32,
         omega_1: f32,
     ) -> Result<(), MetalError> {
+        let level_omegas = vec![(omega_0, omega_1); levels.len()];
+        self.run_amg_downward_vcycle_per_level_f32(ctx, levels, coarse_rhs_buf, &level_omegas)
+    }
+
+    /// Per-level Chebyshev smoother variant of [`Self::run_amg_downward_vcycle_f32`].
+    pub(crate) fn run_amg_downward_vcycle_per_level_f32(
+        &self,
+        ctx: &MetalContext,
+        levels: &mut [ValidatedMetalAmgLevel],
+        coarse_rhs_buf: &mut SharedMetalBuffer,
+        level_omegas: &[(f32, f32)],
+    ) -> Result<(), MetalError> {
         let num_g = levels.len();
         if num_g == 0 {
             return Err(MetalError::InvalidArgument {
                 message: "AMG downward V-cycle requires at least one level".into(),
+            });
+        }
+        if level_omegas.len() != num_g {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG downward V-cycle omega count must match level count".into(),
             });
         }
         for w in levels.windows(2) {
@@ -865,7 +943,7 @@ impl MetalCoreKernels {
         let mut smooth_params_1 = Vec::with_capacity(num_g);
         let mut n_fine_u32 = Vec::with_capacity(num_g);
         let mut n_coarse_u32 = Vec::with_capacity(num_g);
-        for lvl in levels.iter() {
+        for (lvl, &(omega_0, omega_1)) in levels.iter().zip(level_omegas.iter()) {
             smooth_params_0.push(SmoothParams {
                 n: lvl.n_fine as u32,
                 omega: omega_0,
@@ -982,10 +1060,27 @@ impl MetalCoreKernels {
         omega_0: f32,
         omega_1: f32,
     ) -> Result<(), MetalError> {
+        let level_omegas = vec![(omega_0, omega_1); levels.len()];
+        self.run_amg_upward_vcycle_per_level_f32(ctx, levels, coarse_x_buf, &level_omegas)
+    }
+
+    /// Per-level Chebyshev smoother variant of [`Self::run_amg_upward_vcycle_f32`].
+    pub(crate) fn run_amg_upward_vcycle_per_level_f32(
+        &self,
+        ctx: &MetalContext,
+        levels: &mut [ValidatedMetalAmgLevel],
+        coarse_x_buf: &SharedMetalBuffer,
+        level_omegas: &[(f32, f32)],
+    ) -> Result<(), MetalError> {
         let num_g = levels.len();
         if num_g == 0 {
             return Err(MetalError::InvalidArgument {
                 message: "AMG upward V-cycle requires at least one level".into(),
+            });
+        }
+        if level_omegas.len() != num_g {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG upward V-cycle omega count must match level count".into(),
             });
         }
         for w in levels.windows(2) {
@@ -998,7 +1093,7 @@ impl MetalCoreKernels {
         let mut smooth_params_0 = Vec::with_capacity(num_g);
         let mut smooth_params_1 = Vec::with_capacity(num_g);
         let mut n_fine_u32 = Vec::with_capacity(num_g);
-        for lvl in levels.iter() {
+        for (lvl, &(omega_0, omega_1)) in levels.iter().zip(level_omegas.iter()) {
             smooth_params_0.push(SmoothParams {
                 n: lvl.n_fine as u32,
                 omega: omega_0,
@@ -1331,5 +1426,144 @@ mod tests {
             (gpu_dot - cpu_dot).abs() / cpu_dot.abs().max(1.0) < 1e-5,
             "dot mismatch: gpu={gpu_dot} cpu={cpu_dot}"
         );
+    }
+
+    #[test]
+    fn dot_reduce_threadgroup_size_rounds_down_to_power_of_two() {
+        assert_eq!(dot_reduce_threadgroup_size(0), 0);
+        assert_eq!(dot_reduce_threadgroup_size(1), 1);
+        assert_eq!(dot_reduce_threadgroup_size(3), 2);
+        assert_eq!(dot_reduce_threadgroup_size(24), 16);
+        assert_eq!(dot_reduce_threadgroup_size(32), 32);
+        assert_eq!(dot_reduce_threadgroup_size(96), 64);
+        assert_eq!(dot_reduce_threadgroup_size(192), 128);
+        assert_eq!(dot_reduce_threadgroup_size(255), 128);
+        assert_eq!(dot_reduce_threadgroup_size(256), 256);
+        assert_eq!(dot_reduce_threadgroup_size(384), 256);
+        assert_eq!(dot_reduce_threadgroup_size(1024), 256);
+    }
+
+    #[test]
+    fn dot_reduce_f32_non_power_of_two_threadgroups_never_drop_elements() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = MetalCoreKernels::global().expect("compile core MSL kernels");
+        let arena = SharedMetalArena::new(ctx);
+        let n = 577usize;
+        let mut a = arena.lease::<f32>(n).expect("lease a");
+        let mut b = arena.lease::<f32>(n).expect("lease b");
+        let mut expected = 0.0_f64;
+        for i in 0..n {
+            let va = 1.0_f32 + ((i % 7) as f32) * 0.25;
+            let vb = 0.5_f32 + ((i % 5) as f32) * 0.125;
+            a.as_mut_slice::<f32>(n)[i] = va;
+            b.as_mut_slice::<f32>(n)[i] = vb;
+            expected += f64::from(va) * f64::from(vb);
+        }
+
+        let max_tg = kernels.dot_reduce_f32.max_threads_per_threadgroup();
+        for tg in [1usize, 3, 5, 24, 48, 96, 192] {
+            if tg > max_tg {
+                continue;
+            }
+            let num_groups = n.div_ceil(tg);
+            let partials = arena.lease::<f32>(num_groups).expect("lease partials");
+            let n_u32 = n as u32;
+            let smem_bytes = (tg * std::mem::size_of::<f32>()).next_multiple_of(16);
+            // SAFETY: Buffers hold `n` inputs and `num_groups` private partial slots.
+            unsafe {
+                ctx.execute_batch(&[MetalDispatchSpec {
+                    pipeline: &kernels.dot_reduce_f32,
+                    buffers: &[
+                        MetalBufferBinding::new(0, &a),
+                        MetalBufferBinding::new(1, &b),
+                        MetalBufferBinding::new(2, &partials),
+                    ],
+                    bytes: &[MetalBytesBinding::from_pod(3, &n_u32)],
+                    threadgroup_mem: &[(0, smem_bytes)],
+                    dispatch_by_threadgroups: true,
+                    grid: MtlSize::new_1d(num_groups),
+                    threadgroup: MtlSize::new_1d(tg),
+                }])
+            }
+            .expect("dispatch dot_reduce_f32 with non-pow2 tg");
+            let got: f64 = partials
+                .as_slice::<f32>(num_groups)
+                .iter()
+                .map(|&v| f64::from(v))
+                .sum();
+            assert!(
+                (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                "dot_reduce_f32 dropped elements at tg={tg}: got={got}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds_mul_handles_infinity_and_overflow_without_nan() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = MetalCoreKernels::global().expect("compile core MSL kernels");
+        let arena = SharedMetalArena::new(ctx);
+        let cases: [([f32; 2], [f32; 2]); 8] = [
+            ([f32::INFINITY, 0.0], [2.5, 1e-8]),
+            ([f32::NEG_INFINITY, 0.0], [2.5, 0.0]),
+            ([f32::INFINITY, 0.0], [-2.5, -1e-8]),
+            ([2.5, 1e-8], [f32::INFINITY, 0.0]),
+            ([f32::INFINITY, 0.0], [f32::INFINITY, 0.0]),
+            ([1e25_f32, 0.0], [1e25_f32, 0.0]),
+            ([f32::INFINITY, 0.0], [0.0, 0.0]),
+            ([f32::NAN, 0.0], [2.5, 0.0]),
+        ];
+        let n = cases.len();
+        let mut a_buf = arena.lease::<[f32; 2]>(n).expect("a_buf");
+        let mut b_buf = arena.lease::<[f32; 2]>(n).expect("b_buf");
+        let out_buf = arena.lease::<[f32; 2]>(n).expect("out_buf");
+        for (i, &(a, b)) in cases.iter().enumerate() {
+            a_buf.as_mut_slice::<[f32; 2]>(n)[i] = a;
+            b_buf.as_mut_slice::<[f32; 2]>(n)[i] = b;
+        }
+        let count_u32 = n as u32;
+        let op = 2u32; // ds_mul
+        // SAFETY: Buffers hold `n` `float2` elements and `out_buf` is privately leased.
+        unsafe {
+            ctx.dispatch_1d(
+                &kernels.ds_float2_eval_test,
+                &[
+                    MetalBufferBinding::new(0, &a_buf),
+                    MetalBufferBinding::new(1, &b_buf),
+                    MetalBufferBinding::new(2, &out_buf),
+                ],
+                &[
+                    MetalBytesBinding::from_pod(3, &count_u32),
+                    MetalBytesBinding::from_pod(4, &op),
+                ],
+                n,
+                0,
+            )
+        }
+        .expect("dispatch ds_mul special cases");
+
+        let out = out_buf.as_slice::<[f32; 2]>(n);
+        // (+inf) * (+2.5) = +inf
+        assert_eq!(out[0], [f32::INFINITY, 0.0]);
+        assert_eq!(ds_to_f64(out[0]), f64::INFINITY);
+        // (-inf) * (+2.5) = -inf
+        assert_eq!(out[1], [f32::NEG_INFINITY, 0.0]);
+        assert_eq!(ds_to_f64(out[1]), f64::NEG_INFINITY);
+        // (+inf) * (-2.5) = -inf
+        assert_eq!(out[2], [f32::NEG_INFINITY, 0.0]);
+        // (+2.5) * (+inf) = +inf
+        assert_eq!(out[3], [f32::INFINITY, 0.0]);
+        // (+inf) * (+inf) = +inf
+        assert_eq!(out[4], [f32::INFINITY, 0.0]);
+        // (1e25) * (1e25) overflows f32 to +inf without producing NaN
+        assert_eq!(out[5], [f32::INFINITY, 0.0]);
+        // (+inf) * 0 = NaN
+        assert!(out[6][0].is_nan() && out[6][1] == 0.0);
+        // NaN * finite = NaN
+        assert!(out[7][0].is_nan() && out[7][1] == 0.0);
     }
 }
