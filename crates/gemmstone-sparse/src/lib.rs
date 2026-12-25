@@ -82,6 +82,8 @@ pub use lu::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
+#[cfg(feature = "dense")]
+pub use lu::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
 };

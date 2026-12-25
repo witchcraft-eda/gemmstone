@@ -16,9 +16,232 @@ use crate::mat::Mat;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
-    Complex, Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
-    Scaled, StackReq, Zero,
+    Complex, Elementary, Executor, Float, KernelReal, KernelScalar, LANE_ALIGN, MatrixView,
+    MatrixViewMut, MemStack, One, Scaled, StackReq, Zero,
 };
+
+/// Configuration options for [`GeneralizedSchur`] (`QZ`) computation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QzOptions {
+    /// Apply Ward-style exact power-of-two row and column equilibration (`D_r A D_c, D_r B D_c`)
+    /// prior to Hessenberg–Triangular reduction (`false` by default).
+    ///
+    /// Exact powers of two introduce zero mantissa rounding error and leave every generalized
+    /// eigenvalue `λ = α / β` invariant while dramatically improving accuracy on badly scaled
+    /// multi-decade pencils. When `true`, the returned factors satisfy `Q S Zᴴ = D_r A D_c` and
+    /// `Q T Zᴴ = D_r B D_c`, with the exact exponents exposed via [`GeneralizedSchur::balance`].
+    pub balance: bool,
+}
+
+impl QzOptions {
+    /// Return a copy with two-sided power-of-two pencil balancing enabled or disabled.
+    #[inline]
+    pub fn balance(mut self, enable: bool) -> Self {
+        self.balance = enable;
+        self
+    }
+}
+
+/// Exact power-of-two two-sided equilibration factors `(D_r, D_c)` computed by [`balance_pencil`],
+/// where `D_r[i] = 2^{row_scale_exp[i]}` and `D_c[j] = 2^{col_scale_exp[j]}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PencilBalance<R: KernelReal> {
+    /// Exact base-2 exponent applied to each row `i` of both `A` and `B`.
+    pub row_scale_exp: Vec<i32>,
+    /// Exact base-2 exponent applied to each column `j` of both `A` and `B`.
+    pub col_scale_exp: Vec<i32>,
+    /// Number of alternating row/column balancing sweeps executed.
+    pub sweeps: usize,
+    _marker: std::marker::PhantomData<R>,
+}
+
+impl<R: KernelReal> PencilBalance<R> {
+    /// Exact power-of-two multiplier `2^{row_scale_exp[i]}` applied to row `i`.
+    #[inline]
+    pub fn row_scale(&self, i: usize) -> R {
+        pow2_exact_real(self.row_scale_exp[i])
+    }
+
+    /// Exact power-of-two multiplier `2^{col_scale_exp[j]}` applied to column `j`.
+    #[inline]
+    pub fn col_scale(&self, j: usize) -> R {
+        pow2_exact_real(self.col_scale_exp[j])
+    }
+
+    /// Returns `true` if every row and column scaling exponent is zero.
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.row_scale_exp.iter().all(|&e| e == 0) && self.col_scale_exp.iter().all(|&e| e == 0)
+    }
+}
+
+#[inline]
+fn unbiased_exp2_f64(v: f64) -> i32 {
+    debug_assert!(v > 0.0 && v.is_finite());
+    let bits = v.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased == 0 {
+        let mant = bits & ((1u64 << 52) - 1);
+        -1022 - (mant.leading_zeros() as i32 - 12)
+    } else {
+        biased - 1023
+    }
+}
+
+#[inline]
+fn pow2_exact_real<R: KernelReal>(exp: i32) -> R {
+    let clamped = if R::IS_F32 {
+        exp.clamp(-126, 127)
+    } else {
+        exp.clamp(-1022, 1023)
+    };
+    R::from_f64(f64::from_bits(((clamped + 1023) as u64) << 52))
+}
+
+/// Apply Ward-style exact power-of-two row and column geometric-mean equilibration in place:
+/// `(A, B) <- (D_r A D_c, D_r B D_c)`.
+///
+/// Multiplies strictly by exact powers of two (`0` ULP mantissa rounding error), keeping every
+/// generalized eigenvalue `λ = α / β` of `A x = λ B x` mathematically invariant while compressing
+/// extreme multi-decade scaling spreads across rows and columns.
+pub fn balance_pencil<T: KernelScalar>(
+    mut a: MatrixViewMut<'_, T>,
+    mut b: MatrixViewMut<'_, T>,
+) -> Result<PencilBalance<T::Real>, SolveError> {
+    GeneralizedSchur::<T>::check_pencil(a.as_view(), b.as_view())?;
+    let n = a.nrows();
+    for i in 0..n {
+        for j in 0..n {
+            if !a[(i, j)].is_finite() || !b[(i, j)].is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+        }
+    }
+    let mut row_scale_exp = vec![0i32; n];
+    let mut col_scale_exp = vec![0i32; n];
+    if n <= 1 {
+        return Ok(PencilBalance {
+            row_scale_exp,
+            col_scale_exp,
+            sweeps: 0,
+            _marker: std::marker::PhantomData,
+        });
+    }
+
+    let (safe_lim, step_lim) = if T::Real::IS_F32 {
+        (100_i32, 60_i32)
+    } else {
+        (950_i32, 500_i32)
+    };
+    let mut sweeps = 0usize;
+
+    for _ in 0..6 {
+        let mut changed = false;
+        sweeps += 1;
+
+        // Row equilibration pass.
+        for (i, row_exp) in row_scale_exp.iter_mut().enumerate() {
+            let mut sum_exp: i64 = 0;
+            let mut cnt: i64 = 0;
+            let mut min_e = i32::MAX;
+            let mut max_e = i32::MIN;
+            for j in 0..n {
+                let aa = a[(i, j)].abs().to_f64();
+                if aa > 0.0 && aa.is_finite() {
+                    let e = unbiased_exp2_f64(aa);
+                    sum_exp += i64::from(e);
+                    cnt += 1;
+                    min_e = min_e.min(e);
+                    max_e = max_e.max(e);
+                }
+                let ab = b[(i, j)].abs().to_f64();
+                if ab > 0.0 && ab.is_finite() {
+                    let e = unbiased_exp2_f64(ab);
+                    sum_exp += i64::from(e);
+                    cnt += 1;
+                    min_e = min_e.min(e);
+                    max_e = max_e.max(e);
+                }
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let mean_e = ((sum_exp as f64) / (cnt as f64)).round() as i32;
+            let lo = (-safe_lim - min_e).max(-step_lim);
+            let hi = (safe_lim - max_e).min(step_lim);
+            if lo > hi {
+                continue;
+            }
+            let shift = (-mean_e).clamp(lo, hi);
+            if shift != 0 {
+                let sc = pow2_exact_real::<T::Real>(shift);
+                for j in 0..n {
+                    a[(i, j)] = a[(i, j)].scale(sc);
+                    b[(i, j)] = b[(i, j)].scale(sc);
+                }
+                *row_exp = row_exp.saturating_add(shift);
+                changed = true;
+            }
+        }
+
+        // Column equilibration pass.
+        for (j, col_exp) in col_scale_exp.iter_mut().enumerate() {
+            let mut sum_exp: i64 = 0;
+            let mut cnt: i64 = 0;
+            let mut min_e = i32::MAX;
+            let mut max_e = i32::MIN;
+            for i in 0..n {
+                let aa = a[(i, j)].abs().to_f64();
+                if aa > 0.0 && aa.is_finite() {
+                    let e = unbiased_exp2_f64(aa);
+                    sum_exp += i64::from(e);
+                    cnt += 1;
+                    min_e = min_e.min(e);
+                    max_e = max_e.max(e);
+                }
+                let ab = b[(i, j)].abs().to_f64();
+                if ab > 0.0 && ab.is_finite() {
+                    let e = unbiased_exp2_f64(ab);
+                    sum_exp += i64::from(e);
+                    cnt += 1;
+                    min_e = min_e.min(e);
+                    max_e = max_e.max(e);
+                }
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let mean_e = ((sum_exp as f64) / (cnt as f64)).round() as i32;
+            let lo = (-safe_lim - min_e).max(-step_lim);
+            let hi = (safe_lim - max_e).min(step_lim);
+            if lo > hi {
+                continue;
+            }
+            let shift = (-mean_e).clamp(lo, hi);
+            if shift != 0 {
+                let sc = pow2_exact_real::<T::Real>(shift);
+                for i in 0..n {
+                    a[(i, j)] = a[(i, j)].scale(sc);
+                    b[(i, j)] = b[(i, j)].scale(sc);
+                }
+                *col_exp = col_exp.saturating_add(shift);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    Ok(PencilBalance {
+        row_scale_exp,
+        col_scale_exp,
+        sweeps,
+        _marker: std::marker::PhantomData,
+    })
+}
 
 /// Convenience alias for [`GeneralizedSchur`].
 pub type Qz<T> = GeneralizedSchur<T>;
@@ -34,6 +257,7 @@ pub struct GeneralizedSchur<T: KernelScalar> {
     t: Mat<T>,
     z: Mat<T>,
     eigenvalues: Vec<(Complex<T::Real>, T::Real)>,
+    balance: Option<PencilBalance<T::Real>>,
 }
 
 impl<T: KernelScalar> GeneralizedSchur<T> {
@@ -47,6 +271,7 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
             t: Mat::empty(),
             z: Mat::empty(),
             eigenvalues: Vec::new(),
+            balance: None,
         }
     }
 }
@@ -63,7 +288,23 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with
     /// internally managed scratch memory on [`Executor::Seq`].
     pub fn new(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Result<Self, SolveError> {
-        Self::compute(a, b, Executor::Seq, &mut crate::owned::scratch())
+        Self::compute_with_options(
+            a,
+            b,
+            QzOptions::default(),
+            Executor::Seq,
+            &mut crate::owned::scratch(),
+        )
+    }
+
+    /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with explicit
+    /// [`QzOptions`] (such as two-sided power-of-two balancing) and internally managed scratch.
+    pub fn new_with_options(
+        a: MatrixView<'_, T>,
+        b: MatrixView<'_, T>,
+        options: QzOptions,
+    ) -> Result<Self, SolveError> {
+        Self::compute_with_options(a, b, options, Executor::Seq, &mut crate::owned::scratch())
     }
 
     fn check_pencil(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Result<(), SolveError> {
@@ -86,30 +327,43 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
+        Self::compute_with_options(a, b, QzOptions::default(), exec, scratch)
+    }
+
+    /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with explicit
+    /// [`QzOptions`].
+    pub fn compute_with_options<'s>(
+        a: MatrixView<'_, T>,
+        b: MatrixView<'_, T>,
+        options: QzOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
         GeneralizedSchur::check_pencil(a, b)?;
         let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Self::compute_scratch_req(a.nrows(), exec))?;
         let mut out = Self::empty();
-        out.compute_into(a, b, exec, stack)?;
+        out.compute_into_with_options(a, b, options, exec, stack)?;
         Ok(out)
     }
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` into `self`,
     /// reusing owned `Q`, `S`, `T`, `Z`, and `eigenvalues` buffers with **zero heap allocations**
-    /// whenever physical capacities are `>= (n * n, n)`.
+    /// whenever physical capacities are `>= (n * n, n)` and `options.balance == false`.
     /// Upper triangular pencils need only diagonal phase normalization.
     /// For general pencils, returns [`SolveError::OutOfRange`] if scaling either
     /// input would lose a nonzero component.
-    ///
-    pub(crate) fn compute_into(
+    pub(crate) fn compute_into_with_options(
         &mut self,
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
+        options: QzOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         let n = a.nrows();
+        self.balance = None;
         if n == 0 {
             self.q.try_resize_zeros(0, 0)?;
             self.s.try_resize_zeros(0, 0)?;
@@ -122,8 +376,6 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
         crate::owned::reserve(&mut self.eigenvalues, n)?;
         self.s.try_resize_zeros(n, n)?;
         self.t.try_resize_zeros(n, n)?;
-        let mut a_max = T::Real::ZERO;
-        let mut b_max = T::Real::ZERO;
         let mut triangular = true;
         for i in 0..n {
             for j in 0..n {
@@ -134,14 +386,6 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
                 }
                 if i > j && (va != T::ZERO || vb != T::ZERO) {
                     triangular = false;
-                }
-                let aa = va.abs();
-                if aa > a_max {
-                    a_max = aa;
-                }
-                let ab = vb.abs();
-                if ab > b_max {
-                    b_max = ab;
                 }
                 self.s[(i, j)] = va;
                 self.t[(i, j)] = vb;
@@ -178,6 +422,26 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
                 &mut self.eigenvalues,
             );
             return Ok(());
+        }
+
+        if options.balance {
+            let bal = balance_pencil(self.s.view_mut(), self.t.view_mut())?;
+            self.balance = Some(bal);
+        }
+
+        let mut a_max = T::Real::ZERO;
+        let mut b_max = T::Real::ZERO;
+        for i in 0..n {
+            for j in 0..n {
+                let aa = self.s[(i, j)].abs();
+                if aa > a_max {
+                    a_max = aa;
+                }
+                let ab = self.t[(i, j)].abs();
+                if ab > b_max {
+                    b_max = ab;
+                }
+            }
         }
 
         if !a_max.is_finite() || !b_max.is_finite() {
@@ -299,6 +563,13 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
     #[inline]
     pub fn eigenvalues(&self) -> &[(Complex<T::Real>, T::Real)] {
         &self.eigenvalues
+    }
+
+    /// Exact power-of-two balancing factors `(D_r, D_c)` applied when [`QzOptions::balance`] was
+    /// enabled (`None` for unbalanced decompositions or already-triangular pencils).
+    #[inline]
+    pub fn balance(&self) -> Option<&PencilBalance<T::Real>> {
+        self.balance.as_ref()
     }
 
     /// Iterate over all finite eigenvalues `λ = α / β` satisfying
@@ -1763,13 +2034,25 @@ impl<T: KernelScalar> GeneralizedSchurWorkspace<T> {
         b: MatrixView<'_, T>,
         ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<GeneralizedSchurRef<'_, T>, SolveError> {
+        self.compute_with_options(a, b, QzOptions::default(), ctx)
+    }
+
+    /// Reuse storage with explicit [`QzOptions`] (such as two-sided power-of-two balancing).
+    pub fn compute_with_options<'c>(
+        &mut self,
+        a: MatrixView<'_, T>,
+        b: MatrixView<'_, T>,
+        options: QzOptions,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
+    ) -> Result<GeneralizedSchurRef<'_, T>, SolveError> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         GeneralizedSchur::check_pencil(a, b)?;
         let stack =
             scratch.try_as_stack(GeneralizedSchur::<T>::compute_scratch_req(a.nrows(), exec))?;
         self.valid = false;
-        self.factor.compute_into(a, b, exec, stack)?;
+        self.factor
+            .compute_into_with_options(a, b, options, exec, stack)?;
         self.valid = true;
         Ok(&self.factor)
     }
@@ -1854,5 +2137,92 @@ mod tests {
         assert!(a_rec_err < 1e-12, "A reconstruction err = {a_rec_err:e}");
         assert!(b_rec_err < 1e-12, "B reconstruction err = {b_rec_err:e}");
         assert_eq!(qz.eigenvalues().len(), n);
+    }
+
+    #[test]
+    fn balance_pencil_and_qz_options_recover_multi_decade_eigenvalues() {
+        // Construct a badly scaled 3x3 pencil spanning 20 orders of magnitude by similarity
+        // scaling `D_r * A0 * D_c`, `D_r * B0 * D_c` of a known pencil with exact eigenvalues
+        // `-1.0`, `-2.0 + 3.0i`, `-2.0 - 3.0i`.
+        let a0 = Mat::from_row_major_vec(
+            3,
+            3,
+            vec![
+                -1.0_f64, 0.5, -0.25, //
+                0.0, -2.0, 3.0, //
+                0.0, -3.0, -2.0, //
+            ],
+        )
+        .unwrap();
+        let b0 = Mat::from_row_major_vec(
+            3,
+            3,
+            vec![
+                1.0_f64, 0.1, -0.2, //
+                0.0, 1.0, 0.0, //
+                0.0, 0.0, 1.0, //
+            ],
+        )
+        .unwrap();
+
+        let dr = [1e-10_f64, 1.0, 1e10];
+        let dc = [1e9_f64, 1e-6, 1e-11];
+        let mut a = Mat::<f64>::zeros(3, 3);
+        let mut b = Mat::<f64>::zeros(3, 3);
+        for i in 0..3 {
+            for j in 0..3 {
+                a[(i, j)] = dr[i] * a0[(i, j)] * dc[j];
+                b[(i, j)] = dr[i] * b0[(i, j)] * dc[j];
+            }
+        }
+
+        let qz = GeneralizedSchur::new_with_options(
+            a.view(),
+            b.view(),
+            QzOptions::default().balance(true),
+        )
+        .expect("balanced QZ");
+        let bal = qz.balance().expect("balance metadata present");
+        assert!(!bal.is_identity());
+
+        // Check `Q S Z^T == D_r A D_c` and `Q T Z^T == D_r B D_c`.
+        let (q, z, s, t) = (qz.q(), qz.z(), qz.s(), qz.t());
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut a_rec = 0.0;
+                let mut b_rec = 0.0;
+                for p in 0..3 {
+                    for r in 0..3 {
+                        a_rec += q[(i, p)] * s[(p, r)] * z[(j, r)];
+                        b_rec += q[(i, p)] * t[(p, r)] * z[(j, r)];
+                    }
+                }
+                let a_bal = a[(i, j)] * bal.row_scale(i) * bal.col_scale(j);
+                let b_bal = b[(i, j)] * bal.row_scale(i) * bal.col_scale(j);
+                assert!((a_rec - a_bal).abs() <= 1e-11 * a_bal.abs().max(1.0));
+                assert!((b_rec - b_bal).abs() <= 1e-11 * b_bal.abs().max(1.0));
+            }
+        }
+
+        let mut eigs = qz.finite_eigenvalues(1e-12);
+        assert_eq!(eigs.len(), 3);
+        eigs.sort_by(|u, v| u.re.total_cmp(&v.re).then_with(|| u.im.total_cmp(&v.im)));
+        let expected = [
+            Complex::from_cartesian(-2.0, -3.0),
+            Complex::from_cartesian(-2.0, 3.0),
+            Complex::from_cartesian(-1.0, 0.0),
+        ];
+        for (got, want) in eigs.iter().zip(&expected) {
+            assert!(
+                (*got - *want).abs() < 1e-11,
+                "balanced eigenvalue mismatch: got {got:?}, want {want:?}"
+            );
+        }
+
+        // Complex64 + f32 smoke check on `balance_pencil`.
+        let mut a32 = Mat::from_row_major_vec(2, 2, vec![1e-12_f32, 1e6, 0.0, 1e-8]).unwrap();
+        let mut b32 = Mat::from_row_major_vec(2, 2, vec![1e-12_f32, 0.0, 0.0, 1e-8]).unwrap();
+        let bal32 = balance_pencil(a32.view_mut(), b32.view_mut()).unwrap();
+        assert!(!bal32.is_identity());
     }
 }

@@ -9,11 +9,13 @@ description = "Standalone sparse matrices, pattern-locked stamping, reusable KLU
 
 [features]
 default = []
+dense = ["dep:gemmstone-dense"]
 serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmstone-matrix/serde"]
 
 [dependencies]
 thiserror.workspace = true
 gemmstone-core.workspace = true
+gemmstone-dense = { workspace = true, optional = true, default-features = false }
 gemmstone-krylov.workspace = true
 gemmstone-matrix = { workspace = true, features = ["kernels"] }
 gemmstone-kernels = { workspace = true, default-features = false }

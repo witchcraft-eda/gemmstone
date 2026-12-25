@@ -5,6 +5,6 @@ pub mod schur;
 pub mod svd;
 
 pub use hermitian_eigen::{HermitianEigen, SymEigen};
-pub use qz::{GeneralizedSchur, Qz};
+pub use qz::{GeneralizedSchur, PencilBalance, Qz, QzOptions, balance_pencil};
 pub use schur::{RealSchur, Schur};
 pub use svd::{SingularValues, Svd, SvdJob};

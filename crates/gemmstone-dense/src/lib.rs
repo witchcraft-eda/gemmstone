@@ -97,7 +97,10 @@ pub use mixed_lu::{
     MixedSolveReport,
 };
 pub use qr::{Qr, QrRef, QrWorkspace, solve_least_squares_raw};
-pub use qz::{GeneralizedSchur, GeneralizedSchurRef, GeneralizedSchurWorkspace, Qz};
+pub use qz::{
+    GeneralizedSchur, GeneralizedSchurRef, GeneralizedSchurWorkspace, PencilBalance, Qz, QzOptions,
+    balance_pencil,
+};
 pub use rcond::{
     estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, rcond_estimate_scratch_req,
 };

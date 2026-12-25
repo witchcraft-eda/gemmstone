@@ -7,9 +7,13 @@ use crate::{CompressedPattern, Major, SolveError, SparseIndex, StructureError};
 
 pub mod batch_tape;
 pub mod btf;
+#[cfg(feature = "dense")]
+pub mod btf_qz;
 mod numeric;
 mod plan;
 pub use batch_tape::{BatchRefactorTape, DEFAULT_TAPE_MIN_PIVOT, TapeDivOp, TapeFmaOp, TapeTriOp};
+#[cfg(feature = "dense")]
+pub use btf_qz::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};
 pub mod ordering;
 mod staged;
