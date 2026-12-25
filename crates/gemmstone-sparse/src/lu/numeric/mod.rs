@@ -26,7 +26,9 @@ use crate::index::SparseIndex;
 use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
 use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
 use gemmstone_core::SolveError;
-use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MemStack, StackReq};
+use gemmstone_core::{
+    Arithmetic, Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MemStack, StackReq, Zero,
+};
 
 use self::tape::{RefactorTape, SupernodalRefactorPlan};
 
@@ -66,6 +68,44 @@ pub(super) fn safe_inv_diag_from<T: KernelScalar>(diag: T, inv_diag: T) -> T {
 #[inline]
 pub(super) fn safe_inv_diag<T: KernelScalar>(diag: T) -> T {
     safe_inv_diag_from(diag, KernelScalar::div_fast(T::ONE, diag))
+}
+
+/// Fast magnitude metric for pivot and column-scale comparisons:
+/// - Real scalars: exact `|v|` (single `fabs` instruction).
+/// - Complex scalars: `|v|² = re² + im²` (zero `sqrt`/`hypot`), paired with [`fast_mag_in_range`].
+#[inline(always)]
+pub(super) fn fast_mag<T: KernelScalar>(v: T) -> T::Real {
+    if T::IS_REAL {
+        v.real().abs()
+    } else {
+        v.abs_sq()
+    }
+}
+
+/// True when squared complex magnitude `diag_m` and comparison maxima `(col_m, below_m)` are
+/// safely within normal exponent range so squared comparisons are mathematically exact.
+#[inline(always)]
+pub(super) fn fast_mag_in_range<T: KernelScalar>(
+    diag_m: T::Real,
+    col_m: T::Real,
+    below_m: T::Real,
+    min_piv: T::Real,
+) -> bool {
+    if T::IS_REAL {
+        return true;
+    }
+
+    let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
+    let min_piv_ok = min_piv == T::Real::ZERO
+        || ((min_piv * min_piv).is_finite() && min_piv * min_piv >= min_sq);
+
+    diag_m.is_finite() && diag_m >= min_sq && col_m.is_finite() && below_m.is_finite() && min_piv_ok
+}
+
+/// Scale threshold factor for [`fast_mag`] (`tol` for real, `tol²` for complex).
+#[inline(always)]
+pub(super) fn fast_tol<T: KernelScalar>(tol: T::Real) -> T::Real {
+    if T::IS_REAL { tol } else { tol * tol }
 }
 
 #[derive(Clone, Debug)]
@@ -379,7 +419,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                     if !v.is_finite() {
                         return Err(SolveError::NonFinite);
                     }
-                    if v == T::ZERO || v.abs() < min_piv {
+                    if v == T::ZERO || (min_piv > T::Real::ZERO && v.abs() < min_piv) {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
                         ));
@@ -480,7 +520,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                     if !v.is_finite() {
                         return Err(SolveError::NonFinite);
                     }
-                    if v == T::ZERO || v.abs() < min_piv {
+                    if v == T::ZERO || (min_piv > T::Real::ZERO && v.abs() < min_piv) {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
                         ));

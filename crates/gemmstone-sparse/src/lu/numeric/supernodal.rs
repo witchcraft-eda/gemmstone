@@ -5,10 +5,13 @@ use crate::lu::NumericLuOptions;
 use crate::lu::symbolic::MAX_SUPERNODE_PANEL;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
-use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, Zero};
+use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, Zero};
 
 use super::tape::{RefactorUpdateStep, SupernodePanel, gemm_l21_u_tile};
-use super::{BlockFactor, UNPIVOTED, div_with_inv, safe_inv_diag_from, sort_sparse_lane};
+use super::{
+    BlockFactor, UNPIVOTED, div_with_inv, fast_mag, fast_mag_in_range, fast_tol,
+    safe_inv_diag_from, sort_sparse_lane,
+};
 
 /// Solve unit-lower triangular `L_11 * U_tile = U_tile` in place (`sw × active_pw`).
 #[inline]
@@ -580,6 +583,9 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         let snodes = &mut self.snode_plan.snodes;
 
         let mut col_max_buf = [T::Real::ZERO; MAX_SUPERNODE_PANEL];
+        let piv_tol_m = fast_tol::<T>(piv_tol);
+        let refac_tol_m = fast_tol::<T>(refac_tol);
+        let min_piv_m = fast_tol::<T>(min_piv);
 
         for (panel_id, panel) in panels.iter().enumerate() {
             exec.check_cancelled()?;
@@ -589,76 +595,154 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             // L1-resident width-1 leaf/twig column path.
             if pw == 1 && panel.target_snode.is_none() {
                 let k = k0;
-                let mut col_max = T::Real::ZERO;
-                for &(src, piv_r) in &scatter_pairs[col_ptrs[k]..col_ptrs[k + 1]] {
+                let c_start = col_ptrs[k];
+                let c_end = col_ptrs[k + 1];
+                let mut col_max_m = T::Real::ZERO;
+
+                for &(src, piv_r) in &scatter_pairs[c_start..c_end] {
                     let v = mat_values[src as usize];
+
                     if !v.is_finite() {
                         return Err(SolveError::NonFinite);
                     }
-                    let a = v.abs();
-                    if a > col_max {
-                        col_max = a;
+
+                    let a = fast_mag(v);
+
+                    if a > col_max_m {
+                        col_max_m = a;
                     }
+
                     p_work[piv_r as usize] = v;
                 }
+
                 let mut nonfinite = false;
-                for u_pos in u_ptrs[k]..u_ptrs[k + 1] {
-                    let j = u_indices[u_pos].to_usize();
+                let us = u_ptrs[k];
+                let ue = u_ptrs[k + 1];
+
+                for (&u_idx, u_slot) in u_indices[us..ue].iter().zip(&mut u_values[us..ue]) {
+                    let j = u_idx.to_usize();
                     let xj = p_work[j];
                     p_work[j] = T::ZERO;
+
                     if !xj.is_finite() {
                         nonfinite = true;
                     }
-                    u_values[u_pos] = xj;
+
+                    *u_slot = xj;
+
                     if xj == T::ZERO {
                         continue;
                     }
+
                     let neg_xj = -xj;
-                    for l_pos in l_ptrs[j]..l_ptrs[j + 1] {
-                        let i = l_indices[l_pos].to_usize();
-                        p_work[i] =
-                            gemmstone_core::Arithmetic::mul_add(l_values[l_pos], neg_xj, p_work[i]);
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&l_idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let i = l_idx.to_usize();
+                        p_work[i] = gemmstone_core::Arithmetic::mul_add(lv, neg_xj, p_work[i]);
                     }
                 }
+
                 let diag = p_work[k];
                 p_work[k] = T::ZERO;
-                let diag_abs = diag.abs();
-                let l_start = l_ptrs[k];
-                let l_end = l_ptrs[k + 1];
-                let mut max_below = T::Real::ZERO;
-                nonfinite |= !diag.is_finite();
-                for &r_idx in &l_indices[l_start..l_end] {
-                    let a = p_work[r_idx.to_usize()].abs();
-                    if !a.is_finite() {
-                        nonfinite = true;
-                    } else if a > max_below {
-                        max_below = a;
-                    }
-                }
-                if nonfinite
-                    || diag == T::ZERO
-                    || diag_abs < min_piv
-                    || diag_abs < refac_tol * col_max
-                    || (max_below > T::Real::ZERO && diag_abs < piv_tol * max_below)
-                {
+
+                if nonfinite || !diag.is_finite() || diag == T::ZERO {
                     p_work[..n].fill(T::ZERO);
                     return Ok(true);
                 }
+
+                let diag_m = fast_mag(diag);
+                let col_fast_ok = fast_mag_in_range::<T>(diag_m, col_max_m, T::Real::ZERO, min_piv);
+
+                if col_fast_ok {
+                    if diag_m < min_piv_m || diag_m < refac_tol_m * col_max_m {
+                        p_work[..n].fill(T::ZERO);
+                        return Ok(true);
+                    }
+                } else {
+                    let diag_abs = diag.abs();
+                    let mut col_max = T::Real::ZERO;
+
+                    for &(src, _) in &scatter_pairs[c_start..c_end] {
+                        let a = mat_values[src as usize].abs();
+
+                        if a > col_max {
+                            col_max = a;
+                        }
+                    }
+
+                    if diag_abs < min_piv || diag_abs < refac_tol * col_max {
+                        p_work[..n].fill(T::ZERO);
+                        return Ok(true);
+                    }
+                }
+
                 u_diag[k] = diag;
                 let inv_diag = KernelScalar::div_fast(T::ONE, diag);
                 u_inv_diag[k] = safe_inv_diag_from(diag, inv_diag);
                 let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
-                for l_pos in l_start..l_end {
-                    let i = l_indices[l_pos].to_usize();
+
+                let l_start = l_ptrs[k];
+                let l_end = l_ptrs[k + 1];
+                let mut max_below_m = T::Real::ZERO;
+                let mut need_exact_below = !T::IS_REAL && !col_fast_ok;
+
+                for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                    .iter()
+                    .zip(&mut l_values[l_start..l_end])
+                {
+                    let i = r_idx.to_usize();
                     let xi = p_work[i];
                     p_work[i] = T::ZERO;
+
+                    if !xi.is_finite() {
+                        p_work[..n].fill(T::ZERO);
+                        return Ok(true);
+                    }
+
+                    let a = fast_mag(xi);
+
+                    if !a.is_finite() {
+                        need_exact_below = true;
+                    } else if a > max_below_m {
+                        max_below_m = a;
+                    }
+
                     let val = div_with_inv(xi, diag, inv_diag, use_mul);
+
                     if !val.is_finite() {
                         p_work[..n].fill(T::ZERO);
                         return Ok(true);
                     }
-                    l_values[l_pos] = val;
+
+                    *l_slot = val;
                 }
+
+                if need_exact_below
+                    || !fast_mag_in_range::<T>(diag_m, col_max_m, max_below_m, min_piv)
+                {
+                    let mut max_l_ratio = T::Real::ZERO;
+
+                    for &lv in &l_values[l_start..l_end] {
+                        let a = lv.abs();
+
+                        if !a.is_finite() {
+                            return Ok(true);
+                        }
+
+                        if a > max_l_ratio {
+                            max_l_ratio = a;
+                        }
+                    }
+
+                    if max_l_ratio > T::Real::ZERO && T::Real::ONE < piv_tol * max_l_ratio {
+                        return Ok(true);
+                    }
+                } else if max_below_m > T::Real::ZERO && diag_m < piv_tol_m * max_below_m {
+                    return Ok(true);
+                }
+
                 continue;
             }
 
