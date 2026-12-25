@@ -55,6 +55,7 @@ full = ["fixed", "dense", "sparse", "scheduler", "metal"]
 serde = [
     "gemmstone-core/serde",
     "gemmstone-matrix?/serde",
+    "gemmstone-kernels?/serde",
     "gemmstone-krylov?/serde",
     "gemmstone-dense?/serde",
     "gemmstone-sparse?/serde",

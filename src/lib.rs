@@ -34,10 +34,14 @@ pub mod views {
 
 /// Execution policy, checked scratch and optional scheduler capabilities.
 pub mod execution {
+    pub use gemmstone_core::accelerator::{
+        DeviceScheduler, device_scheduler, metal_disabled_by_env, register_device_scheduler,
+        register_metal_uma_probe, unified_memory_available,
+    };
     pub use gemmstone_core::{
         Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN, MatrixUnitGovernor,
         MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, Scratch, SolveWorkspace, StackReq,
-        fission_scratch_req_for_lanes,
+        default_matrix_governor, fission_scratch_req_for_lanes, register_default_matrix_governor,
     };
 
     #[cfg(feature = "scheduler")]
@@ -49,10 +53,9 @@ pub mod execution {
         PerfTierKind, PoolPartition, SchedulerPolicy, SchedulerStatsSnapshot, Sme2Governor,
         Sme2Permit, Sme2StatsSnapshot, TaskContext, ThreadPool, ThreadQos, WorkScheduler,
         current_ambient_cancel, current_ambient_priority, current_lane_cap, global_lane_cap,
-        is_ambient_cancelled, is_in_parallel_scope, metal_disabled_by_env,
-        recommended_performance_lanes, register_metal_uma_probe, set_current_thread_qos,
-        set_global_lane_cap, try_yield_one_pending_task, with_ambient_context, with_lane_cap,
-        with_serial_scope,
+        is_ambient_cancelled, is_in_parallel_scope, recommended_performance_lanes,
+        set_current_thread_qos, set_global_lane_cap, try_yield_one_pending_task,
+        with_ambient_context, with_lane_cap, with_serial_scope,
     };
 }
 
@@ -66,13 +69,15 @@ pub mod scalar {
 }
 
 pub use gemmstone_core::{
-    Accum, Accuracy, Arithmetic, Complex, Complex32, Complex64, ConjTrans, Conjugate, Diag,
-    Elementary, Equilibration, Executor, Factorization, Field, Float, IdentityPreconditioner,
-    Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp, Magnitude, MatrixLayout,
-    MatrixStorage, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One, OpSide,
-    Preconditioner, Real, RefinementReport, RefinementStatus, Scalar, Scratch, Shape, ShapeError,
-    Side, SolveError, SolveWorkspace, StackReq, Strides, StructureError, VectorView, VectorViewMut,
-    Zero, reduction,
+    Accum, Accuracy, Arithmetic, Complex, Complex32, Complex64, Conj, ConjTrans, Conjugate, Diag,
+    Elementary, Equilibration, Executor, Factorization, Field, Float, Givens,
+    IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp,
+    Magnitude, Major, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, MemBuffer, MemStack,
+    NumericError, One, OpSide, Preconditioner, Real, RefinementReport, RefinementStatus, Scalar,
+    Scratch, Shape, ShapeError, Side, SolveError, SolveWorkspace, StackReq, Strides,
+    StructureError, VectorView, VectorViewMut, Zero, componentwise_backward_error,
+    estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, reduction,
+    validate_backward_error,
 };
 
 #[cfg(feature = "dense")]
@@ -122,6 +127,6 @@ pub mod sparse {
 #[cfg(feature = "sparse")]
 pub use sparse::{
     BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, CompressedMat,
-    CompressedPattern, CompressedView, Coo, Major, PatternBuilder, PatternValues, SparseCholesky,
+    CompressedPattern, CompressedView, Coo, PatternBuilder, PatternValues, SparseCholesky,
     SparseError, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
 };
