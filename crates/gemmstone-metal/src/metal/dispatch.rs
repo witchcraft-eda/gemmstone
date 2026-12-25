@@ -4,6 +4,120 @@
 
 use super::{MetalBufferBinding, MetalBytesBinding, MetalContext, MetalError, MetalPipeline};
 
+/// Maximum inline constant payload accepted by `-[MTLComputeCommandEncoder setBytes:length:atIndex:]`.
+const MAX_SET_BYTES_LEN: usize = 4096;
+/// Required byte alignment for `-[MTLComputeCommandEncoder setThreadgroupMemoryLength:atIndex:]`.
+const THREADGROUP_MEM_ALIGN: usize = 16;
+/// Maximum argument table slot count (`0..31`) in Metal compute encoders.
+const MAX_BUFFER_ARG_INDEX: usize = 31;
+
+/// Validate Metal compute dispatch parameters on the Rust side before invoking `objc_msgSend`
+/// so invalid arguments return `Err(MetalError::InvalidArgument)` instead of throwing an
+/// Objective-C `NSException` across `extern "C"`.
+#[cfg_attr(not(all(target_vendor = "apple", not(miri))), allow(dead_code))]
+fn validate_dispatch_pass(
+    pass: &MetalDispatchSpec<'_>,
+    max_threadgroup_mem_bytes: usize,
+) -> Result<(), MetalError> {
+    if pass.grid.width == 0
+        || pass.grid.height == 0
+        || pass.grid.depth == 0
+        || pass.threadgroup.width == 0
+        || pass.threadgroup.height == 0
+        || pass.threadgroup.depth == 0
+    {
+        return Err(MetalError::InvalidArgument {
+            message: "zero Metal dispatch dimension".into(),
+        });
+    }
+    let tg_threads = pass
+        .threadgroup
+        .width
+        .checked_mul(pass.threadgroup.height)
+        .and_then(|xy| xy.checked_mul(pass.threadgroup.depth))
+        .ok_or_else(|| MetalError::InvalidArgument {
+            message: "Metal threadgroup size overflow".into(),
+        })?;
+    let max_tg = pass.pipeline.max_threads_per_threadgroup();
+    if tg_threads > max_tg {
+        return Err(MetalError::InvalidArgument {
+            message: format!(
+                "Metal threadgroup size {tg_threads} exceeds pipeline maximum {max_tg}"
+            ),
+        });
+    }
+    for b in pass.buffers {
+        if b.index >= MAX_BUFFER_ARG_INDEX {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal buffer index {} exceeds argument table limit {MAX_BUFFER_ARG_INDEX}",
+                    b.index
+                ),
+            });
+        }
+        if b.offset >= b.buffer.byte_len() || (b.offset > 0 && b.offset >= b.buffer.logical_bytes())
+        {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal buffer offset {} out of bounds (logical_bytes={}, byte_len={})",
+                    b.offset,
+                    b.buffer.logical_bytes(),
+                    b.buffer.byte_len()
+                ),
+            });
+        }
+    }
+    for c in pass.bytes {
+        if c.index >= MAX_BUFFER_ARG_INDEX {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal inline bytes index {} exceeds argument table limit {MAX_BUFFER_ARG_INDEX}",
+                    c.index
+                ),
+            });
+        }
+        if c.bytes.is_empty() || c.bytes.len() > MAX_SET_BYTES_LEN {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal setBytes length {} must be in 1..={MAX_SET_BYTES_LEN}",
+                    c.bytes.len()
+                ),
+            });
+        }
+    }
+    let mut total_tg_mem = 0usize;
+    for &(idx, len) in pass.threadgroup_mem {
+        if idx >= MAX_BUFFER_ARG_INDEX {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal threadgroup memory index {idx} exceeds argument table limit {MAX_BUFFER_ARG_INDEX}"
+                ),
+            });
+        }
+        if !len.is_multiple_of(THREADGROUP_MEM_ALIGN) {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal threadgroup memory length {len} must be a multiple of {THREADGROUP_MEM_ALIGN}"
+                ),
+            });
+        }
+        total_tg_mem =
+            total_tg_mem
+                .checked_add(len)
+                .ok_or_else(|| MetalError::InvalidArgument {
+                    message: "Metal threadgroup memory total length overflow".into(),
+                })?;
+        if max_threadgroup_mem_bytes > 0 && total_tg_mem > max_threadgroup_mem_bytes {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "Metal threadgroup memory {total_tg_mem} bytes exceeds device maximum {max_threadgroup_mem_bytes}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// 3D grid or threadgroup size matching Metal's `MTLSize`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,18 +243,9 @@ impl MetalContext {
         if passes.is_empty() {
             return self.dispatch_empty_noop();
         }
+        let max_tg_mem = self.max_threadgroup_memory_bytes();
         for pass in passes {
-            if pass.grid.width == 0
-                || pass.grid.height == 0
-                || pass.grid.depth == 0
-                || pass.threadgroup.width == 0
-                || pass.threadgroup.height == 0
-                || pass.threadgroup.depth == 0
-            {
-                return Err(MetalError::InvalidArgument {
-                    message: "zero Metal dispatch dimension".into(),
-                });
-            }
+            validate_dispatch_pass(pass, max_tg_mem)?;
         }
 
         if arbiter.slice_budget(priority).is_none() {
@@ -280,5 +385,169 @@ impl MetalContext {
         _threadgroup_threads: usize,
     ) -> Result<(), MetalError> {
         Err(MetalError::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_batch_validates_set_bytes_tgmem_threadgroup_and_buffer_offsets() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        let kernels = crate::MetalCoreKernels::global().expect("compile core MSL kernels");
+        let buf_x = ctx.alloc_shared::<f32>(16).expect("alloc x");
+        let buf_y = ctx.alloc_shared::<f32>(16).expect("alloc y");
+        let params = crate::AxpbyParams {
+            n: 16,
+            alpha: 1.0,
+            beta: 0.0,
+            _pad: 0,
+        };
+        let valid_buffers = [
+            MetalBufferBinding::new(0, &buf_x),
+            MetalBufferBinding::new(1, &buf_y),
+        ];
+        let valid_bytes = [MetalBytesBinding::from_pod(2, &params)];
+
+        // 1. setBytes > 4096 bytes must fail before objc_msgSend.
+        let oversized_bytes = vec![0u8; MAX_SET_BYTES_LEN + 1];
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &[MetalBytesBinding::new(2, &oversized_bytes)],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(16),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 2. Empty setBytes must fail before objc_msgSend.
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &[MetalBytesBinding::new(2, &[])],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(16),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 3. Unaligned threadgroup_mem (not a multiple of 16 bytes) must fail.
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &valid_bytes,
+                threadgroup_mem: &[(0, 12)],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(16),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 4. Oversized threadgroup_mem exceeding device maximum must fail.
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &valid_bytes,
+                threadgroup_mem: &[(0, 1024 * 1024)],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(16),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 5. Threadgroup volume exceeding pipeline max_threads_per_threadgroup must fail.
+        let max_tg = kernels.vec_axpby_f32.max_threads_per_threadgroup();
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &valid_bytes,
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(max_tg + 1),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 6. 3D threadgroup product exceeding pipeline max must fail.
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &valid_buffers,
+                bytes: &valid_bytes,
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize {
+                    width: 32,
+                    height: 32,
+                    depth: 2,
+                },
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
+
+        // 7. Out-of-bounds buffer offsets (at logical_bytes or byte_len) must fail.
+        for bad_offset in [
+            buf_x.logical_bytes(),
+            buf_x.byte_len(),
+            buf_x.byte_len() + 16,
+        ] {
+            let err = unsafe {
+                ctx.execute_batch(&[MetalDispatchSpec {
+                    pipeline: &kernels.vec_axpby_f32,
+                    buffers: &[
+                        MetalBufferBinding::with_offset(0, &buf_x, bad_offset),
+                        MetalBufferBinding::new(1, &buf_y),
+                    ],
+                    bytes: &valid_bytes,
+                    threadgroup_mem: &[],
+                    dispatch_by_threadgroups: false,
+                    grid: MtlSize::new_1d(16),
+                    threadgroup: MtlSize::new_1d(16),
+                }])
+            }
+            .unwrap_err();
+            assert!(matches!(err, MetalError::InvalidArgument { .. }));
+        }
+
+        // 8. Argument index out of Metal's 31-slot table must fail.
+        let err = unsafe {
+            ctx.execute_batch(&[MetalDispatchSpec {
+                pipeline: &kernels.vec_axpby_f32,
+                buffers: &[
+                    MetalBufferBinding::new(MAX_BUFFER_ARG_INDEX, &buf_x),
+                    MetalBufferBinding::new(1, &buf_y),
+                ],
+                bytes: &valid_bytes,
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(16),
+                threadgroup: MtlSize::new_1d(16),
+            }])
+        }
+        .unwrap_err();
+        assert!(matches!(err, MetalError::InvalidArgument { .. }));
     }
 }

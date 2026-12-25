@@ -63,20 +63,28 @@ mod imp {
     static METAL_SINGLETON: OnceLock<Option<MetalContext>> = OnceLock::new();
 
     impl MetalContext {
+        fn probe_uma() -> bool {
+            if metal_disabled_by_env() {
+                return false;
+            }
+            METAL_SINGLETON
+                .get_or_init(Self::init_device)
+                .as_ref()
+                .is_some_and(Self::has_unified_memory)
+        }
+
         /// Return the global Metal context if Apple Metal is available and not disabled by
         /// `GEMMSTONE_DISABLE_METAL=1` (or legacy alias `EDA_DISABLE_METAL=1`).
         #[inline]
         pub fn global() -> Option<&'static Self> {
+            // Always register the UMA probe (even when Metal is disabled by env or
+            // `MTLCreateSystemDefaultDevice()` returns null on headless macOS VMs) so
+            // `gemmstone_core::accelerator::unified_memory_available()` accurately reports `false`.
+            gemmstone_core::accelerator::register_metal_uma_probe(Self::probe_uma);
             if metal_disabled_by_env() {
                 return None;
             }
-            let ctx = METAL_SINGLETON.get_or_init(Self::init_device).as_ref();
-            if ctx.is_some() {
-                gemmstone_core::accelerator::register_metal_uma_probe(|| {
-                    Self::global().is_some_and(Self::has_unified_memory)
-                });
-            }
-            ctx
+            METAL_SINGLETON.get_or_init(Self::init_device).as_ref()
         }
 
         /// True if Metal GPU execution is available and enabled.
@@ -115,6 +123,11 @@ mod imp {
         #[inline]
         pub fn recommended_max_working_set_size(&self) -> u64 {
             self.info.recommended_max_working_set_bytes
+        }
+
+        #[inline]
+        pub(in crate::metal) fn max_threadgroup_memory_bytes(&self) -> usize {
+            self.info.max_threadgroup_memory_bytes
         }
 
         /// Allocate a `16 KiB`-page-aligned `MTLResourceStorageModeShared` buffer.
@@ -267,6 +280,7 @@ mod imp {
         /// Return `None` on targets without Metal.
         #[inline]
         pub fn global() -> Option<&'static Self> {
+            gemmstone_core::accelerator::register_metal_uma_probe(|| false);
             None
         }
 

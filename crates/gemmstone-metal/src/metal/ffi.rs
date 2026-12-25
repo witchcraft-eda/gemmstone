@@ -109,6 +109,14 @@ mod apple {
     }
 
     #[inline]
+    unsafe fn responds_to_selector(obj: Id, target: Sel) -> bool {
+        // SAFETY: `-[NSObject respondsToSelector:]` takes `(Id, Sel, Sel) -> BOOL (i8)`.
+        let f: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel(b"respondsToSelector:\0"), target) != 0 }
+    }
+
+    #[inline]
     unsafe fn objc_release(obj: Id) {
         if !obj.is_null() {
             // SAFETY: Releases one retained Objective-C reference on a non-null object.
@@ -199,6 +207,7 @@ mod apple {
         pub(in crate::metal) name: String,
         pub(in crate::metal) unified_memory: bool,
         pub(in crate::metal) recommended_max_working_set_bytes: u64,
+        pub(in crate::metal) max_threadgroup_memory_bytes: usize,
     }
 
     /// Retained `MTLLibrary` handle released automatically on drop.
@@ -305,13 +314,33 @@ mod apple {
                 unsafe { objc_release(device) };
                 return None;
             }
-            // SAFETY: Standard read-only `MTLDevice` property selectors.
-            let (name, unified_memory, recommended_max_working_set_bytes) = unsafe {
+            // SAFETY: Standard read-only `MTLDevice` property selectors, guarded with
+            // `respondsToSelector:` for optional/versioned properties so missing selectors
+            // never throw an Objective-C `NSInvalidArgumentException`.
+            let (
+                name,
+                unified_memory,
+                recommended_max_working_set_bytes,
+                max_threadgroup_memory_bytes,
+            ) = unsafe {
                 let name_ns = msg_id(device, sel(b"name\0"));
+                let sel_uma = sel(b"hasUnifiedMemory\0");
+                let unified_memory = if responds_to_selector(device, sel_uma) {
+                    msg_bool(device, sel_uma)
+                } else {
+                    false
+                };
+                let sel_tg_mem = sel(b"maxThreadgroupMemoryLength\0");
+                let max_tg_mem = if responds_to_selector(device, sel_tg_mem) {
+                    msg_usize(device, sel_tg_mem)
+                } else {
+                    32 * 1024
+                };
                 (
                     nsstring_to_string(name_ns),
-                    msg_bool(device, sel(b"hasUnifiedMemory\0")),
+                    unified_memory,
                     msg_u64(device, sel(b"recommendedMaxWorkingSetSize\0")),
+                    max_tg_mem,
                 )
             };
             Some((
@@ -320,6 +349,7 @@ mod apple {
                     name,
                     unified_memory,
                     recommended_max_working_set_bytes,
+                    max_threadgroup_memory_bytes,
                 },
             ))
         }

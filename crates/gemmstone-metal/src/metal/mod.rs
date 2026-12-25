@@ -194,6 +194,9 @@ kernel void metal_smoke_fma(
             assert!(MetalContext::global().is_none());
             assert!(!MetalContext::is_available());
             assert!(SharedMetalArena::global().is_none());
+            // Calling `MetalContext::global()` must register the UMA probe even when it
+            // returns `None` so `unified_memory_available()` accurately reports `false`.
+            assert!(!gemmstone_core::accelerator::unified_memory_available());
             return;
         }
         let exe = std::env::current_exe().expect("test binary path");
