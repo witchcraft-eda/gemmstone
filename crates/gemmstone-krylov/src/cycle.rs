@@ -184,7 +184,11 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
         };
         let n = self.work.len();
         let start = self.steps_done() * n;
-        apply(v, &mut self.directions[start..start + n], self.work)?;
+        let z = &mut self.directions[start..start + n];
+        apply(v, z, self.work)?;
+        if z.iter().any(|val| !val.is_finite()) {
+            return Err(SolveError::NonFinite);
+        }
         self.basis.advance_step(self.work).map(Some)
     }
 
@@ -409,6 +413,25 @@ mod tests {
             assert_eq!(out, [3., 4.]);
             c.write_candidate(&[2., 4.], &mut out).unwrap();
             assert_eq!(out, [3., 4.]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn flexible_cycle_rejects_nonfinite_preconditioned_z() {
+        let mut buffer = MemBuffer::new(FlexibleArnoldiCycle::<f64>::scratch_req(2, 2));
+        FlexibleArnoldiCycle::with(2, 2, &[1., 0.], MemStack::new(&mut buffer), |cycle, _| {
+            let c = cycle.unwrap();
+            let err = c
+                .advance(|_v, z, w| {
+                    z.copy_from_slice(&[f64::NAN, 1.0]);
+                    // Finite `w` despite non-finite `z` must still fail with `NonFinite`.
+                    w.copy_from_slice(&[1.0, 2.0]);
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err, SolveError::NonFinite);
+            assert_eq!(c.steps_done(), 0);
         })
         .unwrap();
     }
