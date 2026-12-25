@@ -574,10 +574,7 @@ impl<'s, C> Dispatch<'s, C> {
 
         // SAFETY: index 0 exclusively touches `left`/`out_a`, index 1 exclusively touches
         // `right`/`out_b`, and `par_for_each_with_options` joins all workers before reading outputs.
-        unsafe impl<A: Send, B: Send, E: Send, FA: Send, FB: Send> Sync
-            for TryJoinState<A, B, E, FA, FB>
-        {
-        }
+        unsafe impl<A: Send, B: Send, E: Send, FA: Send, FB: Send> Sync for TryJoinState<A, B, E, FA, FB> {}
 
         let state = TryJoinState {
             left: UnsafeCell::new(Some(left)),
@@ -1189,8 +1186,7 @@ impl<'s, Init, C> LaneDispatch<'s, Init, C> {
 mod tests {
     use crate::scheduler::tests::test_policy;
     use crate::scheduler::{
-        CancelToken, Cancelled, GenerationEpoch, WorkScheduler, is_ambient_cancelled,
-        with_lane_cap,
+        CancelToken, Cancelled, GenerationEpoch, WorkScheduler, is_ambient_cancelled, with_lane_cap,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -1336,13 +1332,7 @@ mod tests {
         let cancelled = sched
             .interactive()
             .cancel(CancelToken::flag(flag))
-            .reduce_ordered(
-                &values,
-                37,
-                || 0.0_f64,
-                |acc, &v, _| acc + v,
-                |a, b| a + b,
-            );
+            .reduce_ordered(&values, 37, || 0.0_f64, |acc, &v, _| acc + v, |a, b| a + b);
         assert_eq!(cancelled, Err(Cancelled));
     }
 
@@ -1352,13 +1342,10 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let tok = CancelToken::flag(Arc::clone(&flag));
 
-        let (a, b) = sched
-            .interactive()
-            .cancel(tok.clone())
-            .join(
-                || (1..=100).sum::<usize>(),
-                || (!is_ambient_cancelled(), 42usize),
-            );
+        let (a, b) = sched.interactive().cancel(tok.clone()).join(
+            || (1..=100).sum::<usize>(),
+            || (!is_ambient_cancelled(), 42usize),
+        );
         assert_eq!(a, 5050);
         assert_eq!(b, (true, 42));
 
