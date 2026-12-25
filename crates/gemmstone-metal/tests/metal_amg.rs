@@ -65,6 +65,7 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
         rtol: 1e-12,
         atol: 1e-15,
         restart: 0,
+        ..IterativeOptions::default()
     };
 
     // 1. CPU FP32 AMG + FP64 outer MixedPcg reference
@@ -273,6 +274,7 @@ fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
         rtol: 1e-10,
         atol: 1e-14,
         restart: 0,
+        ..IterativeOptions::default()
     };
     let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 256);
     let mut x = vec![0.0_f64; n];

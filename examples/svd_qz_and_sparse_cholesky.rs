@@ -267,6 +267,7 @@ fn run_gmres_ilu0() -> Result<(usize, f64), Box<dyn std::error::Error>> {
         rtol: 1e-13,
         atol: 0.0,
         restart: 12,
+        ..IterativeOptions::default()
     };
     let mut rhs = vec![0.0_f64; n];
     rhs[0] = 1.0;
@@ -285,7 +286,7 @@ fn run_gmres_ilu0() -> Result<(usize, f64), Box<dyn std::error::Error>> {
         VectorViewMut::from_slice(&mut x),
         opts,
         Executor::Seq,
-        MemStack::new(&mut scratch).into(),
+        MemStack::new(&mut scratch),
     )?;
     assert!(outcome.is_converged());
     let berr = sparse_componentwise_backward_error(

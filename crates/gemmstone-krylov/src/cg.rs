@@ -1,7 +1,7 @@
 //! Preconditioned Conjugate Gradient (`Cg`) for real SPD and complex HPD linear operators.
 use crate::{
     IterativeOptions, IterativeOutcome, MaxGain, TerminationReason, check_hermitian_positive,
-    inner_product_scaled_with_norms, norm2, view_norm2,
+    inner_product_scaled_with_norms, stopping_norm, view_stopping_norm,
 };
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
@@ -58,7 +58,7 @@ impl Cg {
             });
         }
 
-        let b_norm = view_norm2(rhs);
+        let b_norm = view_stopping_norm(rhs, options.norm);
         if !b_norm.is_finite()
             || rhs.iter().any(|v| !v.is_finite())
             || x.as_view().iter().any(|v| !v.is_finite())
@@ -85,7 +85,7 @@ impl Cg {
             exec,
             stack,
         )?;
-        let mut res_norm = norm2(&r);
+        let mut res_norm = stopping_norm(&r, options.norm);
         if !res_norm.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
@@ -192,7 +192,7 @@ impl Cg {
                 });
             }
 
-            res_norm = norm2(&r);
+            res_norm = stopping_norm(&r, options.norm);
             if !res_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -213,7 +213,7 @@ impl Cg {
                     exec,
                     stack,
                 )?;
-                res_norm = norm2(&r);
+                res_norm = stopping_norm(&r, options.norm);
                 if !res_norm.is_finite() || x.as_view().iter().any(|v| !v.is_finite()) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,

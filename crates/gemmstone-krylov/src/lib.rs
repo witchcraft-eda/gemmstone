@@ -5,37 +5,56 @@ mod arnoldi;
 mod bicgstab;
 mod cg;
 pub mod cycle;
+mod fcg;
 mod fgmres;
 mod gmres;
 mod minres;
+mod mixed;
 mod plan;
 
 use gemmstone_core::{Float, KernelReal, KernelScalar, Magnitude, Scaled, Zero};
 
 pub use bicgstab::BiCgStab;
 pub use cg::Cg;
+pub use fcg::FlexibleCg;
 pub use fgmres::Fgmres;
 pub use gemmstone_matrix::Col;
 pub use gmres::Gmres;
 pub use minres::Minres;
+pub use mixed::{DiagonalScaling, MixedPrecisionPreconditioner, MixedPrecisionScalar};
 pub use plan::{KrylovConfig, KrylovError, KrylovMethod, KrylovPlan};
+
+/// Norm used to evaluate right-hand side and residual magnitudes in stopping checks.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoppingNorm {
+    /// Euclidean 2-norm `||v||_2` (default).
+    #[default]
+    L2,
+    /// Infinity (maximum-magnitude) norm `||v||_∞ = max_i |v_i|`.
+    LInf,
+}
 
 /// Stopping criteria for runtime method selection and one-shot solves.
 ///
-/// For repeated solves, configure the method directly with [`Gmres::new`]
-/// or [`Cg::new`] and call [`KrylovConfig::prepare`].
+/// For repeated solves, configure the method directly with [`Gmres::new`],
+/// [`Cg::new`], or [`FlexibleCg::new`] and call [`KrylovConfig::prepare`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IterativeOptions<R: KernelReal> {
     /// Maximum number of iterations (for GMRES, total inner Arnoldi iterations).
     /// Zero checks the initial residual without applying the preconditioner.
     pub max_iterations: usize,
-    /// Relative residual tolerance: converge when `||b - A x||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Relative residual tolerance: converge when `||b - A x|| <= max(atol, rtol * ||b||)`
+    /// in the norm selected by [`Self::norm`].
     pub rtol: R,
     /// Absolute residual tolerance floor.
     pub atol: R,
     /// Restart Krylov subspace dimension (positive for [`Gmres`] and [`Fgmres`], ignored by other methods).
     pub restart: usize,
+    /// Residual norm used for stopping checks (defaults to [`StoppingNorm::L2`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub norm: StoppingNorm,
 }
 
 impl<R: KernelReal> Default for IterativeOptions<R> {
@@ -45,7 +64,45 @@ impl<R: KernelReal> Default for IterativeOptions<R> {
             rtol: R::EPSILON.sqrt(),
             atol: R::ZERO,
             restart: 30,
+            norm: StoppingNorm::L2,
         }
+    }
+}
+
+impl<R: KernelReal> IterativeOptions<R> {
+    /// Return a copy with `max_iterations` updated.
+    #[inline]
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Return a copy with `rtol` updated.
+    #[inline]
+    pub fn with_rtol(mut self, rtol: R) -> Self {
+        self.rtol = rtol;
+        self
+    }
+
+    /// Return a copy with `atol` updated.
+    #[inline]
+    pub fn with_atol(mut self, atol: R) -> Self {
+        self.atol = atol;
+        self
+    }
+
+    /// Return a copy with `restart` updated.
+    #[inline]
+    pub fn with_restart(mut self, restart: usize) -> Self {
+        self.restart = restart;
+        self
+    }
+
+    /// Return a copy with the stopping [`StoppingNorm`] updated.
+    #[inline]
+    pub fn with_norm(mut self, norm: StoppingNorm) -> Self {
+        self.norm = norm;
+        self
     }
 }
 
@@ -249,6 +306,48 @@ pub fn norm2<T: KernelScalar>(v: &[T]) -> T::Real {
 }
 pub(crate) fn view_norm2<T: KernelScalar>(v: gemmstone_core::VectorView<'_, T>) -> T::Real {
     gemmstone_core::reduction::norm2(v, gemmstone_core::Accuracy::Fast)
+}
+
+/// Infinity norm `max_i |v_i|` with `NaN` taking precedence over infinity.
+pub fn norm_inf<T: KernelScalar>(v: &[T]) -> T::Real {
+    view_norm_inf(gemmstone_core::VectorView::from_slice(v))
+}
+
+pub(crate) fn view_norm_inf<T: KernelScalar>(v: gemmstone_core::VectorView<'_, T>) -> T::Real {
+    let mut max_val = T::Real::ZERO;
+    let mut saw_nan = false;
+    for x in v.iter() {
+        let a = x.abs();
+        if a.is_nan() {
+            saw_nan = true;
+        } else if a > max_val {
+            max_val = a;
+        }
+    }
+    if saw_nan {
+        T::Real::from_f64(f64::NAN)
+    } else {
+        max_val
+    }
+}
+
+#[inline]
+pub(crate) fn stopping_norm<T: KernelScalar>(v: &[T], norm: StoppingNorm) -> T::Real {
+    match norm {
+        StoppingNorm::L2 => norm2(v),
+        StoppingNorm::LInf => norm_inf(v),
+    }
+}
+
+#[inline]
+pub(crate) fn view_stopping_norm<T: KernelScalar>(
+    v: gemmstone_core::VectorView<'_, T>,
+    norm: StoppingNorm,
+) -> T::Real {
+    match norm {
+        StoppingNorm::L2 => view_norm2(v),
+        StoppingNorm::LInf => view_norm_inf(v),
+    }
 }
 #[cfg(test)]
 mod tests {

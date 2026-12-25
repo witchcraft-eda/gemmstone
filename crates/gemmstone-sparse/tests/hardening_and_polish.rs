@@ -7,7 +7,7 @@ use gemmstone_core::Factorization;
 use gemmstone_core::StructureError;
 use gemmstone_core::{
     Complex, Executor, KernelReal, KernelScalar, Layout, MatrixViewMut, MemBuffer, MemStack,
-    StackReq, VectorView, VectorViewMut,
+    VectorView, VectorViewMut,
 };
 use gemmstone_dense::Mat;
 use gemmstone_krylov::{
@@ -340,6 +340,7 @@ where
         },
         atol: R::ZERO,
         restart: 30,
+        ..IterativeOptions::default()
     };
     let mut buf = MemBuffer::new(Cg::scratch_req(&mat, &id, Executor::Seq));
     let out = Cg::solve_in_place(
@@ -349,7 +350,7 @@ where
         VectorViewMut::from_slice(&mut x),
         opts,
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(
@@ -375,7 +376,7 @@ where
         VectorViewMut::from_slice(&mut x2),
         opts,
         Executor::Seq,
-        MemStack::new(&mut buf2).into(),
+        MemStack::new(&mut buf2),
     )
     .unwrap();
     assert_eq!(
@@ -427,36 +428,40 @@ fn krylov_solvers_guard_entry_rhs_x_and_preconditioner_nan_outputs() {
     let opts = IterativeOptions::default();
     let mut mem = MemBuffer::new(
         Cg::scratch_req(&a, &poison, Executor::Seq)
+            .or(gemmstone_krylov::FlexibleCg::scratch_req(
+                &a,
+                &poison,
+                Executor::Seq,
+            ))
             .or(Gmres::scratch_req(&a, &poison, opts.restart, Executor::Seq))
             .or(BiCgStab::scratch_req(&a, &poison, Executor::Seq))
-            .or(Fgmres::scratch_req::<f64>(
-                2,
+            .or(Fgmres::scratch_req(
+                &a,
+                &poison,
                 opts.restart,
-                StackReq::EMPTY,
-                StackReq::EMPTY,
+                Executor::Seq,
             )),
     );
 
-    // 1. Non-finite rhs on entry -> NonFinite across Cg, Gmres, BiCgStab, Fgmres
-    let id_dyn: &dyn Preconditioner<f64> = &id;
-    let poison_dyn: &dyn Preconditioner<f64> = &poison;
-    for solve in [
-        Cg::solve_in_place,
-        Gmres::solve_in_place,
-        BiCgStab::solve_in_place,
-        Fgmres::solve_in_place,
+    // 1. Non-finite rhs on entry -> NonFinite across Cg, FlexibleCg, Gmres, BiCgStab, Fgmres
+    for method in [
+        gemmstone_krylov::KrylovMethod::Cg,
+        gemmstone_krylov::KrylovMethod::FlexibleCg,
+        gemmstone_krylov::KrylovMethod::Gmres,
+        gemmstone_krylov::KrylovMethod::BiCgStab,
+        gemmstone_krylov::KrylovMethod::Fgmres,
     ] {
         let mut x = [0.0, 0.0];
-        let out = solve(
-            &a,
-            id_dyn,
-            VectorView::from_slice(&[1.0, f64::NAN]),
-            VectorViewMut::from_slice(&mut x),
-            opts,
-            Executor::Seq,
-            MemStack::new(&mut mem).into(),
-        )
-        .unwrap();
+        let out = method
+            .prepare(&a, &id, opts)
+            .unwrap()
+            .solve_in_place(
+                VectorView::from_slice(&[1.0, f64::NAN]),
+                VectorViewMut::from_slice(&mut x),
+                Executor::Seq,
+                MemStack::new(&mut mem),
+            )
+            .unwrap();
         assert!(matches!(
             out,
             IterativeOutcome::NotConverged {
@@ -468,16 +473,16 @@ fn krylov_solvers_guard_entry_rhs_x_and_preconditioner_nan_outputs() {
 
         // 2. Poison preconditioner output z[1] = NaN -> NonFinite (never Converged with NaN in x!)
         let mut x_p = [0.0, 0.0];
-        let out_p = solve(
-            &a,
-            poison_dyn,
-            VectorView::from_slice(&[1.0, 0.0]),
-            VectorViewMut::from_slice(&mut x_p),
-            opts,
-            Executor::Seq,
-            MemStack::new(&mut mem).into(),
-        )
-        .unwrap();
+        let out_p = method
+            .prepare(&a, &poison, opts)
+            .unwrap()
+            .solve_in_place(
+                VectorView::from_slice(&[1.0, 0.0]),
+                VectorViewMut::from_slice(&mut x_p),
+                Executor::Seq,
+                MemStack::new(&mut mem),
+            )
+            .unwrap();
         assert!(
             matches!(
                 out_p,
@@ -486,7 +491,7 @@ fn krylov_solvers_guard_entry_rhs_x_and_preconditioner_nan_outputs() {
                     ..
                 }
             ),
-            "solver failed to reject NaN preconditioner output: {out_p:?}"
+            "solver {method:?} failed to reject NaN preconditioner output: {out_p:?}"
         );
     }
 
@@ -1321,11 +1326,11 @@ fn fgmres_and_mixed_pcg_report_exact_mismatched_lengths_and_harmonized_option_va
     coo.push(1, 1, 3.0);
     let (a, _) = coo.compile_csr().unwrap();
     let opts = IterativeOptions::default();
-    let mut buf = MemBuffer::new(Fgmres::scratch_req::<f64>(
-        2,
+    let mut buf = MemBuffer::new(Fgmres::scratch_req(
+        &a,
+        &IdentityPreconditioner::new(2),
         opts.restart,
-        StackReq::EMPTY,
-        StackReq::EMPTY,
+        Executor::Seq,
     ));
 
     let mut x_long = [0.0; 3];
@@ -1337,7 +1342,7 @@ fn fgmres_and_mixed_pcg_report_exact_mismatched_lengths_and_harmonized_option_va
             VectorViewMut::from_slice(&mut x_long),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ),
         Err(gemmstone_core::SolveError::DimensionMismatch {
             expected: (2, 1),

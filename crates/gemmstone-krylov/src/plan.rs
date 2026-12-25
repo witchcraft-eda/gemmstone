@@ -1,11 +1,12 @@
 //! Checked Krylov configuration and reusable matrix-free solves.
 use super::{
-    BiCgStab, Cg, Fgmres, Gmres, IterativeOptions, IterativeOutcome, Minres, NonConvergence,
-    TerminationReason, norm2, view_norm2,
+    BiCgStab, Cg, Fgmres, FlexibleCg, Gmres, IterativeOptions, IterativeOutcome, Minres,
+    NonConvergence, StoppingNorm, TerminationReason, stopping_norm, view_stopping_norm,
 };
 use gemmstone_core::{
-    Accum, Arithmetic, Executor, Float, KernelReal, KernelScalar, LANE_ALIGN, LinOp, MemBuffer,
-    MemStack, Preconditioner, Scratch, SolveError, StackReq, VectorView, VectorViewMut, Zero,
+    Accum, Arithmetic, ExecContext, Executor, Float, KernelReal, KernelScalar, LANE_ALIGN, LinOp,
+    MemBuffer, MemStack, Preconditioner, Scratch, SolveError, StackReq, VectorView, VectorViewMut,
+    Zero,
 };
 use gemmstone_matrix::Col;
 
@@ -25,6 +26,9 @@ pub enum KrylovError<R: KernelReal> {
 pub enum KrylovMethod {
     /// Conjugate gradients for positive definite systems.
     Cg,
+    /// Flexible conjugate gradients (`FCG(1)`) for positive definite systems with variable or
+    /// mixed-precision preconditioners.
+    FlexibleCg,
     /// Minimum residual for symmetric or Hermitian systems.
     Minres,
     /// Stabilized biconjugate gradients.
@@ -108,7 +112,7 @@ pub(super) fn check_initial_guess<T: KernelScalar>(
         });
     }
 
-    let b_norm = view_norm2(rhs);
+    let b_norm = view_stopping_norm(rhs, options.norm);
     if !b_norm.is_finite() || rhs.iter().any(|v| !v.is_finite()) || x.iter().any(|v| !v.is_finite())
     {
         return Ok(IterativeOutcome::NotConverged {
@@ -128,7 +132,7 @@ pub(super) fn check_initial_guess<T: KernelScalar>(
         exec,
         stack,
     )?;
-    let residual = norm2(&r);
+    let residual = stopping_norm(&r, options.norm);
 
     if residual.is_finite() && residual <= tolerance {
         return Ok(IterativeOutcome::Converged {
@@ -208,6 +212,12 @@ impl<R: KernelReal, const RESTARTED: bool> KrylovConfig<R, RESTARTED> {
         self
     }
 
+    /// Set the residual norm used for stopping checks.
+    pub fn stopping_norm(mut self, norm: StoppingNorm) -> Self {
+        self.options.norm = norm;
+        self
+    }
+
     /// Validate the solver and borrow the operator and preconditioner for repeated solves.
     pub fn prepare<
         'a,
@@ -266,15 +276,11 @@ impl KrylovMethod {
 
         match self {
             Self::Cg => Cg::scratch_req(op, precond, exec),
+            Self::FlexibleCg => FlexibleCg::scratch_req(op, precond, exec),
             Self::Minres => Minres::scratch_req(op, precond, exec),
             Self::BiCgStab => BiCgStab::scratch_req(op, precond, exec),
             Self::Gmres => Gmres::scratch_req(op, precond, options.cycle_len(), exec),
-            Self::Fgmres => Fgmres::scratch_req::<T>(
-                op.nrows(),
-                options.cycle_len(),
-                op.apply_scratch_req(exec),
-                precond.apply_scratch_req(exec),
-            ),
+            Self::Fgmres => Fgmres::scratch_req(op, precond, options.cycle_len(), exec),
         }
     }
 }
@@ -315,6 +321,18 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
         self.solve_in_place(rhs, x, workspace.executor(), workspace.scratch())
     }
 
+    /// Solve in place using a borrowed [`ExecContext`] (e.g., `&mut SolveWorkspace`,
+    /// `&mut MemBuffer`, `&mut MemStack`, or `(exec, scratch)`), retaining the initial guess.
+    pub fn solve_with_context<'c>(
+        &self,
+        rhs: VectorView<'_, T>,
+        x: VectorViewMut<'_, T>,
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<IterativeOutcome<T::Real>, SolveError> {
+        let ctx = ctx.into();
+        self.solve_in_place(rhs, x, ctx.exec, ctx.scratch)
+    }
+
     /// Use the supplied initial guess, returning the final iterate and convergence diagnostics.
     pub fn solve_in_place<'s>(
         &self,
@@ -335,6 +353,7 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
 
         let solve = match self.method {
             KrylovMethod::Cg => Cg::solve_inner::<T, A, P>,
+            KrylovMethod::FlexibleCg => FlexibleCg::solve_inner::<T, A, P>,
             KrylovMethod::Minres => Minres::solve_inner::<T, A, P>,
             KrylovMethod::BiCgStab => BiCgStab::solve_inner::<T, A, P>,
             KrylovMethod::Gmres => Gmres::solve_inner::<T, A, P>,
@@ -359,6 +378,7 @@ macro_rules! solver {
             /// Solve from the initial guess in `x` with checked fixed or growable scratch.
             #[allow(clippy::too_many_arguments)]
             pub fn solve_in_place<
+                's,
                 T: KernelScalar,
                 A: LinOp<T> + ?Sized,
                 P: Preconditioner<T> + ?Sized,
@@ -369,7 +389,7 @@ macro_rules! solver {
                 x: VectorViewMut<'_, T>,
                 options: IterativeOptions<T::Real>,
                 exec: Executor<'_>,
-                scratch: Scratch<'_>,
+                scratch: impl Into<Scratch<'s>>,
             ) -> Result<IterativeOutcome<T::Real>, SolveError> {
                 exec.check_cancelled()?;
                 KrylovMethod::$solver
@@ -394,6 +414,7 @@ macro_rules! solver {
 }
 
 solver!(Cg, false);
+solver!(FlexibleCg, false);
 solver!(Minres, false);
 solver!(BiCgStab, false);
 solver!(Gmres, true);
@@ -414,6 +435,7 @@ mod tests {
 
         for method in [
             KrylovMethod::Cg,
+            KrylovMethod::FlexibleCg,
             KrylovMethod::Minres,
             KrylovMethod::BiCgStab,
             KrylovMethod::Gmres,
@@ -425,6 +447,7 @@ mod tests {
                     rtol: 1e200,
                     atol: 0.0,
                     restart: 2,
+                    ..IterativeOptions::default()
                 };
                 let plan = method.prepare(&a, &precond, opts).unwrap();
                 let mut x = [0.0_f64; 2];
@@ -455,6 +478,7 @@ mod tests {
             rtol: 1e-12,
             atol: 0.0,
             restart: 1,
+            ..IterativeOptions::default()
         };
 
         let (_, gmres_out) = KrylovMethod::Gmres

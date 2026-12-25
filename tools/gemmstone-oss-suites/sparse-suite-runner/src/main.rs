@@ -909,6 +909,7 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
                 rtol: 1e-10,
                 atol: 0.0,
                 restart: 30,
+                ..IterativeOptions::default()
             };
             let mut kbuf = MemBuffer::new(Cg::scratch_req(&csr.as_view(), &jac, Executor::Seq));
             match Cg::solve_in_place(
@@ -918,7 +919,7 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
                 VectorViewMut::from_slice(&mut x),
                 opts,
                 Executor::Seq,
-                MemStack::new(&mut kbuf).into(),
+                MemStack::new(&mut kbuf),
             ) {
                 Ok(out) if out.is_converged() => {
                     let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -948,6 +949,7 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
             rtol: 1e-9,
             atol: 0.0,
             restart: 30,
+            ..IterativeOptions::default()
         };
         let id = gemmstone::sparse::IdentityPreconditioner::new(n);
         let mut kbuf = MemBuffer::new(Minres::scratch_req(&csr.as_view(), &id, Executor::Seq));
@@ -958,7 +960,7 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         ) {
             Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -1029,6 +1031,7 @@ fn test_mixed_pcg_real(
         rtol: 1e-10,
         atol: 0.0,
         restart: 30,
+        ..IterativeOptions::default()
     };
 
     for (tag, prec) in [
@@ -1099,6 +1102,7 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
         rtol: 1e-10,
         atol: 0.0,
         restart: 40.min(n),
+        ..IterativeOptions::default()
     };
 
     if let Ok(ilu0) = Ilu0Preconditioner::factor(csr.as_view()) {
@@ -1116,7 +1120,7 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ) {
             if out.is_converged() {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -1151,7 +1155,7 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ) {
             if out.is_converged() {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -1175,7 +1179,7 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut bbuf).into(),
+            MemStack::new(&mut bbuf),
         ) {
             if out.is_converged() {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -1192,11 +1196,11 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
         // FGMRES + ILUT
         x.fill(T::ZERO);
         let a_view = csr.as_view();
-        let mut fbuf = MemBuffer::new(gemmstone::iterative::Fgmres::scratch_req::<T>(
-            n,
+        let mut fbuf = MemBuffer::new(gemmstone::iterative::Fgmres::scratch_req(
+            &a_view,
+            &ilut,
             opts.restart,
-            gemmstone::sparse::LinOp::<T>::apply_scratch_req(&a_view, Executor::Seq),
-            gemmstone::sparse::Preconditioner::<T>::apply_scratch_req(&ilut, Executor::Seq),
+            Executor::Seq,
         ));
         if let Ok(out) = gemmstone::iterative::Fgmres::solve_in_place(
             &a_view,
@@ -1205,7 +1209,7 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut fbuf).into(),
+            MemStack::new(&mut fbuf),
         ) {
             if out.is_converged() {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);

@@ -7,13 +7,14 @@
 //! - Shockley diode `D1` (`Is = 1e-12 A`, `Vt = 0.02585 V`) from node 1 (`v2`) to node 2 (`v3`)
 //! - Load resistor `R2 = 2 kOhm` from node 2 (`v3`) to ground
 //! - Parallel diode `D2` (`Is = 2e-12 A`, `Vt = 0.02585 V`) from node 2 (`v3`) to ground
-use gemmstone_krylov::{BiCgStab, Cg, Fgmres, Gmres, IterativeOptions, Minres};
+use gemmstone_krylov::{
+    BiCgStab, Cg, Fgmres, FlexibleCg, Gmres, IterativeOptions, Minres, MixedPrecisionPreconditioner,
+};
 use gemmstone_sparse::{
     CholeskyOptions, Complex, ConjTrans, Coo, Executor, IdentityPreconditioner, Ilu0Preconditioner,
-    IlutOptions, IlutPreconditioner, JacobiPreconditioner, LinOp, LuOptions, MatrixViewMut,
-    MemBuffer, MemStack, RefactorStatus, SparseCholesky, SparseLdlt, SparseLu, StackReq,
-    SymbolicCholesky, SymbolicLu, VectorView, VectorViewMut, amd_order, colamd_order,
-    compressed_norm_1,
+    IlutOptions, IlutPreconditioner, JacobiPreconditioner, LuOptions, MatrixViewMut, MemBuffer,
+    MemStack, RefactorStatus, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky, SymbolicLu,
+    VectorView, VectorViewMut, amd_order, colamd_order, compressed_norm_1,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -306,11 +307,14 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         rtol: 1e-12,
         atol: 0.0,
         restart: 4,
+        ..IterativeOptions::default()
     };
+    let mp_id = MixedPrecisionPreconditioner::new(IdentityPreconditioner::new(4));
     let mut kbuf = MemBuffer::new(
         lu.refine_scratch_req(Executor::Seq)
             .or(lu.rcond_scratch_req(Executor::Seq))
             .or(Cg::scratch_req(&spd, &id, Executor::Seq))
+            .or(FlexibleCg::scratch_req(&spd, &mp_id, Executor::Seq))
             .or(Gmres::scratch_req(
                 &spd,
                 &id,
@@ -321,6 +325,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
     );
     let b_spd = [3.0_f64, 2.0, 2.0, 3.0];
     let mut x_cg = [0.0_f64; 4];
+    let mut x_fcg = [0.0_f64; 4];
     let mut x_gm = [0.0_f64; 4];
     let mut x_bc = [0.0_f64; 4];
     let mut x_ref = [1.0_f64, 1.0, 1.0, 1.0];
@@ -347,7 +352,17 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_cg),
         opts_it,
         Executor::Seq,
-        MemStack::new(&mut kbuf).into(),
+        MemStack::new(&mut kbuf),
+    )
+    .unwrap();
+    let ofcg = FlexibleCg::solve_in_place(
+        &spd,
+        &mp_id,
+        VectorView::from_slice(&b_spd),
+        VectorViewMut::from_slice(&mut x_fcg),
+        opts_it,
+        Executor::Seq,
+        MemStack::new(&mut kbuf),
     )
     .unwrap();
     let og = Gmres::solve_in_place(
@@ -357,7 +372,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_gm),
         opts_it,
         Executor::Seq,
-        MemStack::new(&mut kbuf).into(),
+        MemStack::new(&mut kbuf),
     )
     .unwrap();
     let ob = BiCgStab::solve_in_place(
@@ -367,14 +382,14 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_bc),
         opts_it,
         Executor::Seq,
-        MemStack::new(&mut kbuf).into(),
+        MemStack::new(&mut kbuf),
     )
     .unwrap();
     TRACK.store(false, SeqCst);
 
     assert_eq!(ALLOCATIONS.load(SeqCst), 0);
     assert!(jac_rcond > 0.0 && jac_rcond <= 1.0);
-    assert!(oc.is_converged() && og.is_converged() && ob.is_converged());
+    assert!(oc.is_converged() && ofcg.is_converged() && og.is_converged() && ob.is_converged());
 
     // Verify zero heap allocations across SparseCholesky and SparseLdlt stamping + refactor + multi-RHS solve!
     let cn = 20usize;
@@ -516,12 +531,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         Ilu0Preconditioner::<f64, u32>::refactor_scratch_req(cn)
             .or(IlutPreconditioner::<f64, u32>::factor_scratch_req(cn))
             .or(Gmres::scratch_req(&mesh_mat, &ilu0, 8, Executor::Seq))
-            .or(Fgmres::scratch_req::<f64>(
-                cn,
-                8,
-                mesh_mat.apply_scratch_req(Executor::Seq),
-                StackReq::EMPTY,
-            ))
+            .or(Fgmres::scratch_req(&mesh_mat, &ilu0, 8, Executor::Seq))
             .or(BiCgStab::scratch_req(&mesh_mat, &ilu0, Executor::Seq)),
     );
     let mut ws = ilu0.into_workspace();
@@ -540,6 +550,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         rtol: 1e-11,
         atol: 0.0,
         restart: 8,
+        ..IterativeOptions::default()
     };
 
     TRACK.store(true, SeqCst);
@@ -575,7 +586,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_ilu),
         opts_ilu,
         Executor::Seq,
-        MemStack::new(&mut ilu_mem).into(),
+        MemStack::new(&mut ilu_mem),
     )
     .unwrap();
     x_ilu.fill(0.0);
@@ -586,7 +597,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_ilu),
         opts_ilu,
         Executor::Seq,
-        MemStack::new(&mut ilu_mem).into(),
+        MemStack::new(&mut ilu_mem),
     )
     .unwrap();
     x_ilu.fill(0.0);
@@ -597,7 +608,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_ilu),
         opts_ilu,
         Executor::Seq,
-        MemStack::new(&mut ilu_mem).into(),
+        MemStack::new(&mut ilu_mem),
     )
     .unwrap();
     TRACK.store(false, SeqCst);
@@ -660,6 +671,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         rtol: 1e-12,
         atol: 0.0,
         restart: 10,
+        ..IterativeOptions::default()
     };
 
     ALLOCATIONS.store(0, SeqCst);
@@ -671,7 +683,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_kkt),
         opts_mr,
         Executor::Seq,
-        MemStack::new(&mut minres_mem).into(),
+        MemStack::new(&mut minres_mem),
     )
     .unwrap();
     let om_cplx = Minres::solve_in_place(
@@ -681,7 +693,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         VectorViewMut::from_slice(&mut x_ci),
         opts_mr,
         Executor::Seq,
-        MemStack::new(&mut minres_mem).into(),
+        MemStack::new(&mut minres_mem),
     )
     .unwrap();
     TRACK.store(false, SeqCst);

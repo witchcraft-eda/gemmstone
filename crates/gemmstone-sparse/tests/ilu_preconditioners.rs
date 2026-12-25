@@ -5,8 +5,8 @@ use gemmstone_core::Zero;
 use gemmstone_krylov::{BiCgStab, Fgmres, Gmres, IterativeOptions};
 use gemmstone_sparse::{
     Complex, Coo, Executor, IdentityPreconditioner, Ilu0Preconditioner, IlutOptions,
-    IlutPreconditioner, KernelScalar, LinOp, MemBuffer, MemStack, Preconditioner, SolveError,
-    SparseIndex, StackReq, VectorView, VectorViewMut, sparse_componentwise_backward_error,
+    IlutPreconditioner, KernelScalar, MemBuffer, MemStack, Preconditioner, SolveError, SparseIndex,
+    VectorView, VectorViewMut, sparse_componentwise_backward_error,
 };
 
 trait IluTestScalar: KernelScalar {
@@ -161,17 +161,18 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
         rtol: T::rtol(),
         atol: T::Real::ZERO,
         restart: 20,
+        ..IterativeOptions::default()
     };
 
     // Baseline unpreconditioned GMRES iteration count.
     let id = IdentityPreconditioner::new(n);
     let mut kbuf = MemBuffer::new(
         Gmres::scratch_req(&mat_csr, &id, opts_krylov.restart, Executor::Seq)
-            .or(Fgmres::scratch_req::<T>(
-                n,
+            .or(Fgmres::scratch_req(
+                &mat_csr,
+                &id,
                 opts_krylov.restart,
-                mat_csr.apply_scratch_req(Executor::Seq),
-                StackReq::EMPTY,
+                Executor::Seq,
             ))
             .or(BiCgStab::scratch_req(&mat_csr, &id, Executor::Seq)),
     );
@@ -183,7 +184,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
         VectorViewMut::from_slice(&mut x_unpre),
         opts_krylov,
         Executor::Seq,
-        MemStack::new(&mut kbuf).into(),
+        MemStack::new(&mut kbuf),
     )
     .unwrap();
     assert!(out_unpre.is_converged());
@@ -214,7 +215,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_g0),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_g0.is_converged());
@@ -233,7 +234,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_gt),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_gt.is_converged());
@@ -253,7 +254,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_f0),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_f0.is_converged());
@@ -266,7 +267,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_ft),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_ft.is_converged());
@@ -280,7 +281,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_b0),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_b0.is_converged());
@@ -293,7 +294,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
             VectorViewMut::from_slice(&mut x_bt),
             opts_krylov,
             Executor::Seq,
-            MemStack::new(&mut kbuf).into(),
+            MemStack::new(&mut kbuf),
         )
         .unwrap();
         assert!(out_bt.is_converged());
@@ -363,6 +364,7 @@ fn ilu0_pattern_locked_refactor_and_ilut_diag_shift_and_exact_limit() {
         rtol: 1e-12,
         atol: 0.0,
         restart: 10,
+        ..IterativeOptions::default()
     };
     let mut gbuf = MemBuffer::new(Gmres::scratch_req(&mat_z, &ilu0_s, 10, Executor::Seq));
     for pre in [&ilu0_s as &dyn Preconditioner<Complex<f64>>, &ilut_s] {
@@ -374,7 +376,7 @@ fn ilu0_pattern_locked_refactor_and_ilut_diag_shift_and_exact_limit() {
             VectorViewMut::from_slice(&mut xz),
             opts,
             Executor::Seq,
-            MemStack::new(&mut gbuf).into(),
+            MemStack::new(&mut gbuf),
         )
         .unwrap();
         assert!(out.is_converged() && out.iterations() <= 4);
@@ -420,7 +422,7 @@ fn ilu0_pattern_locked_refactor_and_ilut_diag_shift_and_exact_limit() {
         VectorViewMut::from_slice(&mut xf),
         opts,
         Executor::Seq,
-        MemStack::new(&mut fbuf).into(),
+        MemStack::new(&mut fbuf),
     )
     .unwrap();
     assert!(out_exact.is_converged() && out_exact.iterations() == 1);

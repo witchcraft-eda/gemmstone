@@ -1,7 +1,7 @@
 //! Right-preconditioned BiCGSTAB for general unsymmetric real and complex linear operators.
 use crate::{
-    IterativeOptions, IterativeOutcome, ScaledDot, TerminationReason, inner_product_scaled, norm2,
-    view_norm2,
+    IterativeOptions, IterativeOutcome, ScaledDot, TerminationReason, inner_product_scaled,
+    stopping_norm, view_stopping_norm,
 };
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
@@ -59,7 +59,7 @@ impl BiCgStab {
             });
         }
 
-        let b_norm = view_norm2(rhs);
+        let b_norm = view_stopping_norm(rhs, options.norm);
         if !b_norm.is_finite()
             || rhs.iter().any(|v| !v.is_finite())
             || x.as_view().iter().any(|v| !v.is_finite())
@@ -90,7 +90,7 @@ impl BiCgStab {
             exec,
             stack,
         )?;
-        let mut res_norm = norm2(&r);
+        let mut res_norm = stopping_norm(&r, options.norm);
         if !res_norm.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
@@ -212,7 +212,7 @@ impl BiCgStab {
                 s[i] = gemmstone_core::Arithmetic::mul_add(neg_alpha, v[i], r[i]);
             }
 
-            let s_norm = norm2(&s);
+            let s_norm = stopping_norm(&s, options.norm);
             if !s_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -243,7 +243,7 @@ impl BiCgStab {
                     exec,
                     stack,
                 )?;
-                res_norm = norm2(&r);
+                res_norm = stopping_norm(&r, options.norm);
                 if !res_norm.is_finite() || x.as_view().iter().any(|val| !val.is_finite()) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,
@@ -359,7 +359,7 @@ impl BiCgStab {
                 });
             }
 
-            res_norm = norm2(&r);
+            res_norm = stopping_norm(&r, options.norm);
             if !res_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -379,7 +379,7 @@ impl BiCgStab {
                     exec,
                     stack,
                 )?;
-                res_norm = norm2(&r);
+                res_norm = stopping_norm(&r, options.norm);
                 if !res_norm.is_finite() || x.as_view().iter().any(|val| !val.is_finite()) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,

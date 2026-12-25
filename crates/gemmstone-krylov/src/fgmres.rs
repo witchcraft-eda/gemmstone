@@ -5,7 +5,10 @@
 //! (e.g., `FP32` block-circulant `HB`/`PAC` preconditioners or `FP32` AMG V-cycles) while keeping
 //! Arnoldi orthogonalization and final residual verification in full `FP64`.
 use crate::arnoldi::{ArnoldiHessenberg, accumulate_columns};
-use crate::{IterativeOptions, IterativeOutcome, TerminationReason, norm2};
+use crate::{
+    IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason, norm_inf, norm2,
+    stopping_norm,
+};
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
@@ -20,9 +23,24 @@ use gemmstone_core::{LinOp, Preconditioner};
 pub struct Fgmres;
 
 impl Fgmres {
-    /// Scratch memory required for [`Fgmres::solve_in_place`] / [`Fgmres::solve_with_fn`] on a system of
-    /// dimension `n` with Krylov restart `restart`.
-    pub fn scratch_req<T: KernelScalar>(
+    /// Transient scratch required by [`Fgmres::solve_in_place`].
+    pub fn scratch_req<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
+        op: &A,
+        precond: &P,
+        restart: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        Self::scratch_req_with_parts::<T>(
+            op.nrows(),
+            restart,
+            op.apply_scratch_req(exec),
+            precond.apply_scratch_req(exec),
+        )
+    }
+
+    /// Transient scratch required by [`Fgmres::solve_with_fn`] on a system of dimension `n`
+    /// with Krylov restart `restart` and explicit operator / preconditioner scratch requirements.
+    pub fn scratch_req_with_parts<T: KernelScalar>(
         n: usize,
         restart: usize,
         op_scratch: StackReq,
@@ -102,7 +120,7 @@ impl Fgmres {
             return crate::plan::check_initial_guess(op, rhs, x.as_view(), options, exec, stack);
         }
 
-        let stack = scratch.try_as_stack(Self::scratch_req::<T>(
+        let stack = scratch.try_as_stack(Self::scratch_req_with_parts::<T>(
             n,
             options.cycle_len(),
             op.apply_scratch_req(exec),
@@ -154,7 +172,7 @@ impl Fgmres {
                 }
                 w[i] = rhs[i];
             }
-            let b_norm = norm2(&w);
+            let b_norm = stopping_norm(&w, options.norm);
             if !b_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -165,7 +183,7 @@ impl Fgmres {
             let tol = crate::plan::compute_tolerance(options, b_norm)?;
 
             let mut total_iters = 0usize;
-            let mut prev_cycle_res = b_norm;
+            let mut prev_cycle_beta = T::Real::ZERO;
             let mut stagnant_cycles = 0usize;
 
             loop {
@@ -184,15 +202,19 @@ impl Fgmres {
                     r[i] = rhs[i] - r[i];
                 }
                 let beta = norm2(&r);
-                let mut last_res = beta;
-                if !beta.is_finite() {
+                let res_norm = match options.norm {
+                    StoppingNorm::L2 => beta,
+                    StoppingNorm::LInf => norm_inf(&r),
+                };
+                let mut last_res = res_norm;
+                if !beta.is_finite() || !res_norm.is_finite() {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,
                         iterations: total_iters,
-                        last_residual: beta,
+                        last_residual: res_norm,
                     });
                 }
-                if beta <= tol {
+                if res_norm <= tol {
                     if x.as_view().iter().any(|v| !v.is_finite()) {
                         return Ok(IterativeOutcome::NotConverged {
                             reason: TerminationReason::NonFinite,
@@ -202,19 +224,19 @@ impl Fgmres {
                     }
                     return Ok(IterativeOutcome::Converged {
                         iterations: total_iters,
-                        residual: beta,
+                        residual: res_norm,
                     });
                 }
                 if total_iters >= options.max_iterations {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::MaxIterations,
                         iterations: total_iters,
-                        last_residual: beta,
+                        last_residual: res_norm,
                     });
                 }
                 if total_iters > 0
                     && beta
-                        >= prev_cycle_res
+                        >= prev_cycle_beta
                             * (T::Real::ONE - T::Real::EPSILON * T::Real::from_f64(16.0))
                 {
                     stagnant_cycles += 1;
@@ -222,13 +244,13 @@ impl Fgmres {
                         return Ok(IterativeOutcome::NotConverged {
                             reason: TerminationReason::Stagnated,
                             iterations: total_iters,
-                            last_residual: beta,
+                            last_residual: res_norm,
                         });
                     }
                 } else {
                     stagnant_cycles = 0;
                 }
-                prev_cycle_res = beta;
+                prev_cycle_beta = beta;
 
                 arnoldi.init_cycle(&r, beta);
                 for _ in 0..m {
@@ -277,8 +299,10 @@ impl Fgmres {
                         }
                     };
                     total_iters += 1;
-                    last_res = step.est_residual;
-                    if last_res <= tol || step.happy_breakdown {
+                    if options.norm == StoppingNorm::L2 {
+                        last_res = step.est_residual;
+                    }
+                    if step.est_residual <= tol || step.happy_breakdown {
                         break;
                     }
                 }

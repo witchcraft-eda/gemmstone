@@ -1,7 +1,10 @@
 //! Right-preconditioned restarted GMRES(`m`) with Modified Gram-Schmidt reorthogonalization
 //! and unitary Givens rotations for general real and complex linear operators.
 use crate::arnoldi::ArnoldiHessenberg;
-use crate::{IterativeOptions, IterativeOutcome, TerminationReason, norm2, view_norm2};
+use crate::{
+    IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason, norm_inf, norm2,
+    view_stopping_norm,
+};
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
@@ -63,7 +66,7 @@ impl Gmres {
         }
 
         let m = options.cycle_len().min(n);
-        let b_norm = view_norm2(rhs);
+        let b_norm = view_stopping_norm(rhs, options.norm);
         if !b_norm.is_finite()
             || rhs.iter().any(|v| !v.is_finite())
             || x.as_view().iter().any(|v| !v.is_finite())
@@ -82,7 +85,7 @@ impl Gmres {
             let (mut dx, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
             let mut total_iters = 0usize;
-            let mut last_res = b_norm;
+            let mut prev_cycle_beta = T::Real::ZERO;
             let mut stagnant_cycles = 0usize;
 
             loop {
@@ -99,14 +102,18 @@ impl Gmres {
                 )?;
 
                 let beta = norm2(&w);
-                if !beta.is_finite() {
+                let res_norm = match options.norm {
+                    StoppingNorm::L2 => beta,
+                    StoppingNorm::LInf => norm_inf(&w),
+                };
+                if !beta.is_finite() || !res_norm.is_finite() {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,
                         iterations: total_iters,
-                        last_residual: beta,
+                        last_residual: res_norm,
                     });
                 }
-                if beta <= tol {
+                if res_norm <= tol {
                     if x.as_view().iter().any(|v| !v.is_finite()) {
                         return Ok(IterativeOutcome::NotConverged {
                             reason: TerminationReason::NonFinite,
@@ -116,32 +123,34 @@ impl Gmres {
                     }
                     return Ok(IterativeOutcome::Converged {
                         iterations: total_iters,
-                        residual: beta,
+                        residual: res_norm,
                     });
                 }
                 if total_iters >= options.max_iterations {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::MaxIterations,
                         iterations: total_iters,
-                        last_residual: beta,
+                        last_residual: res_norm,
                     });
                 }
                 if total_iters > 0
                     && beta
-                        >= last_res * (T::Real::ONE - T::Real::EPSILON * T::Real::from_f64(16.0))
+                        >= prev_cycle_beta
+                            * (T::Real::ONE - T::Real::EPSILON * T::Real::from_f64(16.0))
                 {
                     stagnant_cycles += 1;
                     if stagnant_cycles >= 3 {
                         return Ok(IterativeOutcome::NotConverged {
                             reason: TerminationReason::Stagnated,
                             iterations: total_iters,
-                            last_residual: beta,
+                            last_residual: res_norm,
                         });
                     }
                 } else {
                     stagnant_cycles = 0;
                 }
-                last_res = beta;
+                prev_cycle_beta = beta;
+                let last_res = res_norm;
 
                 arnoldi.init_cycle(&w, beta);
                 let steps_this_cycle = m.min(options.max_iterations - total_iters);

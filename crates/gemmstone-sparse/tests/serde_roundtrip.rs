@@ -113,12 +113,19 @@ fn sparse_serde_roundtrip_coo_pattern_compressed_mat_and_options() {
         rtol: 0.0009765625,
         atol: 0.000244140625,
         restart: 20,
+        norm: gemmstone_krylov::StoppingNorm::LInf,
     };
     assert_eq!(
         serde_json::from_str::<IterativeOptions<f64>>(&serde_json::to_string(&iter_opts).unwrap())
             .unwrap(),
         iter_opts
     );
+    // Legacy serialized IterativeOptions without `"norm"` defaults to `StoppingNorm::L2`.
+    let legacy_iter: IterativeOptions<f64> = serde_json::from_str(
+        r#"{"max_iterations": 250, "rtol": 0.0009765625, "atol": 0.000244140625, "restart": 20}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_iter.norm, gemmstone_krylov::StoppingNorm::L2);
     let ilut_opts = IlutOptions {
         drop_tol: 0.00390625,
         max_fill_per_row: 15,

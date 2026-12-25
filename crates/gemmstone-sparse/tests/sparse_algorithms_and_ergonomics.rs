@@ -675,6 +675,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         rtol: 1e-13,
         atol: 0.0,
         restart: 10,
+        ..IterativeOptions::default()
     };
 
     let mut x_cg = [0.0_f64; 3];
@@ -686,7 +687,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         VectorViewMut::from_slice(&mut x_cg),
         opts,
         Executor::Seq,
-        MemStack::new(&mut cg_buf).into(),
+        MemStack::new(&mut cg_buf),
     )
     .unwrap();
     assert!(matches!(
@@ -710,7 +711,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         )
         .unwrap();
         assert!(
@@ -780,6 +781,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         rtol: 1e-11,
         atol: 0.0,
         restart: 30,
+        ..IterativeOptions::default()
     };
     let mut hbuf = MemBuffer::new(Minres::scratch_req(&helm, &jac_h, Executor::Seq));
     let out_h = Minres::solve_in_place(
@@ -789,7 +791,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         VectorViewMut::from_slice(&mut x_h),
         opts_h,
         Executor::Seq,
-        MemStack::new(&mut hbuf).into(),
+        MemStack::new(&mut hbuf),
     )
     .unwrap();
     assert!(
@@ -867,6 +869,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             rtol,
             atol: R::ZERO,
             restart: 20,
+            ..IterativeOptions::default()
         };
         let mut x = vec![Complex::<R>::ZERO; n];
         let mut buf = MemBuffer::new(Minres::scratch_req(&mat, &jac, Executor::Seq));
@@ -877,7 +880,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         )
         .unwrap();
         assert!(
@@ -912,7 +915,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         VectorViewMut::from_slice(&mut x_zero),
         opts,
         Executor::Seq,
-        MemStack::new(&mut zbuf).into(),
+        MemStack::new(&mut zbuf),
     )
     .unwrap();
     assert_eq!(
@@ -934,7 +937,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x_sc),
             opts,
             Executor::Seq,
-            MemStack::new(&mut zbuf).into(),
+            MemStack::new(&mut zbuf),
         )
         .unwrap();
         assert!(
@@ -956,7 +959,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x_tmp),
             opts,
             Executor::Seq,
-            MemStack::new(&mut zbuf).into(),
+            MemStack::new(&mut zbuf),
         )
         .unwrap(),
         IterativeOutcome::NotConverged {
@@ -974,7 +977,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x_nan),
             opts,
             Executor::Seq,
-            MemStack::new(&mut zbuf).into(),
+            MemStack::new(&mut zbuf),
         )
         .unwrap(),
         IterativeOutcome::NotConverged {
@@ -994,7 +997,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x_p),
             opts,
             Executor::Seq,
-            MemStack::new(&mut zbuf).into(),
+            MemStack::new(&mut zbuf),
         )
         .unwrap(),
         IterativeOutcome::NotConverged {
@@ -1014,7 +1017,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
             VectorViewMut::from_slice(&mut x_ip),
             opts,
             Executor::Seq,
-            MemStack::new(&mut zbuf).into(),
+            MemStack::new(&mut zbuf),
         )
         .unwrap(),
         IterativeOutcome::NotConverged {
@@ -1043,7 +1046,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         VectorViewMut::from_slice(&mut x_nh),
         opts,
         Executor::Seq,
-        MemStack::new(&mut nh_buf).into(),
+        MemStack::new(&mut nh_buf),
     )
     .unwrap();
     assert!(
@@ -1075,7 +1078,7 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
         VectorViewMut::from_slice(&mut x_ns),
         opts,
         Executor::Seq,
-        MemStack::new(&mut ns_buf).into(),
+        MemStack::new(&mut ns_buf),
     )
     .unwrap();
     assert!(

@@ -82,6 +82,7 @@ fn mixed_pcg_amg_and_ic0_extreme_1e12_to_1e2_skew_reach_fp64_accuracy() {
         rtol: 1e-13,
         atol: 0.0,
         restart: 30,
+        ..IterativeOptions::default()
     };
 
     for kind in [MixedPcgPreconditioner::Amg, MixedPcgPreconditioner::Ic0] {
@@ -207,9 +208,14 @@ fn fgmres_with_variable_fp32_preconditioner_real_and_complex() {
         rtol: 1e-14,
         atol: 0.0,
         restart: 25,
+        ..IterativeOptions::default()
     };
-    let req =
-        Fgmres::scratch_req::<Complex<f64>>(n, opts.restart, StackReq::EMPTY, StackReq::EMPTY);
+    let req = Fgmres::scratch_req_with_parts::<Complex<f64>>(
+        n,
+        opts.restart,
+        StackReq::EMPTY,
+        StackReq::EMPTY,
+    );
     let mut buf = MemBuffer::new(req);
 
     let out = Fgmres::solve_with_fn(

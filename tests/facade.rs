@@ -584,7 +584,7 @@ fn facade_reexports_dense_and_sparse_numerics_cleanly() {
             ..IterativeOptions::default()
         },
         Executor::Seq,
-        MemStack::new(&mut gbuf).into(),
+        MemStack::new(&mut gbuf),
     )
     .unwrap();
     assert!(out.is_converged());

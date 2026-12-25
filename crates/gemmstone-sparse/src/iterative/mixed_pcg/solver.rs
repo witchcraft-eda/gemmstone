@@ -677,6 +677,7 @@ mod tests {
             rtol: 1e-12,
             atol: 0.0,
             restart: 1,
+            ..IterativeOptions::default()
         };
 
         // 1. PreparedMixedPcg must not build its AMG/IC0 preconditioner when max_iterations == 0.

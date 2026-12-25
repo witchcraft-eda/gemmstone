@@ -368,6 +368,7 @@ macro_rules! sparse_field_suite {
                     rtol: <$ty as gemmstone_core::Magnitude>::Real::from_f64($tol * 0.1),
                     atol: <$ty as gemmstone_core::Magnitude>::Real::ZERO,
                     restart: 15,
+                    ..IterativeOptions::default()
                 };
 
                 let jac_hpd = JacobiPreconditioner::from_compressed(a_hpd.as_view()).unwrap();
@@ -393,7 +394,7 @@ macro_rules! sparse_field_suite {
                     VectorViewMut::from_slice(&mut x_cg),
                     opts,
                     Executor::Seq,
-                    MemStack::new(&mut buf).into(),
+                    MemStack::new(&mut buf),
                 )
                 .unwrap();
                 assert!(out_cg.is_converged(), "CG failed: {out_cg:?}");
@@ -410,7 +411,7 @@ macro_rules! sparse_field_suite {
                     VectorViewMut::from_slice(&mut x_gm),
                     opts,
                     Executor::Seq,
-                    MemStack::new(&mut buf).into(),
+                    MemStack::new(&mut buf),
                 )
                 .unwrap();
                 assert!(out_gm.is_converged(), "GMRES failed: {out_gm:?}");
@@ -428,7 +429,7 @@ macro_rules! sparse_field_suite {
                     VectorViewMut::from_slice(&mut x_bc),
                     opts,
                     Executor::Seq,
-                    MemStack::new(&mut buf).into(),
+                    MemStack::new(&mut buf),
                 )
                 .unwrap();
                 assert!(out_bc.is_converged(), "BiCGSTAB failed: {out_bc:?}");
@@ -600,7 +601,7 @@ fn krylov_observable_not_converged_diagnostics() {
         VectorViewMut::from_slice(&mut x),
         IterativeOptions::default(),
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(matches!(
@@ -620,6 +621,7 @@ fn krylov_observable_not_converged_diagnostics() {
         rtol: 1e-14,
         atol: 0.0,
         restart: 1,
+        ..IterativeOptions::default()
     };
     let out_max = Cg::solve_in_place(
         &spd,
@@ -628,7 +630,7 @@ fn krylov_observable_not_converged_diagnostics() {
         VectorViewMut::from_slice(&mut x),
         tight_opts,
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(matches!(
@@ -653,7 +655,7 @@ fn krylov_observable_not_converged_diagnostics() {
         VectorViewMut::from_slice(&mut x),
         IterativeOptions::default(),
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(matches!(
@@ -677,9 +679,10 @@ fn krylov_observable_not_converged_diagnostics() {
             rtol: 1e-12,
             atol: 0.0,
             restart: 3,
+            ..IterativeOptions::default()
         },
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(matches!(
@@ -700,7 +703,7 @@ fn krylov_observable_not_converged_diagnostics() {
         VectorViewMut::from_slice(&mut x),
         IterativeOptions::default(),
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(matches!(
@@ -732,9 +735,10 @@ fn krylov_observable_not_converged_diagnostics() {
             rtol: 1e-5_f32,
             atol: 0.0,
             restart: 3,
+            ..IterativeOptions::default()
         },
         Executor::Seq,
-        MemStack::new(&mut buf32).into(),
+        MemStack::new(&mut buf32),
     )
     .unwrap();
     assert!(
@@ -771,7 +775,7 @@ fn krylov_observable_not_converged_diagnostics() {
         VectorViewMut::from_slice(&mut x_c),
         IterativeOptions::default(),
         Executor::Seq,
-        MemStack::new(&mut cbuf).into(),
+        MemStack::new(&mut cbuf),
     )
     .unwrap();
     assert!(matches!(
@@ -799,9 +803,10 @@ fn krylov_observable_not_converged_diagnostics() {
             rtol: 1e-12,
             atol: 0.0,
             restart: 2,
+            ..IterativeOptions::default()
         },
         Executor::Seq,
-        MemStack::new(&mut sub_buf).into(),
+        MemStack::new(&mut sub_buf),
     )
     .unwrap();
     assert!(
@@ -1103,6 +1108,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
         rtol: 1e-12,
         atol: 0.0,
         restart: 10,
+        ..IterativeOptions::default()
     };
 
     let req = Cg::scratch_req(&a, &id, Executor::Seq)
@@ -1131,7 +1137,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x_cg),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         )
         .unwrap();
         assert!(
@@ -1150,7 +1156,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x_bi),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         )
         .unwrap();
         assert!(
@@ -1169,7 +1175,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x_gm),
             opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         )
         .unwrap();
         assert!(
@@ -1187,6 +1193,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
         rtol: f64::NAN,
         atol: 0.0,
         restart: 4,
+        ..IterativeOptions::default()
     };
     let b = [1.0, 2.0, 3.0, 4.0];
     let mut x = [0.0; 4];
@@ -1198,7 +1205,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x),
             bad_opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ),
         BiCgStab::solve_in_place(
             &a,
@@ -1207,7 +1214,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x),
             bad_opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ),
         Gmres::solve_in_place(
             &a,
@@ -1216,7 +1223,7 @@ fn krylov_extreme_scale_inner_products_and_option_validation() {
             VectorViewMut::from_slice(&mut x),
             bad_opts,
             Executor::Seq,
-            MemStack::new(&mut buf).into(),
+            MemStack::new(&mut buf),
         ),
     ] {
         assert!(matches!(out, Err(SolveError::InvalidOption { .. })));
@@ -1252,6 +1259,7 @@ fn numeric_lu_preconditioner_zero_diag_jacobi_spmv_real_complex_and_trans_refine
         rtol: 1e-12,
         atol: 0.0,
         restart: 10,
+        ..IterativeOptions::default()
     };
     let b = [1.0, 2.0, -1.0, 5.0];
     let mut x_jac = [0.0_f64; 4];
@@ -1263,7 +1271,7 @@ fn numeric_lu_preconditioner_zero_diag_jacobi_spmv_real_complex_and_trans_refine
         VectorViewMut::from_slice(&mut x_jac),
         opts,
         Executor::Seq,
-        MemStack::new(&mut buf).into(),
+        MemStack::new(&mut buf),
     )
     .unwrap();
     assert!(
@@ -1292,7 +1300,7 @@ fn numeric_lu_preconditioner_zero_diag_jacobi_spmv_real_complex_and_trans_refine
         VectorViewMut::from_slice(&mut x_lu),
         opts,
         Executor::Seq,
-        MemStack::new(&mut gm_buf).into(),
+        MemStack::new(&mut gm_buf),
     )
     .unwrap();
     assert!(

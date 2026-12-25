@@ -9,7 +9,7 @@
 use crate::{
     IterativeOptions, IterativeOutcome, MaxGain, ScaledDot, TerminationReason,
     check_hermitian_positive, check_hermitian_real, inner_product_scaled_with_norms, norm2,
-    view_norm2,
+    stopping_norm, view_stopping_norm,
 };
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
@@ -160,7 +160,7 @@ impl Minres {
             });
         }
 
-        let b_norm = view_norm2(rhs);
+        let b_norm = view_stopping_norm(rhs, options.norm);
         if !b_norm.is_finite()
             || rhs.iter().any(|v| !v.is_finite())
             || x.as_view().iter().any(|v| !v.is_finite())
@@ -191,7 +191,7 @@ impl Minres {
             exec,
             stack,
         )?;
-        let res0_norm = norm2(&v);
+        let res0_norm = stopping_norm(&v, options.norm);
         if !res0_norm.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
@@ -542,7 +542,7 @@ impl Minres {
                     exec,
                     stack,
                 )?;
-                let true_res = norm2(&p);
+                let true_res = stopping_norm(&p, options.norm);
                 if !true_res.is_finite() || x.as_view().iter().any(|val| !val.is_finite()) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,
@@ -595,7 +595,7 @@ impl Minres {
             exec,
             stack,
         )?;
-        let final_res = norm2(&p);
+        let final_res = stopping_norm(&p, options.norm);
         if !final_res.is_finite() || x.as_view().iter().any(|val| !val.is_finite()) {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,

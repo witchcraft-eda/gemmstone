@@ -538,7 +538,7 @@ fn sparse_cholesky_rejects_indefinite_and_sparse_ldlt_solves_quasidefinite_saddl
         VectorViewMut::from_slice(&mut x4),
         IterativeOptions::default(),
         Executor::Seq,
-        MemStack::new(&mut cg_buf).into(),
+        MemStack::new(&mut cg_buf),
     )
     .unwrap();
     assert!(out_cg.is_converged() && out_cg.iterations() == 1);
@@ -555,7 +555,7 @@ fn sparse_cholesky_rejects_indefinite_and_sparse_ldlt_solves_quasidefinite_saddl
             ..IterativeOptions::default()
         },
         Executor::Seq,
-        MemStack::new(&mut gm_buf).into(),
+        MemStack::new(&mut gm_buf),
     )
     .unwrap();
     assert!(out_gm.is_converged() && out_gm.iterations() == 1);

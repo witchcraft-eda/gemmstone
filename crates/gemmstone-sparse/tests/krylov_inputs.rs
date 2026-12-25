@@ -1,10 +1,11 @@
 //! Validate inputs even when the initial residual is already zero.
 use gemmstone_krylov::{
-    BiCgStab, Cg, Fgmres, Gmres, IterativeOptions, IterativeOutcome, TerminationReason,
+    BiCgStab, Cg, Fgmres, FlexibleCg, Gmres, IterativeOptions, IterativeOutcome, KrylovMethod,
+    TerminationReason,
 };
 use gemmstone_sparse::{
-    Coo, Executor::Seq, IdentityPreconditioner, LinOp, MemBuffer, MemStack, SolveError, StackReq,
-    VectorView, VectorViewMut,
+    Coo, Executor::Seq, IdentityPreconditioner, LinOp, MemBuffer, MemStack, SolveError, VectorView,
+    VectorViewMut,
 };
 
 #[test]
@@ -18,30 +19,27 @@ fn an_empty_column_cannot_hide_a_nonfinite_guess() {
         Gmres::scratch_req(&a, &id, opts.restart, Seq)
             .or(BiCgStab::scratch_req(&a, &id, Seq))
             .or(Cg::scratch_req(&a, &id, Seq))
-            .or(Fgmres::scratch_req::<f64>(
-                2,
-                opts.restart,
-                a.apply_scratch_req(Seq),
-                StackReq::EMPTY,
-            )),
+            .or(FlexibleCg::scratch_req(&a, &id, Seq))
+            .or(Fgmres::scratch_req(&a, &id, opts.restart, Seq)),
     );
-    for solve in [
-        Gmres::solve_in_place,
-        BiCgStab::solve_in_place,
-        Cg::solve_in_place,
-        Fgmres::solve_in_place,
+    for method in [
+        KrylovMethod::Gmres,
+        KrylovMethod::BiCgStab,
+        KrylovMethod::Cg,
+        KrylovMethod::FlexibleCg,
+        KrylovMethod::Fgmres,
     ] {
         let mut x = [1., f64::NAN];
-        let out = solve(
-            &a,
-            &id,
-            VectorView::from_slice(&[1., 0.]),
-            VectorViewMut::from_slice(&mut x),
-            opts,
-            Seq,
-            MemStack::new(&mut mem).into(),
-        )
-        .unwrap();
+        let out = method
+            .prepare(&a, &id, opts)
+            .unwrap()
+            .solve_in_place(
+                VectorView::from_slice(&[1., 0.]),
+                VectorViewMut::from_slice(&mut x),
+                Seq,
+                MemStack::new(&mut mem),
+            )
+            .unwrap();
         assert!(matches!(
             out,
             IterativeOutcome::NotConverged {
@@ -60,11 +58,11 @@ fn fgmres_checks_both_views_and_preconditioner() {
     coo.push(1, 1, 1.);
     let (a, _) = coo.compile_csc().unwrap();
     let opts = IterativeOptions::default();
-    let mut mem = MemBuffer::new(Fgmres::scratch_req::<f64>(
-        2,
+    let mut mem = MemBuffer::new(Fgmres::scratch_req(
+        &a,
+        &IdentityPreconditioner::new(2),
         opts.restart,
-        a.apply_scratch_req(Seq),
-        StackReq::EMPTY,
+        Seq,
     ));
     for (dim, b_len, x_len) in [(1, 2, 2), (2, 1, 2), (2, 2, 1)] {
         let mut x = [1., 0.];
@@ -75,7 +73,7 @@ fn fgmres_checks_both_views_and_preconditioner() {
             VectorViewMut::from_slice(&mut x[..x_len]),
             opts,
             Seq,
-            MemStack::new(&mut mem).into(),
+            MemStack::new(&mut mem),
         );
         assert!(matches!(
             result,
@@ -141,20 +139,27 @@ fn crossed_exponents_do_not_trigger_false_preconditioner_rejection() {
     let large = 2.0_f64.powi(600);
     let small = 2.0_f64.powi(-600);
     let a = Diagonal([large, small, large, small]);
-    let mut scratch =
-        MemBuffer::new(Cg::scratch_req(&a, &a, Seq).or(Minres::scratch_req(&a, &a, Seq)));
-    for solve in [Cg::solve_in_place, Minres::solve_in_place] {
+    let mut scratch = MemBuffer::new(
+        Cg::scratch_req(&a, &a, Seq)
+            .or(FlexibleCg::scratch_req(&a, &a, Seq))
+            .or(Minres::scratch_req(&a, &a, Seq)),
+    );
+    for method in [
+        KrylovMethod::Cg,
+        KrylovMethod::FlexibleCg,
+        KrylovMethod::Minres,
+    ] {
         let mut x = [0.0; 4];
-        let out = solve(
-            &a,
-            &a,
-            VectorView::from_slice(&a.0),
-            VectorViewMut::from_slice(&mut x),
-            IterativeOptions::default(),
-            Seq,
-            MemStack::new(&mut scratch).into(),
-        )
-        .unwrap();
+        let out = method
+            .prepare(&a, &a, IterativeOptions::default())
+            .unwrap()
+            .solve_in_place(
+                VectorView::from_slice(&a.0),
+                VectorViewMut::from_slice(&mut x),
+                Seq,
+                MemStack::new(&mut scratch),
+            )
+            .unwrap();
         assert!(out.is_converged(), "{out:?}");
         assert_eq!(out.iterations(), 1);
         assert_eq!(x, [small, large, small, large]);
