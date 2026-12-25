@@ -1,45 +1,27 @@
 //! NEON micro-panel packing and alpha-scaling wrappers for [`super::NativeScalar`].
+//!
+//! Enabled across all `aarch64` targets (macOS and Linux) whenever `not(miri)`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 use super::NativeScalar;
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 use crate::pack_numeric;
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 use gemmstone_core::KernelReal;
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 use gemmstone_core::MatrixView;
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 mod pack_neon;
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[allow(dead_code)]
 pub(in crate::native) use pack_neon::{scale_f32, scale_f64};
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
-pub(in crate::native) unsafe fn pack_f32<const MR: usize>(
+pub(crate) unsafe fn pack_f32<const MR: usize>(
     source: *const f32,
     rs: usize,
     cs: usize,
@@ -51,12 +33,9 @@ pub(in crate::native) unsafe fn pack_f32<const MR: usize>(
     unsafe { pack_neon::pack_f32::<MR>(source, rs, cs, rows, inner, out) };
 }
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
-pub(in crate::native) unsafe fn pack_f64<const MR: usize>(
+pub(crate) unsafe fn pack_f64<const MR: usize>(
     source: *const f64,
     rs: usize,
     cs: usize,
@@ -68,12 +47,9 @@ pub(in crate::native) unsafe fn pack_f64<const MR: usize>(
     unsafe { pack_neon::pack_f64::<MR>(source, rs, cs, rows, inner, out) };
 }
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR: usize>(
     source: MatrixView<'_, Q>,
     row: usize,
@@ -87,21 +63,26 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
     let Some(alpha) = neon_alpha else {
         return pack_numeric::left(source, row, depth, rows, inner, scratch, map);
     };
+
     if !source.layout().is_non_negative_strides()
         || std::any::TypeId::of::<Q>() != std::any::TypeId::of::<S>()
     {
         return pack_numeric::left(source, row, depth, rows, inner, scratch, map);
     }
+
     assert!(MR > 0 && MR.is_multiple_of(4) && rows > 0 && rows <= MR);
     assert!(row <= source.nrows() && rows <= source.nrows() - row);
     assert!(depth <= source.ncols() && inner <= source.ncols() - depth);
+
     let scratch = &mut scratch[..inner];
     if inner == 0 {
         return &mut [];
     }
+
     let (rs, cs) = source.strides();
     let rs = rs as usize;
     let cs = cs as usize;
+
     // SAFETY: exact primitive scalar identity with non-negative strides establishes
     // the bit layout. Checked ranges select only logical source cells;
     // scratch is private, disjoint, and large enough for every padded lane.
@@ -121,11 +102,8 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
     }
 }
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
-#[allow(clippy::too_many_arguments)]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
     source: MatrixView<'_, Q>,
     row: usize,
@@ -142,6 +120,7 @@ pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
         .checked_mul(inner)
         .expect("bounded packed rows");
     let scratch = &mut scratch[..count];
+
     for r in (0..rows).step_by(32) {
         let start = r / 32 * inner;
         pack_panel(
@@ -155,6 +134,7 @@ pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
             neon_alpha,
         );
     }
+
     // SAFETY: every packed micro-panel initialized inner full 32-lane rows.
     unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), count) }
 }

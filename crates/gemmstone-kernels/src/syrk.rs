@@ -1236,19 +1236,10 @@ fn rk_base<T: KernelScalar>(
                         let src = &col[..len];
                         match conj_col {
                             Conj::No => {
-                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
-                                    *acc_cell =
-                                        gemmstone_core::Arithmetic::mul_add(bi, bj, *acc_cell);
-                                }
+                                let _ = crate::panel::axpy_contiguous(bi, src, dst);
                             }
                             Conj::Yes => {
-                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
-                                    *acc_cell = gemmstone_core::Arithmetic::mul_add(
-                                        bi,
-                                        bj.conj(),
-                                        *acc_cell,
-                                    );
-                                }
+                                let _ = crate::panel::axpy_conj_contiguous(bi, src, dst);
                             }
                         }
                     }
@@ -1264,19 +1255,10 @@ fn rk_base<T: KernelScalar>(
                         let src = &col[start_j..n];
                         match conj_col {
                             Conj::No => {
-                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
-                                    *acc_cell =
-                                        gemmstone_core::Arithmetic::mul_add(bi, bj, *acc_cell);
-                                }
+                                let _ = crate::panel::axpy_contiguous(bi, src, dst);
                             }
                             Conj::Yes => {
-                                for (acc_cell, &bj) in dst.iter_mut().zip(src) {
-                                    *acc_cell = gemmstone_core::Arithmetic::mul_add(
-                                        bi,
-                                        bj.conj(),
-                                        *acc_cell,
-                                    );
-                                }
+                                let _ = crate::panel::axpy_conj_contiguous(bi, src, dst);
                             }
                         }
                         base += n - i;

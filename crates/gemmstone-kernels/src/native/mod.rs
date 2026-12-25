@@ -2,14 +2,12 @@
 //! All packing and tile scratch is carved from caller-supplied `&mut MemStack`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod neon;
+pub(crate) mod neon;
 #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
 mod sme2;
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(test, all(target_os = "macos", not(miri)))
-))]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[allow(unused_imports)]
 use neon::{pack_native_rows, pack_panel};
 #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
 use sme2::{self as sme, SourceA, SourceB};
@@ -114,10 +112,7 @@ fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal
 
 /// Connects each supported primitive representation (`f32`, `f64`) to its packers and microkernels.
 pub(crate) trait NativeScalar: KernelReal {
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(test, all(target_os = "macos", not(miri)))
-    ))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     /// # Safety
     /// See the checked caller in `neon::pack_panel` and the panel contract in `pack_neon`.
     unsafe fn pack<const MR: usize>(
@@ -129,10 +124,7 @@ pub(crate) trait NativeScalar: KernelReal {
         out: *mut Self,
     );
 
-    #[cfg(all(
-        target_arch = "aarch64",
-        any(test, all(target_os = "macos", not(miri)))
-    ))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     /// # Safety
     /// `ptr` must point to `len` initialized writable elements where `len` is a multiple of 4.
     unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self);
@@ -178,10 +170,7 @@ macro_rules! scalar {
     ($ty:ty, $mr:literal, $nr:literal, $kernel:ident, $packer:ident, $scaler:ident, $scatter:ident, $double:literal; $($extra:item)*) => {
         impl NativeScalar for $ty {
             $($extra)*
-            #[cfg(all(
-                target_arch = "aarch64",
-                any(test, all(target_os = "macos", not(miri)))
-            ))]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
             #[inline]
             unsafe fn pack<const MR: usize>(
                 source: *const Self,
@@ -197,10 +186,7 @@ macro_rules! scalar {
                 }
             }
 
-            #[cfg(all(
-                target_arch = "aarch64",
-                any(test, all(target_os = "macos", not(miri)))
-            ))]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
             #[inline]
             unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self) {
                 // SAFETY: caller guarantees `len` initialized writable elements in multiples of 4.

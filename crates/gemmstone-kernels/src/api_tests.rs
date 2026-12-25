@@ -3,6 +3,7 @@ use crate::{
     Accum, Conj, MixedInput, gemm, gemm_conj, gemm_mixed, gemm_mixed_scratch_req, gemm_scratch_req,
     panel::axpy_contiguous,
 };
+#[cfg(not(miri))]
 use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{
     Complex, Executor, KernelScalar, Layout, Magnitude, MatrixView, MatrixViewMut, MemBuffer,
@@ -184,11 +185,22 @@ precision!(f64_boundary_layouts_and_precision, f64);
 
 #[test]
 fn accum_add_replace_and_non_unit_alpha_across_real_kernels() {
+    let shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+        &[(3, 5, 4), (9, 11, 7)]
+    } else {
+        &[(3, 5, 4), (17, 33, 19), (65, 67, 35), (140, 200, 70)]
+    };
+    let layouts = if cfg!(miri) { 2 } else { 4 };
     macro_rules! check_real {
         ($scalar:ty) => {
-            for &(m, k, n) in &[(3, 5, 4), (17, 33, 19), (65, 67, 35), (140, 200, 70)] {
+            let alphas: &[$scalar] = if cfg!(miri) {
+                &[0.0 as $scalar, 1.0, -0.375]
+            } else {
+                &[0.0 as $scalar, 1.0, -1.0, 2.5, -0.375]
+            };
+            for &(m, k, n) in shapes {
                 let mut buf = MemBuffer::new(gemm_scratch_req::<$scalar>(m, k, n, Executor::Seq));
-                for kind in 0..4 {
+                for kind in 0..layouts {
                     let ars = layout(m, k, kind);
                     let brs = layout(k, n, kind + 1);
                     let crs = layout(m, n, kind + 2);
@@ -209,7 +221,7 @@ fn accum_add_replace_and_non_unit_alpha_across_real_kernels() {
                     let av = MatrixView::from_strided(&a, m, k, ars.0, ars.1).unwrap();
                     let bv = MatrixView::from_strided(&b, k, n, brs.0, brs.1).unwrap();
 
-                    for alpha in [0.0 as $scalar, 1.0, -1.0, 2.5, -0.375] {
+                    for &alpha in alphas {
                         for accum in [Accum::Replace, Accum::Add] {
                             let mut c = vec![-99.0 as $scalar; span(m, n, crs) + 2];
                             for r in 0..m {
@@ -273,7 +285,11 @@ fn accum_add_replace_and_non_unit_alpha_across_real_kernels() {
 
 #[test]
 fn negative_stride_views_route_cleanly_and_match_reference() {
-    let (m, k, n) = (35, 33, 34);
+    let (m, k, n) = if cfg!(miri) {
+        (9, 11, 10)
+    } else {
+        (35, 33, 34)
+    };
     let a_data: Vec<f64> = (0..m * k)
         .map(|i| ((i * 11) % 31) as f64 * 0.125 - 1.0)
         .collect();
@@ -323,9 +339,14 @@ fn negative_stride_views_route_cleanly_and_match_reference() {
 
 #[test]
 fn complex_f32_and_f64_gemm_small_large_and_negative_strides() {
+    let shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+        &[(3, 4, 5), (9, 11, 10)]
+    } else {
+        &[(3, 4, 5), (17, 19, 21), (70, 68, 66)]
+    };
     macro_rules! check_complex {
         ($real:ty, $tol:expr) => {
-            for &(m, k, n) in &[(3, 4, 5), (17, 19, 21), (70, 68, 66)] {
+            for &(m, k, n) in shapes {
                 let a: Vec<Complex<$real>> = (0..m * k)
                     .map(|i| {
                         Complex::from_cartesian(
@@ -384,6 +405,7 @@ fn complex_f32_and_f64_gemm_small_large_and_negative_strides() {
     check_complex!(f64, 1e-10);
 }
 
+#[cfg(not(miri))]
 #[test]
 fn multi_lane_parallel_gemm_matches_serial() {
     let pool = ThreadPool::new(4);
@@ -520,6 +542,7 @@ fn broadcast_inputs_and_split_siblings_preserve_holes() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn complex_gemm_conj_unit_and_neg_unit_alpha_and_multi_tile_exceeding_128() {
     let pool = ThreadPool::new(2);
@@ -597,6 +620,7 @@ fn complex_gemm_conj_unit_and_neg_unit_alpha_and_multi_tile_exceeding_128() {
     check!(f64, 1e-10);
 }
 
+#[cfg(not(miri))]
 #[test]
 fn column_split_parallel_gemm_and_degenerate_shape_checks() {
     let pool = ThreadPool::new(4);
@@ -677,6 +701,7 @@ fn column_split_parallel_gemm_and_degenerate_shape_checks() {
     );
 }
 
+#[cfg(not(miri))]
 #[test]
 fn gemm_256_on_work_scheduler_completes_under_cancelled_ambient_context() {
     use cauldrun_scheduler::{
@@ -891,7 +916,16 @@ fn scaled_products_within_range_agree_across_layouts_and_backends() {
                         MemStack::new(&mut scratch),
                     )
                     .unwrap();
-                    assert!(out.iter().all(|&v| v == expected), "{backend:?}: {out:?}");
+                    if cfg!(miri) {
+                        // Miri intentionally perturbs `fma` by a few ULPs to catch non-portable exactness.
+                        let tol = 32.0 * f64::EPSILON * expected.abs().max(1.0);
+                        assert!(
+                            out.iter().all(|&v| (v - expected).abs() <= tol),
+                            "{backend:?}: {out:?} vs {expected}"
+                        );
+                    } else {
+                        assert!(out.iter().all(|&v| v == expected), "{backend:?}: {out:?}");
+                    }
                 }
             }
         }
@@ -977,6 +1011,7 @@ fn zero_scale_and_empty_depth_skip_nonfinite_arithmetic() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn uneven_lane_splits_cover_every_mixed_output_once() {
     let pool = ThreadPool::new(3);

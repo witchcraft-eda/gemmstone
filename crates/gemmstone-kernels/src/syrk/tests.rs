@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(not(miri))]
 use crate::GemmBackendPolicy;
+#[cfg(not(miri))]
 use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{Arithmetic, Complex, Float, Layout, Magnitude, MemBuffer};
 
@@ -96,7 +98,11 @@ impl TestScalar for Complex<f64> {
 
 fn verify_syrk_all_modes<T: TestScalar>() {
     let dims: &[(usize, usize)] = if cfg!(miri) {
-        &[(0, 3), (5, 0), (15, 7), (33, 9)]
+        if size_of::<T>() == 8 {
+            &[(0, 3), (5, 0), (5, 3), (33, 1)]
+        } else {
+            &[(5, 3)]
+        }
     } else {
         &[
             (0, 0),
@@ -112,7 +118,13 @@ fn verify_syrk_all_modes<T: TestScalar>() {
             (97, 35),
         ]
     };
-    let alphas = [T::ZERO, T::ONE, -T::ONE, T::make(4)];
+    let alphas_all = [T::ZERO, T::ONE, -T::ONE, T::make(4)];
+    let alphas_miri = [T::ZERO, T::make(4)];
+    let alphas: &[T] = if cfg!(miri) {
+        &alphas_miri
+    } else {
+        &alphas_all
+    };
 
     for &(n, k) in dims {
         let mut buf = MemBuffer::new(syrk_scratch_req::<T>(n, k, Executor::Seq));
@@ -126,7 +138,7 @@ fn verify_syrk_all_modes<T: TestScalar>() {
                 let a_view = MatrixView::from_row_major(&a_data, a_rows, a_cols).unwrap();
 
                 for accum in [Accum::Replace, Accum::Add] {
-                    for alpha in alphas {
+                    for &alpha in alphas {
                         let mut c_init = vec![T::make_nan(); n * n];
                         for r in 0..n {
                             for col in 0..n {
@@ -200,7 +212,11 @@ fn verify_syrk_all_modes<T: TestScalar>() {
 
 fn verify_herk_all_modes<T: TestScalar>() {
     let dims: &[(usize, usize)] = if cfg!(miri) {
-        &[(0, 2), (5, 0), (15, 7), (33, 9)]
+        if size_of::<T>() == 16 {
+            &[(0, 2), (5, 0), (5, 3), (33, 1)]
+        } else {
+            &[(5, 3)]
+        }
     } else {
         &[
             (0, 0),
@@ -213,12 +229,18 @@ fn verify_herk_all_modes<T: TestScalar>() {
             (97, 35),
         ]
     };
-    let alphas = [
+    let alphas_all = [
         T::Real::from_f64(0.0),
         T::Real::from_f64(1.0),
         T::Real::from_f64(-1.0),
         T::Real::from_f64(1.75),
     ];
+    let alphas_miri = [T::Real::from_f64(0.0), T::Real::from_f64(1.75)];
+    let alphas: &[T::Real] = if cfg!(miri) {
+        &alphas_miri
+    } else {
+        &alphas_all
+    };
 
     for &(n, k) in dims {
         let mut buf = MemBuffer::new(herk_scratch_req::<T>(n, k, Executor::Seq));
@@ -232,7 +254,7 @@ fn verify_herk_all_modes<T: TestScalar>() {
                 let a_view = MatrixView::from_row_major(&a_data, a_rows, a_cols).unwrap();
 
                 for accum in [Accum::Replace, Accum::Add] {
-                    for alpha in alphas {
+                    for &alpha in alphas {
                         let mut c_init = vec![T::make_nan(); n * n];
                         for r in 0..n {
                             for col in 0..n {
@@ -533,8 +555,13 @@ fn alpha_zero_with_nan_in_a_and_c_and_shape_validation() {
 
 #[test]
 fn negative_and_non_unit_strides_preserve_padding_and_opposite_nan_triangle() {
-    for &n in &[15usize, 33, 65] {
-        let k = 23usize;
+    let sizes: &[usize] = if cfg!(miri) {
+        &[9usize]
+    } else {
+        &[15usize, 33, 65]
+    };
+    let k = if cfg!(miri) { 7usize } else { 23usize };
+    for &n in sizes {
         // Non-unit strided A (`rs = 2 * k + 3, cs = 2`) with reversed rows & cols:
         let a_rs = 2 * k + 3;
         let a_cs = 2usize;
@@ -651,6 +678,7 @@ fn negative_and_non_unit_strides_preserve_padding_and_opposite_nan_triangle() {
     }
 }
 
+#[cfg(not(miri))]
 #[test]
 fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
     let pool = ThreadPool::new(4);
@@ -828,7 +856,11 @@ fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
 
 fn verify_syr2k_her2k<T: TestScalar>(alpha: T) {
     let dims: &[(usize, usize)] = if cfg!(miri) {
-        &[(0, 3), (5, 0), (15, 7), (33, 5)]
+        if size_of::<T>() == 16 {
+            &[(0, 3), (5, 0), (5, 3), (33, 1)]
+        } else {
+            &[(5, 3)]
+        }
     } else {
         &[(0, 3), (5, 0), (15, 7), (49, 13), (80, 19)]
     };

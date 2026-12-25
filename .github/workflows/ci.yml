@@ -103,11 +103,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - name: Run Miri on core, fixed, matrix, and krylov crates
+      - name: Run Miri on core, fixed, matrix, kernels, and krylov crates
         run: |
           cargo +nightly miri test -p gemmstone-core
           cargo +nightly miri test -p gemmstone-fixed
           cargo +nightly miri test -p gemmstone-matrix
+          cargo +nightly miri test -p gemmstone-kernels
           cargo +nightly miri test -p gemmstone-krylov
 
   msrv:

@@ -12,7 +12,7 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
     panel: &'a mut [MaybeUninit<[S; MR]>],
     map: impl Fn(Q) -> S + Copy,
 ) -> &'a mut [[S; MR]] {
-    assert!(rows > 0 && rows <= MR && MR.is_multiple_of(4));
+    assert!(rows > 0 && rows <= MR && MR > 0);
     assert!(row <= source.nrows() && rows <= source.nrows() - row);
     assert!(depth <= source.ncols() && inner <= source.ncols() - depth);
     let panel = &mut panel[..inner];
@@ -55,7 +55,8 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
             }
         }
     } else {
-        for rb in (0..MR).step_by(4) {
+        let full_rb = (MR / 4) * 4;
+        for rb in (0..full_rb).step_by(4) {
             // SAFETY: checked non-empty ranges and validated view arithmetic place
             // all four row starts inside the backing allocation.
             let (r0, r1, r2, r3) = unsafe {
@@ -124,6 +125,26 @@ pub(super) fn left<'a, Q: Copy, S: Copy, const MR: usize>(
                         ]
                     };
                     values[rb..rb + 4].copy_from_slice(&values4.map(map).map(MaybeUninit::new));
+                }
+            }
+        }
+        for rb in full_rb..MR {
+            // SAFETY: checked non-empty ranges and validated view arithmetic place
+            // this row start inside the backing allocation.
+            let rptr = unsafe {
+                pointer.offset(((row + rb.min(rows - 1)) as isize) * rs + (depth as isize) * cs)
+            };
+            if cs == 1 {
+                // SAFETY: cs == 1 guarantees `inner` forward-contiguous columns in this row.
+                let row_slice = unsafe { std::slice::from_raw_parts(rptr, inner) };
+                for (k, &v) in row_slice.iter().enumerate() {
+                    values[k * MR + rb].write(map(v));
+                }
+            } else {
+                for (k, values) in values.as_chunks_mut::<MR>().0.iter_mut().enumerate() {
+                    let koff = (k as isize) * cs;
+                    // SAFETY: k is within checked column bounds and `rptr` selects a valid logical row.
+                    values[rb].write(map(unsafe { rptr.offset(koff).read() }));
                 }
             }
         }

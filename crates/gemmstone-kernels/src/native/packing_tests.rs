@@ -65,7 +65,7 @@ fn large_f32_panels_preserve_tails_and_padding_with_limited_scratch() {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[test]
 fn batched_row_panels_expose_only_initialized_prefixes() {
     use gemmstone_core::{LANE_ALIGN, MatrixView, MemBuffer, MemStack, StackReq};

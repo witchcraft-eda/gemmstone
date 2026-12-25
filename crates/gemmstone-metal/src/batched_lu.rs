@@ -556,6 +556,7 @@ impl BatchedTapedLu {
             grid: MtlSize::new_1d(batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
+            memory_barrier: false,
         };
         // SAFETY: `BatchRefactorTape` guarantees all slot indices `< num_slots`, row indices `< n`,
         // and step pointers within their op-array lengths. We validated `batch_size <= stride` and
@@ -653,6 +654,7 @@ impl BatchedTapedLu {
             grid: MtlSize::new_1d(batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
+            memory_barrier: false,
         };
         // SAFETY: `BatchRefactorTape` guarantees all slot indices `< num_slots`, row indices `< n`,
         // and step pointers within their op-array lengths. We validated `batch_size <= stride` and

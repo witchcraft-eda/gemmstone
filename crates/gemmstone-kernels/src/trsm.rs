@@ -644,10 +644,8 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                     }
 
                     let neg_xj = -xj;
-
-                    for (dst, &a_rj) in x[j + 1..m].iter_mut().zip(&a_col[j + 1..m]) {
-                        *dst = Arithmetic::mul_add(neg_xj, a_rj, *dst);
-                    }
+                    let _ =
+                        crate::panel::axpy_contiguous(neg_xj, &a_col[j + 1..m], &mut x[j + 1..m]);
                 }
             }
         }
@@ -673,10 +671,7 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                     }
 
                     let neg_xj = -xj;
-
-                    for (dst, &a_rj) in x[..j].iter_mut().zip(&a_col[..j]) {
-                        *dst = Arithmetic::mul_add(neg_xj, a_rj, *dst);
-                    }
+                    let _ = crate::panel::axpy_contiguous(neg_xj, &a_col[..j], &mut x[..j]);
                 }
             }
         }

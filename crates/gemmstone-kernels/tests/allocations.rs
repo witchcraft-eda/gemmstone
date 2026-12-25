@@ -1,4 +1,5 @@
 //! Verify zero heap allocations in the `gemmstone-kernels` hot path (real, complex, and multi-lane).
+#![cfg(not(miri))]
 use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{Complex, Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack};
 use gemmstone_kernels::{

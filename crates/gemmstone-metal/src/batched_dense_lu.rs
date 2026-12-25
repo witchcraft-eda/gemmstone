@@ -596,6 +596,7 @@ impl MetalBatchedDenseLu {
             grid: MtlSize::new_1d(batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
+            memory_barrier: false,
         };
 
         // SAFETY: Every SoA buffer's byte length was validated against `(n, nrhs, batch_size, stride)`,
@@ -694,6 +695,7 @@ impl MetalBatchedDenseLu {
             grid: MtlSize::new_1d(batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
+            memory_barrier: false,
         };
 
         // SAFETY: Every SoA buffer's byte length was validated against `(n, nrhs, batch_size, stride)`,

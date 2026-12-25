@@ -752,6 +752,7 @@ impl MetalCoreKernels {
                 dispatch_by_threadgroups: true,
                 grid: MtlSize::new_1d(num_groups),
                 threadgroup: MtlSize::new_1d(tg),
+                memory_barrier: false,
             }])
         }?;
         let mut sum = 0.0_f64;
@@ -910,6 +911,7 @@ impl MetalCoreKernels {
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(threads),
                 threadgroup: MtlSize::new_1d(tg),
+                memory_barrier: idx > 0,
             });
         }
         // SAFETY: `ValidatedMetalAmgLevel::upload` validated all CSR and aggregate indices,
@@ -1051,6 +1053,7 @@ impl MetalCoreKernels {
                 dispatch_by_threadgroups: false,
                 grid: MtlSize::new_1d(threads),
                 threadgroup: MtlSize::new_1d(tg),
+                memory_barrier: idx > 0,
             });
         }
         // SAFETY: `ValidatedMetalAmgLevel::upload` validated all CSR and aggregate indices,
@@ -1361,6 +1364,7 @@ mod tests {
                     dispatch_by_threadgroups: true,
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
+                    memory_barrier: false,
                 }])
             }
             .expect("dispatch dot_reduce_f32 with non-pow2 tg");

@@ -259,8 +259,19 @@ fn check_complex_parity_c32(m: usize, k: usize, n: usize, accum: Accum, alpha: C
 
 #[test]
 fn neon_microkernels_match_scalar_and_auto_across_all_types_and_tails() {
+    let real_shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+        &[(9, 11, 7)]
+    } else {
+        &[(11, 13, 9), (16, 17, 16), (33, 65, 29), (48, 131, 40)]
+    };
+    let cplx_shapes: &[(usize, usize, usize)] = if cfg!(miri) {
+        &[(9, 11, 7)]
+    } else {
+        &[(11, 13, 9), (15, 19, 13), (24, 33, 20)]
+    };
+
     // Odd and aligned shapes hitting 2x K-unrolling, odd K tails, and partial M/N tiles.
-    for &(m, k, n) in &[(11, 13, 9), (16, 17, 16), (33, 65, 29), (48, 131, 40)] {
+    for &(m, k, n) in real_shapes {
         check_real_parity_f64(m, k, n, Accum::Replace, 1.0);
         check_real_parity_f64(m, k, n, Accum::Add, -1.25);
         check_real_parity_f32(m, k, n, Accum::Replace, 1.0);
@@ -269,7 +280,7 @@ fn neon_microkernels_match_scalar_and_auto_across_all_types_and_tails() {
 
     // Small (< 16) complex shapes hit direct NEON complex microkernels (`4x4 c64`, `8x4 c32`);
     // larger shapes hit 4M planar dispatch backed by NEON `8x4 f64` and `8x8 f32`.
-    for &(m, k, n) in &[(11, 13, 9), (15, 19, 13), (24, 33, 20)] {
+    for &(m, k, n) in cplx_shapes {
         check_complex_parity_c64(m, k, n, Accum::Replace, Complex::new(1.0, 0.0));
         check_complex_parity_c64(m, k, n, Accum::Add, Complex::new(0.5, -0.75));
         check_complex_parity_c32(m, k, n, Accum::Replace, Complex::new(1.0, 0.0));
