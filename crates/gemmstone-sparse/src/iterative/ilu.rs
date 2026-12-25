@@ -471,81 +471,127 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
 
         let n = self.n;
         let (mut iw, _) = stack.make_with::<usize>(n, |_| NONE);
+        let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
+        let max_sq = T::Real::MAX / T::Real::from_f64(1e8);
+        let has_shift = self.diag_shift > T::Real::ZERO;
 
         for i in 0..n {
             let r_start = self.row_ptrs[i];
             let r_diag = self.diag_ptrs[i];
             let r_end = self.row_ptrs[i + 1];
 
-            let mut r_scale = T::Real::ZERO;
-            for pos in r_start..r_end {
-                iw[self.col_indices[pos].to_usize()] = pos;
-                if self.diag_shift > T::Real::ZERO {
-                    let a = self.lu_values[pos].abs();
-                    if a > r_scale {
-                        r_scale = a;
+            let mut row_norm = T::Real::ZERO;
+
+            if has_shift {
+                let mut sum_sq = T::Real::ZERO;
+                let mut any_nonzero = false;
+
+                for (pos, (&col_idx, &val)) in (r_start..r_end).zip(
+                    self.col_indices[r_start..r_end]
+                        .iter()
+                        .zip(&self.lu_values[r_start..r_end]),
+                ) {
+                    iw[col_idx.to_usize()] = pos;
+
+                    if val != T::ZERO {
+                        any_nonzero = true;
+                        sum_sq += val.abs_sq();
                     }
                 }
-            }
-            let row_sq_sqrt = if self.diag_shift > T::Real::ZERO && r_scale > T::Real::ZERO {
-                let st = T::from_real(r_scale);
-                let mut sq = T::Real::ZERO;
-                for &value in &self.lu_values[r_start..r_end] {
-                    let s = KernelScalar::div_fast(value, st);
-                    sq += s.abs_sq();
+
+                if any_nonzero {
+                    if sum_sq.is_finite() && sum_sq >= min_sq && sum_sq <= max_sq {
+                        row_norm = sum_sq.sqrt();
+                    } else {
+                        let mut r_scale = T::Real::ZERO;
+
+                        for &val in &self.lu_values[r_start..r_end] {
+                            let a = val.abs();
+
+                            if a > r_scale {
+                                r_scale = a;
+                            }
+                        }
+
+                        if r_scale > T::Real::ZERO {
+                            let st = T::from_real(r_scale);
+                            let mut sq = T::Real::ZERO;
+
+                            for &val in &self.lu_values[r_start..r_end] {
+                                let s = KernelScalar::div_fast(val, st);
+                                sq += s.abs_sq();
+                            }
+
+                            row_norm = r_scale * sq.sqrt();
+                        }
+                    }
                 }
-                sq.sqrt()
             } else {
-                T::Real::ZERO
-            };
+                for (pos, &col_idx) in (r_start..r_end).zip(&self.col_indices[r_start..r_end]) {
+                    iw[col_idx.to_usize()] = pos;
+                }
+            }
 
             // IKJ elimination across strict lower columns `k < i` in row `i`.
             for p in r_start..r_diag {
                 let k = self.col_indices[p].to_usize();
                 let l_ik = KernelScalar::mul_fast(self.lu_values[p], self.inv_diag[k]);
+
                 if !l_ik.is_finite() {
                     return Err(SolveError::OutOfRange);
                 }
+
                 self.lu_values[p] = l_ik;
+
                 if l_ik != T::ZERO {
                     let neg_lik = -l_ik;
-                    for q in (self.diag_ptrs[k] + 1)..self.row_ptrs[k + 1] {
+                    let u_start = self.diag_ptrs[k] + 1;
+                    let u_end = self.row_ptrs[k + 1];
+
+                    for q in u_start..u_end {
                         let j = self.col_indices[q].to_usize();
                         let dst = iw[j];
+
                         if dst != NONE {
-                            let updated = gemmstone_core::Arithmetic::mul_add(
-                                neg_lik,
-                                self.lu_values[q],
-                                self.lu_values[dst],
-                            );
-                            if !updated.is_finite() {
-                                return Err(SolveError::NonFinite);
-                            }
-                            self.lu_values[dst] = updated;
+                            let u_kj = self.lu_values[q];
+                            self.lu_values[dst] =
+                                Arithmetic::mul_add(neg_lik, u_kj, self.lu_values[dst]);
                         }
                     }
                 }
             }
 
-            for pos in r_start..r_end {
-                iw[self.col_indices[pos].to_usize()] = NONE;
+            // Clear row markers and check finiteness of all updated entries in row `i` in one pass.
+            let mut row_nonfinite = false;
+
+            for (&col_idx, &val) in self.col_indices[r_start..r_end]
+                .iter()
+                .zip(&self.lu_values[r_start..r_end])
+            {
+                iw[col_idx.to_usize()] = NONE;
+
+                if !val.is_finite() {
+                    row_nonfinite = true;
+                }
+            }
+
+            if row_nonfinite {
+                return Err(SolveError::NonFinite);
             }
 
             let mut u_ii = self.lu_values[r_diag];
-            if self.diag_shift > T::Real::ZERO {
-                let shift = if r_scale == T::Real::ZERO {
+
+            if has_shift {
+                let shift = if row_norm == T::Real::ZERO {
                     self.diag_shift
                 } else {
-                    let row_norm = r_scale * row_sq_sqrt;
-                    if row_norm.is_finite() {
-                        self.diag_shift * row_norm
-                    } else {
-                        (self.diag_shift * r_scale) * row_sq_sqrt
-                    }
+                    self.diag_shift * row_norm
                 };
+
                 if !shift.is_finite() {
                     return Err(SolveError::OutOfRange);
                 }
+
                 u_ii = shift_pivot_away_from_zero(u_ii, shift);
                 self.lu_values[r_diag] = u_ii;
             }
@@ -553,13 +599,17 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
             if !u_ii.is_finite() {
                 return Err(SolveError::NonFinite);
             }
+
             if u_ii == T::ZERO {
                 return Err(SolveError::singular(i));
             }
+
             let inv = KernelScalar::div_fast(T::ONE, u_ii);
+
             if !inv.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
+
             self.inv_diag[i] = inv;
         }
 
@@ -605,33 +655,103 @@ impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for Ilu0Preconditioner<T
             return Ok(());
         }
 
-        // 1. Forward solve: L * y = P * r (unit lower triangular, written directly into `z`).
+        let row_ptrs = &self.row_ptrs;
+        let diag_ptrs = &self.diag_ptrs;
+        let col_indices = &self.col_indices;
+        let lu_values = &self.lu_values;
+        let inv_diag = &self.inv_diag;
+
+        if let (Some(rs), Some(zs)) = (r.as_slice(), z.as_mut_slice()) {
+            // 1. Forward solve: L * y = P * r (contiguous slice fast path).
+            if let Some(perm) = &self.row_perm {
+                for i in 0..n {
+                    if i % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = rs[perm[i]];
+                    let ls = row_ptrs[i];
+                    let le = diag_ptrs[i];
+
+                    for (&c_idx, &lv) in col_indices[ls..le].iter().zip(&lu_values[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv, zs[c_idx.to_usize()], sum);
+                    }
+
+                    zs[i] = sum;
+                }
+            } else {
+                for i in 0..n {
+                    if i % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = rs[i];
+                    let ls = row_ptrs[i];
+                    let le = diag_ptrs[i];
+
+                    for (&c_idx, &lv) in col_indices[ls..le].iter().zip(&lu_values[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv, zs[c_idx.to_usize()], sum);
+                    }
+
+                    zs[i] = sum;
+                }
+            }
+
+            // 2. Backward solve: U * z = y (contiguous slice fast path).
+            for i in (0..n).rev() {
+                if i % 128 == 0 {
+                    exec.check_cancelled()?;
+                }
+
+                let mut sum = zs[i];
+                let us = diag_ptrs[i] + 1;
+                let ue = row_ptrs[i + 1];
+
+                for (&c_idx, &uv) in col_indices[us..ue].iter().zip(&lu_values[us..ue]) {
+                    sum = Arithmetic::mul_add(-uv, zs[c_idx.to_usize()], sum);
+                }
+
+                zs[i] = KernelScalar::mul_fast(sum, inv_diag[i]);
+            }
+
+            return Ok(());
+        }
+
+        // 1. Forward solve: L * y = P * r (general strided fallback).
         for i in 0..n {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
+
             let mut sum = match &self.row_perm {
                 Some(perm) => r[perm[i]],
                 None => r[i],
             };
-            for p in self.row_ptrs[i]..self.diag_ptrs[i] {
-                let c = self.col_indices[p].to_usize();
-                sum = gemmstone_core::Arithmetic::mul_add(-self.lu_values[p], z[c], sum);
+            let ls = row_ptrs[i];
+            let le = diag_ptrs[i];
+
+            for (&c_idx, &lv) in col_indices[ls..le].iter().zip(&lu_values[ls..le]) {
+                sum = Arithmetic::mul_add(-lv, z[c_idx.to_usize()], sum);
             }
+
             z[i] = sum;
         }
 
-        // 2. Backward solve: U * z = y (upper triangular with pre-inverted diagonal).
+        // 2. Backward solve: U * z = y (general strided fallback).
         for i in (0..n).rev() {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
+
             let mut sum = z[i];
-            for p in (self.diag_ptrs[i] + 1)..self.row_ptrs[i + 1] {
-                let c = self.col_indices[p].to_usize();
-                sum = gemmstone_core::Arithmetic::mul_add(-self.lu_values[p], z[c], sum);
+            let us = diag_ptrs[i] + 1;
+            let ue = row_ptrs[i + 1];
+
+            for (&c_idx, &uv) in col_indices[us..ue].iter().zip(&lu_values[us..ue]) {
+                sum = Arithmetic::mul_add(-uv, z[c_idx.to_usize()], sum);
             }
-            z[i] = KernelScalar::mul_fast(sum, self.inv_diag[i]);
+
+            z[i] = KernelScalar::mul_fast(sum, inv_diag[i]);
         }
 
         Ok(())
@@ -1187,33 +1307,105 @@ impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for IlutPreconditioner<T
             return Ok(());
         }
 
-        // 1. Unit-lower forward solve `L * y = P * r` in place inside `z`.
+        let l_ptrs = &self.l_row_ptrs;
+        let l_cols = &self.l_col_indices;
+        let l_vals = &self.l_values;
+        let u_ptrs = &self.u_row_ptrs;
+        let u_cols = &self.u_col_indices;
+        let u_vals = &self.u_values;
+        let inv_diag = &self.inv_diag;
+
+        if let (Some(rs), Some(zs)) = (r.as_slice(), z.as_mut_slice()) {
+            // 1. Unit-lower forward solve `L * y = P * r` (contiguous slice fast path).
+            if let Some(perm) = &self.row_perm {
+                for i in 0..n {
+                    if i % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = rs[perm[i]];
+                    let ls = l_ptrs[i];
+                    let le = l_ptrs[i + 1];
+
+                    for (&c_idx, &lv) in l_cols[ls..le].iter().zip(&l_vals[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv, zs[c_idx.to_usize()], sum);
+                    }
+
+                    zs[i] = sum;
+                }
+            } else {
+                for i in 0..n {
+                    if i % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = rs[i];
+                    let ls = l_ptrs[i];
+                    let le = l_ptrs[i + 1];
+
+                    for (&c_idx, &lv) in l_cols[ls..le].iter().zip(&l_vals[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv, zs[c_idx.to_usize()], sum);
+                    }
+
+                    zs[i] = sum;
+                }
+            }
+
+            // 2. Upper backward solve `U * z = y` (contiguous slice fast path).
+            for i in (0..n).rev() {
+                if i % 128 == 0 {
+                    exec.check_cancelled()?;
+                }
+
+                let mut sum = zs[i];
+                let us = u_ptrs[i];
+                let ue = u_ptrs[i + 1];
+
+                for (&c_idx, &uv) in u_cols[us..ue].iter().zip(&u_vals[us..ue]) {
+                    sum = Arithmetic::mul_add(-uv, zs[c_idx.to_usize()], sum);
+                }
+
+                zs[i] = KernelScalar::mul_fast(sum, inv_diag[i]);
+            }
+
+            return Ok(());
+        }
+
+        // 1. Unit-lower forward solve `L * y = P * r` (general strided fallback).
         for i in 0..n {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
+
             let mut sum = match &self.row_perm {
                 Some(perm) => r[perm[i]],
                 None => r[i],
             };
-            for p in self.l_row_ptrs[i]..self.l_row_ptrs[i + 1] {
-                let c = self.l_col_indices[p].to_usize();
-                sum = gemmstone_core::Arithmetic::mul_add(-self.l_values[p], z[c], sum);
+            let ls = l_ptrs[i];
+            let le = l_ptrs[i + 1];
+
+            for (&c_idx, &lv) in l_cols[ls..le].iter().zip(&l_vals[ls..le]) {
+                sum = Arithmetic::mul_add(-lv, z[c_idx.to_usize()], sum);
             }
+
             z[i] = sum;
         }
 
-        // 2. Upper backward solve `U * z = y` in place inside `z`.
+        // 2. Upper backward solve `U * z = y` (general strided fallback).
         for i in (0..n).rev() {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
+
             let mut sum = z[i];
-            for p in self.u_row_ptrs[i]..self.u_row_ptrs[i + 1] {
-                let c = self.u_col_indices[p].to_usize();
-                sum = gemmstone_core::Arithmetic::mul_add(-self.u_values[p], z[c], sum);
+            let us = u_ptrs[i];
+            let ue = u_ptrs[i + 1];
+
+            for (&c_idx, &uv) in u_cols[us..ue].iter().zip(&u_vals[us..ue]) {
+                sum = Arithmetic::mul_add(-uv, z[c_idx.to_usize()], sum);
             }
-            z[i] = KernelScalar::mul_fast(sum, self.inv_diag[i]);
+
+            z[i] = KernelScalar::mul_fast(sum, inv_diag[i]);
         }
 
         Ok(())

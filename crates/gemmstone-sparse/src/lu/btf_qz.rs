@@ -9,12 +9,14 @@ use crate::index::SparseIndex;
 use crate::lu::btf::btf_decompose;
 use gemmstone_core::equilibrate::checked_div_field;
 use gemmstone_core::{
-    Complex, Executor, Float, KernelReal, KernelScalar, Magnitude, MatrixView, MemBuffer, One,
-    Scaled, SolveError, StackReq, Zero,
+    Complex, Executor, Float, KernelReal, KernelScalar, Magnitude, MatrixView, MemBuffer, MemStack,
+    One, Scaled, SolveError, StackReq, Zero,
 };
 use gemmstone_dense::{
     GemmScalar, GeneralizedSchurWorkspace, LuWorkspace, Mat, QzOptions, matrix_norm_1,
 };
+
+type EigPair<R> = (Complex<R>, R);
 
 /// Configuration for [`btf_qz`] and [`btf_qz_dense`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -231,42 +233,117 @@ where
         &mut block_b_entries,
     );
 
-    let mut eigenvalues = Vec::with_capacity(n);
-    let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
-    let mut lu_ws = LuWorkspace::<T>::new();
-    let mut buf = MemBuffer::new(StackReq::EMPTY);
+    let nontrivial_blocks = block_sizes.iter().filter(|&&m| m > 1).count();
+    let use_parallel = exec.lanes() > 1
+        && !exec.is_in_parallel_scope()
+        && nontrivial_blocks >= 2
+        && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0;
 
-    for blk in 0..num_blocks {
-        exec.check_cancelled()?;
-        let start = btf.block_offsets[blk];
-        let m = block_sizes[blk];
-        if m == 1 {
-            let alpha = block_a_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
-            let beta = block_b_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
-            eigenvalues.push(solve_singleton_pair(alpha, beta, start)?);
-            continue;
-        }
-
-        let mut blk_a = Mat::<T>::zeros(m, m);
-        let mut blk_b = Mat::<T>::zeros(m, m);
-        for &(r, c, v) in &block_a_entries[blk] {
-            blk_a[(r, c)] = v;
-        }
-        for &(r, c, v) in &block_b_entries[blk] {
-            blk_b[(r, c)] = v;
-        }
-        solve_irreducible_block(
-            blk_a.view(),
-            blk_b.view(),
-            start,
-            options,
+    let eigenvalues = if use_parallel {
+        let mut block_eigs: Vec<Vec<EigPair<T::Real>>> = vec![Vec::new(); num_blocks];
+        par_solve_btf_blocks(
+            &block_sizes,
+            0,
+            &mut block_eigs,
             exec,
-            &mut qz_ws,
-            &mut lu_ws,
-            &mut buf,
-            &mut eigenvalues,
+            MemStack::new(&mut []),
+            &|blk_range, out_slice, lane_exec| {
+                let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
+                let mut lu_ws = LuWorkspace::<T>::new();
+                let mut buf = MemBuffer::new(StackReq::EMPTY);
+
+                for (local_idx, blk) in blk_range.enumerate() {
+                    lane_exec.check_cancelled()?;
+                    let start = btf.block_offsets[blk];
+                    let m = block_sizes[blk];
+                    let dst = &mut out_slice[local_idx];
+
+                    if m == 1 {
+                        let alpha = block_a_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
+                        let beta = block_b_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
+                        dst.push(solve_singleton_pair(alpha, beta, start)?);
+                        continue;
+                    }
+
+                    let mut blk_a = Mat::<T>::zeros(m, m);
+                    let mut blk_b = Mat::<T>::zeros(m, m);
+
+                    for &(r, c, v) in &block_a_entries[blk] {
+                        blk_a[(r, c)] = v;
+                    }
+
+                    for &(r, c, v) in &block_b_entries[blk] {
+                        blk_b[(r, c)] = v;
+                    }
+
+                    solve_irreducible_block(
+                        blk_a.view(),
+                        blk_b.view(),
+                        start,
+                        options,
+                        lane_exec,
+                        &mut qz_ws,
+                        &mut lu_ws,
+                        &mut buf,
+                        dst,
+                    )?;
+                }
+
+                Ok(())
+            },
         )?;
-    }
+
+        let mut merged = Vec::with_capacity(n);
+
+        for eigs in block_eigs {
+            merged.extend(eigs);
+        }
+
+        merged
+    } else {
+        let mut merged = Vec::with_capacity(n);
+        let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
+        let mut lu_ws = LuWorkspace::<T>::new();
+        let mut buf = MemBuffer::new(StackReq::EMPTY);
+
+        for blk in 0..num_blocks {
+            exec.check_cancelled()?;
+            let start = btf.block_offsets[blk];
+            let m = block_sizes[blk];
+
+            if m == 1 {
+                let alpha = block_a_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
+                let beta = block_b_entries[blk].first().map_or(T::ZERO, |&(_, _, v)| v);
+                merged.push(solve_singleton_pair(alpha, beta, start)?);
+                continue;
+            }
+
+            let mut blk_a = Mat::<T>::zeros(m, m);
+            let mut blk_b = Mat::<T>::zeros(m, m);
+
+            for &(r, c, v) in &block_a_entries[blk] {
+                blk_a[(r, c)] = v;
+            }
+
+            for &(r, c, v) in &block_b_entries[blk] {
+                blk_b[(r, c)] = v;
+            }
+
+            solve_irreducible_block(
+                blk_a.view(),
+                blk_b.view(),
+                start,
+                options,
+                exec,
+                &mut qz_ws,
+                &mut lu_ws,
+                &mut buf,
+                &mut merged,
+            )?;
+        }
+
+        merged
+    };
 
     Ok(BtfQzResult {
         eigenvalues,
@@ -327,57 +404,192 @@ pub fn btf_qz_dense<T: KernelScalar + GemmScalar>(
     }
 
     let num_blocks = btf.num_blocks();
-    let mut block_sizes = Vec::with_capacity(num_blocks);
-    let mut eigenvalues = Vec::with_capacity(n);
-    let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
-    let mut lu_ws = LuWorkspace::<T>::new();
-    let mut buf = MemBuffer::new(StackReq::EMPTY);
+    let block_sizes: Vec<usize> = (0..num_blocks)
+        .map(|blk| btf.block_offsets[blk + 1] - btf.block_offsets[blk])
+        .collect();
+    let nontrivial_blocks = block_sizes.iter().filter(|&&m| m > 1).count();
+    let use_parallel = exec.lanes() > 1
+        && !exec.is_in_parallel_scope()
+        && nontrivial_blocks >= 2
+        && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0;
 
-    for blk in 0..num_blocks {
-        exec.check_cancelled()?;
-        let start = btf.block_offsets[blk];
-        let end = btf.block_offsets[blk + 1];
-        let m = end - start;
-        block_sizes.push(m);
-        if m == 1 {
-            let orig_r = btf.row_perm[start];
-            let orig_c = btf.col_perm[start];
-            eigenvalues.push(solve_singleton_pair(
-                a[(orig_r, orig_c)],
-                b[(orig_r, orig_c)],
-                start,
-            )?);
-            continue;
-        }
-
-        let mut blk_a = Mat::<T>::zeros(m, m);
-        let mut blk_b = Mat::<T>::zeros(m, m);
-        for lr in 0..m {
-            let orig_r = btf.row_perm[start + lr];
-            for lc in 0..m {
-                let orig_c = btf.col_perm[start + lc];
-                blk_a[(lr, lc)] = a[(orig_r, orig_c)];
-                blk_b[(lr, lc)] = b[(orig_r, orig_c)];
-            }
-        }
-        solve_irreducible_block(
-            blk_a.view(),
-            blk_b.view(),
-            start,
-            options,
+    let eigenvalues = if use_parallel {
+        let mut block_eigs: Vec<Vec<EigPair<T::Real>>> = vec![Vec::new(); num_blocks];
+        par_solve_btf_blocks(
+            &block_sizes,
+            0,
+            &mut block_eigs,
             exec,
-            &mut qz_ws,
-            &mut lu_ws,
-            &mut buf,
-            &mut eigenvalues,
+            MemStack::new(&mut []),
+            &|blk_range, out_slice, lane_exec| {
+                let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
+                let mut lu_ws = LuWorkspace::<T>::new();
+                let mut buf = MemBuffer::new(StackReq::EMPTY);
+
+                for (local_idx, blk) in blk_range.enumerate() {
+                    lane_exec.check_cancelled()?;
+                    let start = btf.block_offsets[blk];
+                    let m = block_sizes[blk];
+                    let dst = &mut out_slice[local_idx];
+
+                    if m == 1 {
+                        let orig_r = btf.row_perm[start];
+                        let orig_c = btf.col_perm[start];
+                        dst.push(solve_singleton_pair(
+                            a[(orig_r, orig_c)],
+                            b[(orig_r, orig_c)],
+                            start,
+                        )?);
+                        continue;
+                    }
+
+                    let mut blk_a = Mat::<T>::zeros(m, m);
+                    let mut blk_b = Mat::<T>::zeros(m, m);
+
+                    for lr in 0..m {
+                        let orig_r = btf.row_perm[start + lr];
+
+                        for lc in 0..m {
+                            let orig_c = btf.col_perm[start + lc];
+                            blk_a[(lr, lc)] = a[(orig_r, orig_c)];
+                            blk_b[(lr, lc)] = b[(orig_r, orig_c)];
+                        }
+                    }
+
+                    solve_irreducible_block(
+                        blk_a.view(),
+                        blk_b.view(),
+                        start,
+                        options,
+                        lane_exec,
+                        &mut qz_ws,
+                        &mut lu_ws,
+                        &mut buf,
+                        dst,
+                    )?;
+                }
+
+                Ok(())
+            },
         )?;
-    }
+
+        let mut merged = Vec::with_capacity(n);
+
+        for eigs in block_eigs {
+            merged.extend(eigs);
+        }
+
+        merged
+    } else {
+        let mut merged = Vec::with_capacity(n);
+        let mut qz_ws = GeneralizedSchurWorkspace::<T>::new();
+        let mut lu_ws = LuWorkspace::<T>::new();
+        let mut buf = MemBuffer::new(StackReq::EMPTY);
+
+        for blk in 0..num_blocks {
+            exec.check_cancelled()?;
+            let start = btf.block_offsets[blk];
+            let m = block_sizes[blk];
+
+            if m == 1 {
+                let orig_r = btf.row_perm[start];
+                let orig_c = btf.col_perm[start];
+                merged.push(solve_singleton_pair(
+                    a[(orig_r, orig_c)],
+                    b[(orig_r, orig_c)],
+                    start,
+                )?);
+                continue;
+            }
+
+            let mut blk_a = Mat::<T>::zeros(m, m);
+            let mut blk_b = Mat::<T>::zeros(m, m);
+
+            for lr in 0..m {
+                let orig_r = btf.row_perm[start + lr];
+
+                for lc in 0..m {
+                    let orig_c = btf.col_perm[start + lc];
+                    blk_a[(lr, lc)] = a[(orig_r, orig_c)];
+                    blk_b[(lr, lc)] = b[(orig_r, orig_c)];
+                }
+            }
+
+            solve_irreducible_block(
+                blk_a.view(),
+                blk_b.view(),
+                start,
+                options,
+                exec,
+                &mut qz_ws,
+                &mut lu_ws,
+                &mut buf,
+                &mut merged,
+            )?;
+        }
+
+        merged
+    };
 
     Ok(BtfQzResult {
         eigenvalues,
         block_sizes,
         structural_rank: btf.structural_rank,
     })
+}
+
+/// Deterministic `m³`-weighted binary-fission parallel execution across independent BTF blocks.
+fn par_solve_btf_blocks<R, F>(
+    block_sizes: &[usize],
+    base_blk: usize,
+    out: &mut [Vec<EigPair<R>>],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    f: &F,
+) -> Result<(), SolveError>
+where
+    R: KernelReal,
+    F: Fn(std::ops::Range<usize>, &mut [Vec<EigPair<R>>], Executor<'_>) -> Result<(), SolveError>
+        + Sync,
+{
+    let count = out.len();
+    let end_blk = base_blk + count;
+
+    if exec.lanes() <= 1 || count <= 1 {
+        return f(base_blk..end_blk, out, exec);
+    }
+
+    let weights = &block_sizes[base_blk..end_blk];
+    let total_work: u128 = weights
+        .iter()
+        .map(|&m| {
+            let mu = m as u128;
+            mu * mu * mu
+        })
+        .sum();
+    let left_lanes = exec.lanes() / 2;
+    let target = (total_work * left_lanes as u128) / exec.lanes() as u128;
+    let mut acc = 0u128;
+    let mut mid = 1usize;
+
+    for (idx, &m) in weights.iter().enumerate().take(count - 1) {
+        let mu = m as u128;
+        acc += mu * mu * mu;
+        mid = idx + 1;
+
+        if acc >= target {
+            break;
+        }
+    }
+
+    let (out_lo, out_hi) = out.split_at_mut(mid);
+    let (rl, rr) = exec.join(
+        stack,
+        |le, ls| par_solve_btf_blocks(block_sizes, base_blk, out_lo, le, ls, f),
+        |re, rs| par_solve_btf_blocks(block_sizes, base_blk + mid, out_hi, re, rs, f),
+    );
+    rl?;
+    rr
 }
 
 fn collect_sparse_block_entries<T: KernelScalar, I: SparseIndex>(

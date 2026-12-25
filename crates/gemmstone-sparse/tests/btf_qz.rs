@@ -1,5 +1,6 @@
 #![cfg(feature = "dense")]
 use gemmstone_core::{Complex, Executor, Magnitude, SolveError};
+use gemmstone_scheduler::ThreadPool;
 use gemmstone_sparse::{BtfQzOptions, Coo, Mat, btf_qz, btf_qz_dense};
 
 #[test]
@@ -77,7 +78,27 @@ fn btf_qz_preserves_exact_repeated_cascade_eigenvalues_and_infinite_modes() {
     )
     .expect("dense btf_qz");
 
-    for res in [&res_sparse, &res_dense] {
+    let pool = ThreadPool::new(4);
+    let par_exec = pool.executor();
+    let res_sparse_par = btf_qz(
+        a_csc.as_view(),
+        b_csr.as_view(),
+        BtfQzOptions::default(),
+        par_exec,
+    )
+    .expect("parallel sparse btf_qz");
+    let res_dense_par = btf_qz_dense(
+        a_dense.view(),
+        b_dense.view(),
+        BtfQzOptions::default(),
+        par_exec,
+    )
+    .expect("parallel dense btf_qz");
+
+    assert_eq!(res_sparse, res_sparse_par);
+    assert_eq!(res_dense, res_dense_par);
+
+    for res in [&res_sparse, &res_dense, &res_sparse_par, &res_dense_par] {
         assert_eq!(res.structural_rank, n);
         assert_eq!(res.num_blocks(), 5);
         assert_eq!(res.max_block_size(), 2);
