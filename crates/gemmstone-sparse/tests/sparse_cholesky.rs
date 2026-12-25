@@ -560,3 +560,91 @@ fn sparse_cholesky_rejects_indefinite_and_sparse_ldlt_solves_quasidefinite_saddl
     .unwrap();
     assert!(out_gm.is_converged() && out_gm.iterations() == 1);
 }
+
+#[test]
+fn parallel_etree_cholesky_and_multi_rhs_match_serial_bit_identically() {
+    // 24x24 2D Laplacian grid (576 vertices) ordered with NestedDissection exposes a deep
+    // balanced elimination tree with independent left/right subdomains at every bisection level.
+    let side = 24usize;
+    let n = side * side;
+    let mut coo = Coo::<f64, u32>::with_capacity(n, n, 5 * n);
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            coo.push(u, u, 4.5 + 0.01 * (u % 7) as f64);
+            if c + 1 < side {
+                coo.push(u, u + 1, -1.0);
+                coo.push(u + 1, u, -1.0);
+            }
+            if r + 1 < side {
+                coo.push(u, u + side, -1.0);
+                coo.push(u + side, u, -1.0);
+            }
+        }
+    }
+    let (grid, _) = coo.compile_csc().unwrap();
+
+    for ordering in [Ordering::NestedDissection, Ordering::Amd] {
+        let sym = SymbolicCholesky::analyze(
+            grid.pattern(),
+            CholeskyOptions { ordering },
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap();
+
+        let mut policy = gemmstone_scheduler::SchedulerPolicy::from_hardware(
+            gemmstone_scheduler::HardwareTopology::detect(),
+        );
+        policy.fast_lanes = 4;
+        let sched = gemmstone_scheduler::WorkScheduler::with_policy(policy);
+        let par_exec = sched.fast_executor();
+
+        let mut seq_fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));
+        let mut par_fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(par_exec));
+
+        let chol_seq = SparseCholesky::factor(
+            grid.as_view(),
+            &sym,
+            Executor::Seq,
+            MemStack::new(&mut seq_fbuf),
+        )
+        .unwrap();
+        let chol_par =
+            SparseCholesky::factor(grid.as_view(), &sym, par_exec, MemStack::new(&mut par_fbuf))
+                .unwrap();
+
+        // Bit-for-bit identical Cholesky factors across Executor::Seq and 4-lane WorkScheduler!
+        assert_eq!(chol_seq.l_diag(), chol_par.l_diag());
+        assert_eq!(chol_seq.l_values(), chol_par.l_values());
+
+        let nrhs = 12usize;
+        let rhs = Mat::from_fn(n, nrhs, |i, j| ((i * 3 + j * 7) as f64 * 0.2).sin());
+        let mut x_seq = rhs.clone();
+        let mut x_par = rhs.clone();
+
+        let mut seq_sbuf = MemBuffer::new(sym.solve_scratch_req::<f64>(nrhs, Executor::Seq));
+        let mut par_sbuf = MemBuffer::new(sym.solve_scratch_req::<f64>(nrhs, par_exec));
+
+        chol_seq
+            .solve_in_place(
+                x_seq.view_mut(),
+                Executor::Seq,
+                MemStack::new(&mut seq_sbuf),
+            )
+            .unwrap();
+        chol_par
+            .solve_in_place(x_par.view_mut(), par_exec, MemStack::new(&mut par_sbuf))
+            .unwrap();
+
+        for i in 0..n {
+            for j in 0..nrhs {
+                assert_eq!(
+                    x_seq[(i, j)].to_bits(),
+                    x_par[(i, j)].to_bits(),
+                    "parallel vs serial solve bit drift ({ordering:?}) at ({i}, {j})"
+                );
+            }
+        }
+    }
+}

@@ -13,6 +13,46 @@ use std::sync::Arc;
 
 pub(crate) const NONE: usize = usize::MAX;
 
+/// Minimum columns per leaf subtree to fork an elimination-tree parallel task.
+const MIN_ETREE_PARALLEL_COLS: usize = 64;
+/// Maximum fork depth (`2^4 = 16` leaf subtrees).
+const MAX_ETREE_PARALLEL_DEPTH: usize = 4;
+
+/// Static binary fork-join task node over contiguous post-ordered elimination-tree column ranges.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EtreeTask {
+    /// Factor columns `start..end` sequentially.
+    Seq { start: usize, end: usize },
+    /// Factor disjoint independent subtrees `[start..mid)` and `[mid..sep)` concurrently via
+    /// `Executor::join`, then factor separator columns `sep..end` sequentially.
+    Fork {
+        left: usize,
+        right: usize,
+        start: usize,
+        mid: usize,
+        sep: usize,
+        end: usize,
+    },
+}
+
+/// Precomputed static fork-join schedule for lock-free, zero-allocation parallel
+/// [`crate::SparseCholesky`] and [`crate::SparseLdlt`] factorization.
+#[derive(Clone, Debug)]
+pub(crate) struct EtreeParallelPlan {
+    pub(crate) nodes: Vec<EtreeTask>,
+}
+
+impl EtreeParallelPlan {
+    fn empty() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn has_parallelism(&self) -> bool {
+        matches!(self.nodes.first(), Some(EtreeTask::Fork { .. }))
+    }
+}
+
 /// Pre-resolved source entry mapping `B[row, col] = A[perm[row], perm[col]]` (`row <= col`)
 /// directly to `mat.values()[src_offset]` (optionally conjugated if read from the opposite
 /// triangle, and carrying `mirror_offset` when both triangles store the coupling).
@@ -49,6 +89,8 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
     pub(crate) l_col_ptrs: Arc<[usize]>,
     /// Strictly ascending row indices (`row > col`) within each column of `L`.
     pub(crate) l_row_indices: Arc<[I]>,
+    /// Precomputed elimination-tree fork-join plan for parallel factorization.
+    pub(crate) etree_plan: Arc<EtreeParallelPlan>,
 }
 
 impl<I: SparseIndex> SymbolicCholesky<I> {
@@ -188,6 +230,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 b_entries: Vec::new().into(),
                 l_col_ptrs: vec![0].into(),
                 l_row_indices: Vec::new().into(),
+                etree_plan: Arc::new(EtreeParallelPlan::empty()),
             });
         }
 
@@ -395,6 +438,14 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         }
         debug_assert_eq!(cursor, l_col_ptrs[1..]);
 
+        let etree_plan = Arc::new(build_etree_parallel_plan(
+            n,
+            &etree,
+            &b_col_ptrs,
+            &b_entries,
+            &l_col_ptrs,
+        ));
+
         Ok(Self {
             plan: Arc::new(()),
             mirrors: mirrors.into(),
@@ -410,6 +461,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             b_entries: b_entries.into(),
             l_col_ptrs: l_col_ptrs.into(),
             l_row_indices: l_row_indices.into(),
+            etree_plan,
         })
     }
 
@@ -514,11 +566,16 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     }
 
     /// Exact transient scratch memory required by `solve_in_place` / `solve_vec_in_place`.
-    pub fn solve_scratch_req<T: KernelScalar>(&self, nrhs: usize, _exec: Executor<'_>) -> StackReq {
+    pub fn solve_scratch_req<T: KernelScalar>(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
         if self.n == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
-        let blk = nrhs.min(16);
+        let lanes = if nrhs > 1 {
+            exec.lanes().clamp(1, 8)
+        } else {
+            1
+        };
+        let blk = nrhs.min(16 * lanes);
         StackReq::new_aligned::<T>(self.n.saturating_mul(blk), LANE_ALIGN)
     }
 
@@ -565,6 +622,205 @@ pub(crate) fn ereach_row<I: SparseIndex>(
         }
     }
     top
+}
+
+/// Compute the topological reach of row `k` inside the closed subtree `[base_col .. base_col + len)`.
+///
+/// Every index visited satisfies `base_col <= r < k`, and `flag` / `reach_tmp` / `s_stack` have
+/// length `len` indexed by `r - base_col`. Returned `s_stack[top..len]` holds absolute column IDs.
+#[inline]
+pub(crate) fn ereach_row_shifted<I: SparseIndex>(
+    k: usize,
+    base_col: usize,
+    b_col_k: &[PermutedUpperEntry<I>],
+    etree: &[usize],
+    flag: &mut [usize],
+    reach_tmp: &mut [usize],
+    s_stack: &mut [usize],
+) -> usize {
+    let len = flag.len();
+    let mut top = len;
+    flag[k - base_col] = k;
+
+    for entry in b_col_k {
+        let mut r = entry.row.to_usize();
+        if r >= k {
+            continue;
+        }
+        debug_assert!(r >= base_col);
+        let mut rlen = 0usize;
+        while r != NONE && r >= base_col && flag[r - base_col] != k {
+            reach_tmp[rlen] = r;
+            rlen += 1;
+            flag[r - base_col] = k;
+            r = etree[r];
+        }
+        while rlen > 0 {
+            rlen -= 1;
+            top -= 1;
+            s_stack[top] = reach_tmp[rlen];
+        }
+    }
+
+    top
+}
+
+/// Build a static binary fork-join plan over disjoint elimination-tree subtrees.
+fn build_etree_parallel_plan<I: SparseIndex>(
+    n: usize,
+    etree: &[usize],
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+    l_col_ptrs: &[usize],
+) -> EtreeParallelPlan {
+    let mut nodes = Vec::new();
+    if n == 0 {
+        return EtreeParallelPlan { nodes };
+    }
+
+    build_etree_node(
+        0, n, 0, etree, b_col_ptrs, b_entries, l_col_ptrs, &mut nodes,
+    );
+
+    EtreeParallelPlan { nodes }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_etree_node<I: SparseIndex>(
+    start: usize,
+    end: usize,
+    depth: usize,
+    etree: &[usize],
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+    l_col_ptrs: &[usize],
+    nodes: &mut Vec<EtreeTask>,
+) -> usize {
+    let my_idx = nodes.len();
+    nodes.push(EtreeTask::Seq { start, end });
+
+    let len = end - start;
+    if depth >= MAX_ETREE_PARALLEL_DEPTH || len < 2 * MIN_ETREE_PARALLEL_COLS {
+        return my_idx;
+    }
+
+    // Peel off a top separator chain `[sep..end)` (at most half the range) to expose >= 2
+    // independent subtrees in `[start..sep)`.
+    let min_sep = start + 2 * MIN_ETREE_PARALLEL_COLS;
+    let sep_floor = (start + len / 2).max(min_sep);
+    let mut best_split: Option<(usize, usize)> = None;
+
+    // Candidate separators: start at `end` (disconnected roots), then walk down single-child
+    // chain from `end - 1` if applicable, plus stride-sampled check up to `sep_floor`.
+    let mut sep = end;
+    let mut checked = 0usize;
+    while sep >= sep_floor && checked < 64 {
+        checked += 1;
+        if let Some(mid) = find_balanced_independent_cut(start, sep, etree, l_col_ptrs) {
+            best_split = Some((mid, sep));
+            break;
+        }
+        // Step down along the top separator chain.
+        let step = if checked < 16 {
+            1
+        } else {
+            ((sep - sep_floor) / 16).max(1)
+        };
+        if sep < step {
+            break;
+        }
+        sep -= step;
+    }
+
+    let Some((mid, sep)) = best_split else {
+        return my_idx;
+    };
+
+    // Double-check the exact disjointness invariant on `b_entries` so `split_at_mut` and
+    // `ereach_row_shifted` are provably closed over `[start..mid)` and `[mid..sep)`.
+    for k in start..mid {
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            if entry.row.to_usize() < start {
+                return my_idx;
+            }
+        }
+    }
+    for k in mid..sep {
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            if entry.row.to_usize() < mid {
+                return my_idx;
+            }
+        }
+    }
+
+    let left = build_etree_node(
+        start,
+        mid,
+        depth + 1,
+        etree,
+        b_col_ptrs,
+        b_entries,
+        l_col_ptrs,
+        nodes,
+    );
+    let right = build_etree_node(
+        mid,
+        sep,
+        depth + 1,
+        etree,
+        b_col_ptrs,
+        b_entries,
+        l_col_ptrs,
+        nodes,
+    );
+
+    nodes[my_idx] = EtreeTask::Fork {
+        left,
+        right,
+        start,
+        mid,
+        sep,
+        end,
+    };
+
+    my_idx
+}
+
+/// Find the most work-balanced cut `mid ∈ [start + MIN ..= sep - MIN]` such that no column in
+/// `[start..mid)` has an `etree` parent inside `[mid..sep)`.
+fn find_balanced_independent_cut(
+    start: usize,
+    sep: usize,
+    etree: &[usize],
+    l_col_ptrs: &[usize],
+) -> Option<usize> {
+    let total_work = (l_col_ptrs[sep] - l_col_ptrs[start]) + (sep - start);
+    let mut running_max = start;
+    let mut best_mid: Option<usize> = None;
+    let mut best_imbalance = usize::MAX;
+
+    for (j, &p) in etree.iter().enumerate().take(sep).skip(start) {
+        let target = if p != NONE && p < sep { p } else { j };
+        if target > running_max {
+            running_max = target;
+        }
+
+        let mid = j + 1;
+        if mid >= start + MIN_ETREE_PARALLEL_COLS
+            && sep - mid >= MIN_ETREE_PARALLEL_COLS
+            && running_max < mid
+        {
+            let left_work = (l_col_ptrs[mid] - l_col_ptrs[start]) + (mid - start);
+            let right_work = total_work.saturating_sub(left_work);
+            let imbalance = left_work.abs_diff(right_work);
+            if imbalance < best_imbalance {
+                best_imbalance = imbalance;
+                best_mid = Some(mid);
+            }
+        }
+    }
+
+    best_mid
 }
 
 /// Partitioned AMD ordering placing nonzero-diagonal primal variables first (via `amd_order_raw`)

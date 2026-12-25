@@ -4,6 +4,8 @@
 //! On `x86_64`, executes runtime-detected `AVX2 + FMA` microkernels (`4x8` `f64`, `8x8` `f32`).
 //! All panel buffers are carved from caller-supplied `&mut MemStack`.
 use crate::{Accum, pack_numeric};
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+use gemmstone_core::Complex;
 use gemmstone_core::{KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
 use std::any::TypeId;
@@ -136,7 +138,48 @@ fn dispatch_blocked<A: Copy, B: Copy, S: KernelScalar, const KC: usize, const NC
             left, right, output, a, b, accum, alpha, true, stack,
         );
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(not(miri))]
+        if !force_scalar {
+            if TypeId::of::<S>() == TypeId::of::<f32>() {
+                blocked::<_, _, _, 8, 8, KC, NC>(
+                    left, right, output, a, b, accum, alpha, false, stack,
+                );
+                return;
+            }
+            if TypeId::of::<S>() == TypeId::of::<f64>() {
+                blocked::<_, _, _, 8, 4, KC, NC>(
+                    left, right, output, a, b, accum, alpha, false, stack,
+                );
+                return;
+            }
+            if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+                blocked::<_, _, _, 4, 4, KC, NC>(
+                    left, right, output, a, b, accum, alpha, false, stack,
+                );
+                return;
+            }
+            if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+                blocked::<_, _, _, 8, 4, KC, NC>(
+                    left, right, output, a, b, accum, alpha, false, stack,
+                );
+                return;
+            }
+        }
+        blocked::<_, _, _, BLOCK_MR, BLOCK_NR, KC, NC>(
+            left,
+            right,
+            output,
+            a,
+            b,
+            accum,
+            alpha,
+            force_scalar,
+            stack,
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         blocked::<_, _, _, BLOCK_MR, BLOCK_NR, KC, NC>(
             left,
@@ -313,14 +356,50 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
             }
             return;
         }
-        if MR == 8 && NR == 4 && TypeId::of::<S>() == TypeId::of::<f32>() {
-            // SAFETY: compile-time `MR == 8`, `NR == 4`, and `TypeId` confirm exact `f32` layout.
+        if MR == 8 && NR == 8 && TypeId::of::<S>() == TypeId::of::<f32>() {
+            // SAFETY: compile-time `MR == 8`, `NR == 8`, and `TypeId` confirm exact `f32` layout.
             unsafe {
-                neon_fmla_8x4_f32(
+                neon_fmla_8x8_f32(
                     pa.as_ptr().cast::<[f32; 8]>(),
-                    pb.as_ptr().cast::<[f32; 4]>(),
+                    pb.as_ptr().cast::<[f32; 8]>(),
                     pa.len().min(pb.len()),
-                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 4]; 8]>(),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 8]; 8]>(),
+                );
+            }
+            return;
+        }
+        if MR == 4 && NR == 4 && TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+            const {
+                assert!(std::mem::size_of::<Complex<f64>>() == 16);
+                assert!(std::mem::offset_of!(Complex<f64>, re) == 0);
+                assert!(std::mem::offset_of!(Complex<f64>, im) == 8);
+            }
+            // SAFETY: `Complex<f64>` is `#[repr(C)] { re: f64, im: f64 }`, and compile-time
+            // `MR == 4`, `NR == 4`, and `TypeId` verify exact layout and panel bounds.
+            unsafe {
+                neon_fmla_4x4_c64(
+                    pa.as_ptr().cast::<[f64; 8]>(),
+                    pb.as_ptr().cast::<[f64; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 4]>(),
+                );
+            }
+            return;
+        }
+        if MR == 8 && NR == 4 && TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+            const {
+                assert!(std::mem::size_of::<Complex<f32>>() == 8);
+                assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
+                assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+            }
+            // SAFETY: `Complex<f32>` is `#[repr(C)] { re: f32, im: f32 }`, and compile-time
+            // `MR == 8`, `NR == 4`, and `TypeId` verify exact layout and panel bounds.
+            unsafe {
+                neon_fmla_8x4_c32(
+                    pa.as_ptr().cast::<[f32; 16]>(),
+                    pb.as_ptr().cast::<[f32; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 8]; 8]>(),
                 );
             }
             return;
@@ -372,7 +451,8 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
     }
 }
 
-/// Register-blocked 8x4 `f64` NEON `fmla.2d` microkernel (16 vector accumulators, 0 spills).
+/// Register-blocked 2x K-unrolled 8x4 `f64` NEON `fmla.2d` microkernel
+/// (16 vector accumulators, 0 spills).
 ///
 /// # Safety
 /// `pa` and `pb` must each point to `kc` initialized `[f64; 8]` and `[f64; 4]` rows respectively,
@@ -399,7 +479,71 @@ unsafe fn neon_fmla_8x4_f64(
         let (mut c70, mut c71) = (z, z);
 
         let mut k = 0usize;
-        while k < kc {
+        while k + 1 < kc {
+            let ap0 = pa.add(k).cast::<f64>();
+            let bp0 = pb.add(k).cast::<f64>();
+            let ap1 = pa.add(k + 1).cast::<f64>();
+            let bp1 = pb.add(k + 1).cast::<f64>();
+
+            let b0_0 = vld1q_f64(bp0);
+            let b1_0 = vld1q_f64(bp0.add(2));
+            let a01_0 = vld1q_f64(ap0);
+            let a23_0 = vld1q_f64(ap0.add(2));
+            let a45_0 = vld1q_f64(ap0.add(4));
+            let a67_0 = vld1q_f64(ap0.add(6));
+
+            let b0_1 = vld1q_f64(bp1);
+            let b1_1 = vld1q_f64(bp1.add(2));
+
+            c00 = vfmaq_laneq_f64::<0>(c00, b0_0, a01_0);
+            c01 = vfmaq_laneq_f64::<0>(c01, b1_0, a01_0);
+            c10 = vfmaq_laneq_f64::<1>(c10, b0_0, a01_0);
+            c11 = vfmaq_laneq_f64::<1>(c11, b1_0, a01_0);
+
+            c20 = vfmaq_laneq_f64::<0>(c20, b0_0, a23_0);
+            c21 = vfmaq_laneq_f64::<0>(c21, b1_0, a23_0);
+            c30 = vfmaq_laneq_f64::<1>(c30, b0_0, a23_0);
+            c31 = vfmaq_laneq_f64::<1>(c31, b1_0, a23_0);
+
+            let a01_1 = vld1q_f64(ap1);
+            let a23_1 = vld1q_f64(ap1.add(2));
+
+            c40 = vfmaq_laneq_f64::<0>(c40, b0_0, a45_0);
+            c41 = vfmaq_laneq_f64::<0>(c41, b1_0, a45_0);
+            c50 = vfmaq_laneq_f64::<1>(c50, b0_0, a45_0);
+            c51 = vfmaq_laneq_f64::<1>(c51, b1_0, a45_0);
+
+            c60 = vfmaq_laneq_f64::<0>(c60, b0_0, a67_0);
+            c61 = vfmaq_laneq_f64::<0>(c61, b1_0, a67_0);
+            c70 = vfmaq_laneq_f64::<1>(c70, b0_0, a67_0);
+            c71 = vfmaq_laneq_f64::<1>(c71, b1_0, a67_0);
+
+            let a45_1 = vld1q_f64(ap1.add(4));
+            let a67_1 = vld1q_f64(ap1.add(6));
+
+            c00 = vfmaq_laneq_f64::<0>(c00, b0_1, a01_1);
+            c01 = vfmaq_laneq_f64::<0>(c01, b1_1, a01_1);
+            c10 = vfmaq_laneq_f64::<1>(c10, b0_1, a01_1);
+            c11 = vfmaq_laneq_f64::<1>(c11, b1_1, a01_1);
+
+            c20 = vfmaq_laneq_f64::<0>(c20, b0_1, a23_1);
+            c21 = vfmaq_laneq_f64::<0>(c21, b1_1, a23_1);
+            c30 = vfmaq_laneq_f64::<1>(c30, b0_1, a23_1);
+            c31 = vfmaq_laneq_f64::<1>(c31, b1_1, a23_1);
+
+            c40 = vfmaq_laneq_f64::<0>(c40, b0_1, a45_1);
+            c41 = vfmaq_laneq_f64::<0>(c41, b1_1, a45_1);
+            c50 = vfmaq_laneq_f64::<1>(c50, b0_1, a45_1);
+            c51 = vfmaq_laneq_f64::<1>(c51, b1_1, a45_1);
+
+            c60 = vfmaq_laneq_f64::<0>(c60, b0_1, a67_1);
+            c61 = vfmaq_laneq_f64::<0>(c61, b1_1, a67_1);
+            c70 = vfmaq_laneq_f64::<1>(c70, b0_1, a67_1);
+            c71 = vfmaq_laneq_f64::<1>(c71, b1_1, a67_1);
+
+            k += 2;
+        }
+        if k < kc {
             let ap = pa.add(k).cast::<f64>();
             let bp = pb.add(k).cast::<f64>();
             let b0 = vld1q_f64(bp);
@@ -429,8 +573,6 @@ unsafe fn neon_fmla_8x4_f64(
             c61 = vfmaq_laneq_f64::<0>(c61, b1, a67);
             c70 = vfmaq_laneq_f64::<1>(c70, b0, a67);
             c71 = vfmaq_laneq_f64::<1>(c71, b1, a67);
-
-            k += 1;
         }
 
         let cp = c.cast::<f64>();
@@ -453,56 +595,336 @@ unsafe fn neon_fmla_8x4_f64(
     }
 }
 
-/// Register-blocked 8x4 `f32` NEON `fmla.4s` microkernel.
+/// Register-blocked 2x K-unrolled 8x8 `f32` NEON `fmla.4s` microkernel
+/// (16 vector accumulators, 0 spills, 4.0 FLOPs/load).
 ///
 /// # Safety
-/// `pa` and `pb` must each point to `kc` initialized `[f32; 8]` and `[f32; 4]` rows respectively,
-/// and `c` must point to a valid writable `[[f32; 4]; 8]` accumulator tile.
+/// `pa` and `pb` must each point to `kc` initialized `[f32; 8]` rows, and `c` must point to a
+/// valid writable `[[f32; 8]; 8]` accumulator tile.
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
-unsafe fn neon_fmla_8x4_f32(
+unsafe fn neon_fmla_8x8_f32(
     pa: *const [f32; 8],
-    pb: *const [f32; 4],
+    pb: *const [f32; 8],
     kc: usize,
-    c: *mut [[f32; 4]; 8],
+    c: *mut [[f32; 8]; 8],
 ) {
     use core::arch::aarch64::*;
     // SAFETY: Caller guarantees `kc` readable `pa`/`pb` panels and writable `c`.
     unsafe {
         let z = vdupq_n_f32(0.0);
-        let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
-        let (mut c4, mut c5, mut c6, mut c7) = (z, z, z, z);
+        let (mut c00, mut c01) = (z, z);
+        let (mut c10, mut c11) = (z, z);
+        let (mut c20, mut c21) = (z, z);
+        let (mut c30, mut c31) = (z, z);
+        let (mut c40, mut c41) = (z, z);
+        let (mut c50, mut c51) = (z, z);
+        let (mut c60, mut c61) = (z, z);
+        let (mut c70, mut c71) = (z, z);
+
+        let mut k = 0usize;
+        while k + 1 < kc {
+            let ap0 = pa.add(k).cast::<f32>();
+            let bp0 = pb.add(k).cast::<f32>();
+            let ap1 = pa.add(k + 1).cast::<f32>();
+            let bp1 = pb.add(k + 1).cast::<f32>();
+
+            let b0_0 = vld1q_f32(bp0);
+            let b1_0 = vld1q_f32(bp0.add(4));
+            let a03_0 = vld1q_f32(ap0);
+            let a47_0 = vld1q_f32(ap0.add(4));
+
+            let b0_1 = vld1q_f32(bp1);
+            let b1_1 = vld1q_f32(bp1.add(4));
+            let a03_1 = vld1q_f32(ap1);
+            let a47_1 = vld1q_f32(ap1.add(4));
+
+            c00 = vfmaq_laneq_f32::<0>(c00, b0_0, a03_0);
+            c01 = vfmaq_laneq_f32::<0>(c01, b1_0, a03_0);
+            c10 = vfmaq_laneq_f32::<1>(c10, b0_0, a03_0);
+            c11 = vfmaq_laneq_f32::<1>(c11, b1_0, a03_0);
+            c20 = vfmaq_laneq_f32::<2>(c20, b0_0, a03_0);
+            c21 = vfmaq_laneq_f32::<2>(c21, b1_0, a03_0);
+            c30 = vfmaq_laneq_f32::<3>(c30, b0_0, a03_0);
+            c31 = vfmaq_laneq_f32::<3>(c31, b1_0, a03_0);
+
+            c40 = vfmaq_laneq_f32::<0>(c40, b0_0, a47_0);
+            c41 = vfmaq_laneq_f32::<0>(c41, b1_0, a47_0);
+            c50 = vfmaq_laneq_f32::<1>(c50, b0_0, a47_0);
+            c51 = vfmaq_laneq_f32::<1>(c51, b1_0, a47_0);
+            c60 = vfmaq_laneq_f32::<2>(c60, b0_0, a47_0);
+            c61 = vfmaq_laneq_f32::<2>(c61, b1_0, a47_0);
+            c70 = vfmaq_laneq_f32::<3>(c70, b0_0, a47_0);
+            c71 = vfmaq_laneq_f32::<3>(c71, b1_0, a47_0);
+
+            c00 = vfmaq_laneq_f32::<0>(c00, b0_1, a03_1);
+            c01 = vfmaq_laneq_f32::<0>(c01, b1_1, a03_1);
+            c10 = vfmaq_laneq_f32::<1>(c10, b0_1, a03_1);
+            c11 = vfmaq_laneq_f32::<1>(c11, b1_1, a03_1);
+            c20 = vfmaq_laneq_f32::<2>(c20, b0_1, a03_1);
+            c21 = vfmaq_laneq_f32::<2>(c21, b1_1, a03_1);
+            c30 = vfmaq_laneq_f32::<3>(c30, b0_1, a03_1);
+            c31 = vfmaq_laneq_f32::<3>(c31, b1_1, a03_1);
+
+            c40 = vfmaq_laneq_f32::<0>(c40, b0_1, a47_1);
+            c41 = vfmaq_laneq_f32::<0>(c41, b1_1, a47_1);
+            c50 = vfmaq_laneq_f32::<1>(c50, b0_1, a47_1);
+            c51 = vfmaq_laneq_f32::<1>(c51, b1_1, a47_1);
+            c60 = vfmaq_laneq_f32::<2>(c60, b0_1, a47_1);
+            c61 = vfmaq_laneq_f32::<2>(c61, b1_1, a47_1);
+            c70 = vfmaq_laneq_f32::<3>(c70, b0_1, a47_1);
+            c71 = vfmaq_laneq_f32::<3>(c71, b1_1, a47_1);
+
+            k += 2;
+        }
+        if k < kc {
+            let ap = pa.add(k).cast::<f32>();
+            let bp = pb.add(k).cast::<f32>();
+            let b0 = vld1q_f32(bp);
+            let b1 = vld1q_f32(bp.add(4));
+            let a03 = vld1q_f32(ap);
+            let a47 = vld1q_f32(ap.add(4));
+
+            c00 = vfmaq_laneq_f32::<0>(c00, b0, a03);
+            c01 = vfmaq_laneq_f32::<0>(c01, b1, a03);
+            c10 = vfmaq_laneq_f32::<1>(c10, b0, a03);
+            c11 = vfmaq_laneq_f32::<1>(c11, b1, a03);
+            c20 = vfmaq_laneq_f32::<2>(c20, b0, a03);
+            c21 = vfmaq_laneq_f32::<2>(c21, b1, a03);
+            c30 = vfmaq_laneq_f32::<3>(c30, b0, a03);
+            c31 = vfmaq_laneq_f32::<3>(c31, b1, a03);
+
+            c40 = vfmaq_laneq_f32::<0>(c40, b0, a47);
+            c41 = vfmaq_laneq_f32::<0>(c41, b1, a47);
+            c50 = vfmaq_laneq_f32::<1>(c50, b0, a47);
+            c51 = vfmaq_laneq_f32::<1>(c51, b1, a47);
+            c60 = vfmaq_laneq_f32::<2>(c60, b0, a47);
+            c61 = vfmaq_laneq_f32::<2>(c61, b1, a47);
+            c70 = vfmaq_laneq_f32::<3>(c70, b0, a47);
+            c71 = vfmaq_laneq_f32::<3>(c71, b1, a47);
+        }
+
+        let cp = c.cast::<f32>();
+        vst1q_f32(cp.add(0), c00);
+        vst1q_f32(cp.add(4), c01);
+        vst1q_f32(cp.add(8), c10);
+        vst1q_f32(cp.add(12), c11);
+        vst1q_f32(cp.add(16), c20);
+        vst1q_f32(cp.add(20), c21);
+        vst1q_f32(cp.add(24), c30);
+        vst1q_f32(cp.add(28), c31);
+        vst1q_f32(cp.add(32), c40);
+        vst1q_f32(cp.add(36), c41);
+        vst1q_f32(cp.add(40), c50);
+        vst1q_f32(cp.add(44), c51);
+        vst1q_f32(cp.add(48), c60);
+        vst1q_f32(cp.add(52), c61);
+        vst1q_f32(cp.add(56), c70);
+        vst1q_f32(cp.add(60), c71);
+    }
+}
+
+/// Register-blocked 4x4 `Complex<f64>` baseline ARMv8.0 NEON microkernel
+/// (16 `float64x2_t` complex accumulators, 0 spills).
+///
+/// # Safety
+/// `pa` and `pb` must each point to `kc` initialized `[f64; 8]` (4 interleaved complex `f64`s),
+/// and `c` must point to a valid writable `[[f64; 8]; 4]` tile.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn neon_fmla_4x4_c64(
+    pa: *const [f64; 8],
+    pb: *const [f64; 8],
+    kc: usize,
+    c: *mut [[f64; 8]; 4],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: Caller guarantees `kc` readable `pa`/`pb` panels and writable `c`.
+    unsafe {
+        let z = vdupq_n_f64(0.0);
+        let sign = vld1q_f64([-1.0_f64, 1.0].as_ptr());
+        let (mut c00, mut c01, mut c02, mut c03) = (z, z, z, z);
+        let (mut c10, mut c11, mut c12, mut c13) = (z, z, z, z);
+        let (mut c20, mut c21, mut c22, mut c23) = (z, z, z, z);
+        let (mut c30, mut c31, mut c32, mut c33) = (z, z, z, z);
+
+        let mut k = 0usize;
+        while k < kc {
+            let ap = pa.add(k).cast::<f64>();
+            let bp = pb.add(k).cast::<f64>();
+
+            let b0 = vld1q_f64(bp);
+            let b1 = vld1q_f64(bp.add(2));
+            let b2 = vld1q_f64(bp.add(4));
+            let b3 = vld1q_f64(bp.add(6));
+
+            let br0 = vmulq_f64(vextq_f64::<1>(b0, b0), sign);
+            let br1 = vmulq_f64(vextq_f64::<1>(b1, b1), sign);
+            let br2 = vmulq_f64(vextq_f64::<1>(b2, b2), sign);
+            let br3 = vmulq_f64(vextq_f64::<1>(b3, b3), sign);
+
+            let a0 = vld1q_f64(ap);
+            c00 = vfmaq_laneq_f64::<0>(c00, b0, a0);
+            c00 = vfmaq_laneq_f64::<1>(c00, br0, a0);
+            c01 = vfmaq_laneq_f64::<0>(c01, b1, a0);
+            c01 = vfmaq_laneq_f64::<1>(c01, br1, a0);
+            c02 = vfmaq_laneq_f64::<0>(c02, b2, a0);
+            c02 = vfmaq_laneq_f64::<1>(c02, br2, a0);
+            c03 = vfmaq_laneq_f64::<0>(c03, b3, a0);
+            c03 = vfmaq_laneq_f64::<1>(c03, br3, a0);
+
+            let a1 = vld1q_f64(ap.add(2));
+            c10 = vfmaq_laneq_f64::<0>(c10, b0, a1);
+            c10 = vfmaq_laneq_f64::<1>(c10, br0, a1);
+            c11 = vfmaq_laneq_f64::<0>(c11, b1, a1);
+            c11 = vfmaq_laneq_f64::<1>(c11, br1, a1);
+            c12 = vfmaq_laneq_f64::<0>(c12, b2, a1);
+            c12 = vfmaq_laneq_f64::<1>(c12, br2, a1);
+            c13 = vfmaq_laneq_f64::<0>(c13, b3, a1);
+            c13 = vfmaq_laneq_f64::<1>(c13, br3, a1);
+
+            let a2 = vld1q_f64(ap.add(4));
+            c20 = vfmaq_laneq_f64::<0>(c20, b0, a2);
+            c20 = vfmaq_laneq_f64::<1>(c20, br0, a2);
+            c21 = vfmaq_laneq_f64::<0>(c21, b1, a2);
+            c21 = vfmaq_laneq_f64::<1>(c21, br1, a2);
+            c22 = vfmaq_laneq_f64::<0>(c22, b2, a2);
+            c22 = vfmaq_laneq_f64::<1>(c22, br2, a2);
+            c23 = vfmaq_laneq_f64::<0>(c23, b3, a2);
+            c23 = vfmaq_laneq_f64::<1>(c23, br3, a2);
+
+            let a3 = vld1q_f64(ap.add(6));
+            c30 = vfmaq_laneq_f64::<0>(c30, b0, a3);
+            c30 = vfmaq_laneq_f64::<1>(c30, br0, a3);
+            c31 = vfmaq_laneq_f64::<0>(c31, b1, a3);
+            c31 = vfmaq_laneq_f64::<1>(c31, br1, a3);
+            c32 = vfmaq_laneq_f64::<0>(c32, b2, a3);
+            c32 = vfmaq_laneq_f64::<1>(c32, br2, a3);
+            c33 = vfmaq_laneq_f64::<0>(c33, b3, a3);
+            c33 = vfmaq_laneq_f64::<1>(c33, br3, a3);
+
+            k += 1;
+        }
+
+        let cp = c.cast::<f64>();
+        vst1q_f64(cp.add(0), c00);
+        vst1q_f64(cp.add(2), c01);
+        vst1q_f64(cp.add(4), c02);
+        vst1q_f64(cp.add(6), c03);
+        vst1q_f64(cp.add(8), c10);
+        vst1q_f64(cp.add(10), c11);
+        vst1q_f64(cp.add(12), c12);
+        vst1q_f64(cp.add(14), c13);
+        vst1q_f64(cp.add(16), c20);
+        vst1q_f64(cp.add(18), c21);
+        vst1q_f64(cp.add(20), c22);
+        vst1q_f64(cp.add(22), c23);
+        vst1q_f64(cp.add(24), c30);
+        vst1q_f64(cp.add(26), c31);
+        vst1q_f64(cp.add(28), c32);
+        vst1q_f64(cp.add(30), c33);
+    }
+}
+
+/// Register-blocked 8x4 `Complex<f32>` baseline ARMv8.0 NEON microkernel
+/// (16 `float32x4_t` accumulators holding 2 complex values each, 128 real FMAs/step, 0 spills).
+///
+/// # Safety
+/// `pa` must point to `kc` initialized `[f32; 16]` (8 interleaved complex `f32`s),
+/// `pb` must point to `kc` initialized `[f32; 8]` (4 interleaved complex `f32`s), and `c` must
+/// point to a valid writable `[[f32; 8]; 8]` tile.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn neon_fmla_8x4_c32(
+    pa: *const [f32; 16],
+    pb: *const [f32; 8],
+    kc: usize,
+    c: *mut [[f32; 8]; 8],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: Caller guarantees `kc` readable `pa`/`pb` panels and writable `c`.
+    unsafe {
+        let z = vdupq_n_f32(0.0);
+        let sign = vld1q_f32([-1.0_f32, 1.0, -1.0, 1.0].as_ptr());
+        let (mut c00, mut c01) = (z, z);
+        let (mut c10, mut c11) = (z, z);
+        let (mut c20, mut c21) = (z, z);
+        let (mut c30, mut c31) = (z, z);
+        let (mut c40, mut c41) = (z, z);
+        let (mut c50, mut c51) = (z, z);
+        let (mut c60, mut c61) = (z, z);
+        let (mut c70, mut c71) = (z, z);
 
         let mut k = 0usize;
         while k < kc {
             let ap = pa.add(k).cast::<f32>();
             let bp = pb.add(k).cast::<f32>();
-            let b = vld1q_f32(bp);
-            let a03 = vld1q_f32(ap);
-            let a47 = vld1q_f32(ap.add(4));
 
-            c0 = vfmaq_laneq_f32::<0>(c0, b, a03);
-            c1 = vfmaq_laneq_f32::<1>(c1, b, a03);
-            c2 = vfmaq_laneq_f32::<2>(c2, b, a03);
-            c3 = vfmaq_laneq_f32::<3>(c3, b, a03);
+            let b01 = vld1q_f32(bp);
+            let b23 = vld1q_f32(bp.add(4));
+            let b01_rot = vmulq_f32(vrev64q_f32(b01), sign);
+            let b23_rot = vmulq_f32(vrev64q_f32(b23), sign);
 
-            c4 = vfmaq_laneq_f32::<0>(c4, b, a47);
-            c5 = vfmaq_laneq_f32::<1>(c5, b, a47);
-            c6 = vfmaq_laneq_f32::<2>(c6, b, a47);
-            c7 = vfmaq_laneq_f32::<3>(c7, b, a47);
+            let a01 = vld1q_f32(ap);
+            c00 = vfmaq_laneq_f32::<0>(c00, b01, a01);
+            c00 = vfmaq_laneq_f32::<1>(c00, b01_rot, a01);
+            c01 = vfmaq_laneq_f32::<0>(c01, b23, a01);
+            c01 = vfmaq_laneq_f32::<1>(c01, b23_rot, a01);
+            c10 = vfmaq_laneq_f32::<2>(c10, b01, a01);
+            c10 = vfmaq_laneq_f32::<3>(c10, b01_rot, a01);
+            c11 = vfmaq_laneq_f32::<2>(c11, b23, a01);
+            c11 = vfmaq_laneq_f32::<3>(c11, b23_rot, a01);
+
+            let a23 = vld1q_f32(ap.add(4));
+            c20 = vfmaq_laneq_f32::<0>(c20, b01, a23);
+            c20 = vfmaq_laneq_f32::<1>(c20, b01_rot, a23);
+            c21 = vfmaq_laneq_f32::<0>(c21, b23, a23);
+            c21 = vfmaq_laneq_f32::<1>(c21, b23_rot, a23);
+            c30 = vfmaq_laneq_f32::<2>(c30, b01, a23);
+            c30 = vfmaq_laneq_f32::<3>(c30, b01_rot, a23);
+            c31 = vfmaq_laneq_f32::<2>(c31, b23, a23);
+            c31 = vfmaq_laneq_f32::<3>(c31, b23_rot, a23);
+
+            let a45 = vld1q_f32(ap.add(8));
+            c40 = vfmaq_laneq_f32::<0>(c40, b01, a45);
+            c40 = vfmaq_laneq_f32::<1>(c40, b01_rot, a45);
+            c41 = vfmaq_laneq_f32::<0>(c41, b23, a45);
+            c41 = vfmaq_laneq_f32::<1>(c41, b23_rot, a45);
+            c50 = vfmaq_laneq_f32::<2>(c50, b01, a45);
+            c50 = vfmaq_laneq_f32::<3>(c50, b01_rot, a45);
+            c51 = vfmaq_laneq_f32::<2>(c51, b23, a45);
+            c51 = vfmaq_laneq_f32::<3>(c51, b23_rot, a45);
+
+            let a67 = vld1q_f32(ap.add(12));
+            c60 = vfmaq_laneq_f32::<0>(c60, b01, a67);
+            c60 = vfmaq_laneq_f32::<1>(c60, b01_rot, a67);
+            c61 = vfmaq_laneq_f32::<0>(c61, b23, a67);
+            c61 = vfmaq_laneq_f32::<1>(c61, b23_rot, a67);
+            c70 = vfmaq_laneq_f32::<2>(c70, b01, a67);
+            c70 = vfmaq_laneq_f32::<3>(c70, b01_rot, a67);
+            c71 = vfmaq_laneq_f32::<2>(c71, b23, a67);
+            c71 = vfmaq_laneq_f32::<3>(c71, b23_rot, a67);
 
             k += 1;
         }
 
         let cp = c.cast::<f32>();
-        vst1q_f32(cp.add(0), c0);
-        vst1q_f32(cp.add(4), c1);
-        vst1q_f32(cp.add(8), c2);
-        vst1q_f32(cp.add(12), c3);
-        vst1q_f32(cp.add(16), c4);
-        vst1q_f32(cp.add(20), c5);
-        vst1q_f32(cp.add(24), c6);
-        vst1q_f32(cp.add(28), c7);
+        vst1q_f32(cp.add(0), c00);
+        vst1q_f32(cp.add(4), c01);
+        vst1q_f32(cp.add(8), c10);
+        vst1q_f32(cp.add(12), c11);
+        vst1q_f32(cp.add(16), c20);
+        vst1q_f32(cp.add(20), c21);
+        vst1q_f32(cp.add(24), c30);
+        vst1q_f32(cp.add(28), c31);
+        vst1q_f32(cp.add(32), c40);
+        vst1q_f32(cp.add(36), c41);
+        vst1q_f32(cp.add(40), c50);
+        vst1q_f32(cp.add(44), c51);
+        vst1q_f32(cp.add(48), c60);
+        vst1q_f32(cp.add(52), c61);
+        vst1q_f32(cp.add(56), c70);
+        vst1q_f32(cp.add(60), c71);
     }
 }
 
