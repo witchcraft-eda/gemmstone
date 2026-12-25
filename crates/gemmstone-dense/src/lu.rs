@@ -130,6 +130,69 @@ impl<T: KernelScalar> Lu<T> {
         Ok(lu)
     }
 
+    /// Factor `mat` after applying a caller-supplied pre-[`Equilibration`] `(D_r, D_c)`
+    /// (`P D_r^{-1} A D_c^{-1} = L U`), skipping Ruiz equilibration scans when domain/unit scales
+    /// are already known.
+    pub fn factor_with_equilibration<'s>(
+        mat: MatrixView<'_, T>,
+        equilibration: &Equilibration<T::Real>,
+        pivot_tol: Option<T::Real>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        let mut lu = Self::empty();
+        lu.update_with_equilibration(mat, equilibration, pivot_tol, exec, scratch)?;
+        Ok(lu)
+    }
+
+    fn update_with_equilibration<'s>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        equilibration: &Equilibration<T::Real>,
+        pivot_tol: Option<T::Real>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        if pivot_tol.is_some_and(|tol| !tol.is_finite() || tol < T::Real::ZERO) {
+            return Err(SolveError::InvalidOption {
+                name: "pivot_tol",
+                requirement: "finite and nonnegative",
+            });
+        }
+        let n = mat.nrows();
+        equilibration.validate(n, n)?;
+
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Lu::<T>::factor_scratch_req(n, exec))?;
+
+        self.factors.try_resize_and_copy_from(mat)?;
+        crate::owned::reserve(&mut self.row_perm, n)?;
+        self.row_perm.clear();
+        self.row_perm.resize(n, 0);
+
+        equilibration.apply_to_matrix(self.factors.view_mut())?;
+        self.equilibration_buf
+            .row_scales
+            .clone_from(&equilibration.row_scales);
+        self.equilibration_buf
+            .col_scales
+            .clone_from(&equilibration.col_scales);
+        self.is_equilibrated = true;
+
+        factor_in_place_inner(
+            self.factors.view_mut(),
+            &mut self.row_perm,
+            true,
+            pivot_tol,
+            exec,
+            stack,
+        )
+    }
+
     fn update<'s>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -362,6 +425,47 @@ impl<T: KernelScalar> Lu<T> {
         let re = Scaled::new(phase.real()).product(mag).rounded();
         let im = Scaled::new(phase.imag()).product(mag).rounded();
         T::from_real_imag(re, im)
+    }
+
+    /// Scratch memory required for [`Self::inverse_into`].
+    #[inline]
+    pub fn inverse_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.solve_scratch_req(self.nrows(), exec)
+    }
+
+    /// Compute the explicit matrix inverse `A^{-1}` by solving `A X = I`, allocating the result
+    /// and transient scratch internally on [`Executor::Seq`].
+    pub fn inverse(&self) -> Result<Mat<T>, SolveError> {
+        let n = self.nrows();
+        let mut inv = Mat::<T>::try_identity(n)?;
+        self.inverse_into(inv.view_mut(), Executor::Seq, &mut crate::owned::scratch())?;
+        Ok(inv)
+    }
+
+    /// Write the explicit matrix inverse `A^{-1}` into `out` (`n × n`) with checked scratch and
+    /// **zero heap allocations**.
+    pub fn inverse_into<'s>(
+        &self,
+        mut out: MatrixViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let n = self.nrows();
+        if out.shape() != (n, n) {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, n),
+                actual: out.shape(),
+            });
+        }
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(self.inverse_scratch_req(exec))?;
+        for i in 0..n {
+            for j in 0..n {
+                out[(i, j)] = if i == j { T::ONE } else { T::ZERO };
+            }
+        }
+        self.solve_in_place(out, ConjTrans::NoTrans, exec, stack)
     }
 }
 
@@ -1327,6 +1431,23 @@ impl<T: KernelScalar> LuWorkspace<T> {
         let ExecContext { exec, scratch } = ctx.into();
         self.valid = false;
         self.lu.update(mat, options, exec, scratch)?;
+        self.valid = true;
+        Ok(&self.lu)
+    }
+
+    /// Factor `mat` after applying a caller-supplied pre-[`Equilibration`] `(D_r, D_c)` using
+    /// `ctx`, retaining workspace storage across repeated factorizations.
+    pub fn factor_with_equilibration<'c>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        equilibration: &Equilibration<T::Real>,
+        pivot_tol: Option<T::Real>,
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<LuRef<'_, T>, SolveError> {
+        let ExecContext { exec, scratch } = ctx.into();
+        self.valid = false;
+        self.lu
+            .update_with_equilibration(mat, equilibration, pivot_tol, exec, scratch)?;
         self.valid = true;
         Ok(&self.lu)
     }

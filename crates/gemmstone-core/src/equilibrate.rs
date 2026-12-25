@@ -159,6 +159,67 @@ impl<R: KernelReal> Equilibration<R> {
         }
     }
 
+    /// Construct a validated caller-supplied [`Equilibration`] (`D_r`, `D_c`), rejecting any
+    /// non-finite or non-positive scale entry.
+    pub fn from_scales(row_scales: Vec<R>, col_scales: Vec<R>) -> Result<Self, SolveError> {
+        let eq = Self {
+            row_scales,
+            col_scales,
+        };
+        eq.validate(eq.row_scales.len(), eq.col_scales.len())?;
+        Ok(eq)
+    }
+
+    /// Validate dimensions and verify that every row and column scale is finite and strictly
+    /// positive (`> 0`).
+    pub fn validate(&self, nrows: usize, ncols: usize) -> Result<(), SolveError> {
+        if self.row_scales.len() != nrows {
+            return Err(SolveError::DimensionMismatch {
+                expected: (nrows, 1),
+                actual: (self.row_scales.len(), 1),
+            });
+        }
+        if self.col_scales.len() != ncols {
+            return Err(SolveError::DimensionMismatch {
+                expected: (ncols, 1),
+                actual: (self.col_scales.len(), 1),
+            });
+        }
+        for &s in self.row_scales.iter().chain(&self.col_scales) {
+            if !s.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            if s <= R::ZERO {
+                return Err(SolveError::InvalidOption {
+                    name: "equilibration_scale",
+                    requirement: "finite and strictly positive",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply this equilibration `A <- D_r^{-1} A D_c^{-1}` in place after validating scales and
+    /// matrix finiteness.
+    pub fn apply_to_matrix<T: KernelScalar<Real = R>>(
+        &self,
+        mut mat: MatrixViewMut<'_, T>,
+    ) -> Result<(), SolveError> {
+        let (m, n) = mat.shape();
+        self.validate(m, n)?;
+        for i in 0..m {
+            let rs = self.row_scales[i];
+            for j in 0..n {
+                let v = mat[(i, j)];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                mat[(i, j)] = div_entry_two_scales(v, rs, self.col_scales[j])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Core damped (`sqrt`) multi-pass Ruiz equilibration in place, returning `Ok(had_underflow)`
     /// (`true` iff any nonzero matrix entry underflowed to `0` during scaling).
     pub fn compute_and_apply_tracked_into<T: KernelScalar<Real = R>>(

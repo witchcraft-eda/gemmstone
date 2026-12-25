@@ -803,6 +803,74 @@ impl<T: KernelScalar> HermitianEigen<T> {
     pub fn into_parts(self) -> (Vec<T::Real>, Mat<T>) {
         (self.eigenvalues, self.eigenvectors)
     }
+
+    /// Reconstruct the nearest symmetric/Hermitian matrix `V diag(max(λ_k, min_eig)) Vᴴ`
+    /// with eigenvalues clamped below at `min_eig`.
+    pub fn reconstruct_clamped(&self, min_eig: T::Real) -> Result<Mat<T>, SolveError> {
+        if !min_eig.is_finite() {
+            return Err(SolveError::InvalidOption {
+                name: "min_eig",
+                requirement: "finite",
+            });
+        }
+        let n = self.eigenvalues.len();
+        let mut out = Mat::<T>::zeros(n, n);
+        let v = self.eigenvectors.view();
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = T::ZERO;
+                for (k, &lam) in self.eigenvalues.iter().enumerate() {
+                    let clamped = if lam > min_eig { lam } else { min_eig };
+                    let term = v[(i, k)].scale(clamped);
+                    sum = gemmstone_core::Arithmetic::mul_add(term, v[(j, k)].conj(), sum);
+                }
+                if !sum.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                if i == j {
+                    out[(i, i)] = T::from_real(sum.real());
+                } else {
+                    out[(i, j)] = sum;
+                    out[(j, i)] = sum.conj();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Project a symmetric/Hermitian matrix `mat` (reading only `side`) onto the positive
+    /// semi-definite cone `{ X = Xᴴ : λ_min(X) >= min_eig }` in Frobenius and spectral norm.
+    pub fn project_psd(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        min_eig: T::Real,
+    ) -> Result<Mat<T>, SolveError> {
+        Self::project_psd_with_scratch(
+            mat,
+            side,
+            min_eig,
+            Executor::Seq,
+            &mut crate::owned::scratch(),
+        )
+    }
+
+    /// Executor- and scratch-aware counterpart of [`Self::project_psd`].
+    pub fn project_psd_with_scratch<'s>(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        min_eig: T::Real,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Mat<T>, SolveError> {
+        if !min_eig.is_finite() || min_eig < T::Real::ZERO {
+            return Err(SolveError::InvalidOption {
+                name: "min_eig",
+                requirement: "finite and nonnegative",
+            });
+        }
+        let eig = Self::compute(mat, side, exec, scratch)?;
+        eig.reconstruct_clamped(min_eig)
+    }
 }
 
 /// Analytic `2 × 2` real symmetric eigendecomposition (LAPACK `dlaev2`).
@@ -904,5 +972,196 @@ impl<T: KernelScalar> HermitianEigenWorkspace<T> {
         self.factor.compute_into(mat, side, exec, stack)?;
         self.valid = true;
         Ok(&self.factor)
+    }
+}
+
+/// Generalized symmetric/Hermitian-definite eigendecomposition (`DSYGV` / `ZHEGV` type 1):
+/// `A V = B V Λ` with `A = Aᴴ`, `B = Bᴴ ≻ 0`, ascending real eigenvalues `Λ`, and
+/// `B`-orthonormal eigenvectors satisfying `Vᴴ B V = I`.
+#[derive(Clone, Debug)]
+pub struct GeneralizedHermitianEigen<T: KernelScalar> {
+    eigenvalues: Vec<T::Real>,
+    eigenvectors: Mat<T>,
+}
+
+impl<T: KernelScalar> GeneralizedHermitianEigen<T> {
+    /// Scratch memory required for [`Self::compute`].
+    pub fn compute_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
+        if n == 0 {
+            return StackReq::EMPTY;
+        }
+        let chol_req = crate::Cholesky::<T>::factor_scratch_req(n, exec);
+        let trsm_l = gemmstone_kernels::trsm_scratch_req::<T>(crate::OpSide::Left, n, n, exec);
+        let trsm_r = gemmstone_kernels::trsm_scratch_req::<T>(crate::OpSide::Right, n, n, exec);
+        let eig_req = HermitianEigen::<T>::compute_scratch_req(n, exec);
+        chol_req.or(trsm_l).or(trsm_r).or(eig_req)
+    }
+
+    /// Solve `A x = λ B x` for Hermitian `A` and positive-definite `B` (reading only `side` of
+    /// both matrices) with internally managed scratch on [`Executor::Seq`].
+    pub fn new(a: MatrixView<'_, T>, b: MatrixView<'_, T>, side: Side) -> Result<Self, SolveError> {
+        Self::compute(a, b, side, Executor::Seq, &mut crate::owned::scratch())
+    }
+
+    /// Solve `A x = λ B x` for Hermitian `A` and positive-definite `B` (reading only `side` of
+    /// both matrices), returning ascending real eigenvalues and `B`-orthonormal eigenvectors `V`.
+    pub fn compute<'s>(
+        a: MatrixView<'_, T>,
+        b: MatrixView<'_, T>,
+        side: Side,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        if a.nrows() != a.ncols() || b.nrows() != b.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        if a.nrows() != b.nrows() {
+            return Err(SolveError::DimensionMismatch {
+                expected: a.shape(),
+                actual: b.shape(),
+            });
+        }
+        let n = a.nrows();
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::compute_scratch_req(n, exec))?;
+        if n == 0 {
+            return Ok(Self {
+                eigenvalues: Vec::new(),
+                eigenvectors: Mat::zeros(0, 0),
+            });
+        }
+
+        // 1. Copy full Hermitian `A` and lower triangle of `B` from `side` so Cholesky always
+        //    produces lower-triangular `L` with `B = L Lᴴ`.
+        let mut c = Mat::<T>::zeros(n, n);
+        let mut l_mat = Mat::<T>::zeros(n, n);
+        match side {
+            Side::Lower => {
+                for i in 0..n {
+                    for j in 0..=i {
+                        let va = a[(i, j)];
+                        let vb = b[(i, j)];
+                        if !va.is_finite() || !vb.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        if i == j {
+                            if va.imag() != T::Real::ZERO || vb.imag() != T::Real::ZERO {
+                                return Err(SolveError::NotHermitian);
+                            }
+                            c[(i, i)] = T::from_real(va.real());
+                            l_mat[(i, i)] = T::from_real(vb.real());
+                        } else {
+                            c[(i, j)] = va;
+                            c[(j, i)] = va.conj();
+                            l_mat[(i, j)] = vb;
+                        }
+                    }
+                }
+            }
+            Side::Upper => {
+                for i in 0..n {
+                    for j in i..n {
+                        let va = a[(i, j)];
+                        let vb = b[(i, j)];
+                        if !va.is_finite() || !vb.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        if i == j {
+                            if va.imag() != T::Real::ZERO || vb.imag() != T::Real::ZERO {
+                                return Err(SolveError::NotHermitian);
+                            }
+                            c[(i, i)] = T::from_real(va.real());
+                            l_mat[(i, i)] = T::from_real(vb.real());
+                        } else {
+                            c[(i, j)] = va;
+                            c[(j, i)] = va.conj();
+                            l_mat[(j, i)] = vb.conj();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Factor `B = L Lᴴ`.
+        crate::Cholesky::factor_in_place(l_mat.view_mut(), Side::Lower, exec, &mut *stack)?;
+
+        // 3. Reduce `C = L^{-1} A L^{-H}` via left and right triangular solves.
+        gemmstone_kernels::trsm(
+            crate::OpSide::Left,
+            Side::Lower,
+            crate::Diag::NonUnit,
+            crate::ConjTrans::NoTrans,
+            l_mat.view(),
+            c.view_mut(),
+            exec,
+            &mut *stack,
+        )?;
+        gemmstone_kernels::trsm(
+            crate::OpSide::Right,
+            Side::Lower,
+            crate::Diag::NonUnit,
+            crate::ConjTrans::ConjTrans,
+            l_mat.view(),
+            c.view_mut(),
+            exec,
+            &mut *stack,
+        )?;
+
+        // Symmetrize `C` to cancel tiny floating-point asymmetry introduced by the two TRSMs.
+        let half = T::Real::from_f64(0.5);
+        for i in 0..n {
+            c[(i, i)] = T::from_real(c[(i, i)].real());
+            for j in 0..i {
+                let avg = (c[(i, j)] + c[(j, i)].conj()).scale(half);
+                c[(i, j)] = avg;
+                c[(j, i)] = avg.conj();
+            }
+        }
+
+        // 4. Standard Hermitian eigensolve `C Y = Y Λ`, `Yᴴ Y = I`.
+        let eig = HermitianEigen::compute(c.view(), Side::Lower, exec, &mut *stack)?;
+        let (eigenvalues, mut eigenvectors) = eig.into_parts();
+
+        // 5. Back-transform `V = L^{-H} Y` so `A V = B V Λ` and `Vᴴ B V = I`.
+        gemmstone_kernels::trsm(
+            crate::OpSide::Left,
+            Side::Lower,
+            crate::Diag::NonUnit,
+            crate::ConjTrans::ConjTrans,
+            l_mat.view(),
+            eigenvectors.view_mut(),
+            exec,
+            stack,
+        )?;
+
+        Ok(Self {
+            eigenvalues,
+            eigenvectors,
+        })
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.eigenvalues.len()
+    }
+
+    /// Generalized eigenvalues `λ` sorted in ascending order.
+    #[inline]
+    pub fn eigenvalues(&self) -> &[T::Real] {
+        &self.eigenvalues
+    }
+
+    /// `B`-orthonormal eigenvector matrix `V` (`A V = B V Λ`, `Vᴴ B V = I`).
+    #[inline]
+    pub fn eigenvectors(&self) -> MatrixView<'_, T> {
+        self.eigenvectors.view()
+    }
+
+    /// Consume `self` and return `(eigenvalues, eigenvectors)`.
+    #[inline]
+    pub fn into_parts(self) -> (Vec<T::Real>, Mat<T>) {
+        (self.eigenvalues, self.eigenvectors)
     }
 }

@@ -55,6 +55,7 @@ pub mod error;
 pub mod givens;
 pub mod householder;
 pub mod ldlt;
+pub mod least_squares;
 pub mod lu;
 #[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
@@ -70,7 +71,9 @@ pub mod sym_eigen {
 }
 
 pub use batch::{BatchError, BatchedLu};
-pub use cholesky::{Cholesky, CholeskyRef, CholeskyWorkspace, solve_with_cholesky_in_place};
+pub use cholesky::{
+    Cholesky, CholeskyRef, CholeskyWorkspace, PivotedCholesky, solve_with_cholesky_in_place,
+};
 pub use col::Col;
 pub use col_piv_qr::{
     ColPivQr, ColPivQrRef, ColPivQrWorkspace, solve_col_piv_qr_least_squares_raw,
@@ -87,8 +90,13 @@ pub use gemmstone_core::{
 pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
 pub use gemmstone_matrix::{OpView, SelfAdjointView, TriangularView, col, macros, mat, ops};
 pub use givens::Givens;
-pub use hermitian_eigen::{HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace, SymEigen};
+pub use hermitian_eigen::{
+    GeneralizedHermitianEigen, HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace, SymEigen,
+};
 pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, SaddleWorkspace};
+pub use least_squares::{
+    LeastSquares, LeastSquaresMethod, LeastSquaresOptions, LeastSquaresReport,
+};
 pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
 pub use mat::Mat;
 #[cfg(feature = "mixed-lu")]
