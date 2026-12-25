@@ -1,6 +1,6 @@
 //! Strong-connection aggregation and Galerkin coarse operators.
 use super::Fp32Csr;
-use gemmstone_core::SolveError;
+use gemmstone_core::{SolveError, StructureError};
 
 const UNASSIGNED: u32 = u32::MAX;
 
@@ -8,10 +8,10 @@ const UNASSIGNED: u32 = u32::MAX;
 pub(super) fn build_strong_aggregates(a: &Fp32Csr, theta: f32) -> (Vec<u32>, usize) {
     let n = a.dim();
     let mut agg_of = vec![UNASSIGNED; n];
-    let diag: Vec<_> = a
+    let sqrt_diag: Vec<f32> = a
         .inv_diag()
         .iter()
-        .map(|&d| if d > 0.0 { 1.0 / d } else { 1.0 })
+        .map(|&d| if d > 0.0 { (1.0 / d).sqrt() } else { 1.0 })
         .collect();
 
     let mut next_agg = 0u32;
@@ -23,7 +23,7 @@ pub(super) fn build_strong_aggregates(a: &Fp32Csr, theta: f32) -> (Vec<u32>, usi
         }
         let s = a.row_ptr()[u] as usize;
         let e = a.row_ptr()[u + 1] as usize;
-        let du = diag[u];
+        let sqrt_du = sqrt_diag[u];
         let mut has_strong_unassigned = false;
         let mut all_strong_unassigned = true;
         for k in s..e {
@@ -32,7 +32,7 @@ pub(super) fn build_strong_aggregates(a: &Fp32Csr, theta: f32) -> (Vec<u32>, usi
                 continue;
             }
             let aij = -a.values()[k];
-            if aij > theta * (du * diag[v]).sqrt() {
+            if aij > theta * (sqrt_du * sqrt_diag[v]) {
                 if agg_of[v] != UNASSIGNED {
                     all_strong_unassigned = false;
                 } else {
@@ -48,7 +48,7 @@ pub(super) fn build_strong_aggregates(a: &Fp32Csr, theta: f32) -> (Vec<u32>, usi
                 let v = a.col_idx()[k] as usize;
                 if v != u && agg_of[v] == UNASSIGNED {
                     let aij = -a.values()[k];
-                    if aij > theta * (du * diag[v]).sqrt() {
+                    if aij > theta * (sqrt_du * sqrt_diag[v]) {
                         agg_of[v] = id;
                     }
                 }
@@ -155,7 +155,35 @@ pub(super) fn build_galerkin_coarse(
             }
         }
 
-        row_ptr.push(col_idx.len() as u32);
+        let end = u32::try_from(col_idx.len()).map_err(|_| StructureError::IndexOverflow)?;
+        row_ptr.push(end);
     }
     Fp32Csr::new(n_coarse, row_ptr, col_idx, values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_strong_aggregates_avoids_diag_product_overflow_for_large_f32_entries() {
+        // Diagonal 1e25_f32 makes `du * diag[v] = 1e50_f32` overflow to +inf in f32,
+        // whereas `sqrt(du) * sqrt(diag[v]) = 1e25_f32` stays finite and detects strong coupling.
+        let d = 1e25_f32;
+        let off = -0.45 * d;
+        // 4-node 1D Laplacian chain scaled by 1e25:
+        // row 0: [d, off], row 1: [off, d, off], row 2: [off, d, off], row 3: [off, d]
+        let csr = Fp32Csr::new(
+            4,
+            vec![0, 2, 5, 8, 10],
+            vec![0, 1, 0, 1, 2, 1, 2, 3, 2, 3],
+            vec![d, off, off, d, off, off, d, off, off, d],
+        )
+        .unwrap();
+        let (agg_of, n_coarse) = build_strong_aggregates(&csr, 0.25);
+        assert!(
+            n_coarse <= 2,
+            "strong connections at scale 1e25_f32 must coarsen 4 nodes to <= 2 aggregates, got {n_coarse} ({agg_of:?})"
+        );
+    }
 }
