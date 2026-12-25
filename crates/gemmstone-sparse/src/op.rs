@@ -4,8 +4,10 @@ use crate::compressed::{CompressedMat, CompressedView, Major, PatternValues};
 use crate::index::SparseIndex;
 
 use crate::spmv::{spmm_with_executor, spmv_with_executor};
-use gemmstone_core::{ConjTrans, MatrixViewMut, SolveError, StackReq};
-use gemmstone_core::{Executor, KernelScalar, MatrixView, MemStack, VectorView, VectorViewMut};
+use gemmstone_core::{
+    ConjTrans, Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack, Scratch, SolveError,
+    StackReq, VectorView, VectorViewMut,
+};
 use gemmstone_kernels::Accum;
 use std::marker::PhantomData;
 
@@ -383,6 +385,156 @@ impl<T: KernelScalar, P: Preconditioner<T>> BlockDiagPreconditioner<T, P> {
     pub fn block_offsets(&self) -> &[usize] {
         &self.offsets
     }
+
+    /// Scratch requirement for [`Self::try_from_fn_with_scratch`] and
+    /// [`Self::try_update_blocks_with_scratch`] given each block's per-lane scratch `per_lane_req`.
+    pub fn update_scratch_req(
+        num_blocks: usize,
+        per_lane_req: StackReq,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        if num_blocks <= 1 || exec.lanes() <= 1 {
+            per_lane_req
+        } else {
+            exec.fission_scratch_req(per_lane_req)
+        }
+    }
+
+    /// Construct `num_blocks` diagonal preconditioner blocks in parallel via `Executor::join`
+    /// binary fission, giving each worker lane its own disjoint `MemStack` slice.
+    pub fn try_from_fn_with_scratch<'s, F>(
+        num_blocks: usize,
+        per_lane_req: StackReq,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+        f: F,
+    ) -> Result<Self, SolveError>
+    where
+        P: Send,
+        F: Fn(usize, Executor<'_>, &mut MemStack) -> Result<P, SolveError> + Sync,
+    {
+        exec.check_cancelled()?;
+        let mut scratch = scratch.into();
+        let stack =
+            scratch.try_as_stack(Self::update_scratch_req(num_blocks, per_lane_req, exec))?;
+
+        let blocks = build_blocks_rec(0, num_blocks, exec, stack, &f)?;
+        Ok(Self::new(blocks))
+    }
+
+    /// Update all diagonal blocks in place in parallel via `Executor::join` binary fission,
+    /// refreshing cached block offsets upon completion.
+    pub fn try_update_blocks_with_scratch<'s, F>(
+        &mut self,
+        per_lane_req: StackReq,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+        f: F,
+    ) -> Result<(), SolveError>
+    where
+        P: Send,
+        F: Fn(usize, &mut P, Executor<'_>, &mut MemStack) -> Result<(), SolveError> + Sync,
+    {
+        exec.check_cancelled()?;
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::update_scratch_req(
+            self.blocks.len(),
+            per_lane_req,
+            exec,
+        ))?;
+
+        update_blocks_rec(0, &mut self.blocks, exec, stack, &f)?;
+        self.refresh_offsets();
+        Ok(())
+    }
+
+    fn refresh_offsets(&mut self) {
+        self.offsets.clear();
+        self.offsets.reserve(self.blocks.len() + 1);
+        self.offsets.push(0);
+        let mut total = 0usize;
+
+        for blk in &self.blocks {
+            total = total
+                .checked_add(blk.dim())
+                .expect("BlockDiagPreconditioner total dimension overflow");
+            self.offsets.push(total);
+        }
+    }
+}
+
+fn build_blocks_rec<P, F>(
+    start: usize,
+    count: usize,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    f: &F,
+) -> Result<Vec<P>, SolveError>
+where
+    P: Send,
+    F: Fn(usize, Executor<'_>, &mut MemStack) -> Result<P, SolveError> + Sync,
+{
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    if exec.lanes() <= 1 || count == 1 {
+        let mut out = Vec::with_capacity(count);
+
+        for idx in start..start + count {
+            exec.check_cancelled()?;
+            out.push(f(idx, exec, stack)?);
+        }
+
+        return Ok(out);
+    }
+
+    let left_lanes = exec.lanes() / 2;
+    let mid = ((count * left_lanes) / exec.lanes()).clamp(1, count - 1);
+    let (res_l, res_r) = exec.join(
+        stack,
+        |le, ls| build_blocks_rec(start, mid, le, ls, f),
+        |re, rs| build_blocks_rec(start + mid, count - mid, re, rs, f),
+    );
+    let mut left = res_l?;
+    left.extend(res_r?);
+    Ok(left)
+}
+
+fn update_blocks_rec<P, F>(
+    start: usize,
+    blocks: &mut [P],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    f: &F,
+) -> Result<(), SolveError>
+where
+    P: Send,
+    F: Fn(usize, &mut P, Executor<'_>, &mut MemStack) -> Result<(), SolveError> + Sync,
+{
+    if blocks.is_empty() {
+        return Ok(());
+    }
+
+    if exec.lanes() <= 1 || blocks.len() == 1 {
+        for (off, blk) in blocks.iter_mut().enumerate() {
+            exec.check_cancelled()?;
+            f(start + off, blk, exec, stack)?;
+        }
+
+        return Ok(());
+    }
+
+    let left_lanes = exec.lanes() / 2;
+    let mid = ((blocks.len() * left_lanes) / exec.lanes()).clamp(1, blocks.len() - 1);
+    let (left, right) = blocks.split_at_mut(mid);
+    let (res_l, res_r) = exec.join(
+        stack,
+        |le, ls| update_blocks_rec(start, left, le, ls, f),
+        |re, rs| update_blocks_rec(start + mid, right, re, rs, f),
+    );
+    res_l?;
+    res_r
 }
 
 fn apply_blocks_rec<T: KernelScalar, P: Preconditioner<T> + Sync>(
@@ -412,7 +564,21 @@ fn apply_blocks_rec<T: KernelScalar, P: Preconditioner<T> + Sync>(
         }
         return Ok(());
     }
-    let mid = blocks.len() / 2;
+    let total_dim: usize = blocks.iter().map(Preconditioner::dim).sum();
+    let left_lanes = exec.lanes() / 2;
+    let target = (total_dim * left_lanes) / exec.lanes();
+    let mut acc = 0usize;
+    let mut mid = 1usize;
+
+    for (idx, blk) in blocks.iter().enumerate().take(blocks.len() - 1) {
+        acc += blk.dim();
+        mid = idx + 1;
+
+        if acc >= target {
+            break;
+        }
+    }
+
     let split_dim: usize = blocks[..mid].iter().map(Preconditioner::dim).sum();
     let (left_b, right_b) = blocks.split_at(mid);
     let (r_left, r_right) = r.split_at(split_dim)?;

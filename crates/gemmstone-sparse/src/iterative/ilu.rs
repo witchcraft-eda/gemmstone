@@ -9,8 +9,8 @@ use crate::index::SparseIndex;
 use crate::op::Preconditioner;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::{
-    Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, VectorView,
-    VectorViewMut, Zero,
+    Elementary, Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MemStack, One, StackReq,
+    VectorView, VectorViewMut, Zero,
 };
 use gemmstone_core::{NumericError, SolveError};
 
@@ -983,6 +983,8 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
         let drop_tol = T::Real::from_f64(options.drop_tol);
         let diag_shift = T::Real::from_f64(options.diag_shift);
         let p_cap = options.max_fill_per_row;
+        let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
+        let max_sq = T::Real::MAX * T::Real::from_f64(1e-8);
 
         self.l_row_ptrs.clear();
         if self.l_row_ptrs.capacity() < n + 1 {
@@ -1016,34 +1018,81 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                 (&self.csc_cols[s..e], &self.csc_vals[s..e])
             };
 
-            let mut r_scale = T::Real::ZERO;
+            let mut sum_sq = T::Real::ZERO;
+            let mut any_nonzero = false;
+
             for &v in r_vals {
-                let a = v.abs();
-                if a > r_scale {
-                    r_scale = a;
+                if v != T::ZERO {
+                    any_nonzero = true;
+                    sum_sq += v.abs_sq();
                 }
             }
-            let (row_norm, sq_sqrt) = if r_scale == T::Real::ZERO {
+
+            let (row_norm, tau_i) = if !any_nonzero {
                 (T::Real::ZERO, T::Real::ZERO)
+            } else if sum_sq.is_finite() && sum_sq >= min_sq && sum_sq <= max_sq {
+                let rn = sum_sq.sqrt();
+                let t = if drop_tol == T::Real::ZERO {
+                    T::Real::ZERO
+                } else {
+                    let prod = drop_tol * rn;
+
+                    if prod.is_finite() {
+                        prod
+                    } else {
+                        T::Real::INFINITY
+                    }
+                };
+                (rn, t)
             } else {
-                let st = T::from_real(r_scale);
-                let mut sq = T::Real::ZERO;
+                let mut r_scale = T::Real::ZERO;
+
                 for &v in r_vals {
-                    let s = KernelScalar::div_fast(v, st);
-                    sq += s.abs_sq();
+                    let a = v.abs();
+
+                    if a > r_scale {
+                        r_scale = a;
+                    }
                 }
-                let root = sq.sqrt();
-                (r_scale * root, root)
+
+                if r_scale == T::Real::ZERO {
+                    (T::Real::ZERO, T::Real::ZERO)
+                } else {
+                    let st = T::from_real(r_scale);
+                    let mut sq = T::Real::ZERO;
+
+                    for &v in r_vals {
+                        let s = KernelScalar::div_fast(v, st);
+                        sq += s.abs_sq();
+                    }
+
+                    let root = sq.sqrt();
+                    let rn = r_scale * root;
+                    let t = if drop_tol == T::Real::ZERO {
+                        T::Real::ZERO
+                    } else if rn.is_finite() {
+                        let prod = drop_tol * rn;
+
+                        if prod.is_finite() {
+                            prod
+                        } else {
+                            T::Real::INFINITY
+                        }
+                    } else {
+                        let prod = (drop_tol * r_scale) * root;
+
+                        if prod.is_finite() {
+                            prod
+                        } else {
+                            T::Real::INFINITY
+                        }
+                    };
+                    (rn, t)
+                }
             };
-            let tau_i = if drop_tol == T::Real::ZERO {
-                T::Real::ZERO
-            } else if row_norm.is_finite() {
-                let t = drop_tol * row_norm;
-                if t.is_finite() { t } else { T::Real::INFINITY }
-            } else {
-                let t = (drop_tol * r_scale) * sq_sqrt;
-                if t.is_finite() { t } else { T::Real::INFINITY }
-            };
+
+            let tau_sq = tau_i * tau_i;
+            let tau_sq_ok = tau_i == T::Real::ZERO || (tau_sq.is_finite() && tau_sq >= min_sq);
 
             for (&c_i, &v) in r_cols.iter().zip(r_vals) {
                 if v == T::ZERO {
@@ -1084,10 +1133,25 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                 let wk = w[k];
                 w[k] = T::ZERO;
                 w_marker[k] = NONE;
+
+                if !wk.is_finite() {
+                    clear_row_workspace(
+                        &mut w,
+                        &mut w_marker,
+                        &lower_heap,
+                        heap_len,
+                        &upper_cols,
+                        upper_len,
+                    );
+                    return Err(SolveError::NonFinite);
+                }
+
                 if wk == T::ZERO {
                     continue;
                 }
+
                 let mult = KernelScalar::mul_fast(wk, self.inv_diag[k]);
+
                 if !mult.is_finite() {
                     clear_row_workspace(
                         &mut w,
@@ -1099,122 +1163,85 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                     );
                     return Err(SolveError::OutOfRange);
                 }
-                if mult.abs() <= tau_i {
+
+                if !exceeds_drop_tol(mult, tau_i, tau_sq, tau_sq_ok, min_sq) {
                     continue;
                 }
+
                 if p_cap > 0 {
                     cand[l_cand_len] = (k, mult);
                     l_cand_len += 1;
                 }
 
                 let neg_mult = -mult;
-                for upos in self.u_row_ptrs[k]..self.u_row_ptrs[k + 1] {
-                    let j = self.u_col_indices[upos].to_usize();
-                    let u_kj = self.u_values[upos];
+                let us = self.u_row_ptrs[k];
+                let ue = self.u_row_ptrs[k + 1];
+
+                for (&j_idx, &u_kj) in self.u_col_indices[us..ue]
+                    .iter()
+                    .zip(&self.u_values[us..ue])
+                {
+                    let j = j_idx.to_usize();
+
                     if j == i {
-                        w_diag = gemmstone_core::Arithmetic::mul_add(neg_mult, u_kj, w_diag);
-                        if !w_diag.is_finite() {
-                            clear_row_workspace(
-                                &mut w,
-                                &mut w_marker,
-                                &lower_heap,
-                                heap_len,
-                                &upper_cols,
-                                upper_len,
-                            );
-                            return Err(SolveError::NonFinite);
-                        }
+                        w_diag = Arithmetic::mul_add(neg_mult, u_kj, w_diag);
                     } else if j < i {
                         if w_marker[j] != i {
-                            let prod = KernelScalar::mul_fast(neg_mult, u_kj);
-                            if !prod.is_finite() {
-                                clear_row_workspace(
-                                    &mut w,
-                                    &mut w_marker,
-                                    &lower_heap,
-                                    heap_len,
-                                    &upper_cols,
-                                    upper_len,
-                                );
-                                return Err(SolveError::NonFinite);
-                            }
-                            w[j] = prod;
+                            w[j] = KernelScalar::mul_fast(neg_mult, u_kj);
                             w_marker[j] = i;
                             min_heap_push(&mut lower_heap, &mut heap_len, j);
                         } else {
-                            let updated = gemmstone_core::Arithmetic::mul_add(neg_mult, u_kj, w[j]);
-                            if !updated.is_finite() {
-                                clear_row_workspace(
-                                    &mut w,
-                                    &mut w_marker,
-                                    &lower_heap,
-                                    heap_len,
-                                    &upper_cols,
-                                    upper_len,
-                                );
-                                return Err(SolveError::NonFinite);
-                            }
-                            w[j] = updated;
+                            w[j] = Arithmetic::mul_add(neg_mult, u_kj, w[j]);
                         }
                     } else if w_marker[j] != i {
-                        let prod = KernelScalar::mul_fast(neg_mult, u_kj);
-                        if !prod.is_finite() {
-                            clear_row_workspace(
-                                &mut w,
-                                &mut w_marker,
-                                &lower_heap,
-                                heap_len,
-                                &upper_cols,
-                                upper_len,
-                            );
-                            return Err(SolveError::NonFinite);
-                        }
-                        w[j] = prod;
+                        w[j] = KernelScalar::mul_fast(neg_mult, u_kj);
                         w_marker[j] = i;
                         upper_cols[upper_len] = j;
                         upper_len += 1;
                     } else {
-                        let updated = gemmstone_core::Arithmetic::mul_add(neg_mult, u_kj, w[j]);
-                        if !updated.is_finite() {
-                            clear_row_workspace(
-                                &mut w,
-                                &mut w_marker,
-                                &lower_heap,
-                                heap_len,
-                                &upper_cols,
-                                upper_len,
-                            );
-                            return Err(SolveError::NonFinite);
-                        }
-                        w[j] = updated;
+                        w[j] = Arithmetic::mul_add(neg_mult, u_kj, w[j]);
                     }
                 }
             }
 
-            let l_kept = truncate_and_sort_slice(&mut cand[..l_cand_len], p_cap);
+            let l_kept = truncate_and_sort_slice(&mut cand[..l_cand_len], p_cap, min_sq);
+
             for &(c, val) in l_kept {
                 let ci = I::try_from_usize(c).ok_or(SolveError::OutOfRange)?;
                 self.l_col_indices.push(ci);
                 self.l_values.push(val);
             }
+
             self.l_row_ptrs.push(self.l_col_indices.len());
 
             let mut u_cand_len = 0usize;
+            let mut row_nonfinite = !w_diag.is_finite();
+
             for &j in &upper_cols[..upper_len] {
                 let wj = w[j];
                 w[j] = T::ZERO;
                 w_marker[j] = NONE;
-                if p_cap > 0 && wj.abs() > tau_i {
+
+                if !wj.is_finite() {
+                    row_nonfinite = true;
+                } else if p_cap > 0 && exceeds_drop_tol(wj, tau_i, tau_sq, tau_sq_ok, min_sq) {
                     cand[u_cand_len] = (j, wj);
                     u_cand_len += 1;
                 }
             }
-            let u_kept = truncate_and_sort_slice(&mut cand[..u_cand_len], p_cap);
+
+            if row_nonfinite {
+                return Err(SolveError::NonFinite);
+            }
+
+            let u_kept = truncate_and_sort_slice(&mut cand[..u_cand_len], p_cap, min_sq);
+
             for &(c, val) in u_kept {
                 let ci = I::try_from_usize(c).ok_or(SolveError::OutOfRange)?;
                 self.u_col_indices.push(ci);
                 self.u_values.push(val);
             }
+
             self.u_row_ptrs.push(self.u_col_indices.len());
 
             if diag_shift > T::Real::ZERO {
@@ -1486,22 +1513,75 @@ fn min_heap_pop(heap: &mut [usize], len: &mut usize) -> Option<usize> {
     Some(min_val)
 }
 
+#[inline(always)]
+fn exceeds_drop_tol<T: KernelScalar>(
+    v: T,
+    tau_i: T::Real,
+    tau_sq: T::Real,
+    tau_sq_ok: bool,
+    min_sq: T::Real,
+) -> bool {
+    if tau_i == T::Real::ZERO {
+        return v != T::ZERO;
+    }
+
+    if T::IS_REAL {
+        return v.real().abs() > tau_i;
+    }
+
+    if tau_sq_ok {
+        let sq = v.abs_sq();
+
+        if sq.is_finite() && (sq >= min_sq || sq == T::Real::ZERO) {
+            return sq > tau_sq;
+        }
+    }
+
+    v.abs() > tau_i
+}
+
 #[inline]
 fn truncate_and_sort_slice<T: KernelScalar>(
     cand: &mut [(usize, T)],
     max_keep: usize,
+    min_sq: T::Real,
 ) -> &[(usize, T)] {
     if max_keep == 0 || cand.is_empty() {
         return &[];
     }
+
     let keep = cand.len().min(max_keep);
+
     if cand.len() > keep {
-        cand.select_nth_unstable_by(keep - 1, |a, b| {
-            b.1.abs()
-                .partial_cmp(&a.1.abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        if T::IS_REAL {
+            cand.select_nth_unstable_by(keep - 1, |a, b| {
+                b.1.real()
+                    .abs()
+                    .partial_cmp(&a.1.real().abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        } else {
+            let all_sq_safe = cand.iter().all(|&(_, v)| {
+                let sq = v.abs_sq();
+                sq.is_finite() && (sq >= min_sq || sq == T::Real::ZERO)
+            });
+
+            if all_sq_safe {
+                cand.select_nth_unstable_by(keep - 1, |a, b| {
+                    b.1.abs_sq()
+                        .partial_cmp(&a.1.abs_sq())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            } else {
+                cand.select_nth_unstable_by(keep - 1, |a, b| {
+                    b.1.abs()
+                        .partial_cmp(&a.1.abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+        }
     }
+
     let kept = &mut cand[..keep];
     kept.sort_unstable_by_key(|&(col, _)| col);
     kept

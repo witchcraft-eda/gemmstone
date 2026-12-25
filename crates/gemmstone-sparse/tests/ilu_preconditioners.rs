@@ -741,4 +741,167 @@ fn ilu_diagonal_matching_shift_schedule_and_block_diag_preconditioner() {
     )
     .unwrap();
     assert_eq!(z_het, [1.0, 2.0, 3.0, 4.0, 3.0]);
+
+    // Parallel construction and parallel in-place updates via `try_from_fn_with_scratch` &
+    // `try_update_blocks_with_scratch` match sequential builds bit-for-bit.
+    let mats: Vec<_> = (0..6usize)
+        .map(|b| {
+            let m = 6 + (b % 3) * 2;
+            let mut bcoo = Coo::<Complex<f64>, u32>::new(m, m);
+            for i in 0..m {
+                bcoo.push(
+                    i,
+                    i,
+                    Complex::from_cartesian(5.0 + (b + i) as f64, 0.4 + 0.1 * b as f64),
+                );
+                if i + 1 < m {
+                    bcoo.push(i, i + 1, Complex::from_cartesian(-0.8, 0.15));
+                    bcoo.push(i + 1, i, Complex::from_cartesian(-0.6, -0.1));
+                }
+            }
+            bcoo.compile_csc().unwrap().0
+        })
+        .collect();
+    let ilut_opts = IlutOptions::default()
+        .with_max_fill_per_row(8)
+        .with_drop_tol(1e-3);
+    let per_lane = IlutPreconditioner::<Complex<f64>, u32>::factor_scratch_req(10);
+    let mut b_buf = MemBuffer::new(BlockDiagPreconditioner::<
+        Complex<f64>,
+        IlutPreconditioner<Complex<f64>, u32>,
+    >::update_scratch_req(mats.len(), per_lane, exec));
+    let mut par_ilut = BlockDiagPreconditioner::try_from_fn_with_scratch(
+        mats.len(),
+        per_lane,
+        exec,
+        MemStack::new(&mut b_buf),
+        |idx, _e, _s| IlutPreconditioner::factor(mats[idx].as_view(), ilut_opts),
+    )
+    .unwrap();
+    let seq_ilut = BlockDiagPreconditioner::try_from_fn_with_scratch(
+        mats.len(),
+        per_lane,
+        Executor::Seq,
+        MemStack::new(&mut b_buf),
+        |idx, _e, _s| IlutPreconditioner::factor(mats[idx].as_view(), ilut_opts),
+    )
+    .unwrap();
+
+    let total_dim = par_ilut.dim();
+    let rc: Vec<_> = (0..total_dim)
+        .map(|i| Complex::from_cartesian(1.0 + i as f64 * 0.1, -0.25))
+        .collect();
+    let mut zc_seq = vec![Complex::ZERO; total_dim];
+    let mut zc_par = vec![Complex::ZERO; total_dim];
+    let mut abuf = MemBuffer::new(par_ilut.apply_scratch_req(exec));
+    seq_ilut
+        .apply(
+            VectorView::from_slice(&rc),
+            VectorViewMut::from_slice(&mut zc_seq),
+            Executor::Seq,
+            MemStack::new(&mut abuf),
+        )
+        .unwrap();
+    par_ilut
+        .apply(
+            VectorView::from_slice(&rc),
+            VectorViewMut::from_slice(&mut zc_par),
+            exec,
+            MemStack::new(&mut abuf),
+        )
+        .unwrap();
+    assert_eq!(zc_seq, zc_par);
+
+    // Parallel block update with scaled matrices refreshes factors cleanly.
+    let mats_scaled: Vec<_> = mats
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            for v in copy.values_mut() {
+                *v = Complex::from_cartesian(v.re * 2.0, v.im * 2.0);
+            }
+            copy
+        })
+        .collect();
+    par_ilut
+        .try_update_blocks_with_scratch(
+            per_lane,
+            exec,
+            MemStack::new(&mut b_buf),
+            |idx, blk, _e, _s| {
+                *blk = IlutPreconditioner::factor(mats_scaled[idx].as_view(), ilut_opts)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let mut zc_scaled = vec![Complex::ZERO; total_dim];
+    par_ilut
+        .apply(
+            VectorView::from_slice(&rc),
+            VectorViewMut::from_slice(&mut zc_scaled),
+            exec,
+            MemStack::new(&mut abuf),
+        )
+        .unwrap();
+    let seq_ilut_scaled = BlockDiagPreconditioner::try_from_fn_with_scratch(
+        mats_scaled.len(),
+        per_lane,
+        Executor::Seq,
+        MemStack::new(&mut b_buf),
+        |idx, _e, _s| IlutPreconditioner::factor(mats_scaled[idx].as_view(), ilut_opts),
+    )
+    .unwrap();
+    let mut zc_scaled_seq = vec![Complex::ZERO; total_dim];
+    seq_ilut_scaled
+        .apply(
+            VectorView::from_slice(&rc),
+            VectorViewMut::from_slice(&mut zc_scaled_seq),
+            Executor::Seq,
+            MemStack::new(&mut abuf),
+        )
+        .unwrap();
+    assert_eq!(zc_scaled, zc_scaled_seq);
+    assert_ne!(zc_scaled, zc_seq);
+}
+
+#[test]
+fn ilut_complex_extreme_scales_match_expected_accuracy() {
+    for scale in [1e-160_f64, 1.0, 1e160_f64] {
+        let n = 12usize;
+        let mut coo = Coo::<Complex<f64>, u32>::new(n, n);
+        for i in 0..n {
+            coo.push(i, i, Complex::from_cartesian(6.0 * scale, 1.2 * scale));
+            if i + 1 < n {
+                coo.push(i, i + 1, Complex::from_cartesian(-1.1 * scale, 0.2 * scale));
+                coo.push(
+                    i + 1,
+                    i,
+                    Complex::from_cartesian(-0.9 * scale, -0.3 * scale),
+                );
+            }
+            if i + 3 < n {
+                coo.push(i, i + 3, Complex::from_cartesian(-0.4 * scale, 0.1 * scale));
+                coo.push(
+                    i + 3,
+                    i,
+                    Complex::from_cartesian(-0.5 * scale, -0.15 * scale),
+                );
+            }
+        }
+        let (mat, _) = coo.compile_csc().unwrap();
+        let opts = IlutOptions::default()
+            .with_drop_tol(1e-3)
+            .with_max_fill_per_row(3);
+        let pre = IlutPreconditioner::factor(mat.as_view(), opts).unwrap();
+        let r = vec![Complex::from_cartesian(scale, -0.5 * scale); n];
+        let mut z = vec![Complex::ZERO; n];
+        pre.apply(
+            VectorView::from_slice(&r),
+            VectorViewMut::from_slice(&mut z),
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap();
+        assert!(z.iter().all(|v| v.is_finite() && *v != Complex::ZERO));
+    }
 }

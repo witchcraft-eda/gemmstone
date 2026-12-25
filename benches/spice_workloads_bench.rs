@@ -14,10 +14,10 @@ use gemmstone::execution::WorkScheduler;
 use gemmstone::iterative::{Gmres, IterativeOptions};
 use gemmstone::kernels::Accum;
 use gemmstone::sparse::{
-    BatchRefactorTape, BtfQzOptions, CompressedMat, Coo, DEFAULT_TAPE_MIN_PIVOT,
-    IdentityPreconditioner, Ilu0Options, Ilu0Preconditioner, LinOp, LuOptions, Ordering,
-    PatternSlots, Preconditioner, SparseLu, SparseLuWorkspace, SymbolicLu, btf_qz,
-    spmm_with_executor, spmv_with_executor,
+    BatchRefactorTape, BlockDiagPreconditioner, BtfQzOptions, CompressedMat, Coo,
+    DEFAULT_TAPE_MIN_PIVOT, IdentityPreconditioner, Ilu0Options, Ilu0Preconditioner, IlutOptions,
+    IlutPreconditioner, IlutWorkspace, LinOp, LuOptions, Ordering, PatternSlots, Preconditioner,
+    SparseLu, SparseLuWorkspace, SymbolicLu, btf_qz, spmm_with_executor, spmv_with_executor,
 };
 use gemmstone::{Complex64, Executor, MemBuffer, MemStack, VectorView, VectorViewMut};
 use std::hint::black_box;
@@ -623,6 +623,90 @@ fn bench_iterative_and_rf() {
 
     println!(
         "  ILU(0) Complex64 n={n}: refactor={ilu_refac_us:7.1} us | apply={ilu_apply_us:6.1} us"
+    );
+
+    // Complex ILUT(12, 1e-3) + 9-harmonic BlockDiagPreconditioner (HB workload)
+    let ilut_opts = IlutOptions::default()
+        .with_max_fill_per_row(12)
+        .with_drop_tol(1e-3)
+        .with_diag_shift(1e-6);
+    let mut ilut_ws = IlutWorkspace::<Complex64, u32>::new();
+    let mut ilut_buf = MemBuffer::new(IlutPreconditioner::<Complex64, u32>::factor_scratch_req(n));
+    ilut_ws
+        .factor(csc_c.as_view(), ilut_opts, MemStack::new(&mut ilut_buf))
+        .unwrap();
+
+    let ilut_factor_us = median_us(7, 4, || {
+        ilut_ws
+            .factor(csc_c.as_view(), ilut_opts, MemStack::new(&mut ilut_buf))
+            .unwrap();
+    });
+
+    let ilut_pre = ilut_ws
+        .factor(csc_c.as_view(), ilut_opts, MemStack::new(&mut ilut_buf))
+        .unwrap();
+
+    let ilut_apply_us = median_us(9, 40, || {
+        ilut_pre
+            .apply(
+                VectorView::from_slice(&r_c),
+                VectorViewMut::from_slice(&mut z_c),
+                Executor::Seq,
+                MemStack::new(&mut ilut_buf),
+            )
+            .unwrap();
+        black_box(&z_c);
+    });
+
+    let hb_blocks = 9usize;
+    let hb_real = build_single_block_circuit(25, 25);
+    let hb_mats: Vec<_> = (0..hb_blocks)
+        .map(|h| make_complex_circuit(&hb_real, 0.2 * (h as f64 + 1.0)))
+        .collect();
+    let hb_n = hb_real.nrows();
+    let hb_per_lane = IlutPreconditioner::<Complex64, u32>::factor_scratch_req(hb_n);
+    let mut hb_buf = MemBuffer::new(BlockDiagPreconditioner::<
+        Complex64,
+        IlutPreconditioner<Complex64, u32>,
+    >::update_scratch_req(hb_blocks, hb_per_lane, exec));
+    let hb_pre = BlockDiagPreconditioner::try_from_fn_with_scratch(
+        hb_blocks,
+        hb_per_lane,
+        exec,
+        MemStack::new(&mut hb_buf),
+        |h, _e, _s| IlutPreconditioner::factor(hb_mats[h].as_view(), ilut_opts),
+    )
+    .unwrap();
+    let hb_r = vec![Complex64::new(1.0, -0.2); hb_pre.dim()];
+    let mut hb_z = vec![Complex64::ZERO; hb_pre.dim()];
+    let mut hb_abuf = MemBuffer::new(hb_pre.apply_scratch_req(exec));
+
+    let hb_seq_us = median_us(9, 15, || {
+        hb_pre
+            .apply(
+                VectorView::from_slice(&hb_r),
+                VectorViewMut::from_slice(&mut hb_z),
+                Executor::Seq,
+                MemStack::new(&mut hb_abuf),
+            )
+            .unwrap();
+        black_box(&hb_z);
+    });
+
+    let hb_par_us = median_us(9, 15, || {
+        hb_pre
+            .apply(
+                VectorView::from_slice(&hb_r),
+                VectorViewMut::from_slice(&mut hb_z),
+                exec,
+                MemStack::new(&mut hb_abuf),
+            )
+            .unwrap();
+        black_box(&hb_z);
+    });
+
+    println!(
+        "  ILUT(12) Complex64 n={n}: factor={ilut_factor_us:7.1} us | apply={ilut_apply_us:6.1} us | HB 9x627 apply seq={hb_seq_us:6.1} us par={hb_par_us:6.1} us"
     );
 
     // GMRES(40) Complex64 on n = 4096 (HB Arnoldi orthogonalization workload)
