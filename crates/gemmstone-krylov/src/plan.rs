@@ -78,6 +78,21 @@ pub(super) fn initial_scratch_req<T: KernelScalar>(
     StackReq::new_aligned::<T>(op.nrows(), LANE_ALIGN).and(op.apply_scratch_req(exec))
 }
 
+pub(crate) fn compute_tolerance<R: KernelReal>(
+    options: IterativeOptions<R>,
+    b_norm: R,
+) -> Result<R, SolveError> {
+    let rel = options.rtol * b_norm;
+    if !rel.is_finite() {
+        return Err(SolveError::OutOfRange);
+    }
+    let tol = options.atol.max(rel);
+    if !tol.is_finite() {
+        return Err(SolveError::OutOfRange);
+    }
+    Ok(tol)
+}
+
 pub(super) fn check_initial_guess<T: KernelScalar>(
     op: &(impl LinOp<T> + ?Sized),
     rhs: VectorView<'_, T>,
@@ -94,13 +109,15 @@ pub(super) fn check_initial_guess<T: KernelScalar>(
     }
 
     let b_norm = view_norm2(rhs);
-    if !b_norm.is_finite() || x.iter().any(|v| !v.is_finite()) {
+    if !b_norm.is_finite() || rhs.iter().any(|v| !v.is_finite()) || x.iter().any(|v| !v.is_finite())
+    {
         return Ok(IterativeOutcome::NotConverged {
             reason: TerminationReason::NonFinite,
             iterations: 0,
             last_residual: T::Real::from_f64(f64::NAN),
         });
     }
+    let tolerance = compute_tolerance(options, b_norm)?;
 
     let (mut r, stack) = stack.make_aligned_with::<T>(rhs.len(), LANE_ALIGN, |i| rhs[i]);
     op.apply(
@@ -112,7 +129,6 @@ pub(super) fn check_initial_guess<T: KernelScalar>(
         stack,
     )?;
     let residual = norm2(&r);
-    let tolerance = options.atol.max(options.rtol * b_norm);
 
     if residual.is_finite() && residual <= tolerance {
         return Ok(IterativeOutcome::Converged {
@@ -382,3 +398,91 @@ solver!(Minres, false);
 solver!(BiCgStab, false);
 solver!(Gmres, true);
 solver!(Fgmres, true);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gemmstone_core::IdentityPreconditioner;
+    use gemmstone_matrix::Mat;
+
+    #[test]
+    fn rtol_times_b_norm_overflow_returns_out_of_range_instead_of_false_convergence() {
+        let a = Mat::identity(2);
+        let precond = IdentityPreconditioner::new(2);
+        let rhs = [1e200_f64, 0.0];
+        let rhs_view = VectorView::from_slice(&rhs);
+
+        for method in [
+            KrylovMethod::Cg,
+            KrylovMethod::Minres,
+            KrylovMethod::BiCgStab,
+            KrylovMethod::Gmres,
+            KrylovMethod::Fgmres,
+        ] {
+            for max_iterations in [0usize, 10] {
+                let opts = IterativeOptions {
+                    max_iterations,
+                    rtol: 1e200,
+                    atol: 0.0,
+                    restart: 2,
+                };
+                let plan = method.prepare(&a, &precond, opts).unwrap();
+                let mut x = [0.0_f64; 2];
+                let mut buf = MemBuffer::new(plan.scratch_req(Executor::Seq));
+                let res = plan.solve_in_place(
+                    rhs_view,
+                    VectorViewMut::from_slice(&mut x),
+                    Executor::Seq,
+                    &mut buf,
+                );
+                assert_eq!(
+                    res,
+                    Err(SolveError::OutOfRange),
+                    "method={method:?} max_iterations={max_iterations}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fgmres_detects_stagnation_matching_gmres() {
+        // Skew-symmetric 2x2 matrix with restart=1 stagnates because A*r is orthogonal to r.
+        let a = Mat::from_row_major_vec(2, 2, vec![0.0_f64, 1.0, -1.0, 0.0]).unwrap();
+        let precond = IdentityPreconditioner::new(2);
+        let rhs = [1.0_f64, 0.0];
+        let opts = IterativeOptions {
+            max_iterations: 50,
+            rtol: 1e-12,
+            atol: 0.0,
+            restart: 1,
+        };
+
+        let (_, gmres_out) = KrylovMethod::Gmres
+            .prepare(&a, &precond, opts)
+            .unwrap()
+            .solve_with_outcome(VectorView::from_slice(&rhs))
+            .unwrap();
+        let (_, fgmres_out) = KrylovMethod::Fgmres
+            .prepare(&a, &precond, opts)
+            .unwrap()
+            .solve_with_outcome(VectorView::from_slice(&rhs))
+            .unwrap();
+
+        assert!(matches!(
+            gmres_out,
+            IterativeOutcome::NotConverged {
+                reason: TerminationReason::Stagnated,
+                iterations,
+                ..
+            } if iterations < 50
+        ));
+        assert!(matches!(
+            fgmres_out,
+            IterativeOutcome::NotConverged {
+                reason: TerminationReason::Stagnated,
+                iterations,
+                ..
+            } if iterations < 50
+        ));
+    }
+}

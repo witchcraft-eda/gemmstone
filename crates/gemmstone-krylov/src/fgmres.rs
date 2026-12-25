@@ -10,7 +10,8 @@ use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
 use gemmstone_core::{
-    Executor, Float, KernelScalar, LANE_ALIGN, MemStack, StackReq, VectorView, VectorViewMut, Zero,
+    Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, VectorView, VectorViewMut,
+    Zero,
 };
 use gemmstone_core::{LinOp, Preconditioner};
 
@@ -161,9 +162,11 @@ impl Fgmres {
                     last_residual: b_norm,
                 });
             }
-            let tol = options.atol.max(options.rtol * b_norm);
+            let tol = crate::plan::compute_tolerance(options, b_norm)?;
 
             let mut total_iters = 0usize;
+            let mut prev_cycle_res = b_norm;
+            let mut stagnant_cycles = 0usize;
 
             loop {
                 for i in 0..n {
@@ -209,6 +212,23 @@ impl Fgmres {
                         last_residual: beta,
                     });
                 }
+                if total_iters > 0
+                    && beta
+                        >= prev_cycle_res
+                            * (T::Real::ONE - T::Real::EPSILON * T::Real::from_f64(16.0))
+                {
+                    stagnant_cycles += 1;
+                    if stagnant_cycles >= 3 {
+                        return Ok(IterativeOutcome::NotConverged {
+                            reason: TerminationReason::Stagnated,
+                            iterations: total_iters,
+                            last_residual: beta,
+                        });
+                    }
+                } else {
+                    stagnant_cycles = 0;
+                }
+                prev_cycle_res = beta;
 
                 arnoldi.init_cycle(&r, beta);
                 for _ in 0..m {

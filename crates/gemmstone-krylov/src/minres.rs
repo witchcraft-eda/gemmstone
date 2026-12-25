@@ -171,7 +171,7 @@ impl Minres {
                 last_residual: T::Real::from_f64(f64::NAN),
             });
         }
-        let tol = options.atol.max(options.rtol * b_norm);
+        let tol = crate::plan::compute_tolerance(options, b_norm)?;
 
         let (mut v_prev, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let (mut v, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |i| rhs[i]);
