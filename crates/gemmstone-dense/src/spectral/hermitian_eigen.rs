@@ -189,7 +189,7 @@ impl<T: KernelScalar> HermitianEigen<T> {
         let diag_imag_tol = T::Real::EPSILON * imag_tol_factor * max_herm;
         for i in 0..n {
             if mat[(i, i)].imag().abs() > diag_imag_tol {
-                return Err(SolveError::InvalidFactorization);
+                return Err(SolveError::NotHermitian);
             }
         }
 

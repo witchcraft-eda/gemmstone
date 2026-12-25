@@ -314,7 +314,7 @@ fn run_hermitian_suite<T: HermitianTestScalar>(type_name: &str) {
                 MemStack::new(&mut ebuf),
             )
             .unwrap_err(),
-            SolveError::InvalidFactorization
+            SolveError::NotHermitian
         );
 
         let mut bad_diag = build_random_hermitian::<T>(5, 0x9999);
@@ -328,7 +328,7 @@ fn run_hermitian_suite<T: HermitianTestScalar>(type_name: &str) {
                     MemStack::new(&mut ebuf),
                 )
                 .unwrap_err(),
-                SolveError::InvalidFactorization
+                SolveError::NotHermitian
             );
         }
     }
