@@ -3,6 +3,7 @@ use crate::{
     MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, ValidatedMetalAmgLevel,
     validate_csr_u32,
 };
+use gemmstone_core::SolveError;
 
 /// Host data for one square fine grid and its coarse aggregates.
 pub struct MetalAmgLevel<'a> {
@@ -25,10 +26,135 @@ pub struct MetalAmgHierarchy {
     ctx: &'static MetalContext,
     kernels: &'static MetalCoreKernels,
     gpu_levels: Vec<ValidatedMetalAmgLevel>,
+    /// Per-level degree-2 Chebyshev smoother weights `(omega_0, omega_1)` calibrated to each
+    /// level's estimated spectral radius `lambda_max(D^{-1} A)`.
+    level_omegas: Vec<(f32, f32)>,
     /// Unified-Memory RHS/X buffers for the CPU coarse cutoff level (`lvl == gpu_levels.len()`).
     coarse_rhs_buf: SharedMetalBuffer,
     coarse_x_buf: SharedMetalBuffer,
     coarse_n: usize,
+}
+
+/// Estimate `lambda_max(D^{-1} A)` via an exact Gershgorin upper bound combined with 16-step
+/// symmetric power iteration on `S = D^{-1/2} A D^{-1/2}` (with a 15% convergence safety margin,
+/// capped above by the Gershgorin bound).
+fn estimate_spectral_radius_dinv_a(
+    n: usize,
+    row_ptr: &[u32],
+    col_idx: &[u32],
+    values: &[f32],
+    inv_diag: &[f32],
+) -> f64 {
+    if n == 0 {
+        return 2.0;
+    }
+    let mut gershgorin_max = 0.0_f64;
+    let mut row_bounds = vec![0.0_f64; n];
+    let mut sqrt_inv_diag = vec![0.0_f64; n];
+    for i in 0..n {
+        let inv_d = f64::from(inv_diag[i]);
+        if !inv_d.is_finite() || inv_d <= 0.0 {
+            continue;
+        }
+        sqrt_inv_diag[i] = inv_d.sqrt();
+        let start = row_ptr[i] as usize;
+        let end = row_ptr[i + 1] as usize;
+        let mut row_sum = 0.0_f64;
+        for &v in &values[start..end] {
+            let a = f64::from(v).abs();
+            if a.is_finite() {
+                row_sum += a;
+            }
+        }
+        let bound = inv_d * row_sum;
+        if bound.is_finite() {
+            row_bounds[i] = bound;
+            if bound > gershgorin_max {
+                gershgorin_max = bound;
+            }
+        }
+    }
+    if !gershgorin_max.is_finite() || gershgorin_max <= 0.0 {
+        return 2.0;
+    }
+
+    // Deterministic pseudo-random starting vector weighted toward high-Gershgorin rows so both
+    // global checkerboard and localized outlier high-frequency modes are excited.
+    let mut v = vec![0.0_f64; n];
+    let mut v_norm_sq = 0.0_f64;
+    for i in 0..n {
+        let mut h = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        let unit = ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0;
+        let weight = 0.25 + 0.75 * (row_bounds[i] / gershgorin_max);
+        let val = unit * weight;
+        v[i] = val;
+        v_norm_sq += val * val;
+    }
+    if !v_norm_sq.is_finite() || v_norm_sq <= 0.0 {
+        return gershgorin_max;
+    }
+    let inv_norm = v_norm_sq.sqrt().recip();
+    for vi in &mut v {
+        *vi *= inv_norm;
+    }
+
+    let mut u = vec![0.0_f64; n];
+    let mut w = vec![0.0_f64; n];
+    let mut est = 0.0_f64;
+    for _ in 0..16 {
+        for i in 0..n {
+            u[i] = sqrt_inv_diag[i] * v[i];
+        }
+        let mut w_norm_sq = 0.0_f64;
+        for i in 0..n {
+            let start = row_ptr[i] as usize;
+            let end = row_ptr[i + 1] as usize;
+            let mut acc = 0.0_f64;
+            for k in start..end {
+                acc += f64::from(values[k]) * u[col_idx[k] as usize];
+            }
+            let wi = sqrt_inv_diag[i] * acc;
+            w[i] = wi;
+            w_norm_sq += wi * wi;
+        }
+        if !w_norm_sq.is_finite() || w_norm_sq <= 0.0 {
+            break;
+        }
+        let norm_w = w_norm_sq.sqrt();
+        est = norm_w;
+        let inv_w = norm_w.recip();
+        for i in 0..n {
+            v[i] = w[i] * inv_w;
+        }
+    }
+    if !est.is_finite() || est <= 0.0 {
+        return gershgorin_max;
+    }
+    (est * 1.15).min(gershgorin_max)
+}
+
+/// Compute symmetric degree-2 Chebyshev smoother weights `(omega_0, omega_1)` for
+/// `lambda in [0.225 * lambda_max, lambda_max]`.
+///
+/// The resulting error-propagation polynomial `p(lambda) = (1 - omega_0 * lambda)(1 - omega_1 * lambda)`
+/// satisfies `|p(lambda)| <= 0.25` across `[0.225 * lambda_max, lambda_max]` and `|p(lambda)| < 1`
+/// across `(0, 1.225 * lambda_max)`, matching `(0.564, 1.477)` when `lambda_max == 2.0`.
+fn chebyshev_degree2_weights(lambda_max: f64) -> (f32, f32) {
+    let upper = if lambda_max.is_finite() && lambda_max > 1e-6 {
+        lambda_max
+    } else {
+        2.0
+    };
+    let lower = 0.225 * upper;
+    let center = 0.5 * (upper + lower);
+    let half_width = 0.5 * (upper - lower);
+    let cos_pi_4 = std::f64::consts::FRAC_1_SQRT_2;
+    let r0 = center + half_width * cos_pi_4;
+    let r1 = center - half_width * cos_pi_4;
+    ((1.0 / r0) as f32, (1.0 / r1) as f32)
 }
 
 fn invalid_hierarchy_buffer() -> MetalError {
@@ -54,8 +180,12 @@ impl MetalAmgHierarchy {
             });
         }
         let ctx = MetalContext::global().ok_or(MetalError::Unavailable)?;
+        if !ctx.has_unified_memory() {
+            return Err(MetalError::Unavailable);
+        }
         let kernels = MetalCoreKernels::global()?;
         let mut gpu_levels: Vec<ValidatedMetalAmgLevel> = Vec::new();
+        let mut level_omegas: Vec<(f32, f32)> = Vec::new();
         for lvl in iter {
             let n_fine = lvl.inv_diag.len();
             let n_coarse = lvl.n_coarse;
@@ -88,6 +218,13 @@ impl MetalAmgHierarchy {
                 cursor[c as usize] += 1;
             }
 
+            let lambda_max = estimate_spectral_radius_dinv_a(
+                n_fine,
+                lvl.row_ptr,
+                lvl.col_idx,
+                lvl.values,
+                lvl.inv_diag,
+            );
             let validated = ValidatedMetalAmgLevel::upload(
                 ctx,
                 n_fine,
@@ -101,6 +238,7 @@ impl MetalAmgHierarchy {
                 &agg_members_host,
             )?;
             gpu_levels.push(validated);
+            level_omegas.push(chebyshev_degree2_weights(lambda_max));
         }
         if gpu_levels.is_empty() {
             return Err(MetalError::Unavailable);
@@ -112,6 +250,7 @@ impl MetalAmgHierarchy {
             ctx,
             kernels,
             gpu_levels,
+            level_omegas,
             coarse_rhs_buf,
             coarse_x_buf,
             coarse_n,
@@ -125,6 +264,21 @@ impl MetalAmgHierarchy {
         z: &mut [f32],
         solve_coarse: impl FnOnce(usize, &[f32], &mut [f32]),
     ) -> Result<(), MetalError> {
+        let _ = self.apply_fallible_coarse(r, z, |lvl, rhs, x| {
+            solve_coarse(lvl, rhs, x);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Execute a V-cycle where the coarse CPU solve can return a [`SolveError`] (e.g.
+    /// [`SolveError::Cancelled`]); abort immediately before the upward pass if it fails.
+    pub(crate) fn apply_fallible_coarse(
+        &mut self,
+        r: &[f32],
+        z: &mut [f32],
+        solve_coarse: impl FnOnce(usize, &[f32], &mut [f32]) -> Result<(), SolveError>,
+    ) -> Result<Result<(), SolveError>, MetalError> {
         let num_g = self.gpu_levels.len();
         let n0 = self.gpu_levels[0].n_fine();
         if r.len() != n0 || z.len() != n0 {
@@ -139,40 +293,38 @@ impl MetalAmgHierarchy {
         // Zero-copy host write straight into Unified-Memory shared buffer.
         self.gpu_levels[0].write_rhs(r)?;
 
-        // 2-step optimal symmetric Chebyshev smoother weights for SPD diagonally-equilibrated
-        // M-matrices (`lambda in [0.45, 2.0]`): downward uses `(0.564, 1.477)` and upward uses
-        // reversed `(1.477, 0.564)`, keeping `B^{-1}` strictly symmetric positive definite.
-        const OMEGA_0: f32 = 0.564;
-        const OMEGA_1: f32 = 1.477;
-
-        // 1. Encode entire downward V-cycle into ONE MTLCommandBuffer.
-        self.kernels.run_amg_downward_vcycle_f32(
+        // 1. Encode entire downward V-cycle into ONE MTLCommandBuffer using per-level
+        //    spectrally-calibrated degree-2 Chebyshev weights `(omega_0, omega_1)`.
+        self.kernels.run_amg_downward_vcycle_per_level_f32(
             self.ctx,
             &mut self.gpu_levels,
             &mut self.coarse_rhs_buf,
-            OMEGA_0,
-            OMEGA_1,
+            &self.level_omegas,
         )?;
 
         // 2. Solve remaining coarse hierarchy on CPU reading/writing directly from Unified Memory.
-        {
+        let coarse_res = {
             let nc = self.coarse_n;
             let coarse_rhs = self.coarse_rhs_buf.as_slice::<f32>(nc);
             let coarse_x = self.coarse_x_buf.as_mut_slice::<f32>(nc);
-            solve_coarse(num_g, coarse_rhs, coarse_x);
+            solve_coarse(num_g, coarse_rhs, coarse_x)
+        };
+        if let Err(err) = coarse_res {
+            return Ok(Err(err));
         }
 
-        // 3. Encode entire upward V-cycle into ONE MTLCommandBuffer.
-        self.kernels.run_amg_upward_vcycle_f32(
+        // 3. Encode entire upward V-cycle into ONE MTLCommandBuffer with reversed weights
+        //    `(omega_1, omega_0)` so `B^{-1}` remains strictly symmetric positive definite.
+        self.kernels.run_amg_upward_vcycle_per_level_f32(
             self.ctx,
             &mut self.gpu_levels,
             &self.coarse_x_buf,
-            OMEGA_0,
-            OMEGA_1,
+            &self.level_omegas,
         )?;
 
         // Zero-copy read straight out of Unified Memory.
-        self.gpu_levels[0].read_x(z)
+        self.gpu_levels[0].read_x(z)?;
+        Ok(Ok(()))
     }
 }
 
@@ -218,5 +370,103 @@ mod tests {
         let mut z_ok = [0.0_f32; 2];
         let err_r = hier.apply(&[1.0_f32], &mut z_ok, |_, _, _| {}).unwrap_err();
         assert!(matches!(err_r, MetalError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn chebyshev_weights_match_m_matrix_at_two_and_stay_contractive_above_2_5() {
+        let (w0_m, w1_m) = chebyshev_degree2_weights(2.0);
+        assert!((w0_m - 0.564).abs() < 1e-3, "w0={w0_m}");
+        assert!((w1_m - 1.477).abs() < 1e-3, "w1={w1_m}");
+
+        // Verify contraction |p(lambda)| < 1 across (0, lambda_max] for high spectral radii.
+        for lambda_max in [2.0_f64, 3.15, 5.0, 12.0] {
+            let (w0, w1) = chebyshev_degree2_weights(lambda_max);
+            for step in 1..=200 {
+                let lam = lambda_max * (step as f64) / 200.0;
+                let p = (1.0 - f64::from(w0) * lam) * (1.0 - f64::from(w1) * lam);
+                assert!(
+                    p.abs() < 1.0,
+                    "smoother unstable for lambda_max={lambda_max} at lam={lam}: p={p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_spectral_radius_tracks_biharmonic_lambda_max_above_2_5() {
+        // 1D biharmonic stencil [1, -4, 6.05, -4, 1]: checkerboard mode gives
+        // lambda_max(D^{-1} A) = 16.05 / 6.05 = 2.6529 > 2.5.
+        let n = 64usize;
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(5 * n);
+        let mut values = Vec::with_capacity(5 * n);
+        let inv_diag = vec![1.0_f32 / 6.05_f32; n];
+        row_ptr.push(0u32);
+        for i in 0..n {
+            if i >= 2 {
+                col_idx.push((i - 2) as u32);
+                values.push(1.0);
+            }
+            if i >= 1 {
+                col_idx.push((i - 1) as u32);
+                values.push(-4.0);
+            }
+            col_idx.push(i as u32);
+            values.push(6.05);
+            if i + 1 < n {
+                col_idx.push((i + 1) as u32);
+                values.push(-4.0);
+            }
+            if i + 2 < n {
+                col_idx.push((i + 2) as u32);
+                values.push(1.0);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        let est = estimate_spectral_radius_dinv_a(n, &row_ptr, &col_idx, &values, &inv_diag);
+        let true_lmax = 16.05_f64 / 6.05_f64;
+        assert!(
+            est >= 0.95 * true_lmax && est <= true_lmax + 1e-6,
+            "estimated lambda_max={est}, true={true_lmax}"
+        );
+        let (w0, w1) = chebyshev_degree2_weights(est);
+        let p_top = (1.0 - f64::from(w0) * true_lmax) * (1.0 - f64::from(w1) * true_lmax);
+        assert!(
+            p_top.abs() < 0.5,
+            "high-freq amplification at lmax: {p_top}"
+        );
+    }
+
+    #[test]
+    fn apply_fallible_coarse_aborts_immediately_on_cancelled_without_mutating_z() {
+        let Some(ctx) = MetalContext::global() else {
+            return;
+        };
+        if !ctx.has_unified_memory() {
+            return;
+        }
+        let row_ptr = [0u32, 2, 4];
+        let col_idx = [0u32, 1, 0, 1];
+        let values = [2.0_f32, -1.0, -1.0, 2.0];
+        let inv_diag = [0.5_f32, 0.5];
+        let agg_of = [0u32, 0];
+        let mut hier = MetalAmgHierarchy::upload([MetalAmgLevel {
+            row_ptr: &row_ptr,
+            col_idx: &col_idx,
+            values: &values,
+            inv_diag: &inv_diag,
+            agg_of: &agg_of,
+            n_coarse: 1,
+        }])
+        .expect("upload 1-level AMG");
+
+        let mut z = [42.0_f32, -7.0_f32];
+        let res = hier
+            .apply_fallible_coarse(&[1.0_f32, 2.0], &mut z, |_, _, _| {
+                Err(SolveError::Cancelled)
+            })
+            .expect("Metal dispatch itself succeeds");
+        assert_eq!(res, Err(SolveError::Cancelled));
+        assert_eq!(z, [42.0_f32, -7.0_f32]);
     }
 }

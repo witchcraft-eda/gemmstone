@@ -188,3 +188,249 @@ fn reject_wrong_length_before_dispatch() {
         })
     );
 }
+
+/// Build a 2D biharmonic SPD matrix `A = L^T L + alpha * I` on an `nx x ny` grid.
+/// Because `L` has checkerboard eigenvalue `8` and diagonal `4`, `L^2` has diagonal `20` and
+/// checkerboard eigenvalue `64`, giving `lambda_max(D^{-1} A) = (64 + alpha) / (20 + alpha) ~ 3.15 > 2.5`
+/// while preserving strong negative nearest-neighbor couplings (`-8`) for AMG aggregation.
+fn build_2d_biharmonic_spd(
+    nx: usize,
+    ny: usize,
+    alpha: f64,
+) -> (CompressedMat<f64, u32>, Vec<f64>) {
+    let n = nx * ny;
+    let mut l_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for y in 0..ny {
+        for x in 0..nx {
+            let u = y * nx + x;
+            let mut diag = 0.0_f64;
+            let neighbors = [
+                (x > 0).then(|| u - 1),
+                (x + 1 < nx).then(|| u + 1),
+                (y > 0).then(|| u - nx),
+                (y + 1 < ny).then(|| u + nx),
+            ];
+            for nb in neighbors.into_iter().flatten() {
+                diag += 1.0;
+                l_rows[u].push((nb, -1.0));
+            }
+            // Pin boundary stiffness slightly so L is SPD even at corners.
+            l_rows[u].push((u, diag + 0.05));
+        }
+    }
+
+    // Form A = L^T L + alpha * I (symmetric positive definite; L is symmetric so L^T L = L^2).
+    let mut coo = Coo::<f64, u32>::with_capacity(n, n, n * 13);
+    for u in 0..n {
+        for &(k, l_uk) in &l_rows[u] {
+            for &(v, l_kv) in &l_rows[k] {
+                coo.push(u, v, l_uk * l_kv);
+            }
+        }
+        coo.push(u, u, alpha);
+    }
+    let (mat, _) = coo.compile_csr().expect("compile biharmonic csr");
+    let rhs: Vec<f64> = (0..n)
+        .map(|i| ((i as f64) * 0.13).sin() + if i % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    (mat, rhs)
+}
+
+#[test]
+fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
+    let (mat, rhs) = build_2d_biharmonic_spd(32, 32, 0.5); // 1,024 nodes
+    let n = mat.nrows();
+    let (csr32, inv_sqrt_d) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+
+    // Verify the test matrix genuinely has lambda_max(D^{-1} A) > 2.5 via Rayleigh quotient on
+    // the checkerboard mode v_{x,y} = (-1)^(x + y).
+    let mut v = vec![0.0_f32; n];
+    for y in 0..32 {
+        for x in 0..32 {
+            v[y * 32 + x] = if (x + y) % 2 == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    let mut av = vec![0.0_f32; n];
+    csr32.spmv(&v, &mut av);
+    let num: f64 = v
+        .iter()
+        .zip(&av)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let den: f64 = v
+        .iter()
+        .zip(csr32.inv_diag())
+        .map(|(&a, &inv_d)| f64::from(a) * f64::from(a) / f64::from(inv_d))
+        .sum();
+    let rayleigh = num / den;
+    assert!(
+        rayleigh > 2.5,
+        "test matrix must have lambda_max(D^-1 A) > 2.5, got Rayleigh={rayleigh:.3}"
+    );
+
+    let opts = IterativeOptions {
+        max_iterations: 200,
+        rtol: 1e-10,
+        atol: 1e-14,
+        restart: 0,
+    };
+    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 256);
+    let mut x = vec![0.0_f64; n];
+    let out = MixedPcg::solve_with_fp32_precond(
+        mat.as_view(),
+        &inv_sqrt_d,
+        VectorView::from_slice(&rhs),
+        VectorViewMut::from_slice(&mut x),
+        opts,
+        |r32, z32| metal_amg.apply(r32, z32),
+    )
+    .expect("metal mixed pcg on non-M-matrix SPD");
+    assert!(
+        matches!(out, IterativeOutcome::Converged { .. }),
+        "Metal AMG failed to converge on non-M-matrix SPD (Rayleigh={rayleigh:.3}): {out:?}"
+    );
+    if MetalContext::global().is_some_and(MetalContext::has_unified_memory) {
+        assert!(metal_amg.is_using_metal());
+        assert!(metal_amg.num_gpu_levels() >= 1);
+        assert!(metal_amg.gpu_vcycles_executed() >= 1);
+    }
+
+    let b_inf = rhs
+        .iter()
+        .fold(0.0_f64, |acc, &val| acc.max(val.abs()))
+        .max(1.0);
+    let mut r_inf = 0.0_f64;
+    for (r, &rhs_r) in rhs.iter().enumerate() {
+        let (cols, vals) = mat.as_view().lane(r);
+        let mut ax = 0.0_f64;
+        for (&c, &val) in cols.iter().zip(vals) {
+            ax += val * x[c as usize];
+        }
+        r_inf = r_inf.max((rhs_r - ax).abs());
+    }
+    assert!(
+        r_inf / b_inf <= 1e-9,
+        "biharmonic residual too large: rel_inf={:.3e}",
+        r_inf / b_inf
+    );
+}
+
+#[test]
+fn metal_amg_propagates_cancelled_without_cpu_fallback() {
+    use gemmstone_core::{
+        Executor, MemBuffer, MemStack, ParallelBackend, Preconditioner, SolveError, StackReq,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CancelAfterNChecks {
+        checks: AtomicUsize,
+        cancel_at: usize,
+    }
+    impl ParallelBackend for CancelAfterNChecks {
+        fn lanes(&self) -> usize {
+            1
+        }
+        fn is_cancelled(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst) >= self.cancel_at
+        }
+        fn fission_part(
+            &self,
+            _num_parts: usize,
+            _part_idx: usize,
+        ) -> Option<&dyn ParallelBackend> {
+            None
+        }
+        fn fission_for_each(
+            &self,
+            count: usize,
+            stack: &mut MemStack,
+            work: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
+        ) {
+            for idx in 0..count {
+                work(idx, Executor::Backend(self), stack);
+            }
+        }
+        fn join_raw(
+            &self,
+            stack: &mut MemStack,
+            left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+            right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
+        ) {
+            left(Executor::Backend(self), stack);
+            right(Executor::Backend(self), stack);
+        }
+    }
+
+    let (mat, rhs_f64) = build_2d_skewed_power_grid(16, 16); // 256 nodes
+    let n = mat.nrows();
+    let (csr32, _) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+    let r: Vec<f32> = rhs_f64.iter().map(|&v| v as f32).collect();
+
+    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 64);
+    let mut z = vec![99.0_f32; n];
+    // Checks 0 and 1 (MetalAmgAdapter::apply entry and try_apply_with_executor entry) pass;
+    // check 2 (inside solve_coarse after GPU downward pass) returns cancelled!
+    let backend = CancelAfterNChecks {
+        checks: AtomicUsize::new(0),
+        cancel_at: 2,
+    };
+    let exec = Executor::Backend(&backend);
+    let adapter = metal_amg.as_preconditioner();
+    let mut buf = MemBuffer::new(adapter.apply_scratch_req(exec).or(StackReq::EMPTY));
+    let err = adapter
+        .apply(
+            VectorView::from_slice(&r),
+            VectorViewMut::from_slice(&mut z),
+            exec,
+            MemStack::new(&mut buf),
+        )
+        .unwrap_err();
+    assert_eq!(err, SolveError::Cancelled);
+    assert_eq!(
+        metal_amg.gpu_vcycles_executed(),
+        0,
+        "cancelled V-cycle must not count as completed or fall back to CPU"
+    );
+    assert!(
+        z.iter().all(|&v| v == 99.0_f32),
+        "cancelled V-cycle must not overwrite output via CPU fallback"
+    );
+}
+
+#[test]
+fn metal_csr_matrix_spmv_prevalidated_fast_path_and_mutated_dim_guard() {
+    let Some(arena) = SharedMetalArena::global() else {
+        return;
+    };
+    let (mat, _) = build_2d_skewed_power_grid(16, 16);
+    let n = mat.nrows();
+    let (csr32, _) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+    let mut gpu_csr = MetalCsrMatrix::from_fp32_csr(&csr32).expect("upload MetalCsrMatrix");
+    let mut x_buf = arena.lease::<f32>(n).expect("lease x");
+    let mut y_buf = arena.lease::<f32>(n).expect("lease y");
+    for (i, s) in x_buf.as_mut_slice::<f32>(n).iter_mut().enumerate() {
+        *s = ((i as f32) * 0.17).sin();
+    }
+    gpu_csr
+        .spmv_buffers(&x_buf, &mut y_buf, 1.0, 0.0)
+        .expect("prevalidated spmv");
+    let mut y_cpu = vec![0.0_f32; n];
+    csr32.spmv(x_buf.as_slice::<f32>(n), &mut y_cpu);
+    for (i, (&got, &want)) in y_buf.as_slice::<f32>(n).iter().zip(&y_cpu).enumerate() {
+        assert!(
+            (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+            "spmv mismatch at {i}: {got} vs {want}"
+        );
+    }
+
+    // Mutating public `n` after upload must be rejected safely before dispatch.
+    gpu_csr.n = n + 1;
+    let err = gpu_csr
+        .spmv_buffers(&x_buf, &mut y_buf, 1.0, 0.0)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        gemmstone_metal::MetalError::InvalidArgument { .. }
+    ));
+}

@@ -19,7 +19,7 @@ use gemmstone_sparse::{AmgScratch, Fp32AmgPreconditioner, Fp32Csr};
 mod hierarchy;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
 
-use crate::{MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer};
+use crate::{MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, validate_csr_u32};
 
 /// Unified-Memory `Metal` GPU `FP32` CSR matrix wrapper for direct GPU SpMV & dot products.
 pub struct MetalCsrMatrix {
@@ -27,6 +27,7 @@ pub struct MetalCsrMatrix {
     kernels: &'static MetalCoreKernels,
     /// Order of the square matrix in GPU memory.
     pub n: usize,
+    validated_n: usize,
     row_ptr: SharedMetalBuffer,
     col_idx: SharedMetalBuffer,
     values: SharedMetalBuffer,
@@ -35,6 +36,7 @@ pub struct MetalCsrMatrix {
 impl MetalCsrMatrix {
     /// Upload an [`Fp32Csr`] into `16 KiB`-page-aligned `MTLResourceStorageModeShared` buffers.
     pub fn from_fp32_csr(csr: &Fp32Csr) -> Result<Self, MetalError> {
+        validate_csr_u32(csr.dim(), csr.row_ptr(), csr.col_idx(), csr.values().len())?;
         let Some(ctx) = MetalContext::global() else {
             return Err(MetalError::Unavailable);
         };
@@ -59,6 +61,7 @@ impl MetalCsrMatrix {
             ctx,
             kernels,
             n: csr.dim(),
+            validated_n: csr.dim(),
             row_ptr,
             col_idx,
             values,
@@ -73,17 +76,29 @@ impl MetalCsrMatrix {
         alpha: f32,
         beta: f32,
     ) -> Result<(), MetalError> {
-        self.kernels.run_csr_spmv_f32(
-            self.ctx,
-            &self.row_ptr,
-            &self.col_idx,
-            &self.values,
-            x,
-            y,
-            self.n,
-            alpha,
-            beta,
-        )
+        if self.n != self.validated_n {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "MetalCsrMatrix dimension mismatch: n={} != validated_n={}",
+                    self.n, self.validated_n
+                ),
+            });
+        }
+        // SAFETY: `from_fp32_csr` validated `(row_ptr, col_idx, values)` via `validate_csr_u32`
+        // for `validated_n`, those buffers are private and immutable, and `self.n == self.validated_n`.
+        unsafe {
+            self.kernels.run_csr_spmv_f32_prevalidated(
+                self.ctx,
+                &self.row_ptr,
+                &self.col_idx,
+                &self.values,
+                x,
+                y,
+                self.validated_n,
+                alpha,
+                beta,
+            )
+        }
     }
 }
 
@@ -168,6 +183,16 @@ impl MetalAmgPreconditioner {
 
     /// Fallible version of [`Self::apply`] validating slice dimensions against [`Self::dim`].
     pub fn try_apply(&mut self, r: &[f32], z: &mut [f32]) -> Result<(), SolveError> {
+        self.try_apply_with_executor(r, z, Executor::Seq)
+    }
+
+    fn try_apply_with_executor(
+        &mut self,
+        r: &[f32],
+        z: &mut [f32],
+        exec: Executor<'_>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
         let n = self.cpu_amg.dim();
         if r.len() != n {
             return Err(SolveError::DimensionMismatch {
@@ -181,23 +206,22 @@ impl MetalAmgPreconditioner {
                 actual: (z.len(), 1),
             });
         }
-        let mut coarse_result = Ok(());
-        if let Some(gpu) = &mut self.gpu
-            && gpu
-                .apply(r, z, |level, rhs, x| {
-                    coarse_result = self.cpu_amg.solve_from_level_with_scratch(
-                        level,
-                        rhs,
-                        x,
-                        &mut self.cpu_scratch,
-                    );
-                })
-                .is_ok()
-            && coarse_result.is_ok()
-        {
-            self.gpu_vcycles_executed += 1;
-            return Ok(());
+        if let Some(gpu) = &mut self.gpu {
+            match gpu.apply_fallible_coarse(r, z, |level, rhs, x| {
+                exec.check_cancelled()?;
+                self.cpu_amg
+                    .solve_from_level_with_scratch(level, rhs, x, &mut self.cpu_scratch)?;
+                exec.check_cancelled()
+            }) {
+                Ok(Ok(())) => {
+                    self.gpu_vcycles_executed += 1;
+                    return Ok(());
+                }
+                Ok(Err(SolveError::Cancelled)) => return Err(SolveError::Cancelled),
+                Ok(Err(_)) | Err(_) => {}
+            }
         }
+        exec.check_cancelled()?;
         self.cpu_amg
             .try_apply_with_scratch(r, z, &mut self.cpu_scratch)
     }
@@ -312,13 +336,13 @@ impl Preconditioner<f32> for MetalAmgAdapter<'_> {
             .try_borrow_mut()
             .map_err(|_| SolveError::UnsupportedOperation)?;
         if let (Some(r), Some(z)) = (r.as_slice(), z.as_mut_slice()) {
-            return amg.try_apply(r, z);
+            return amg.try_apply_with_executor(r, z, exec);
         }
         let mut scratch = Scratch::Fixed(stack);
         let stack = scratch.try_as_stack(self.apply_scratch_req(exec))?;
         let (input, stack) = stack.make_with::<f32>(self.n, |i| r[i]);
         let (mut output, _) = stack.make_with::<f32>(self.n, |_| 0.);
-        amg.try_apply(&input, &mut output)?;
+        amg.try_apply_with_executor(&input, &mut output, exec)?;
         z.copy_from(VectorView::from_slice(&output))?;
         Ok(())
     }
