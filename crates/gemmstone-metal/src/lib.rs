@@ -17,6 +17,10 @@ pub use metal::{
 #[cfg(feature = "sparse")]
 pub mod amg;
 #[cfg(feature = "sparse")]
+pub mod batched_lu;
+#[cfg(feature = "sparse")]
 pub use amg::{
     MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdSolver,
 };
+#[cfg(feature = "sparse")]
+pub use batched_lu::{BatchedTapedLu, BatchedTapedPrecision, BatchedTapedReport};

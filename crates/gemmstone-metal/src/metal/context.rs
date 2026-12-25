@@ -1,7 +1,7 @@
 //! Singleton [`MetalContext`], MSL pipeline compilation cache, and [`MetalPipeline`] handles.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::{MetalError, SharedMetalBuffer};
+use super::{MetalError, MetalPod, SharedMetalBuffer};
 use std::sync::Arc;
 
 #[cfg(all(target_vendor = "apple", not(miri)))]
@@ -148,6 +148,21 @@ mod imp {
                 }
             })?;
             self.alloc_shared_bytes(bytes)
+        }
+
+        /// Allocate a `16 KiB`-page-aligned shared buffer and copy `data` into it.
+        ///
+        /// Empty slices still allocate a minimal zero-initialized buffer so callers can bind the
+        /// returned handle unconditionally to Metal compute arguments.
+        pub fn upload_shared<T: MetalPod>(
+            &self,
+            data: &[T],
+        ) -> Result<SharedMetalBuffer, MetalError> {
+            let mut buf = self.alloc_shared::<T>(data.len().max(1))?;
+            if !data.is_empty() {
+                buf.write_slice(data)?;
+            }
+            Ok(buf)
         }
 
         /// Compile (or fetch from cache) a Metal compute pipeline from inline MSL source.
@@ -318,6 +333,14 @@ mod imp {
 
         /// Typed buffer allocation is unavailable on this target.
         pub fn alloc_shared<T: Copy>(&self, _len: usize) -> Result<SharedMetalBuffer, MetalError> {
+            Err(MetalError::Unavailable)
+        }
+
+        /// Typed buffer upload is unavailable on this target.
+        pub fn upload_shared<T: MetalPod>(
+            &self,
+            _data: &[T],
+        ) -> Result<SharedMetalBuffer, MetalError> {
             Err(MetalError::Unavailable)
         }
 

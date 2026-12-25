@@ -197,6 +197,34 @@ mod imp {
             // SAFETY: Exclusive `&mut self` guarantees no concurrent CPU or GPU access.
             unsafe { std::slice::from_raw_parts_mut(ptr.cast::<T>(), count) }
         }
+
+        /// Copy `data` into the prefix of this buffer after checking byte capacity and alignment.
+        #[inline]
+        pub fn write_slice<T: MetalPod>(&mut self, data: &[T]) -> Result<(), crate::MetalError> {
+            let need = data
+                .len()
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or_else(|| crate::MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer::write_slice byte length overflow".into(),
+                })?;
+            if need > self.logical_bytes {
+                return Err(crate::MetalError::InvalidArgument {
+                    message: format!(
+                        "SharedMetalBuffer::write_slice out of bounds ({need} > {})",
+                        self.logical_bytes
+                    ),
+                });
+            }
+            if !(self.inner.as_mut_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+                return Err(crate::MetalError::InvalidArgument {
+                    message: "SharedMetalBuffer pointer not aligned for T".into(),
+                });
+            }
+            if !data.is_empty() {
+                self.as_mut_slice::<T>(data.len()).copy_from_slice(data);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -251,6 +279,12 @@ mod imp {
         #[inline]
         pub fn as_mut_slice<T: MetalPod>(&mut self, _count: usize) -> &mut [T] {
             unreachable!("SharedMetalBuffer cannot be allocated without Metal")
+        }
+
+        /// Copy `data` into the prefix of this buffer. Unavailable on targets without Metal.
+        #[inline]
+        pub fn write_slice<T: MetalPod>(&mut self, _data: &[T]) -> Result<(), crate::MetalError> {
+            Err(crate::MetalError::Unavailable)
         }
     }
 }
