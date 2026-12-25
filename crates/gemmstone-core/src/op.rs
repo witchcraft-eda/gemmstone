@@ -117,6 +117,130 @@ pub trait LinOp<T: KernelScalar> {
     }
 }
 
+impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for &A {
+    #[inline]
+    fn nrows(&self) -> usize {
+        (**self).nrows()
+    }
+    #[inline]
+    fn ncols(&self) -> usize {
+        (**self).ncols()
+    }
+    #[inline]
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        (**self).apply_scratch_req(exec)
+    }
+    #[inline]
+    fn apply_block_scratch_req(
+        &self,
+        trans: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        (**self).apply_block_scratch_req(trans, nrhs, exec)
+    }
+    #[inline]
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply(x, y, accum, alpha, exec, scratch)
+    }
+    #[inline]
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_trans(trans, x, y, accum, alpha, exec, scratch)
+    }
+    #[inline]
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        x: MatrixView<'_, T>,
+        y: MatrixViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_block(trans, x, y, accum, alpha, exec, scratch)
+    }
+}
+
+impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for Box<A> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        (**self).nrows()
+    }
+    #[inline]
+    fn ncols(&self) -> usize {
+        (**self).ncols()
+    }
+    #[inline]
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        (**self).apply_scratch_req(exec)
+    }
+    #[inline]
+    fn apply_block_scratch_req(
+        &self,
+        trans: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        (**self).apply_block_scratch_req(trans, nrhs, exec)
+    }
+    #[inline]
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply(x, y, accum, alpha, exec, scratch)
+    }
+    #[inline]
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_trans(trans, x, y, accum, alpha, exec, scratch)
+    }
+    #[inline]
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        x: MatrixView<'_, T>,
+        y: MatrixViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_block(trans, x, y, accum, alpha, exec, scratch)
+    }
+}
+
 impl<T: KernelScalar> LinOp<T> for MatrixView<'_, T> {
     #[inline]
     fn nrows(&self) -> usize {
@@ -292,6 +416,110 @@ pub trait Preconditioner<T: KernelScalar> {
             self.apply_trans(trans, r_col, z_col, exec, scratch)?;
         }
         Ok(())
+    }
+}
+
+impl<T: KernelScalar, P: Preconditioner<T> + ?Sized> Preconditioner<T> for &P {
+    #[inline]
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    #[inline]
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        (**self).apply_scratch_req(exec)
+    }
+    #[inline]
+    fn apply_block_scratch_req(
+        &self,
+        trans: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        (**self).apply_block_scratch_req(trans, nrhs, exec)
+    }
+    #[inline]
+    fn apply(
+        &self,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply(r, z, exec, scratch)
+    }
+    #[inline]
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_trans(trans, r, z, exec, scratch)
+    }
+    #[inline]
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        r: MatrixView<'_, T>,
+        z: MatrixViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_block(trans, r, z, exec, scratch)
+    }
+}
+
+impl<T: KernelScalar, P: Preconditioner<T> + ?Sized> Preconditioner<T> for Box<P> {
+    #[inline]
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    #[inline]
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        (**self).apply_scratch_req(exec)
+    }
+    #[inline]
+    fn apply_block_scratch_req(
+        &self,
+        trans: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        (**self).apply_block_scratch_req(trans, nrhs, exec)
+    }
+    #[inline]
+    fn apply(
+        &self,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply(r, z, exec, scratch)
+    }
+    #[inline]
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_trans(trans, r, z, exec, scratch)
+    }
+    #[inline]
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        r: MatrixView<'_, T>,
+        z: MatrixViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        (**self).apply_block(trans, r, z, exec, scratch)
     }
 }
 
