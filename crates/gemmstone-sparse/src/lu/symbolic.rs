@@ -1257,15 +1257,22 @@ impl<I: SparseIndex> SymbolicLu<I> {
         if self.n == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
+
         let blk = Self::rhs_block_width(nrhs, exec);
         let global = StackReq::new_aligned::<T>(self.n.saturating_mul(blk), LANE_ALIGN);
-        if self.max_block_size <= 1 {
+        let per_lane = if self.max_block_size <= 1 {
             global
         } else {
             global.and(StackReq::new_aligned::<T>(
                 self.max_block_size.saturating_mul(blk),
                 LANE_ALIGN,
             ))
+        };
+
+        if blk > 1 && exec.lanes() > 1 && nrhs >= blk.saturating_mul(2) {
+            exec.fission_scratch_req(per_lane)
+        } else {
+            per_lane
         }
     }
 

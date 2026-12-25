@@ -26,7 +26,7 @@ use crate::index::SparseIndex;
 use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
 use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
 use gemmstone_core::SolveError;
-use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, StackReq};
+use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MemStack, StackReq};
 
 use self::tape::{RefactorTape, SupernodalRefactorPlan};
 
@@ -46,6 +46,28 @@ fn div_with_inv<T: KernelScalar>(v: T, diag: T, inv_diag: T, use_mul: bool) -> T
     }
 }
 
+#[inline]
+pub(super) fn safe_inv_diag_from<T: KernelScalar>(diag: T, inv_diag: T) -> T {
+    if !inv_diag.is_finite() || inv_diag == T::ZERO {
+        return T::ZERO;
+    }
+
+    let min_norm = T::Real::MIN_POSITIVE * T::Real::from_f64(1024.0);
+    let diag_max = diag.real().abs().max(diag.imag().abs());
+    let inv_max = inv_diag.real().abs().max(inv_diag.imag().abs());
+
+    if diag_max >= min_norm && inv_max >= min_norm {
+        inv_diag
+    } else {
+        T::ZERO
+    }
+}
+
+#[inline]
+pub(super) fn safe_inv_diag<T: KernelScalar>(diag: T) -> T {
+    safe_inv_diag_from(diag, KernelScalar::div_fast(T::ONE, diag))
+}
+
 #[derive(Clone, Debug)]
 struct BlockFactor<T: KernelScalar, I: SparseIndex> {
     size: usize,
@@ -56,6 +78,8 @@ struct BlockFactor<T: KernelScalar, I: SparseIndex> {
     u_indices: Vec<I>,
     u_values: Vec<T>,
     u_diag: Vec<T>,
+    /// Precomputed safe reciprocals `1 / u_diag[k]` (`T::ZERO` when out of normal range).
+    u_inv_diag: Vec<T>,
     /// Local row permutation inside the diagonal block: `row_perm[k]` is block-local row at step `k`.
     row_perm: Vec<usize>,
     inv_row_perm: Vec<usize>,
@@ -76,6 +100,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             u_indices: Vec::with_capacity(est_nnz),
             u_values: Vec::with_capacity(est_nnz),
             u_diag: vec![T::ZERO; size],
+            u_inv_diag: vec![T::ZERO; size],
             row_perm: vec![0; size],
             inv_row_perm: vec![UNPIVOTED; size],
             tape: RefactorTape::default(),
@@ -92,6 +117,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.u_indices.clone_from(&src.u_indices);
         self.u_values.clone_from(&src.u_values);
         self.u_diag.clone_from(&src.u_diag);
+        self.u_inv_diag.clone_from(&src.u_inv_diag);
         self.row_perm.clone_from(&src.row_perm);
         self.inv_row_perm.clone_from(&src.inv_row_perm);
         self.tape.scatter_pairs.clone_from(&src.tape.scatter_pairs);
@@ -151,7 +177,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
 #[derive(Clone, Debug)]
 enum BlockNumeric<T: KernelScalar, I: SparseIndex> {
-    Singleton(T),
+    Singleton { diag: T, inv_diag: T },
     Factor(Box<BlockFactor<T, I>>),
 }
 
@@ -234,7 +260,10 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             .blocks
             .iter()
             .map(|sb| match sb {
-                BlockSymbolic::Singleton { .. } => BlockNumeric::Singleton(T::ZERO),
+                BlockSymbolic::Singleton { .. } => BlockNumeric::Singleton {
+                    diag: T::ZERO,
+                    inv_diag: T::ZERO,
+                },
                 BlockSymbolic::Block { size, est_nnz, .. } => {
                     BlockNumeric::Factor(Box::new(BlockFactor::new(*size, *est_nnz)))
                 }
@@ -280,7 +309,19 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         if self.blocks.len() == src.blocks.len() {
             for (dst_b, src_b) in self.blocks.iter_mut().zip(src.blocks.iter()) {
                 match (dst_b, src_b) {
-                    (BlockNumeric::Singleton(d), BlockNumeric::Singleton(s)) => *d = *s,
+                    (
+                        BlockNumeric::Singleton {
+                            diag: dd,
+                            inv_diag: di,
+                        },
+                        BlockNumeric::Singleton {
+                            diag: sd,
+                            inv_diag: si,
+                        },
+                    ) => {
+                        *dd = *sd;
+                        *di = *si;
+                    }
                     (BlockNumeric::Factor(d), BlockNumeric::Factor(s)) => d.copy_from(s),
                     (slot, s) => *slot = s.clone(),
                 }
@@ -325,7 +366,10 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             &symbolic.blocks,
             &mut self.blocks,
             &|sb, nb, block_exec, s| match (sb, nb) {
-                (BlockSymbolic::Singleton { offset, diag_src }, BlockNumeric::Singleton(d)) => {
+                (
+                    BlockSymbolic::Singleton { offset, diag_src },
+                    BlockNumeric::Singleton { diag, inv_diag },
+                ) => {
                     let Some(src) = *diag_src else {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
@@ -340,7 +384,8 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                             symbolic.col_perm()[*offset].to_usize(),
                         ));
                     }
-                    *d = v;
+                    *diag = v;
+                    *inv_diag = safe_inv_diag(v);
                     Ok(false)
                 }
                 (
@@ -422,7 +467,10 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             &symbolic.blocks,
             &mut self.blocks,
             &|sb, nb, block_exec, s| match (sb, nb) {
-                (BlockSymbolic::Singleton { offset, diag_src }, BlockNumeric::Singleton(d)) => {
+                (
+                    BlockSymbolic::Singleton { offset, diag_src },
+                    BlockNumeric::Singleton { diag, inv_diag },
+                ) => {
                     let Some(src) = *diag_src else {
                         return Err(SolveError::singular(
                             symbolic.col_perm()[*offset].to_usize(),
@@ -437,7 +485,8 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                             symbolic.col_perm()[*offset].to_usize(),
                         ));
                     }
-                    *d = v;
+                    *diag = v;
+                    *inv_diag = safe_inv_diag(v);
                     Ok(false)
                 }
                 (
@@ -505,7 +554,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         self.blocks
             .iter()
             .map(|b| match b {
-                BlockNumeric::Singleton(_) => 0,
+                BlockNumeric::Singleton { .. } => 0,
                 BlockNumeric::Factor(bf) => bf.l_values.len(),
             })
             .sum()
@@ -517,7 +566,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         self.blocks
             .iter()
             .map(|b| match b {
-                BlockNumeric::Singleton(_) => 1,
+                BlockNumeric::Singleton { .. } => 1,
                 BlockNumeric::Factor(bf) => bf.u_values.len() + bf.u_diag.len(),
             })
             .sum()
@@ -540,7 +589,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         let mut perm = vec![0usize; self.n];
         for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks) {
             match (sb, nb) {
-                (BlockSymbolic::Singleton { offset, .. }, BlockNumeric::Singleton(_)) => {
+                (BlockSymbolic::Singleton { offset, .. }, BlockNumeric::Singleton { .. }) => {
                     perm[*offset] = sym_row_perm[*offset];
                 }
                 (BlockSymbolic::Block { offset, size, .. }, BlockNumeric::Factor(bf)) => {

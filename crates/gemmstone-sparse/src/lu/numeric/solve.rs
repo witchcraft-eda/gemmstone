@@ -11,7 +11,193 @@ use gemmstone_core::{
 
 use super::{BlockFactor, BlockNumeric, NumericLu};
 
+#[cold]
+#[inline(never)]
+fn checked_div_cold<T: KernelScalar>(v: T, diag: T) -> Result<T, SolveError> {
+    checked_div_field(v, diag)
+}
+
+#[inline(always)]
+fn div_diag_cached<T: KernelScalar>(v: T, diag: T, inv_diag: T) -> Result<T, SolveError> {
+    if inv_diag != T::ZERO {
+        let m = KernelScalar::mul_fast(v, inv_diag);
+
+        if m.is_finite() && (m != T::ZERO || v == T::ZERO) {
+            return Ok(m);
+        }
+    }
+
+    checked_div_cold(v, diag)
+}
+
+#[inline]
+fn div_row_cached<T: KernelScalar>(row: &mut [T], diag: T, inv_diag: T) -> Result<(), SolveError> {
+    if inv_diag != T::ZERO {
+        for v in row.iter_mut() {
+            let orig = *v;
+            let m = KernelScalar::mul_fast(orig, inv_diag);
+
+            if m.is_finite() && (m != T::ZERO || orig == T::ZERO) {
+                *v = m;
+            } else {
+                *v = checked_div_cold(orig, diag)?;
+            }
+        }
+
+        return Ok(());
+    }
+
+    for v in row.iter_mut() {
+        *v = checked_div_cold(*v, diag)?;
+    }
+
+    Ok(())
+}
+
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
+    /// Solve `L * U * x = local` (or `op(L * U) * x = local`) directly in place on `local[0..size]`
+    /// after the caller has already applied `row_perm` (for `NoTrans`) or before unpermuting
+    /// `row_perm` (for `Trans`/`ConjTrans`).
+    fn solve_in_local(
+        &self,
+        local: &mut [T],
+        trans: ConjTrans,
+        exec: Executor<'_>,
+    ) -> Result<(), SolveError> {
+        let n = self.size;
+        let l_ptrs = &self.l_ptrs;
+        let l_indices = &self.l_indices;
+        let l_values = &self.l_values;
+        let u_ptrs = &self.u_ptrs;
+        let u_indices = &self.u_indices;
+        let u_values = &self.u_values;
+        let u_diag = &self.u_diag;
+        let u_inv_diag = &self.u_inv_diag;
+
+        match trans {
+            ConjTrans::NoTrans => {
+                for j in 0..n {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let yj = local[j];
+
+                    if yj == T::ZERO {
+                        continue;
+                    }
+
+                    let neg_yj = -yj;
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let i = idx.to_usize();
+                        local[i] = Arithmetic::mul_add(lv, neg_yj, local[i]);
+                    }
+                }
+
+                for j in (0..n).rev() {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let zj = div_diag_cached(local[j], u_diag[j], u_inv_diag[j])?;
+                    local[j] = zj;
+
+                    if zj == T::ZERO {
+                        continue;
+                    }
+
+                    let neg_zj = -zj;
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let i = idx.to_usize();
+                        local[i] = Arithmetic::mul_add(uv, neg_zj, local[i]);
+                    }
+                }
+            }
+            ConjTrans::Trans => {
+                for j in 0..n {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = local[j];
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        sum = Arithmetic::mul_add(-uv, local[idx.to_usize()], sum);
+                    }
+
+                    local[j] = div_diag_cached(sum, u_diag[j], u_inv_diag[j])?;
+                }
+
+                for j in (0..n).rev() {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = local[j];
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv, local[idx.to_usize()], sum);
+                    }
+
+                    if !sum.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    local[j] = sum;
+                }
+            }
+            ConjTrans::ConjTrans => {
+                for j in 0..n {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = local[j];
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        sum = Arithmetic::mul_add(-uv.conj(), local[idx.to_usize()], sum);
+                    }
+
+                    local[j] = div_diag_cached(sum, u_diag[j].conj(), u_inv_diag[j].conj())?;
+                }
+
+                for j in (0..n).rev() {
+                    if j % 128 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    let mut sum = local[j];
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        sum = Arithmetic::mul_add(-lv.conj(), local[idx.to_usize()], sum);
+                    }
+
+                    if !sum.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    local[j] = sum;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Solve `op(B) * x = rhs` in place on slice `rhs[0..size]` using scratch `local[0..size]`.
     pub(super) fn solve_slice(
         &self,
@@ -21,92 +207,26 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         exec: Executor<'_>,
     ) -> Result<(), SolveError> {
         let n = self.size;
+
         match trans {
             ConjTrans::NoTrans => {
-                for (i, &orig_r) in self.row_perm.iter().enumerate() {
-                    local[i] = rhs[orig_r];
+                for (dst, &orig_r) in local[..n].iter_mut().zip(self.row_perm.iter()) {
+                    *dst = rhs[orig_r];
                 }
-                for j in 0..n {
-                    if j % 128 == 0 {
-                        exec.check_cancelled()?;
-                    }
-                    let yj = local[j];
-                    if yj == T::ZERO {
-                        continue;
-                    }
-                    let neg_yj = -yj;
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        local[i] =
-                            gemmstone_core::Arithmetic::mul_add(self.l_values[p], neg_yj, local[i]);
-                    }
-                }
-                for j in (0..n).rev() {
-                    if j % 128 == 0 {
-                        exec.check_cancelled()?;
-                    }
-                    let zj = checked_div_field(local[j], self.u_diag[j])?;
-                    local[j] = zj;
-                    if zj == T::ZERO {
-                        continue;
-                    }
-                    let neg_zj = -zj;
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        local[i] =
-                            gemmstone_core::Arithmetic::mul_add(self.u_values[p], neg_zj, local[i]);
-                    }
-                }
+
+                self.solve_in_local(local, ConjTrans::NoTrans, exec)?;
                 rhs[..n].copy_from_slice(&local[..n]);
             }
             ConjTrans::Trans | ConjTrans::ConjTrans => {
-                let conj = trans == ConjTrans::ConjTrans;
                 local[..n].copy_from_slice(&rhs[..n]);
-                for j in 0..n {
-                    if j % 128 == 0 {
-                        exec.check_cancelled()?;
-                    }
-                    let mut sum = local[j];
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        let u_ij = if conj {
-                            self.u_values[p].conj()
-                        } else {
-                            self.u_values[p]
-                        };
-                        sum = gemmstone_core::Arithmetic::mul_add(-u_ij, local[i], sum);
-                    }
-                    let d = if conj {
-                        self.u_diag[j].conj()
-                    } else {
-                        self.u_diag[j]
-                    };
-                    local[j] = checked_div_field(sum, d)?;
-                }
-                for j in (0..n).rev() {
-                    if j % 128 == 0 {
-                        exec.check_cancelled()?;
-                    }
-                    let mut sum = local[j];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        let l_ij = if conj {
-                            self.l_values[p].conj()
-                        } else {
-                            self.l_values[p]
-                        };
-                        sum = gemmstone_core::Arithmetic::mul_add(-l_ij, local[i], sum);
-                    }
-                    if !sum.is_finite() {
-                        return Err(SolveError::OutOfRange);
-                    }
-                    local[j] = sum;
-                }
-                for (i, &orig_r) in self.row_perm.iter().enumerate() {
-                    rhs[orig_r] = local[i];
+                self.solve_in_local(local, trans, exec)?;
+
+                for (&orig_r, &val) in self.row_perm.iter().zip(local[..n].iter()) {
+                    rhs[orig_r] = val;
                 }
             }
         }
+
         Ok(())
     }
 
@@ -122,112 +242,134 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     ) -> Result<(), SolveError> {
         let n = self.size;
         let total = n * bcols;
+        let l_ptrs = &self.l_ptrs;
+        let l_indices = &self.l_indices;
+        let l_values = &self.l_values;
+        let u_ptrs = &self.u_ptrs;
+        let u_indices = &self.u_indices;
+        let u_values = &self.u_values;
+        let u_diag = &self.u_diag;
+        let u_inv_diag = &self.u_inv_diag;
+
         match trans {
             ConjTrans::NoTrans => {
                 for (i, &orig_r) in self.row_perm.iter().enumerate() {
                     local[i * bcols..(i + 1) * bcols]
                         .copy_from_slice(&rhs[orig_r * bcols..(orig_r + 1) * bcols]);
                 }
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut((j + 1) * bcols);
                     let row_j = &head[j * bcols..(j + 1) * bcols];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        let l_val = self.l_values[p];
-                        let dst_off = (i - (j + 1)) * bcols;
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let neg_l = -lv;
+                        let dst_off = (idx.to_usize() - (j + 1)) * bcols;
                         let row_i = &mut tail[dst_off..dst_off + bcols];
+
                         for (dst, &yj) in row_i.iter_mut().zip(row_j.iter()) {
-                            *dst = gemmstone_core::Arithmetic::mul_add(l_val, -yj, *dst);
+                            *dst = Arithmetic::mul_add(neg_l, yj, *dst);
                         }
                     }
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
-                    let d = self.u_diag[j];
+
                     let (head, tail) = local.split_at_mut(j * bcols);
                     let row_j = &mut tail[..bcols];
-                    for v in row_j.iter_mut() {
-                        *v = checked_div_field(*v, d)?;
-                    }
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        let u_val = self.u_values[p];
+                    div_row_cached(row_j, u_diag[j], u_inv_diag[j])?;
+
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let neg_u = -uv;
+                        let i = idx.to_usize();
                         let row_i = &mut head[i * bcols..(i + 1) * bcols];
+
                         for (dst, &zj) in row_i.iter_mut().zip(row_j.iter()) {
-                            *dst = gemmstone_core::Arithmetic::mul_add(u_val, -zj, *dst);
+                            *dst = Arithmetic::mul_add(neg_u, zj, *dst);
                         }
                     }
                 }
+
                 rhs[..total].copy_from_slice(&local[..total]);
             }
             ConjTrans::Trans | ConjTrans::ConjTrans => {
                 let conj = trans == ConjTrans::ConjTrans;
                 local[..total].copy_from_slice(&rhs[..total]);
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut(j * bcols);
                     let row_j = &mut tail[..bcols];
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        let u_ij = if conj {
-                            self.u_values[p].conj()
-                        } else {
-                            self.u_values[p]
-                        };
-                        let neg_u = -u_ij;
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let neg_u = if conj { -uv.conj() } else { -uv };
+                        let i = idx.to_usize();
                         let row_i = &head[i * bcols..(i + 1) * bcols];
+
                         for (dst, &src) in row_j.iter_mut().zip(row_i.iter()) {
-                            *dst = gemmstone_core::Arithmetic::mul_add(neg_u, src, *dst);
+                            *dst = Arithmetic::mul_add(neg_u, src, *dst);
                         }
                     }
-                    let d = if conj {
-                        self.u_diag[j].conj()
+
+                    let (d, inv_d) = if conj {
+                        (u_diag[j].conj(), u_inv_diag[j].conj())
                     } else {
-                        self.u_diag[j]
+                        (u_diag[j], u_inv_diag[j])
                     };
-                    for v in row_j.iter_mut() {
-                        *v = checked_div_field(*v, d)?;
-                    }
+                    div_row_cached(row_j, d, inv_d)?;
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut((j + 1) * bcols);
                     let row_j = &mut head[j * bcols..(j + 1) * bcols];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        let l_ij = if conj {
-                            self.l_values[p].conj()
-                        } else {
-                            self.l_values[p]
-                        };
-                        let neg_l = -l_ij;
-                        let src_off = (i - (j + 1)) * bcols;
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let neg_l = if conj { -lv.conj() } else { -lv };
+                        let src_off = (idx.to_usize() - (j + 1)) * bcols;
                         let row_i = &tail[src_off..src_off + bcols];
+
                         for (dst, &src) in row_j.iter_mut().zip(row_i.iter()) {
-                            *dst = gemmstone_core::Arithmetic::mul_add(neg_l, src, *dst);
+                            *dst = Arithmetic::mul_add(neg_l, src, *dst);
                         }
                     }
+
                     for &v in row_j.iter() {
                         if !v.is_finite() {
                             return Err(SolveError::OutOfRange);
                         }
                     }
                 }
+
                 for (i, &orig_r) in self.row_perm.iter().enumerate() {
                     rhs[orig_r * bcols..(orig_r + 1) * bcols]
                         .copy_from_slice(&local[i * bcols..(i + 1) * bcols]);
                 }
             }
         }
+
         Ok(())
     }
 }
@@ -247,17 +389,20 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         let n = self.n;
         self.check_factors(symbolic)?;
         let (m, nrhs) = rhs.shape();
+
         if m != n {
             return Err(SolveError::DimensionMismatch {
                 expected: (n, nrhs),
                 actual: (m, nrhs),
             });
         }
+
         if n == 0 || nrhs == 0 {
             return Ok(());
         }
 
         let blk = SymbolicLu::<I>::rhs_block_width(nrhs, exec);
+
         if blk > 1 {
             let max_bs = symbolic.max_block_size();
             let batch_req = StackReq::new_aligned::<T>(n * blk, LANE_ALIGN).and(if max_bs > 1 {
@@ -265,10 +410,120 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             } else {
                 StackReq::EMPTY
             });
+
+            if exec.lanes() > 1
+                && nrhs >= blk * 2
+                && stack.can_hold(exec.fission_scratch_req(batch_req))
+            {
+                exec.record_batch();
+                return self
+                    .solve_in_place_batched_parallel(symbolic, rhs, trans, blk, exec, stack);
+            }
+
             if stack.can_hold(batch_req) {
                 exec.record_batch();
                 return self.solve_in_place_batched(symbolic, rhs, trans, blk, exec, stack);
             }
+        }
+
+        let row_perm = symbolic.row_perm();
+        let col_perm = symbolic.col_perm();
+
+        // Fast path for single-block circuits: skip `work <-> local` double copies completely.
+        if symbolic.blocks.len() == 1
+            && let (
+                BlockSymbolic::Block {
+                    offset: 0, size, ..
+                },
+                BlockNumeric::Factor(bf),
+            ) = (&symbolic.blocks[0], &self.blocks[0])
+            && *size == n
+        {
+            let (mut local, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+            let unit_col_stride = rhs.layout().row_stride() == 1;
+
+            for col in 0..nrhs {
+                match trans {
+                    ConjTrans::NoTrans => {
+                        if unit_col_stride {
+                            let mut col_view = rhs.column_mut(col)?;
+                            let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                            for (dst, &local_r) in local.iter_mut().zip(bf.row_perm.iter()) {
+                                let v = col_slice[row_perm[local_r]];
+
+                                if !v.is_finite() {
+                                    return Err(SolveError::NonFinite);
+                                }
+
+                                *dst = v;
+                            }
+
+                            bf.solve_in_local(&mut local, ConjTrans::NoTrans, exec)?;
+
+                            for (&orig_c, &val) in col_perm.iter().zip(local.iter()) {
+                                col_slice[orig_c.to_usize()] = val;
+                            }
+                        } else {
+                            for (dst, &local_r) in local.iter_mut().zip(bf.row_perm.iter()) {
+                                let v = rhs[(row_perm[local_r], col)];
+
+                                if !v.is_finite() {
+                                    return Err(SolveError::NonFinite);
+                                }
+
+                                *dst = v;
+                            }
+
+                            bf.solve_in_local(&mut local, ConjTrans::NoTrans, exec)?;
+
+                            for (&orig_c, &val) in col_perm.iter().zip(local.iter()) {
+                                rhs[(orig_c.to_usize(), col)] = val;
+                            }
+                        }
+                    }
+                    ConjTrans::Trans | ConjTrans::ConjTrans => {
+                        if unit_col_stride {
+                            let mut col_view = rhs.column_mut(col)?;
+                            let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                            for (dst, &orig_c) in local.iter_mut().zip(col_perm.iter()) {
+                                let v = col_slice[orig_c.to_usize()];
+
+                                if !v.is_finite() {
+                                    return Err(SolveError::NonFinite);
+                                }
+
+                                *dst = v;
+                            }
+
+                            bf.solve_in_local(&mut local, trans, exec)?;
+
+                            for (&local_r, &val) in bf.row_perm.iter().zip(local.iter()) {
+                                col_slice[row_perm[local_r]] = val;
+                            }
+                        } else {
+                            for (dst, &orig_c) in local.iter_mut().zip(col_perm.iter()) {
+                                let v = rhs[(orig_c.to_usize(), col)];
+
+                                if !v.is_finite() {
+                                    return Err(SolveError::NonFinite);
+                                }
+
+                                *dst = v;
+                            }
+
+                            bf.solve_in_local(&mut local, trans, exec)?;
+
+                            for (&local_r, &val) in bf.row_perm.iter().zip(local.iter()) {
+                                rhs[(row_perm[local_r], col)] = val;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return Ok(());
         }
 
         let (mut work, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
@@ -283,20 +538,37 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             &mut []
         };
 
-        let row_perm = symbolic.row_perm();
-        let col_perm = symbolic.col_perm();
+        let unit_col_stride = rhs.layout().row_stride() == 1;
+        let off_ptrs = &symbolic.off_ptrs;
+        let off_rows = &symbolic.off_rows;
+        let off_values = &self.off_values;
 
         for col in 0..nrhs {
-            for i in 0..n {
-                if !rhs[(i, col)].is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-            }
-
             match trans {
                 ConjTrans::NoTrans => {
-                    for (k, &orig_r) in row_perm.iter().enumerate() {
-                        work[k] = rhs[(orig_r, col)];
+                    if unit_col_stride {
+                        let col_view = rhs.as_view().column(col)?;
+                        let col_slice = col_view.as_slice().expect("unit row stride");
+
+                        for (dst, &orig_r) in work.iter_mut().zip(row_perm.iter()) {
+                            let v = col_slice[orig_r];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
+                    } else {
+                        for (dst, &orig_r) in work.iter_mut().zip(row_perm.iter()) {
+                            let v = rhs[(orig_r, col)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
                     }
 
                     for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks).rev() {
@@ -304,9 +576,9 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         let (start, end) = match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
-                                work[*offset] = checked_div_field(work[*offset], *d)?;
+                                work[*offset] = div_diag_cached(work[*offset], *diag, *inv_diag)?;
                                 (*offset, *offset + 1)
                             }
                             (
@@ -326,29 +598,62 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
 
                         for k in start..end {
                             let xk = work[k];
+
                             if xk == T::ZERO {
                                 continue;
                             }
+
                             let neg_xk = -xk;
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                work[r] = gemmstone_core::Arithmetic::mul_add(
-                                    self.off_values[p],
-                                    neg_xk,
-                                    work[r],
-                                );
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let r = row_idx.to_usize();
+                                work[r] = Arithmetic::mul_add(ov, neg_xk, work[r]);
                             }
                         }
                     }
 
-                    for (k, &orig_c) in col_perm.iter().enumerate() {
-                        rhs[(orig_c.to_usize(), col)] = work[k];
+                    if unit_col_stride {
+                        let mut col_view = rhs.column_mut(col)?;
+                        let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                        for (&orig_c, &val) in col_perm.iter().zip(work.iter()) {
+                            col_slice[orig_c.to_usize()] = val;
+                        }
+                    } else {
+                        for (&orig_c, &val) in col_perm.iter().zip(work.iter()) {
+                            rhs[(orig_c.to_usize(), col)] = val;
+                        }
                     }
                 }
                 ConjTrans::Trans | ConjTrans::ConjTrans => {
                     let conj = trans == ConjTrans::ConjTrans;
-                    for (k, &orig_c) in col_perm.iter().enumerate() {
-                        work[k] = rhs[(orig_c.to_usize(), col)];
+
+                    if unit_col_stride {
+                        let col_view = rhs.as_view().column(col)?;
+                        let col_slice = col_view.as_slice().expect("unit row stride");
+
+                        for (dst, &orig_c) in work.iter_mut().zip(col_perm.iter()) {
+                            let v = col_slice[orig_c.to_usize()];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
+                    } else {
+                        for (dst, &orig_c) in work.iter_mut().zip(col_perm.iter()) {
+                            let v = rhs[(orig_c.to_usize(), col)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
                     }
 
                     for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks) {
@@ -360,25 +665,41 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
 
                         for k in start..end {
                             let mut sum = work[k];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                let v = if conj {
-                                    self.off_values[p].conj()
-                                } else {
-                                    self.off_values[p]
-                                };
-                                sum = gemmstone_core::Arithmetic::mul_add(-v, work[r], sum);
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            if conj {
+                                for (&row_idx, &ov) in
+                                    off_rows[os..oe].iter().zip(&off_values[os..oe])
+                                {
+                                    sum = Arithmetic::mul_add(
+                                        -ov.conj(),
+                                        work[row_idx.to_usize()],
+                                        sum,
+                                    );
+                                }
+                            } else {
+                                for (&row_idx, &ov) in
+                                    off_rows[os..oe].iter().zip(&off_values[os..oe])
+                                {
+                                    sum = Arithmetic::mul_add(-ov, work[row_idx.to_usize()], sum);
+                                }
                             }
+
                             work[k] = sum;
                         }
 
                         match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
-                                let d_op = if conj { d.conj() } else { *d };
-                                work[*offset] = checked_div_field(work[*offset], d_op)?;
+                                let (d_op, inv_op) = if conj {
+                                    (diag.conj(), inv_diag.conj())
+                                } else {
+                                    (*diag, *inv_diag)
+                                };
+                                work[*offset] = div_diag_cached(work[*offset], d_op, inv_op)?;
                             }
                             (
                                 BlockSymbolic::Block { offset, size, .. },
@@ -395,14 +716,50 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         }
                     }
 
-                    for (k, &orig_r) in row_perm.iter().enumerate() {
-                        rhs[(orig_r, col)] = work[k];
+                    if unit_col_stride {
+                        let mut col_view = rhs.column_mut(col)?;
+                        let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                        for (&orig_r, &val) in row_perm.iter().zip(work.iter()) {
+                            col_slice[orig_r] = val;
+                        }
+                    } else {
+                        for (&orig_r, &val) in row_perm.iter().zip(work.iter()) {
+                            rhs[(orig_r, col)] = val;
+                        }
                     }
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn solve_in_place_batched_parallel(
+        &self,
+        symbolic: &SymbolicLu<I>,
+        rhs: MatrixViewMut<'_, T>,
+        trans: ConjTrans,
+        blk: usize,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let nrhs = rhs.ncols();
+
+        if exec.lanes() <= 1 || nrhs < blk * 2 {
+            return self.solve_in_place_batched(symbolic, rhs, trans, blk, exec, stack);
+        }
+
+        let num_blocks = nrhs.div_ceil(blk);
+        let mid_cols = (num_blocks / 2) * blk;
+        let (left, right) = rhs.split_at_columns(mid_cols)?;
+        let (rl, rr) = exec.join(
+            stack,
+            |le, ls| self.solve_in_place_batched_parallel(symbolic, left, trans, blk, le, ls),
+            |re, rs| self.solve_in_place_batched_parallel(symbolic, right, trans, blk, re, rs),
+        );
+        rl?;
+        rr
     }
 
     fn solve_in_place_batched(
@@ -430,23 +787,26 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
 
         let row_perm = symbolic.row_perm();
         let col_perm = symbolic.col_perm();
+        let off_ptrs = &symbolic.off_ptrs;
+        let off_rows = &symbolic.off_rows;
+        let off_values = &self.off_values;
 
         for col0 in (0..nrhs).step_by(blk) {
             let bcols = blk.min(nrhs - col0);
-            for i in 0..n {
-                for c in 0..bcols {
-                    if !rhs[(i, col0 + c)].is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                }
-            }
 
             match trans {
                 ConjTrans::NoTrans => {
                     for (k, &orig_r) in row_perm.iter().enumerate() {
                         let dst = &mut work[k * bcols..(k + 1) * bcols];
+
                         for c in 0..bcols {
-                            dst[c] = rhs[(orig_r, col0 + c)];
+                            let v = rhs[(orig_r, col0 + c)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            dst[c] = v;
                         }
                     }
 
@@ -455,12 +815,10 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         let (start, end) = match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
                                 let row = &mut work[*offset * bcols..(*offset + 1) * bcols];
-                                for v in row.iter_mut() {
-                                    *v = checked_div_field(*v, *d)?;
-                                }
+                                div_row_cached(row, *diag, *inv_diag)?;
                                 (*offset, *offset + 1)
                             }
                             (
@@ -482,12 +840,17 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         for k in start..end {
                             let (head, tail) = work.split_at_mut(k * bcols);
                             let row_k = &tail[..bcols];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                let off_v = self.off_values[p];
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let neg_off = -ov;
+                                let r = row_idx.to_usize();
                                 let row_r = &mut head[r * bcols..(r + 1) * bcols];
+
                                 for (dst, &xk) in row_r.iter_mut().zip(row_k.iter()) {
-                                    *dst = gemmstone_core::Arithmetic::mul_add(off_v, -xk, *dst);
+                                    *dst = Arithmetic::mul_add(neg_off, xk, *dst);
                                 }
                             }
                         }
@@ -496,6 +859,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                     for (k, &orig_c) in col_perm.iter().enumerate() {
                         let src = &work[k * bcols..(k + 1) * bcols];
                         let oc = orig_c.to_usize();
+
                         for c in 0..bcols {
                             rhs[(oc, col0 + c)] = src[c];
                         }
@@ -503,11 +867,19 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                 }
                 ConjTrans::Trans | ConjTrans::ConjTrans => {
                     let conj = trans == ConjTrans::ConjTrans;
+
                     for (k, &orig_c) in col_perm.iter().enumerate() {
                         let dst = &mut work[k * bcols..(k + 1) * bcols];
                         let oc = orig_c.to_usize();
+
                         for c in 0..bcols {
-                            dst[c] = rhs[(oc, col0 + c)];
+                            let v = rhs[(oc, col0 + c)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            dst[c] = v;
                         }
                     }
 
@@ -521,17 +893,17 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         for k in start..end {
                             let (head, tail) = work.split_at_mut(k * bcols);
                             let row_k = &mut tail[..bcols];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                let v = if conj {
-                                    self.off_values[p].conj()
-                                } else {
-                                    self.off_values[p]
-                                };
-                                let neg_v = -v;
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let neg_v = if conj { -ov.conj() } else { -ov };
+                                let r = row_idx.to_usize();
                                 let row_r = &head[r * bcols..(r + 1) * bcols];
+
                                 for (dst, &xr) in row_k.iter_mut().zip(row_r.iter()) {
-                                    *dst = gemmstone_core::Arithmetic::mul_add(neg_v, xr, *dst);
+                                    *dst = Arithmetic::mul_add(neg_v, xr, *dst);
                                 }
                             }
                         }
@@ -539,13 +911,15 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
-                                let d_op = if conj { d.conj() } else { *d };
+                                let (d_op, inv_op) = if conj {
+                                    (diag.conj(), inv_diag.conj())
+                                } else {
+                                    (*diag, *inv_diag)
+                                };
                                 let row = &mut work[*offset * bcols..(*offset + 1) * bcols];
-                                for v in row.iter_mut() {
-                                    *v = checked_div_field(*v, d_op)?;
-                                }
+                                div_row_cached(row, d_op, inv_op)?;
                             }
                             (
                                 BlockSymbolic::Block { offset, size, .. },
@@ -565,6 +939,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
 
                     for (k, &orig_r) in row_perm.iter().enumerate() {
                         let src = &work[k * bcols..(k + 1) * bcols];
+
                         for c in 0..bcols {
                             rhs[(orig_r, col0 + c)] = src[c];
                         }
@@ -572,6 +947,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -597,7 +973,8 @@ fn real_fma_complex<R: KernelReal>(a: R, b: Complex<R>, c: Complex<R>) -> Comple
     )
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn checked_div_complex_by_real<R: KernelReal>(
     num: Complex<R>,
     den: R,
@@ -606,6 +983,41 @@ fn checked_div_complex_by_real<R: KernelReal>(
         checked_div_field(num.re, den)?,
         checked_div_field(num.im, den)?,
     ))
+}
+
+#[inline(always)]
+fn div_complex_by_real_cached<R: KernelReal>(
+    num: Complex<R>,
+    den: R,
+    inv_den: R,
+) -> Result<Complex<R>, SolveError> {
+    if inv_den != R::ZERO {
+        let re = KernelScalar::mul_fast(num.re, inv_den);
+        let im = KernelScalar::mul_fast(num.im, inv_den);
+
+        if re.is_finite()
+            && im.is_finite()
+            && (re != R::ZERO || num.re == R::ZERO)
+            && (im != R::ZERO || num.im == R::ZERO)
+        {
+            return Ok(Complex::new(re, im));
+        }
+    }
+
+    checked_div_complex_by_real(num, den)
+}
+
+#[inline]
+fn div_complex_row_by_real_cached<R: KernelReal>(
+    row: &mut [Complex<R>],
+    den: R,
+    inv_den: R,
+) -> Result<(), SolveError> {
+    for v in row.iter_mut() {
+        *v = div_complex_by_real_cached(*v, den, inv_den)?;
+    }
+
+    Ok(())
 }
 
 impl<R: KernelReal, I: SparseIndex> BlockFactor<R, I> {
@@ -618,74 +1030,111 @@ impl<R: KernelReal, I: SparseIndex> BlockFactor<R, I> {
     ) -> Result<(), SolveError> {
         let n = self.size;
         let zero = Complex::<R>::ZERO;
+        let l_ptrs = &self.l_ptrs;
+        let l_indices = &self.l_indices;
+        let l_values = &self.l_values;
+        let u_ptrs = &self.u_ptrs;
+        let u_indices = &self.u_indices;
+        let u_values = &self.u_values;
+        let u_diag = &self.u_diag;
+        let u_inv_diag = &self.u_inv_diag;
+
         match trans {
             ConjTrans::NoTrans => {
-                for (i, &orig_r) in self.row_perm.iter().enumerate() {
-                    local[i] = rhs[orig_r];
+                for (dst, &orig_r) in local[..n].iter_mut().zip(self.row_perm.iter()) {
+                    *dst = rhs[orig_r];
                 }
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let yj = local[j];
+
                     if yj == zero {
                         continue;
                     }
+
                     let neg_yj = -yj;
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        local[i] = real_fma_complex(self.l_values[p], neg_yj, local[i]);
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let i = idx.to_usize();
+                        local[i] = real_fma_complex(lv, neg_yj, local[i]);
                     }
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
-                    let zj = checked_div_complex_by_real(local[j], self.u_diag[j])?;
+
+                    let zj = div_complex_by_real_cached(local[j], u_diag[j], u_inv_diag[j])?;
                     local[j] = zj;
+
                     if zj == zero {
                         continue;
                     }
+
                     let neg_zj = -zj;
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        local[i] = real_fma_complex(self.u_values[p], neg_zj, local[i]);
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let i = idx.to_usize();
+                        local[i] = real_fma_complex(uv, neg_zj, local[i]);
                     }
                 }
+
                 rhs[..n].copy_from_slice(&local[..n]);
             }
             ConjTrans::Trans | ConjTrans::ConjTrans => {
                 local[..n].copy_from_slice(&rhs[..n]);
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let mut sum = local[j];
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        sum = real_fma_complex(-self.u_values[p], local[i], sum);
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        sum = real_fma_complex(-uv, local[idx.to_usize()], sum);
                     }
-                    local[j] = checked_div_complex_by_real(sum, self.u_diag[j])?;
+
+                    local[j] = div_complex_by_real_cached(sum, u_diag[j], u_inv_diag[j])?;
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let mut sum = local[j];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        sum = real_fma_complex(-self.l_values[p], local[i], sum);
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        sum = real_fma_complex(-lv, local[idx.to_usize()], sum);
                     }
+
                     if !sum.is_finite() {
                         return Err(SolveError::OutOfRange);
                     }
+
                     local[j] = sum;
                 }
-                for (i, &orig_r) in self.row_perm.iter().enumerate() {
-                    rhs[orig_r] = local[i];
+
+                for (&orig_r, &val) in self.row_perm.iter().zip(local[..n].iter()) {
+                    rhs[orig_r] = val;
                 }
             }
         }
+
         Ok(())
     }
 
@@ -699,97 +1148,128 @@ impl<R: KernelReal, I: SparseIndex> BlockFactor<R, I> {
     ) -> Result<(), SolveError> {
         let n = self.size;
         let total = n * bcols;
+        let l_ptrs = &self.l_ptrs;
+        let l_indices = &self.l_indices;
+        let l_values = &self.l_values;
+        let u_ptrs = &self.u_ptrs;
+        let u_indices = &self.u_indices;
+        let u_values = &self.u_values;
+        let u_diag = &self.u_diag;
+        let u_inv_diag = &self.u_inv_diag;
+
         match trans {
             ConjTrans::NoTrans => {
                 for (i, &orig_r) in self.row_perm.iter().enumerate() {
                     local[i * bcols..(i + 1) * bcols]
                         .copy_from_slice(&rhs[orig_r * bcols..(orig_r + 1) * bcols]);
                 }
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut((j + 1) * bcols);
                     let row_j = &head[j * bcols..(j + 1) * bcols];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        let neg_l = -self.l_values[p];
-                        let dst_off = (i - (j + 1)) * bcols;
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let neg_l = -lv;
+                        let dst_off = (idx.to_usize() - (j + 1)) * bcols;
                         let row_i = &mut tail[dst_off..dst_off + bcols];
+
                         for (dst, &yj) in row_i.iter_mut().zip(row_j.iter()) {
                             *dst = real_fma_complex(neg_l, yj, *dst);
                         }
                     }
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
-                    let d = self.u_diag[j];
+
                     let (head, tail) = local.split_at_mut(j * bcols);
                     let row_j = &mut tail[..bcols];
-                    for v in row_j.iter_mut() {
-                        *v = checked_div_complex_by_real(*v, d)?;
-                    }
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        let neg_u = -self.u_values[p];
+                    div_complex_row_by_real_cached(row_j, u_diag[j], u_inv_diag[j])?;
+
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let neg_u = -uv;
+                        let i = idx.to_usize();
                         let row_i = &mut head[i * bcols..(i + 1) * bcols];
+
                         for (dst, &zj) in row_i.iter_mut().zip(row_j.iter()) {
                             *dst = real_fma_complex(neg_u, zj, *dst);
                         }
                     }
                 }
+
                 rhs[..total].copy_from_slice(&local[..total]);
             }
             ConjTrans::Trans | ConjTrans::ConjTrans => {
                 local[..total].copy_from_slice(&rhs[..total]);
+
                 for j in 0..n {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut(j * bcols);
                     let row_j = &mut tail[..bcols];
-                    for p in self.u_ptrs[j]..self.u_ptrs[j + 1] {
-                        let i = self.u_indices[p].to_usize();
-                        let neg_u = -self.u_values[p];
+                    let us = u_ptrs[j];
+                    let ue = u_ptrs[j + 1];
+
+                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                        let neg_u = -uv;
+                        let i = idx.to_usize();
                         let row_i = &head[i * bcols..(i + 1) * bcols];
+
                         for (dst, &src) in row_j.iter_mut().zip(row_i.iter()) {
                             *dst = real_fma_complex(neg_u, src, *dst);
                         }
                     }
-                    let d = self.u_diag[j];
-                    for v in row_j.iter_mut() {
-                        *v = checked_div_complex_by_real(*v, d)?;
-                    }
+
+                    div_complex_row_by_real_cached(row_j, u_diag[j], u_inv_diag[j])?;
                 }
+
                 for j in (0..n).rev() {
                     if j % 128 == 0 {
                         exec.check_cancelled()?;
                     }
+
                     let (head, tail) = local.split_at_mut((j + 1) * bcols);
                     let row_j = &mut head[j * bcols..(j + 1) * bcols];
-                    for p in self.l_ptrs[j]..self.l_ptrs[j + 1] {
-                        let i = self.l_indices[p].to_usize();
-                        let neg_l = -self.l_values[p];
-                        let src_off = (i - (j + 1)) * bcols;
+                    let ls = l_ptrs[j];
+                    let le = l_ptrs[j + 1];
+
+                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                        let neg_l = -lv;
+                        let src_off = (idx.to_usize() - (j + 1)) * bcols;
                         let row_i = &tail[src_off..src_off + bcols];
+
                         for (dst, &src) in row_j.iter_mut().zip(row_i.iter()) {
                             *dst = real_fma_complex(neg_l, src, *dst);
                         }
                     }
+
                     for &v in row_j.iter() {
                         if !v.is_finite() {
                             return Err(SolveError::OutOfRange);
                         }
                     }
                 }
+
                 for (i, &orig_r) in self.row_perm.iter().enumerate() {
                     rhs[orig_r * bcols..(orig_r + 1) * bcols]
                         .copy_from_slice(&local[i * bcols..(i + 1) * bcols]);
                 }
             }
         }
+
         Ok(())
     }
 }
@@ -812,17 +1292,20 @@ where
         let n = self.n;
         self.check_factors(symbolic)?;
         let (m, nrhs) = rhs.shape();
+
         if m != n {
             return Err(SolveError::DimensionMismatch {
                 expected: (n, nrhs),
                 actual: (m, nrhs),
             });
         }
+
         if n == 0 || nrhs == 0 {
             return Ok(());
         }
 
         let blk = SymbolicLu::<I>::rhs_block_width(nrhs, exec);
+
         if blk > 1 {
             let max_bs = symbolic.max_block_size();
             let batch_req =
@@ -831,6 +1314,17 @@ where
                 } else {
                     StackReq::EMPTY
                 });
+
+            if exec.lanes() > 1
+                && nrhs >= blk * 2
+                && stack.can_hold(exec.fission_scratch_req(batch_req))
+            {
+                exec.record_batch();
+                return self.solve_complex_in_place_batched_parallel(
+                    symbolic, rhs, trans, blk, exec, stack,
+                );
+            }
+
             if stack.can_hold(batch_req) {
                 exec.record_batch();
                 return self.solve_complex_in_place_batched(symbolic, rhs, trans, blk, exec, stack);
@@ -852,18 +1346,37 @@ where
 
         let row_perm = symbolic.row_perm();
         let col_perm = symbolic.col_perm();
+        let off_ptrs = &symbolic.off_ptrs;
+        let off_rows = &symbolic.off_rows;
+        let off_values = &self.off_values;
+        let unit_col_stride = rhs.layout().row_stride() == 1;
 
         for col in 0..nrhs {
-            for i in 0..n {
-                if !rhs[(i, col)].is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-            }
-
             match trans {
                 ConjTrans::NoTrans => {
-                    for (k, &orig_r) in row_perm.iter().enumerate() {
-                        work[k] = rhs[(orig_r, col)];
+                    if unit_col_stride {
+                        let col_view = rhs.as_view().column(col)?;
+                        let col_slice = col_view.as_slice().expect("unit row stride");
+
+                        for (dst, &orig_r) in work.iter_mut().zip(row_perm.iter()) {
+                            let v = col_slice[orig_r];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
+                    } else {
+                        for (dst, &orig_r) in work.iter_mut().zip(row_perm.iter()) {
+                            let v = rhs[(orig_r, col)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
                     }
 
                     for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks).rev() {
@@ -871,9 +1384,10 @@ where
                         let (start, end) = match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
-                                work[*offset] = checked_div_complex_by_real(work[*offset], *d)?;
+                                work[*offset] =
+                                    div_complex_by_real_cached(work[*offset], *diag, *inv_diag)?;
                                 (*offset, *offset + 1)
                             }
                             (
@@ -893,24 +1407,60 @@ where
 
                         for k in start..end {
                             let xk = work[k];
+
                             if xk == zero {
                                 continue;
                             }
+
                             let neg_xk = -xk;
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                work[r] = real_fma_complex(self.off_values[p], neg_xk, work[r]);
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let r = row_idx.to_usize();
+                                work[r] = real_fma_complex(ov, neg_xk, work[r]);
                             }
                         }
                     }
 
-                    for (k, &orig_c) in col_perm.iter().enumerate() {
-                        rhs[(orig_c.to_usize(), col)] = work[k];
+                    if unit_col_stride {
+                        let mut col_view = rhs.column_mut(col)?;
+                        let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                        for (&orig_c, &val) in col_perm.iter().zip(work.iter()) {
+                            col_slice[orig_c.to_usize()] = val;
+                        }
+                    } else {
+                        for (&orig_c, &val) in col_perm.iter().zip(work.iter()) {
+                            rhs[(orig_c.to_usize(), col)] = val;
+                        }
                     }
                 }
                 ConjTrans::Trans | ConjTrans::ConjTrans => {
-                    for (k, &orig_c) in col_perm.iter().enumerate() {
-                        work[k] = rhs[(orig_c.to_usize(), col)];
+                    if unit_col_stride {
+                        let col_view = rhs.as_view().column(col)?;
+                        let col_slice = col_view.as_slice().expect("unit row stride");
+
+                        for (dst, &orig_c) in work.iter_mut().zip(col_perm.iter()) {
+                            let v = col_slice[orig_c.to_usize()];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
+                    } else {
+                        for (dst, &orig_c) in work.iter_mut().zip(col_perm.iter()) {
+                            let v = rhs[(orig_c.to_usize(), col)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            *dst = v;
+                        }
                     }
 
                     for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks) {
@@ -922,19 +1472,24 @@ where
 
                         for k in start..end {
                             let mut sum = work[k];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                sum = real_fma_complex(-self.off_values[p], work[r], sum);
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                sum = real_fma_complex(-ov, work[row_idx.to_usize()], sum);
                             }
+
                             work[k] = sum;
                         }
 
                         match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
-                                work[*offset] = checked_div_complex_by_real(work[*offset], *d)?;
+                                work[*offset] =
+                                    div_complex_by_real_cached(work[*offset], *diag, *inv_diag)?;
                             }
                             (
                                 BlockSymbolic::Block { offset, size, .. },
@@ -951,14 +1506,54 @@ where
                         }
                     }
 
-                    for (k, &orig_r) in row_perm.iter().enumerate() {
-                        rhs[(orig_r, col)] = work[k];
+                    if unit_col_stride {
+                        let mut col_view = rhs.column_mut(col)?;
+                        let col_slice = col_view.as_mut_slice().expect("unit row stride");
+
+                        for (&orig_r, &val) in row_perm.iter().zip(work.iter()) {
+                            col_slice[orig_r] = val;
+                        }
+                    } else {
+                        for (&orig_r, &val) in row_perm.iter().zip(work.iter()) {
+                            rhs[(orig_r, col)] = val;
+                        }
                     }
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn solve_complex_in_place_batched_parallel(
+        &self,
+        symbolic: &SymbolicLu<I>,
+        rhs: MatrixViewMut<'_, Complex<R>>,
+        trans: ConjTrans,
+        blk: usize,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let nrhs = rhs.ncols();
+
+        if exec.lanes() <= 1 || nrhs < blk * 2 {
+            return self.solve_complex_in_place_batched(symbolic, rhs, trans, blk, exec, stack);
+        }
+
+        let num_blocks = nrhs.div_ceil(blk);
+        let mid_cols = (num_blocks / 2) * blk;
+        let (left, right) = rhs.split_at_columns(mid_cols)?;
+        let (rl, rr) = exec.join(
+            stack,
+            |le, ls| {
+                self.solve_complex_in_place_batched_parallel(symbolic, left, trans, blk, le, ls)
+            },
+            |re, rs| {
+                self.solve_complex_in_place_batched_parallel(symbolic, right, trans, blk, re, rs)
+            },
+        );
+        rl?;
+        rr
     }
 
     fn solve_complex_in_place_batched(
@@ -988,23 +1583,26 @@ where
 
         let row_perm = symbolic.row_perm();
         let col_perm = symbolic.col_perm();
+        let off_ptrs = &symbolic.off_ptrs;
+        let off_rows = &symbolic.off_rows;
+        let off_values = &self.off_values;
 
         for col0 in (0..nrhs).step_by(blk) {
             let bcols = blk.min(nrhs - col0);
-            for i in 0..n {
-                for c in 0..bcols {
-                    if !rhs[(i, col0 + c)].is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                }
-            }
 
             match trans {
                 ConjTrans::NoTrans => {
                     for (k, &orig_r) in row_perm.iter().enumerate() {
                         let dst = &mut work[k * bcols..(k + 1) * bcols];
+
                         for c in 0..bcols {
-                            dst[c] = rhs[(orig_r, col0 + c)];
+                            let v = rhs[(orig_r, col0 + c)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            dst[c] = v;
                         }
                     }
 
@@ -1013,12 +1611,10 @@ where
                         let (start, end) = match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
                                 let row = &mut work[*offset * bcols..(*offset + 1) * bcols];
-                                for v in row.iter_mut() {
-                                    *v = checked_div_complex_by_real(*v, *d)?;
-                                }
+                                div_complex_row_by_real_cached(row, *diag, *inv_diag)?;
                                 (*offset, *offset + 1)
                             }
                             (
@@ -1040,10 +1636,15 @@ where
                         for k in start..end {
                             let (head, tail) = work.split_at_mut(k * bcols);
                             let row_k = &tail[..bcols];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                let neg_off = -self.off_values[p];
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let neg_off = -ov;
+                                let r = row_idx.to_usize();
                                 let row_r = &mut head[r * bcols..(r + 1) * bcols];
+
                                 for (dst, &xk) in row_r.iter_mut().zip(row_k.iter()) {
                                     *dst = real_fma_complex(neg_off, xk, *dst);
                                 }
@@ -1054,6 +1655,7 @@ where
                     for (k, &orig_c) in col_perm.iter().enumerate() {
                         let src = &work[k * bcols..(k + 1) * bcols];
                         let oc = orig_c.to_usize();
+
                         for c in 0..bcols {
                             rhs[(oc, col0 + c)] = src[c];
                         }
@@ -1063,8 +1665,15 @@ where
                     for (k, &orig_c) in col_perm.iter().enumerate() {
                         let dst = &mut work[k * bcols..(k + 1) * bcols];
                         let oc = orig_c.to_usize();
+
                         for c in 0..bcols {
-                            dst[c] = rhs[(oc, col0 + c)];
+                            let v = rhs[(oc, col0 + c)];
+
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+
+                            dst[c] = v;
                         }
                     }
 
@@ -1078,10 +1687,15 @@ where
                         for k in start..end {
                             let (head, tail) = work.split_at_mut(k * bcols);
                             let row_k = &mut tail[..bcols];
-                            for p in symbolic.off_ptrs[k]..symbolic.off_ptrs[k + 1] {
-                                let r = symbolic.off_rows[p].to_usize();
-                                let neg_v = -self.off_values[p];
+                            let os = off_ptrs[k];
+                            let oe = off_ptrs[k + 1];
+
+                            for (&row_idx, &ov) in off_rows[os..oe].iter().zip(&off_values[os..oe])
+                            {
+                                let neg_v = -ov;
+                                let r = row_idx.to_usize();
                                 let row_r = &head[r * bcols..(r + 1) * bcols];
+
                                 for (dst, &xr) in row_k.iter_mut().zip(row_r.iter()) {
                                     *dst = real_fma_complex(neg_v, xr, *dst);
                                 }
@@ -1091,12 +1705,10 @@ where
                         match (sb, nb) {
                             (
                                 BlockSymbolic::Singleton { offset, .. },
-                                BlockNumeric::Singleton(d),
+                                BlockNumeric::Singleton { diag, inv_diag },
                             ) => {
                                 let row = &mut work[*offset * bcols..(*offset + 1) * bcols];
-                                for v in row.iter_mut() {
-                                    *v = checked_div_complex_by_real(*v, *d)?;
-                                }
+                                div_complex_row_by_real_cached(row, *diag, *inv_diag)?;
                             }
                             (
                                 BlockSymbolic::Block { offset, size, .. },
@@ -1116,6 +1728,7 @@ where
 
                     for (k, &orig_r) in row_perm.iter().enumerate() {
                         let src = &work[k * bcols..(k + 1) * bcols];
+
                         for c in 0..bcols {
                             rhs[(orig_r, col0 + c)] = src[c];
                         }
@@ -1123,6 +1736,7 @@ where
                 }
             }
         }
+
         Ok(())
     }
 }

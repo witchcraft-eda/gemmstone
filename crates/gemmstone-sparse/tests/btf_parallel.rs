@@ -337,3 +337,64 @@ fn btf_handles_structurally_singular_matrices_cleanly() {
         gemmstone_sparse::SolveError::singular(1)
     );
 }
+
+#[test]
+fn parallel_multi_rhs_sparse_lu_solve_matches_serial_bit_identically() {
+    let (mat, n) = build_multistage_circuit_f64(4, 6, 6);
+    let opts = LuOptions::new(Ordering::Amd, true);
+    let sym = SymbolicLu::with_options(mat.pattern(), opts.symbolic).unwrap();
+    let pool = ThreadPool::new(4);
+    let exec = pool.executor();
+    let nrhs = 40usize;
+
+    let mut fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(exec));
+    let lu = SparseLu::factor(
+        mat.as_view(),
+        &sym,
+        opts.numeric,
+        exec,
+        MemStack::new(&mut fbuf),
+    )
+    .unwrap();
+
+    let mut seq_buf = MemBuffer::new(sym.solve_scratch_req::<f64>(nrhs, Executor::Seq));
+    let mut par_buf = MemBuffer::new(sym.solve_scratch_req::<f64>(nrhs, exec));
+
+    for trans in [ConjTrans::NoTrans, ConjTrans::Trans] {
+        let mut rhs_seq = vec![0.0_f64; n * nrhs];
+
+        for c in 0..nrhs {
+            for r in 0..n {
+                rhs_seq[c * n + r] = ((r * 17 + c * 31) % 53) as f64 * 0.1 - 2.5;
+            }
+        }
+
+        let mut rhs_par = rhs_seq.clone();
+
+        lu.solve_in_place(
+            gemmstone_sparse::MatrixViewMut::from_col_major(&mut rhs_seq, n, nrhs).unwrap(),
+            trans,
+            Executor::Seq,
+            MemStack::new(&mut seq_buf),
+        )
+        .unwrap();
+
+        lu.solve_in_place(
+            gemmstone_sparse::MatrixViewMut::from_col_major(&mut rhs_par, n, nrhs).unwrap(),
+            trans,
+            exec,
+            MemStack::new(&mut par_buf),
+        )
+        .unwrap();
+
+        assert_eq!(rhs_seq.len(), rhs_par.len());
+
+        for (i, (&s, &p)) in rhs_seq.iter().zip(rhs_par.iter()).enumerate() {
+            assert_eq!(
+                s.to_bits(),
+                p.to_bits(),
+                "bit mismatch at {i} for {trans:?}: {s} vs {p}"
+            );
+        }
+    }
+}

@@ -6,7 +6,7 @@ use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
 use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, StackReq, Zero};
 
-use super::{BlockFactor, UNPIVOTED, div_with_inv, sort_sparse_lane};
+use super::{BlockFactor, UNPIVOTED, div_with_inv, safe_inv_diag_from, sort_sparse_lane};
 
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     #[allow(clippy::too_many_arguments)]
@@ -28,6 +28,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.l_ptrs.fill(0);
         self.u_ptrs.fill(0);
         self.u_diag.fill(T::ZERO);
+        self.u_inv_diag.fill(T::ZERO);
         if self.inv_row_perm.len() != n {
             self.inv_row_perm.resize(n, UNPIVOTED);
         }
@@ -185,6 +186,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
             // 5. Store strictly-lower L[:, k] (local unpivoted indices) and clear `x`.
             let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            self.u_inv_diag[k] = safe_inv_diag_from(diag, inv_diag);
             let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
             for &r in &unpivoted_rows[..unpiv_count] {
                 if r == piv_row {
@@ -402,6 +404,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
             self.u_diag[k] = diag;
             let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            self.u_inv_diag[k] = safe_inv_diag_from(diag, inv_diag);
             let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
             for l_pos in l_start..l_end {
                 let i = self.l_indices[l_pos].to_usize();
@@ -440,6 +443,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         let l_values = &mut self.l_values;
         let u_values = &mut self.u_values;
         let u_diag = &mut self.u_diag;
+        let u_inv_diag = &mut self.u_inv_diag;
 
         for k in 0..n {
             if k % 64 == 0 {
@@ -505,6 +509,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
             u_diag[k] = diag;
             let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            u_inv_diag[k] = safe_inv_diag_from(diag, inv_diag);
             let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
             for l_pos in l_start..l_end {
                 let i = l_indices[l_pos].to_usize();
