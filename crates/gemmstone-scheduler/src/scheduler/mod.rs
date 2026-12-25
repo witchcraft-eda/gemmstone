@@ -20,21 +20,55 @@ pub use context::{
 pub use worker::try_yield_one_pending_task;
 
 use crate::policy::SchedulerPolicy;
-use context::{SchedulerStats, prewarm_driver_arena_tls};
-use deque::{JobSlot, SLOTS_PER_LANE, SchedulerPartition, par_for_each_core};
+use context::{SchedulerStats, prewarm_driver_arena_tls, touch_ambient_tls};
+use deque::{
+    JobSlot, SLOTS_PER_LANE, SchedulerPartition, SchedulerPartitionTable, par_for_each_core,
+};
 use gemmstone_core::{Executor, LANE_ALIGN, MemStack, ParallelBackend, StackReq};
 use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use worker::{SchedulerCore, WorkerWakeSlot, format_info_human, format_info_json, worker_loop};
+use worker::{
+    SchedulerCore, WorkerWakeSlot, format_info_human, format_info_json, touch_scheduler_tls,
+    worker_loop,
+};
+
+/// Provenance-preserving `Send + Sync` mutable raw pointer wrapper for disjoint parallel writes.
+pub(super) struct SyncMutPtr<T>(*mut T);
+
+impl<T> Copy for SyncMutPtr<T> {}
+
+impl<T> Clone for SyncMutPtr<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> SyncMutPtr<T> {
+    #[inline]
+    pub(super) const fn new(ptr: *mut T) -> Self {
+        Self(ptr)
+    }
+
+    #[inline]
+    pub(super) const fn as_ptr(self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: Callers uphold disjoint per-index access and join all worker threads before the
+// underlying buffer is dropped or reborrowed.
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
 
 /// Persistent two-tier QoS work-stealing scheduler (`FastPool` + lazily spawned `ThroughputPool`).
 pub struct WorkScheduler {
     // Declared before `core` so partition views drop before worker shutdown completes.
-    fast_partitions: Box<[SchedulerPartition]>,
-    throughput_partitions: Box<[SchedulerPartition]>,
+    fast_partitions: SchedulerPartitionTable,
+    throughput_partitions: SchedulerPartitionTable,
     core: Arc<SchedulerCore>,
     fast_handles: Vec<JoinHandle<()>>,
     ecore_handles: Mutex<Vec<JoinHandle<()>>>,
@@ -138,6 +172,8 @@ impl WorkScheduler {
         }
         let _ = crate::sme2::Sme2Governor::global();
         let _ = crate::HardwareArbiter::global();
+        touch_ambient_tls();
+        touch_scheduler_tls();
 
         Self {
             fast_partitions,
@@ -400,7 +436,8 @@ impl WorkScheduler {
         let init_flags: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
 
         struct Cleanup<'a, R> {
-            slots: &'a mut [MaybeUninit<R>],
+            base: *mut MaybeUninit<R>,
+            len: usize,
             flags: &'a [AtomicBool],
             armed: bool,
         }
@@ -409,29 +446,30 @@ impl WorkScheduler {
                 if !self.armed {
                     return;
                 }
-                for (slot, flag) in self.slots.iter_mut().zip(self.flags.iter()) {
+                for (i, flag) in self.flags.iter().enumerate().take(self.len) {
                     if flag.load(Ordering::Acquire) {
-                        // SAFETY: `flag == true` proves this slot was initialized exactly once.
-                        unsafe { slot.assume_init_drop() };
+                        // SAFETY: `flag == true` proves slot `i` was initialized exactly once,
+                        // and all worker threads have joined before `Cleanup` drops.
+                        unsafe { (*self.base.add(i)).assume_init_drop() };
                     }
                 }
             }
         }
 
-        let raw_ptr = slots.as_mut_ptr() as usize;
+        let base_ptr = SyncMutPtr::new(slots.as_mut_ptr());
         let mut cleanup = Cleanup {
-            slots: &mut slots,
+            base: base_ptr.as_ptr(),
+            len: n,
             flags: &init_flags,
             armed: true,
         };
 
         let res = self.par_for_each_with_options(n, opts, |i, ctx| {
             let val = f(i, ctx);
-            // SAFETY: each index `i` in `0..n` is claimed at most once across all workers.
+            // SAFETY: each index `i` in `0..n` is claimed at most once across all workers,
+            // and `Cleanup` holds only a raw pointer rather than a conflicting `&mut` slice.
             unsafe {
-                (raw_ptr as *mut MaybeUninit<R>)
-                    .add(i)
-                    .write(MaybeUninit::new(val));
+                base_ptr.as_ptr().add(i).write(MaybeUninit::new(val));
             }
             cleanup.flags[i].store(true, Ordering::Release);
         });
@@ -441,12 +479,14 @@ impl WorkScheduler {
                 if cleanup.flags.iter().all(|fl| fl.load(Ordering::Acquire)) {
                     cleanup.armed = false;
                     drop(cleanup);
-                    // SAFETY: every element `0..n` is initialized and `MaybeUninit<R>` has identical layout to `R`.
+                    // SAFETY: every element `0..n` is initialized and `MaybeUninit<R>` has
+                    // identical layout to `R`. Using `ManuallyDrop` avoids moving `slots`
+                    // after taking `as_mut_ptr()`.
                     let out = unsafe {
+                        let mut slots = ManuallyDrop::new(slots);
                         let ptr = slots.as_mut_ptr().cast::<R>();
                         let len = slots.len();
                         let cap = slots.capacity();
-                        std::mem::forget(slots);
                         Vec::from_raw_parts(ptr, len, cap)
                     };
                     Ok(out)
@@ -566,10 +606,33 @@ impl WorkScheduler {
         let lane_slots = self.total_lanes().max(1);
         let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
         self.par_try_map_indexed(n, opts, |i, ctx| {
-            let slot = ctx.lane_id.min(states.len() - 1);
-            let mut guard = states[slot]
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let preferred = ctx.lane_id.min(states.len() - 1);
+            let mut guard = match states[preferred].try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut acquired = None;
+                    for offset in 1..states.len() {
+                        let idx = (preferred + offset) % states.len();
+                        match states[idx].try_lock() {
+                            Ok(g) => {
+                                acquired = Some(g);
+                                break;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(p)) => {
+                                acquired = Some(p.into_inner());
+                                break;
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => {}
+                        }
+                    }
+                    acquired.unwrap_or_else(|| {
+                        states[preferred]
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    })
+                }
+            };
             if guard.is_none() {
                 *guard = Some(init_lane()?);
             }
@@ -625,7 +688,7 @@ impl WorkScheduler {
         }
         let step = chunk_size.max(1);
         let num_chunks = len.div_ceil(step);
-        let base_ptr = slice.as_mut_ptr() as usize;
+        let base_ptr = SyncMutPtr::new(slice.as_mut_ptr());
         self.par_for_each_with_options(num_chunks, opts, |chunk_idx, ctx| {
             let start = chunk_idx * step;
             let end = (start + step).min(len);
@@ -633,7 +696,7 @@ impl WorkScheduler {
             // workers, yielding strictly disjoint `[start..end)` sub-slices of `slice`, and
             // `par_for_each_with_options` joins all workers before returning.
             let chunk = unsafe {
-                std::slice::from_raw_parts_mut((base_ptr as *mut T).add(start), end - start)
+                std::slice::from_raw_parts_mut(base_ptr.as_ptr().add(start), end - start)
             };
             f(start, chunk, ctx);
         })

@@ -3,16 +3,22 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::context::{
-    CachePadded, JobPriority, SchedulerStats, SchedulerStatsSnapshot, with_driver_arena,
+    CachePadded, JobPriority, SchedulerStats, SchedulerStatsSnapshot, touch_ambient_tls,
+    with_driver_arena,
 };
-use super::deque::{INFLIGHT_MASK, JobSlot, SLOT_FREE, SLOT_RESERVED, SLOTS_PER_LANE, STATE_MASK};
+use super::deque::{
+    INFLIGHT_MASK, JobSlot, SLOT_FREE, SLOT_RESERVED, SLOTS_PER_LANE, STATE_MASK,
+    is_slot_active_on_current_thread,
+};
 use crate::policy::SchedulerPolicy;
 use crate::topology::{HardwareTopology, ThreadQos, set_current_thread_qos};
 use gemmstone_core::{LANE_ALIGN, MemBuffer, StackReq};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
+
+const MAX_COOPERATIVE_YIELD_DEPTH: usize = 4;
 
 #[repr(align(128))]
 pub(super) struct WorkerWakeSlot {
@@ -30,7 +36,7 @@ impl WorkerWakeSlot {
 
     #[inline]
     pub(super) fn wake(&self) -> bool {
-        if self.parked.swap(false, Ordering::AcqRel) {
+        if self.parked.swap(false, Ordering::SeqCst) {
             if let Some(t) = self.thread.get() {
                 t.unpark();
             }
@@ -110,6 +116,49 @@ impl SchedulerCore {
         }
     }
 
+    /// Quick lock-free check whether any non-reentrant slot is currently eligible for
+    /// `(lane_id, is_fast_core)` before acquiring a cooperative yield arena.
+    pub(super) fn has_eligible_task(&self, lane_id: usize, is_fast_core: bool) -> bool {
+        if is_fast_core {
+            let mut imask = self.interactive_mask.load(Ordering::Acquire);
+            while imask != 0 {
+                let idx = imask.trailing_zeros() as usize;
+                imask &= imask - 1;
+                let slot = &self.interactive_slots[idx];
+                if !slot.exhausted.load(Ordering::Acquire)
+                    && !slot.stop.load(Ordering::Acquire)
+                    && !is_slot_active_on_current_thread(slot)
+                {
+                    return true;
+                }
+            }
+        }
+        if is_fast_core && lane_id > 0 {
+            let reserved =
+                crate::arbiter::HardwareArbiter::global().reserved_super_lanes_for(&self.policy);
+            if reserved > 0 && lane_id <= reserved {
+                return false;
+            }
+        }
+        let mut bmask = if is_fast_core {
+            self.batch_mask.load(Ordering::Acquire)
+        } else {
+            self.ecore_batch_mask.load(Ordering::Acquire)
+        };
+        while bmask != 0 {
+            let idx = bmask.trailing_zeros() as usize;
+            bmask &= bmask - 1;
+            let slot = &self.batch_slots[idx];
+            if !slot.exhausted.load(Ordering::Acquire)
+                && !slot.stop.load(Ordering::Acquire)
+                && !is_slot_active_on_current_thread(slot)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Pop and run one chunk, strictly prioritizing `Lane 0 Interactive` before `Lane 1 Batch`.
     /// Returns the number of items executed (`0` if no work was claimed).
     pub(super) fn try_run_one_task(
@@ -182,8 +231,22 @@ impl SchedulerCore {
     }
 }
 
+#[derive(Clone)]
+struct CurrentSchedulerContext {
+    core: Arc<SchedulerCore>,
+    lane_id: usize,
+    is_fast_core: bool,
+}
+
 thread_local! {
-    static CURRENT_SCHEDULER: RefCell<Option<Arc<SchedulerCore>>> = const { RefCell::new(None) };
+    static CURRENT_SCHEDULER: RefCell<Option<CurrentSchedulerContext>> = const { RefCell::new(None) };
+    static COOPERATIVE_YIELD_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn touch_scheduler_tls() {
+    CURRENT_SCHEDULER.with(|current| {
+        let _ = current.borrow().is_some();
+    });
 }
 
 pub(super) fn in_scheduler_scope(core: &Arc<SchedulerCore>) -> bool {
@@ -192,17 +255,41 @@ pub(super) fn in_scheduler_scope(core: &Arc<SchedulerCore>) -> bool {
             current
                 .borrow()
                 .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, core))
+                .is_some_and(|active| Arc::ptr_eq(&active.core, core))
         })
 }
 
-pub(super) struct CurrentSchedulerGuard(Option<Arc<SchedulerCore>>);
+pub(super) fn current_thread_lane_for(core: &Arc<SchedulerCore>) -> (usize, bool) {
+    CURRENT_SCHEDULER.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .filter(|active| Arc::ptr_eq(&active.core, core))
+            .map_or((0, true), |active| (active.lane_id, active.is_fast_core))
+    })
+}
+
+pub(super) struct CurrentSchedulerGuard(Option<CurrentSchedulerContext>);
 
 impl CurrentSchedulerGuard {
     #[inline]
-    pub(super) fn enter(core: Arc<SchedulerCore>) -> Self {
-        let prev = CURRENT_SCHEDULER.with(|c| c.borrow_mut().replace(core));
+    pub(super) fn enter(core: Arc<SchedulerCore>, lane_id: usize, is_fast_core: bool) -> Self {
+        let prev = CURRENT_SCHEDULER.with(|c| {
+            c.borrow_mut().replace(CurrentSchedulerContext {
+                core,
+                lane_id,
+                is_fast_core,
+            })
+        });
         Self(prev)
+    }
+
+    /// Enter a driver scope for `core`, preserving the thread's real `(lane_id, is_fast_core)`
+    /// if this thread is already a worker belonging to `core`.
+    #[inline]
+    pub(super) fn enter_driver(core: Arc<SchedulerCore>) -> Self {
+        let (lane_id, is_fast_core) = current_thread_lane_for(&core);
+        Self::enter(core, lane_id, is_fast_core)
     }
 }
 
@@ -215,20 +302,49 @@ impl Drop for CurrentSchedulerGuard {
 /// If the current thread is inside a [`super::WorkScheduler`] context, cooperatively execute one
 /// pending task (used by [`crate::sme2::Sme2Governor`] when waiting on a saturated `SME2` permit).
 pub fn try_yield_one_pending_task() -> bool {
-    let Some(core) = CURRENT_SCHEDULER.with(|cell| cell.borrow().clone()) else {
+    let depth = COOPERATIVE_YIELD_DEPTH.with(Cell::get);
+    if depth >= MAX_COOPERATIVE_YIELD_DEPTH {
+        return false;
+    }
+    let Some(ctx) = CURRENT_SCHEDULER.with(|cell| cell.borrow().clone()) else {
         return false;
     };
-    with_driver_arena(core.policy.worker_arena_bytes, StackReq::EMPTY, |arena| {
-        let items = core.try_run_one_task(0, true, arena);
-        if items > 0 {
-            core.stats
-                .fast_tasks
-                .fetch_add(items as u64, Ordering::Relaxed);
-            true
-        } else {
-            false
+    if !ctx.core.has_eligible_task(ctx.lane_id, ctx.is_fast_core) {
+        return false;
+    }
+    struct YieldDepthGuard;
+    impl Drop for YieldDepthGuard {
+        fn drop(&mut self) {
+            COOPERATIVE_YIELD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
-    })
+    }
+    COOPERATIVE_YIELD_DEPTH.with(|d| d.set(depth + 1));
+    let _yield_guard = YieldDepthGuard;
+    with_driver_arena(
+        ctx.core.policy.worker_arena_bytes,
+        StackReq::EMPTY,
+        |arena| {
+            let items = ctx
+                .core
+                .try_run_one_task(ctx.lane_id, ctx.is_fast_core, arena);
+            if items > 0 {
+                if ctx.is_fast_core {
+                    ctx.core
+                        .stats
+                        .fast_tasks
+                        .fetch_add(items as u64, Ordering::Relaxed);
+                } else {
+                    ctx.core
+                        .stats
+                        .ecore_tasks
+                        .fetch_add(items as u64, Ordering::Relaxed);
+                }
+                true
+            } else {
+                false
+            }
+        },
+    )
 }
 
 pub(super) fn worker_loop(
@@ -257,7 +373,8 @@ pub(super) fn worker_loop(
         LANE_ALIGN,
     ));
 
-    let _scheduler_guard = CurrentSchedulerGuard::enter(Arc::clone(&core));
+    let _scheduler_guard = CurrentSchedulerGuard::enter(Arc::clone(&core), lane_id, is_fast_core);
+    touch_ambient_tls();
 
     // Publish handle ONLY after arena allocation and TLS init complete so callers observe
     // zero allocations immediately after `WorkScheduler::with_policy` returns.
@@ -326,7 +443,7 @@ pub(super) fn worker_loop(
             wake_slot.parked.store(false, Ordering::Release);
             continue;
         }
-        if core.shutdown.load(Ordering::Acquire) {
+        if core.shutdown.load(Ordering::SeqCst) {
             wake_slot.parked.store(false, Ordering::Release);
             break;
         }
@@ -674,5 +791,143 @@ mod tests {
             let expected: usize = (0..32).map(|k| i * 100 + k).sum();
             assert_eq!(sum, expected);
         }
+    }
+
+    #[test]
+    fn try_yield_one_pending_task_does_not_self_deadlock_par_try_map_with_lane_state() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        let out: Vec<usize> = scheduler
+            .par_try_map_with_lane_state(
+                64,
+                DispatchOptions::interactive().with_grain(1),
+                || Ok::<usize, &'static str>(0),
+                |i, state, _ctx| {
+                    *state += 1;
+                    // Previously, yielding inside `par_try_map_with_lane_state` spoofed
+                    // `lane_id = 0` and re-entered the same `JobSlot`, causing instant
+                    // mutex self-deadlock.
+                    let _ = try_yield_one_pending_task();
+                    Ok(i * 7 + 1)
+                },
+            )
+            .unwrap();
+        assert_eq!(out, (0..64).map(|i| i * 7 + 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn try_yield_one_pending_task_preserves_ecore_policy_and_real_lane_id() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut policy = test_policy(2, 2);
+        policy.ecore_min_batch_items = 2;
+        policy.ecore_min_task_us = 1;
+        let scheduler = Arc::new(WorkScheduler::with_policy(policy));
+        // Eagerly start efficiency workers so E-core tasks run deterministically.
+        scheduler.ensure_ecores_started();
+
+        let ecore_yielded = Arc::new(AtomicBool::new(false));
+        let interactive_violation = Arc::new(AtomicBool::new(false));
+        let interactive_done = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(2));
+
+        let s_ui = Arc::clone(&scheduler);
+        let b_ui = Arc::clone(&start_barrier);
+        let viol = Arc::clone(&interactive_violation);
+        let done = Arc::clone(&interactive_done);
+        let ui_handle = thread::spawn(move || {
+            b_ui.wait();
+            for _ in 0..4 {
+                s_ui.par_for_each_with_options(
+                    16,
+                    DispatchOptions::interactive().with_grain(1),
+                    |_, ctx| {
+                        let is_eff_thread = thread::current()
+                            .name()
+                            .is_some_and(|n| n.starts_with("gemmstone-eff-"));
+                        if !ctx.is_fast_core || is_eff_thread {
+                            viol.store(true, Ordering::SeqCst);
+                        }
+                        thread::sleep(Duration::from_micros(200));
+                    },
+                )
+                .unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        let ey = Arc::clone(&ecore_yielded);
+        let done_check = Arc::clone(&interactive_done);
+        start_barrier.wait();
+        scheduler
+            .par_for_each_with_options(32, DispatchOptions::batch(500).with_grain(1), |_, ctx| {
+                if !ctx.is_fast_core {
+                    ey.store(true, Ordering::Release);
+                    let _ = try_yield_one_pending_task();
+                } else if !done_check.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_micros(300));
+                }
+            })
+            .unwrap();
+
+        ui_handle.join().unwrap();
+        assert!(
+            !interactive_violation.load(Ordering::SeqCst),
+            "E-core worker must never steal Interactive work via try_yield_one_pending_task"
+        );
+
+        // Verify a FastPool worker yielding into another job keeps its real lane_id (> 0)
+        // rather than spoofing lane_id == 0.
+        let s2 = Arc::new(WorkScheduler::with_policy(test_policy(3, 0)));
+        let worker_yielded_lane = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(AtomicBool::new(false));
+        let s2_bg = Arc::clone(&s2);
+        let gate_bg = Arc::clone(&gate);
+        let wyl = Arc::clone(&worker_yielded_lane);
+        let bg = thread::spawn(move || {
+            while !gate_bg.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            s2_bg
+                .par_for_each_with_options(
+                    32,
+                    DispatchOptions::interactive().with_grain(1),
+                    |_, ctx| {
+                        let on_fast_worker = thread::current()
+                            .name()
+                            .is_some_and(|n| n.starts_with("gemmstone-fast-"));
+                        if on_fast_worker {
+                            assert!(
+                                ctx.lane_id > 0,
+                                "fast worker must preserve real lane_id > 0, got {}",
+                                ctx.lane_id
+                            );
+                            wyl.fetch_max(ctx.lane_id, Ordering::Relaxed);
+                        }
+                        thread::sleep(Duration::from_micros(100));
+                    },
+                )
+                .unwrap();
+        });
+
+        s2.par_for_each_with_options(
+            16,
+            DispatchOptions::batch(500).fast_only().with_grain(1),
+            |_, ctx| {
+                gate.store(true, Ordering::Release);
+                if ctx.lane_id > 0 {
+                    for _ in 0..8 {
+                        if try_yield_one_pending_task() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_micros(100));
+                    }
+                } else {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            },
+        )
+        .unwrap();
+        bg.join().unwrap();
     }
 }

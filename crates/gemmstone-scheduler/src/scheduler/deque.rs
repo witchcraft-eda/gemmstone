@@ -2,23 +2,75 @@
 //! slot dispatch core, and zero-allocation [`SchedulerPartition`] [`ParallelBackend`] views.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use super::WorkScheduler;
 use super::context::{
-    AmbientCancelGuard, CachePadded, CancelToken, Cancelled, DispatchOptions, JobPriority,
+    AmbientContextGuard, CachePadded, CancelToken, Cancelled, DispatchOptions, JobPriority,
     ParallelDepthGuard, TaskContext, current_ambient_cancel, current_fission_budget,
     current_lane_cap, ensure_arena_capacity, is_in_parallel_scope, with_ambient_context,
     with_driver_arena, with_fission_budget,
 };
-use super::worker::{CurrentSchedulerGuard, SchedulerCore, in_scheduler_scope};
+use super::worker::{
+    CurrentSchedulerGuard, SchedulerCore, current_thread_lane_for, in_scheduler_scope,
+};
+use super::{SyncMutPtr, WorkScheduler};
 use crate::partition::{boundary, lane_storage};
 use gemmstone_core::{Executor, MemBuffer, MemStack, ParallelBackend, StackReq};
 use std::any::Any;
-use std::cell::UnsafeCell;
-use std::mem::MaybeUninit;
+use std::cell::{Cell, UnsafeCell};
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+// Zero-allocation stack-linked TLS list of `JobSlot`s currently executing on this thread.
+// Prevents cooperative yielding (`try_yield_one_pending_task`) from re-entering a slot whose
+// callback may already hold a per-lane mutex (e.g. `par_try_map_with_lane_state`).
+struct ActiveSlotFrame {
+    slot: *const JobSlot,
+    parent: *const ActiveSlotFrame,
+}
+
+thread_local! {
+    static ACTIVE_SLOTS: Cell<*const ActiveSlotFrame> = const { Cell::new(std::ptr::null()) };
+}
+
+impl ActiveSlotFrame {
+    #[inline]
+    fn contains(slot: *const JobSlot) -> bool {
+        let mut cur = ACTIVE_SLOTS.get();
+        while !cur.is_null() {
+            // SAFETY: `ACTIVE_SLOTS` only links immutable stack frames created by `run`, each
+            // unlinked via RAII before its stack frame exits (including during unwinding).
+            let frame = unsafe { &*cur };
+            if std::ptr::eq(frame.slot, slot) {
+                return true;
+            }
+            cur = frame.parent;
+        }
+        false
+    }
+
+    #[inline]
+    fn run<R>(slot: *const JobSlot, f: impl FnOnce() -> R) -> R {
+        let parent = ACTIVE_SLOTS.get();
+        let frame = Self { slot, parent };
+        struct Restore(*const ActiveSlotFrame);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_SLOTS.set(self.0);
+            }
+        }
+        let _restore = Restore(parent);
+        ACTIVE_SLOTS.set(&frame);
+        f()
+    }
+}
+
+#[inline]
+pub(super) fn is_slot_active_on_current_thread(slot: &JobSlot) -> bool {
+    ActiveSlotFrame::contains(slot as *const JobSlot)
+}
 
 pub(super) const SLOTS_PER_LANE: usize = 32;
 pub(super) const STATE_MASK: u64 = 0b11;
@@ -74,6 +126,7 @@ pub(super) struct JobPayload {
     /// Efficiency core never grabs the tail item of a batch sweep and stalls the barrier.
     pub(super) ecore_tail_reserve: usize,
     pub(super) scratch_req: StackReq,
+    pub(super) priority: JobPriority,
     pub(super) cancel: CancelToken,
 }
 
@@ -117,6 +170,7 @@ impl JobSlot {
                 use_scratch_lanes: false,
                 ecore_tail_reserve: 0,
                 scratch_req: StackReq::EMPTY,
+                priority: JobPriority::Batch,
                 cancel: CancelToken::None,
             }),
             scratch_lanes: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
@@ -137,7 +191,10 @@ impl JobSlot {
         is_fast_core: bool,
         arena: &mut MemBuffer,
     ) -> (bool, usize) {
-        if self.exhausted.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+        if is_slot_active_on_current_thread(self)
+            || self.exhausted.load(Ordering::Acquire)
+            || self.stop.load(Ordering::Acquire)
+        {
             return (false, 0);
         }
         let mut cur = self.control.load(Ordering::Acquire);
@@ -176,6 +233,7 @@ impl JobSlot {
         let func = payload.func.expect("active job slot has function");
         let arg = payload.arg;
         let scratch_req = payload.scratch_req;
+        let priority = payload.priority;
         let cancel = &payload.cancel;
 
         if self.stop.load(Ordering::Acquire) {
@@ -231,31 +289,29 @@ impl JobSlot {
 
         ensure_arena_capacity(arena, scratch_req);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let _depth = ParallelDepthGuard::enter();
-            let mut ctx = TaskContext {
-                stack: MemStack::new(arena),
-                // Only internal executor trampolines see logical lane IDs.
-                lane_id: in_flight.scratch_lane.unwrap_or(lane_id),
-                is_fast_core,
-                cancel,
-            };
-            if matches!(cancel, CancelToken::None) {
+            ActiveSlotFrame::run(self as *const JobSlot, || {
+                let _depth = ParallelDepthGuard::enter();
+                let _ambient = AmbientContextGuard::install(priority, cancel.clone());
+                let mut ctx = TaskContext {
+                    stack: MemStack::new(arena),
+                    // Only internal executor trampolines see logical lane IDs.
+                    lane_id: in_flight.scratch_lane.unwrap_or(lane_id),
+                    is_fast_core,
+                    cancel,
+                };
                 // SAFETY: caller guarantees `func(arg, start, end, ctx)` is Sync and alive until
                 // `in_flight == 0`.
                 unsafe { func(arg, start, end, &mut ctx) };
-            } else {
-                let _restore = AmbientCancelGuard::install(cancel.clone());
-                // SAFETY: caller guarantees `func(arg, start, end, ctx)` is Sync and alive until
-                // `in_flight == 0`.
-                unsafe { func(arg, start, end, &mut ctx) };
-            }
+            });
         }));
 
         if let Err(err) = outcome {
             self.stop.store(true, Ordering::Release);
-            if let Ok(mut guard) = self.panic_payload.lock()
-                && guard.is_none()
-            {
+            let mut guard = self
+                .panic_payload
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
                 *guard = Some(err);
                 self.has_panic.store(true, Ordering::Release);
             }
@@ -272,10 +328,15 @@ pub(super) struct SlotGuard<'a> {
     pub(super) slot_idx: usize,
     pub(super) priority: JobPriority,
     pub(super) use_ecores: bool,
+    pub(super) released: bool,
 }
 
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
+impl SlotGuard<'_> {
+    fn release_and_collect(&mut self) -> (bool, Option<Box<dyn Any + Send>>) {
+        if self.released {
+            return (false, None);
+        }
+        self.released = true;
         let bit = 1u64 << self.slot_idx;
         match self.priority {
             JobPriority::Interactive => {
@@ -311,6 +372,18 @@ impl Drop for SlotGuard<'_> {
                 thread::yield_now();
             }
         }
+        // All workers have drained (`in_flight == 0` under `SLOT_DRAINING`), so reading status
+        // and clearing panic/payload state is race-free.
+        let was_cancelled = self.slot.was_cancelled.load(Ordering::Acquire);
+        let panic_err = if self.slot.has_panic.swap(false, Ordering::AcqRel) {
+            self.slot
+                .panic_payload
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        } else {
+            None
+        };
         // SAFETY: `in_flight == 0` and state is `SLOT_DRAINING`, so no worker can enter.
         unsafe {
             let p = &mut *self.slot.payload.get();
@@ -322,6 +395,13 @@ impl Drop for SlotGuard<'_> {
         self.slot
             .control
             .store((cur & !STATE_MASK) | SLOT_FREE, Ordering::Release);
+        (was_cancelled, panic_err)
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.release_and_collect();
     }
 }
 
@@ -342,6 +422,7 @@ where
         } else {
             core.policy.worker_arena_bytes
         };
+    let _ambient = AmbientContextGuard::install(opts.priority, opts.cancel.clone());
     with_driver_arena(min_bytes, opts.scratch_req, |arena| {
         for i in 0..n {
             if opts.cancel.is_cancelled() {
@@ -479,7 +560,13 @@ where
     slot.next_item.store(0, Ordering::Relaxed);
     slot.exhausted.store(false, Ordering::Relaxed);
     slot.stop.store(false, Ordering::Relaxed);
-    slot.has_panic.store(false, Ordering::Relaxed);
+    if slot.has_panic.swap(false, Ordering::AcqRel) {
+        let mut guard = slot
+            .panic_payload
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
     slot.was_cancelled.store(false, Ordering::Relaxed);
     slot.allow_ecores.store(use_ecores, Ordering::Relaxed);
     // SAFETY: slot state is `SLOT_RESERVED` with `in_flight == 0`, so we have exclusive access.
@@ -493,6 +580,7 @@ where
             use_scratch_lanes: allow_budgeted_nesting,
             ecore_tail_reserve: if use_ecores { fast_lanes } else { 0 },
             scratch_req: opts.scratch_req,
+            priority: opts.priority,
             cancel: opts.cancel.clone(),
         };
     }
@@ -514,12 +602,13 @@ where
         }
     }
 
-    let _guard = SlotGuard {
+    let mut guard = SlotGuard {
         core,
         slot,
         slot_idx,
         priority: opts.priority,
         use_ecores,
+        released: false,
     };
 
     let fast_needed = num_chunks
@@ -538,7 +627,8 @@ where
         core.wake_ecore_workers(eff_needed);
     }
 
-    let _scheduler_scope = CurrentSchedulerGuard::enter(Arc::clone(core));
+    let (driver_lane_id, driver_is_fast) = current_thread_lane_for(core);
+    let _scheduler_scope = CurrentSchedulerGuard::enter_driver(Arc::clone(core));
     let min_driver_bytes = if allow_budgeted_nesting && opts.scratch_req.size_bytes() == 0 {
         0
     } else {
@@ -546,10 +636,12 @@ where
     };
     with_driver_arena(min_driver_bytes, opts.scratch_req, |arena| {
         let mut driver_items = 0u64;
+        let mut drive_spins = 0u32;
         loop {
             let (worked, items) = slot.try_run_one_chunk(0, true, arena);
             if worked {
                 driver_items += items as u64;
+                drive_spins = 0;
                 continue;
             }
             if slot.next_item.load(Ordering::Acquire) >= n || slot.stop.load(Ordering::Acquire) {
@@ -560,15 +652,21 @@ where
                 slot.stop.store(true, Ordering::Release);
                 break;
             }
-            std::hint::spin_loop();
+            if drive_spins < 256 {
+                std::hint::spin_loop();
+                drive_spins += 1;
+            } else {
+                thread::yield_now();
+            }
         }
 
         let mut spins = 0u32;
         while slot.in_flight_count() > 0 {
-            if opts.priority == JobPriority::Batch
+            if driver_is_fast
+                && opts.priority == JobPriority::Batch
                 && core.interactive_mask.load(Ordering::Acquire) != 0
             {
-                let helped = core.try_run_one_task(0, true, arena);
+                let helped = core.try_run_one_task(driver_lane_id, true, arena);
                 if helped > 0 {
                     driver_items += helped as u64;
                     continue;
@@ -588,13 +686,9 @@ where
         }
     });
 
-    let cancelled = slot.was_cancelled.load(Ordering::Acquire) || opts.cancel.is_cancelled();
-    let panic_err = if slot.has_panic.load(Ordering::Acquire) {
-        slot.panic_payload.lock().ok().and_then(|mut g| g.take())
-    } else {
-        None
-    };
-    drop(_guard);
+    let (slot_cancelled, panic_err) = guard.release_and_collect();
+    drop(guard);
+    let cancelled = slot_cancelled || opts.cancel.is_cancelled();
 
     if let Some(payload) = panic_err {
         resume_unwind(payload);
@@ -640,27 +734,68 @@ impl std::fmt::Debug for SchedulerPartition {
     }
 }
 
+/// Heap-owned table of [`SchedulerPartition`] entries whose self-referential `table_base`
+/// pointers remain provenance-valid across moves of the owning [`WorkScheduler`].
+pub(super) struct SchedulerPartitionTable {
+    ptr: NonNull<[SchedulerPartition]>,
+}
+
+// SAFETY: `SchedulerPartitionTable` exclusively owns an immutable `[SchedulerPartition]` slice,
+// and `SchedulerPartition` is `Send + Sync`.
+unsafe impl Send for SchedulerPartitionTable {}
+unsafe impl Sync for SchedulerPartitionTable {}
+
+impl Deref for SchedulerPartitionTable {
+    type Target = [SchedulerPartition];
+
+    #[inline]
+    fn deref(&self) -> &[SchedulerPartition] {
+        // SAFETY: `self.ptr` points to a live heap slice until `Drop`.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl Drop for SchedulerPartitionTable {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was produced by `Box::into_raw` and is exclusively owned by `self`.
+        unsafe {
+            drop(Box::from_raw(self.ptr.as_ptr()));
+        }
+    }
+}
+
 impl SchedulerPartition {
     pub(super) fn build_table(
         core: &Arc<SchedulerCore>,
         bg_lanes: usize,
         fast_only: bool,
-    ) -> Box<[Self]> {
+    ) -> SchedulerPartitionTable {
         // Keep a serial partition too. Lane limits must preserve backend capabilities.
-        let mut boxed: Box<[Self]> = (0..=bg_lanes)
-            .map(|idx| Self {
-                core: Arc::clone(core),
-                table_base: std::ptr::null(),
-                lanes: idx + 1,
-                fast_only,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let base = boxed.as_ptr();
-        for entry in boxed.iter_mut() {
-            entry.table_base = base;
+        let raw: *mut [Self] = Box::into_raw(
+            (0..=bg_lanes)
+                .map(|idx| Self {
+                    core: Arc::clone(core),
+                    table_base: std::ptr::null(),
+                    lanes: idx + 1,
+                    fast_only,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let len = raw.len();
+        let base: *mut Self = raw.cast::<Self>();
+        for i in 0..len {
+            // SAFETY: `i < len`, we exclusively own `raw`, and raw-pointer initialization avoids
+            // creating `&mut [Self]` that would invalidate `table_base` under Stacked/Tree Borrows.
+            unsafe {
+                let entry = base.add(i);
+                std::ptr::addr_of_mut!((*entry).table_base).write(base.cast_const());
+            }
         }
-        boxed
+        // SAFETY: `Box::into_raw` never returns null.
+        SchedulerPartitionTable {
+            ptr: unsafe { NonNull::new_unchecked(raw) },
+        }
     }
 
     #[inline]
@@ -736,7 +871,7 @@ impl ParallelBackend for SchedulerPartition {
             return;
         }
         let (buf, stride) = lane_storage(stack, effective_lanes);
-        let base = buf.as_mut_ptr() as usize;
+        let base = SyncMutPtr::new(buf.as_mut_ptr());
         let opts = if self.fast_only {
             DispatchOptions::from_ambient_fast()
         } else {
@@ -763,10 +898,7 @@ impl ParallelBackend for SchedulerPartition {
             // fallback only uses lane 0. Both ranges lie within buf and the
             // dispatch drains every callback before ending its borrow.
             let slice = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (base as *mut MaybeUninit<u8>).add(lo * stride),
-                    lanes * stride,
-                )
+                std::slice::from_raw_parts_mut(base.as_ptr().add(lo * stride), lanes * stride)
             };
             with_fission_budget(lanes, || f(i, exec, MemStack::new(slice)));
         });
@@ -839,8 +971,17 @@ impl ParallelBackend for SchedulerPartition {
 
 #[cfg(test)]
 mod tests {
+    use super::SLOTS_PER_LANE;
     use crate::scheduler::tests::test_policy;
-    use crate::scheduler::{DispatchOptions, WorkScheduler};
+    use crate::scheduler::{
+        CancelToken, Cancelled, DispatchOptions, JobPriority, WorkScheduler,
+        current_ambient_priority, is_ambient_cancelled, with_ambient_context,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn rapid_slot_reuse_5000_micro_barriers_zero_aba_or_hang() {
@@ -862,5 +1003,152 @@ mod tests {
             assert_eq!(buf[0], iter);
             assert_eq!(buf[15], iter + 15);
         }
+    }
+
+    #[test]
+    fn workers_inherit_slot_ambient_priority() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        let worker_runs = AtomicUsize::new(0);
+        scheduler
+            .par_for_each_with_options(
+                32,
+                DispatchOptions::interactive().with_grain(1),
+                |_, ctx| {
+                    assert_eq!(
+                        current_ambient_priority(),
+                        Some(JobPriority::Interactive),
+                        "lane {} must observe Interactive ambient priority",
+                        ctx.lane_id
+                    );
+                    if ctx.lane_id > 0 {
+                        worker_runs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_micros(100));
+                },
+            )
+            .unwrap();
+        assert!(
+            worker_runs.load(Ordering::Relaxed) > 0,
+            "expected at least one background worker to participate"
+        );
+
+        let batch_worker_runs = AtomicUsize::new(0);
+        scheduler
+            .par_for_each_with_options(
+                32,
+                DispatchOptions::batch(100).fast_only().with_grain(1),
+                |_, ctx| {
+                    assert_eq!(
+                        current_ambient_priority(),
+                        Some(JobPriority::Batch),
+                        "lane {} must observe Batch ambient priority",
+                        ctx.lane_id
+                    );
+                    if ctx.lane_id > 0 {
+                        batch_worker_runs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_micros(100));
+                },
+            )
+            .unwrap();
+        assert!(batch_worker_runs.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn cancelled_batch_driver_helping_interactive_job_does_not_leak_cancel() {
+        let scheduler = Arc::new(WorkScheduler::with_policy(test_policy(3, 0)));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let batch_token = CancelToken::flag(Arc::clone(&cancel_flag));
+
+        let batch_in_flight = Arc::new(AtomicBool::new(false));
+        let ui_started = Arc::new(AtomicBool::new(false));
+        let ui_saw_cancel = Arc::new(AtomicBool::new(false));
+        let ui_wrong_prio = Arc::new(AtomicBool::new(false));
+
+        let s_ui = Arc::clone(&scheduler);
+        let bif = Arc::clone(&batch_in_flight);
+        let cf = Arc::clone(&cancel_flag);
+        let us = Arc::clone(&ui_started);
+        let usc = Arc::clone(&ui_saw_cancel);
+        let uwp = Arc::clone(&ui_wrong_prio);
+
+        let ui_thread = thread::spawn(move || {
+            while !bif.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            cf.store(true, Ordering::Release);
+            us.store(true, Ordering::Release);
+            for _ in 0..8 {
+                s_ui.par_for_each_with_options(
+                    16,
+                    DispatchOptions::interactive().with_grain(1),
+                    |_, ctx| {
+                        if is_ambient_cancelled() || ctx.is_cancelled() {
+                            usc.store(true, Ordering::SeqCst);
+                        }
+                        if current_ambient_priority() != Some(JobPriority::Interactive) {
+                            uwp.store(true, Ordering::SeqCst);
+                        }
+                        thread::sleep(Duration::from_micros(50));
+                    },
+                )
+                .unwrap();
+            }
+        });
+
+        let res = with_ambient_context(JobPriority::Batch, batch_token.clone(), || {
+            scheduler.par_for_each_with_options(
+                16,
+                DispatchOptions::batch(100)
+                    .fast_only()
+                    .with_cancel(batch_token)
+                    .with_grain(1),
+                |_, ctx| {
+                    if ctx.lane_id > 0 {
+                        batch_in_flight.store(true, Ordering::Release);
+                        // Hold this worker briefly so the cancelled driver stays in its drain
+                        // loop and helps the concurrent Interactive job.
+                        thread::sleep(Duration::from_millis(5));
+                    } else {
+                        while !ui_started.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    }
+                },
+            )
+        });
+        assert_eq!(res, Err(Cancelled));
+        ui_thread.join().unwrap();
+
+        assert!(
+            !ui_saw_cancel.load(Ordering::SeqCst),
+            "cancelled Batch driver must never leak ambient cancellation into Interactive jobs"
+        );
+        assert!(
+            !ui_wrong_prio.load(Ordering::SeqCst),
+            "Interactive job must always observe Interactive ambient priority"
+        );
+    }
+
+    #[test]
+    fn repeated_panics_across_slot_reuse_never_drop_panic_payload() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        // Exceed `SLOTS_PER_LANE` to guarantee slots are repeatedly reused after panics.
+        for round in 0..(SLOTS_PER_LANE + 4) {
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                scheduler.par_for_each_indexed(16, JobPriority::Interactive, |i, _| {
+                    if i == round % 16 {
+                        panic!("round {round} panic");
+                    }
+                });
+            }));
+            assert!(res.is_err(), "panic in round {round} must not be swallowed");
+        }
+        // Verify slots remain healthy afterwards.
+        let sum: usize = scheduler
+            .par_map_indexed(32, JobPriority::Interactive, |i, _| i + 1)
+            .into_iter()
+            .sum();
+        assert_eq!(sum, (1..=32).sum::<usize>());
     }
 }

@@ -336,7 +336,13 @@ pub(super) fn ensure_arena_capacity(arena: &mut MemBuffer, req: StackReq) {
         StackReq::new_aligned::<u8>(req.size_bytes(), req.align_bytes().max(LANE_ALIGN));
     let check = MemStack::new(arena);
     if !check.can_hold(aligned_req) {
-        *arena = MemBuffer::new(aligned_req);
+        let prev_align = if arena.is_empty() {
+            LANE_ALIGN
+        } else {
+            (1usize << arena.as_ptr().addr().trailing_zeros()).clamp(LANE_ALIGN, 4096)
+        };
+        let grown = aligned_req.or(StackReq::new_aligned::<u8>(arena.len(), prev_align));
+        *arena = MemBuffer::new(grown);
     }
 }
 
@@ -398,22 +404,37 @@ pub(super) fn with_driver_arena<R>(
     f(guard.buf.as_mut().expect("active driver arena"))
 }
 
-pub(super) struct AmbientCancelGuard(Option<CancelToken>);
+pub(super) struct AmbientContextGuard {
+    prev_priority: Option<JobPriority>,
+    prev_cancel: Option<CancelToken>,
+}
 
-impl AmbientCancelGuard {
+impl AmbientContextGuard {
     #[inline]
-    pub(super) fn install(cancel: CancelToken) -> Self {
-        let prev = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
-        Self(Some(prev))
+    pub(super) fn install(priority: JobPriority, cancel: CancelToken) -> Self {
+        let prev_priority = THREAD_AMBIENT_PRIORITY.with(|p| p.replace(Some(priority)));
+        let prev_cancel = THREAD_AMBIENT_CANCEL.with(|c| c.replace(cancel));
+        Self {
+            prev_priority,
+            prev_cancel: Some(prev_cancel),
+        }
     }
 }
 
-impl Drop for AmbientCancelGuard {
+impl Drop for AmbientContextGuard {
     fn drop(&mut self) {
-        if let Some(tok) = self.0.take() {
+        THREAD_AMBIENT_PRIORITY.with(|p| p.set(self.prev_priority));
+        if let Some(tok) = self.prev_cancel.take() {
             THREAD_AMBIENT_CANCEL.with(|c| *c.borrow_mut() = tok);
         }
     }
+}
+
+/// Touch thread-local cancel storage eagerly during worker/scheduler setup so
+/// steady-state zero-allocation dispatches never pay first-touch TLS registration.
+#[inline]
+pub(super) fn touch_ambient_tls() {
+    let _ = THREAD_AMBIENT_CANCEL.with(|c| c.borrow().is_cancelled());
 }
 
 #[inline]
