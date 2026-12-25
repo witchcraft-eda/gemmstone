@@ -641,7 +641,7 @@ pub fn colamd_order<I: SparseIndex>(
     ))
 }
 
-pub(super) fn colamd_order_raw<I: SparseIndex>(
+pub(crate) fn colamd_order_raw<I: SparseIndex>(
     nrows: usize,
     ncols: usize,
     ptrs: &[I],

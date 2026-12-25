@@ -404,7 +404,7 @@ pub fn max_product_transversal_with_scratch<'s, T: KernelScalar, I: SparseIndex>
     let mut col_match = vec![UNMATCHED; n];
     let mut row_scale = vec![T::Real::ONE; n];
     let mut col_scale = vec![T::Real::ONE; n];
-    let structural_rank = max_product_transversal_into(
+    let structural_rank = max_product_transversal_into::<T, T::Real, I>(
         mat,
         &mut row_match,
         &mut col_match,
@@ -423,11 +423,11 @@ pub fn max_product_transversal_with_scratch<'s, T: KernelScalar, I: SparseIndex>
 
 type DualScales<'a, R> = (&'a mut [R], &'a mut [R]);
 
-fn max_product_transversal_into<T: KernelScalar, I: SparseIndex>(
+fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     row_match: &mut [usize],
     col_match: &mut [usize],
-    scales_out: Option<DualScales<'_, T::Real>>,
+    scales_out: Option<DualScales<'_, R>>,
     stack: &mut MemStack,
 ) -> Result<usize, SolveError> {
     let n = mat.nrows();
@@ -667,11 +667,11 @@ fn max_product_transversal_into<T: KernelScalar, I: SparseIndex>(
     //    subnormal/near-MAX columns would otherwise exceed `[R::MIN_POSITIVE, R::MAX]`).
     if let Some((row_scale, col_scale)) = scales_out {
         if non_empty_cols == 0 {
-            row_scale.fill(T::Real::ONE);
-            col_scale.fill(T::Real::ONE);
+            row_scale.fill(R::ONE);
+            col_scale.fill(R::ONE);
         } else {
-            let lo_bound = T::Real::MIN_POSITIVE.to_f64().ln() + 1.0;
-            let hi_bound = T::Real::MAX.to_f64().ln() - 1.0;
+            let lo_bound = R::MIN_POSITIVE.to_f64().ln() + 1.0;
+            let hi_bound = R::MAX.to_f64().ln() - 1.0;
             let mut min_lr = f64::INFINITY;
             let mut max_lr = f64::NEG_INFINITY;
             for &ui in u.iter() {
@@ -708,14 +708,14 @@ fn max_product_transversal_into<T: KernelScalar, I: SparseIndex>(
                 };
 
             for i in 0..n {
-                row_scale[i] = exp_div_clamped::<T::Real>(u[i] + shift, 1.0, 0);
+                row_scale[i] = exp_div_clamped::<R>(u[i] + shift, 1.0, 0);
             }
             for j in 0..n {
                 if col_max_frac[j] == 0.0 {
-                    col_scale[j] = T::Real::ONE;
+                    col_scale[j] = R::ONE;
                 } else {
                     col_scale[j] =
-                        exp_div_clamped::<T::Real>(v[j] - shift, col_max_frac[j], col_max_exp[j]);
+                        exp_div_clamped::<R>(v[j] - shift, col_max_frac[j], col_max_exp[j]);
                 }
             }
         }
@@ -1069,35 +1069,49 @@ pub(crate) fn btf_decompose_with_scratch<I: SparseIndex>(
     )
 }
 
-/// Value-aware BTF decomposition for an `n × n` CSC matrix view: runs `MC64` weighted
-/// maximum-product transversal so dominant physical entries sit on the BTF diagonal (completing
-/// any remaining unmatched slots structurally when pre-allocated `0.0` stamp slots exist),
-/// followed by iterative Tarjan SCCs over the full CSC pattern.
+/// Value-aware BTF / transversal analysis for an `n × n` CSC matrix view: runs `MC64` weighted
+/// maximum-product transversal and computes dual equilibration scales `(row_scale, col_scale)`
+/// (completing any remaining unmatched slots structurally when pre-allocated `0.0` stamp slots exist).
+///
+/// When `use_btf` is `true`, decomposes into strongly connected Tarjan BTF blocks; when `false`,
+/// places the MC64-matched rows directly on the diagonal of a single full `n × n` block.
 pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
+    use_btf: bool,
     stack: &mut MemStack,
-) -> Result<BtfDecomposition, SolveError> {
+) -> Result<(BtfDecomposition, Vec<f64>, Vec<f64>), SolveError> {
     let n = mat.nrows();
     if mat.ncols() != n {
         return Err(SolveError::NonSquare);
     }
     if n == 0 {
-        return Ok(BtfDecomposition {
-            row_perm: Vec::new(),
-            col_perm: Vec::new(),
-            block_offsets: vec![0],
-            structural_rank: 0,
-            num_singletons: 0,
-        });
+        return Ok((
+            BtfDecomposition {
+                row_perm: Vec::new(),
+                col_perm: Vec::new(),
+                block_offsets: vec![0],
+                structural_rank: 0,
+                num_singletons: 0,
+            },
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     let ptrs = mat.ptrs();
     let indices = mat.indices();
     let (mut row_match, stack) = stack.make_with::<usize>(n, |_| UNMATCHED);
     let (mut col_match, stack) = stack.make_with::<usize>(n, |_| UNMATCHED);
+    let mut row_scale = vec![1.0_f64; n];
+    let mut col_scale = vec![1.0_f64; n];
 
-    let weighted_rank =
-        max_product_transversal_into(mat, &mut row_match, &mut col_match, None, stack)?;
+    let weighted_rank = max_product_transversal_into::<T, f64, I>(
+        mat,
+        &mut row_match,
+        &mut col_match,
+        Some((&mut row_scale, &mut col_scale)),
+        stack,
+    )?;
     let structural_rank = if weighted_rank < n {
         let (mut cheap_ptr, sub_stack) = stack.make_with::<usize>(n, |c| ptrs[c].to_usize());
         augment_unmatched_structural(
@@ -1113,15 +1127,44 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
         weighted_rank
     };
 
-    Ok(tarjan_btf_from_matching(
-        n,
-        ptrs,
-        indices,
-        &mut row_match,
-        &col_match,
-        structural_rank,
-        stack,
-    ))
+    let btf = if use_btf {
+        tarjan_btf_from_matching(
+            n,
+            ptrs,
+            indices,
+            &mut row_match,
+            &col_match,
+            structural_rank,
+            stack,
+        )
+    } else {
+        if structural_rank < n {
+            let (mut free_rows, _) = stack.make_with::<usize>(n, |_| 0);
+            let mut free_len = 0usize;
+            for (r, &m) in row_match.iter().enumerate() {
+                if m == UNMATCHED {
+                    free_rows[free_len] = r;
+                    free_len += 1;
+                }
+            }
+            let mut free_idx = 0usize;
+            for slot in col_match.iter_mut() {
+                if *slot == UNMATCHED {
+                    *slot = free_rows[free_idx];
+                    free_idx += 1;
+                }
+            }
+        }
+        BtfDecomposition {
+            row_perm: col_match.to_vec(),
+            col_perm: (0..n).collect(),
+            block_offsets: vec![0, n],
+            structural_rank,
+            num_singletons: usize::from(n == 1),
+        }
+    };
+
+    Ok((btf, row_scale, col_scale))
 }
 
 #[cfg(test)]

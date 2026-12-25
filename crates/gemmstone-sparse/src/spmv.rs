@@ -8,8 +8,14 @@ use gemmstone_core::{
     Complex, KernelReal, KernelScalar, MatrixView, MatrixViewMut, ProductAccumulator, VectorView,
     VectorViewMut,
 };
-use gemmstone_core::{ConjTrans, Executor};
+use gemmstone_core::{ConjTrans, Executor, MemStack, StackReq};
 use gemmstone_kernels::Accum;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+/// Minimum CSR nonzeros to engage multi-lane parallel row SpMV.
+const PARALLEL_SPMV_MIN_NNZ: usize = 16_384;
+/// Minimum CSR rows to engage multi-lane parallel row SpMV.
+const PARALLEL_SPMV_MIN_ROWS: usize = 256;
 
 #[inline(always)]
 fn apply_conj<T: KernelScalar>(x: T, conj: bool) -> T {
@@ -100,7 +106,10 @@ pub fn spmv<T: KernelScalar, I: SparseIndex>(
     spmv_with_executor(a, trans, x, y, accum, alpha, Executor::Seq)
 }
 
-pub(crate) fn spmv_with_executor<T: KernelScalar, I: SparseIndex>(
+/// Compute `y = alpha * op(A) * x` (`Accum::Replace`) or `y += alpha * op(A) * x` (`Accum::Add`)
+/// using the supplied [`Executor`] for cooperative cancellation and deterministic multi-lane
+/// row-major (`CSR`, or transposed `CSC`) parallel SpMV.
+pub fn spmv_with_executor<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,
     x: VectorView<'_, T>,
@@ -134,13 +143,31 @@ pub fn spmv_real_complex<R: KernelReal + gemmstone_core::Coordinate, I: SparseIn
     accum: Accum,
     alpha: Complex<R>,
 ) -> Result<(), SolveError> {
+    spmv_real_complex_with_executor(a, trans, x, y, accum, alpha, Executor::Seq)
+}
+
+/// Executor-aware version of [`spmv_real_complex`] supporting cooperative cancellation and
+/// parallel row-major execution.
+pub fn spmv_real_complex_with_executor<
+    R: KernelReal + gemmstone_core::Coordinate,
+    I: SparseIndex,
+>(
+    a: CompressedView<'_, R, I>,
+    trans: ConjTrans,
+    x: VectorView<'_, Complex<R>>,
+    y: VectorViewMut<'_, Complex<R>>,
+    accum: Accum,
+    alpha: Complex<R>,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    exec.check_cancelled()?;
     spmv_impl(
         oriented(a, trans),
         x,
         y,
         accum,
         alpha,
-        Executor::Seq,
+        exec,
         |v| Complex::from_cartesian(v, R::ZERO),
         |v, x, y| {
             Complex::from_cartesian(
@@ -152,6 +179,84 @@ pub fn spmv_real_complex<R: KernelReal + gemmstone_core::Coordinate, I: SparseIn
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spmv_csr_parallel_chunk<
+    A: KernelScalar<Real = T::Real>,
+    T: KernelScalar,
+    I: SparseIndex,
+    F: Fn(A, T, T) -> T + Sync,
+>(
+    a: CompressedView<'_, A, I>,
+    x: VectorView<'_, T>,
+    y_chunk: &mut [T],
+    row_start: usize,
+    min_chunk_rows: usize,
+    alpha: T,
+    unit_alpha: bool,
+    mul_add: &F,
+    cancelled: &AtomicBool,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) {
+    if cancelled.load(AtomicOrdering::Relaxed) {
+        return;
+    }
+    if exec.lanes() > 1 && y_chunk.len() > min_chunk_rows {
+        let mid = y_chunk.len() / 2;
+        let (lo, hi) = y_chunk.split_at_mut(mid);
+        exec.join(
+            stack,
+            |e, s| {
+                spmv_csr_parallel_chunk(
+                    a,
+                    x,
+                    lo,
+                    row_start,
+                    min_chunk_rows,
+                    alpha,
+                    unit_alpha,
+                    mul_add,
+                    cancelled,
+                    e,
+                    s,
+                );
+            },
+            |e, s| {
+                spmv_csr_parallel_chunk(
+                    a,
+                    x,
+                    hi,
+                    row_start + mid,
+                    min_chunk_rows,
+                    alpha,
+                    unit_alpha,
+                    mul_add,
+                    cancelled,
+                    e,
+                    s,
+                );
+            },
+        );
+        return;
+    }
+    for (off, dst) in y_chunk.iter_mut().enumerate() {
+        if off % 256 == 0 && (cancelled.load(AtomicOrdering::Relaxed) || exec.is_cancelled()) {
+            cancelled.store(true, AtomicOrdering::Relaxed);
+            return;
+        }
+        let (cols, vals) = a.lane(row_start + off);
+        let mut sum = T::ZERO;
+        for (&c, &v) in cols.iter().zip(vals) {
+            sum = mul_add(v, x[c.to_usize()], sum);
+        }
+        *dst += if unit_alpha {
+            sum
+        } else {
+            KernelScalar::mul_fast(alpha, sum)
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, A, I>,
     x: VectorView<'_, T>,
@@ -160,7 +265,7 @@ fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
     alpha: T,
     exec: Executor<'_>,
     lift: impl Fn(A) -> T,
-    mul_add: impl Fn(A, T, T) -> T,
+    mul_add: impl Fn(A, T, T) -> T + Sync,
 ) -> Result<(), SolveError> {
     let (op_rows, op_cols) = a.shape();
     if x.len() != op_cols {
@@ -205,6 +310,33 @@ fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
     let unit_alpha = alpha == T::ONE;
     match a.major() {
         Major::Row => {
+            if exec.lanes() > 1
+                && !exec.is_in_parallel_scope()
+                && a.nnz() >= PARALLEL_SPMV_MIN_NNZ
+                && op_rows >= PARALLEL_SPMV_MIN_ROWS
+                && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0
+                && let Some(y_slice) = y.as_mut_slice()
+            {
+                let min_chunk_rows = (op_rows / (exec.lanes() * 4)).clamp(64, 2048);
+                let cancelled = AtomicBool::new(false);
+                spmv_csr_parallel_chunk(
+                    a,
+                    x,
+                    y_slice,
+                    0,
+                    min_chunk_rows,
+                    alpha,
+                    unit_alpha,
+                    &mul_add,
+                    &cancelled,
+                    exec,
+                    MemStack::new(&mut []),
+                );
+                if cancelled.load(AtomicOrdering::Relaxed) {
+                    return Err(SolveError::Cancelled);
+                }
+                return Ok(());
+            }
             for r in 0..op_rows {
                 if r % 128 == 0 {
                     exec.check_cancelled()?;
@@ -256,7 +388,9 @@ pub fn spmm<T: KernelScalar, I: SparseIndex>(
     spmm_with_executor(a, trans, x, y, accum, alpha, Executor::Seq)
 }
 
-pub(crate) fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
+/// Compute `Y = alpha * op(A) * X` (`Accum::Replace`) or `Y += alpha * op(A) * X` (`Accum::Add`)
+/// using the supplied [`Executor`].
+pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,
     x: MatrixView<'_, T>,

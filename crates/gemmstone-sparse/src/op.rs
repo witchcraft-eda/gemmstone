@@ -1,6 +1,6 @@
 //! Linear operator (`LinOp<T>`) and preconditioner (`Preconditioner<T>`) abstractions
 //! shared by Krylov solvers (`Cg`, `Gmres`, `BiCgStab`).
-use crate::compressed::{CompressedMat, CompressedView, Major};
+use crate::compressed::{CompressedMat, CompressedView, Major, PatternValues};
 use crate::index::SparseIndex;
 
 use crate::spmv::{spmm_with_executor, spmv_with_executor};
@@ -69,6 +69,57 @@ impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedMat<T, I> {
     #[inline]
     fn ncols(&self) -> usize {
         self.ncols()
+    }
+
+    #[inline]
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), gemmstone_core::SolveError> {
+        self.as_view().apply(x, y, accum, alpha, exec, stack)
+    }
+
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        _stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        spmv_with_executor(self.as_view(), trans, x, y, accum, alpha, exec)
+    }
+
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        x: MatrixView<'_, T>,
+        y: MatrixViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        _stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        spmm_with_executor(self.as_view(), trans, x, y, accum, alpha, exec)
+    }
+}
+
+impl<T: KernelScalar, I: SparseIndex> LinOp<T> for PatternValues<'_, T, I> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.pattern().nrows()
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.pattern().ncols()
     }
 
     #[inline]

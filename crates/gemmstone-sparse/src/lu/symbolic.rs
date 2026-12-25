@@ -271,6 +271,8 @@ impl<I: SparseIndex> BlockSymbolic<I> {
     }
 }
 
+type EquilibrationScales = (Arc<[f64]>, Arc<[f64]>);
+
 /// Persistent symbolic analysis result shared across numeric factorizations and solves.
 #[derive(Clone, Debug)]
 pub struct SymbolicLu<I: SparseIndex = usize> {
@@ -300,6 +302,9 @@ pub struct SymbolicLu<I: SparseIndex = usize> {
     pub(crate) off_ptrs: Arc<[usize]>,
     pub(crate) off_rows: Arc<[I]>,
     pub(crate) off_src_indices: Arc<[usize]>,
+    /// Optional MC64 dual equilibration scales `(row_scale, col_scale)` retained from
+    /// [`SymbolicLu::analyze_matrix`].
+    mc64_scales: Option<EquilibrationScales>,
 }
 
 impl<I: SparseIndex> SymbolicLu<I> {
@@ -391,6 +396,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             off_ptrs: vec![0].into(),
             off_rows: Vec::new().into(),
             off_src_indices: Vec::new().into(),
+            mc64_scales: None,
         }
     }
 
@@ -455,14 +461,15 @@ impl<I: SparseIndex> SymbolicLu<I> {
             block_offsets,
             structural_rank,
             num_singletons,
+            None,
             stack,
         )
     }
 
-    /// Value-aware Stage 1 analysis of a square `CSC` matrix view: uses [`crate::lu::max_product_transversal`]
-    /// (`MC64`) during BTF matching so dominant physical stamps sit directly on the BTF diagonal
-    /// instead of tiny `Gmin` leakage entries, eliminating unnecessary dynamic repivoting during
-    /// [`crate::lu::SparseLu::refactor`].
+    /// Value-aware Stage 1 analysis of a square `CSC` matrix view: runs [`crate::lu::max_product_transversal`]
+    /// (`MC64`) whether `options.use_btf` is `true` or `false` so dominant physical entries sit
+    /// directly on the diagonal instead of tiny leakage entries, and retains the resulting MC64
+    /// dual row/column equilibration scales ([`Self::row_equilibration`], [`Self::col_equilibration`]).
     pub fn analyze_matrix<'s, T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: SymbolicLuOptions,
@@ -489,7 +496,9 @@ impl<I: SparseIndex> SymbolicLu<I> {
         let nnz = mat.nnz();
         let coordinates = mat.to_pattern();
         if n == 0 {
-            return Ok(Self::empty_plan(coordinates, options));
+            let mut plan = Self::empty_plan(coordinates, options);
+            plan.mc64_scales = Some((Vec::new().into(), Vec::new().into()));
+            return Ok(plan);
         }
 
         let req = Self::analyze_matrix_scratch_req(n, nnz, exec);
@@ -498,25 +507,8 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
         let ptrs = mat.ptrs();
         let indices = mat.indices();
-        let (row_perm, col_perm_usize, block_offsets, structural_rank, num_singletons) =
-            if options.use_btf {
-                let btf = btf_decompose_weighted_with_scratch(mat, stack)?;
-                (
-                    btf.row_perm,
-                    btf.col_perm,
-                    btf.block_offsets,
-                    btf.structural_rank,
-                    btf.num_singletons,
-                )
-            } else {
-                (
-                    (0..n).collect(),
-                    (0..n).collect(),
-                    vec![0, n],
-                    n,
-                    usize::from(n == 1),
-                )
-            };
+        let (btf, row_scale, col_scale) =
+            btf_decompose_weighted_with_scratch(mat, options.use_btf, stack)?;
 
         Self::build_from_btf(
             exec.kernel_thresholds().supernode_min_cols,
@@ -526,11 +518,12 @@ impl<I: SparseIndex> SymbolicLu<I> {
             ptrs,
             indices,
             options,
-            row_perm,
-            col_perm_usize,
-            block_offsets,
-            structural_rank,
-            num_singletons,
+            btf.row_perm,
+            btf.col_perm,
+            btf.block_offsets,
+            btf.structural_rank,
+            btf.num_singletons,
+            Some((row_scale.into(), col_scale.into())),
             stack,
         )
     }
@@ -549,6 +542,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         block_offsets: Vec<usize>,
         structural_rank: usize,
         num_singletons: usize,
+        mc64_scales: Option<EquilibrationScales>,
         stack: &mut MemStack,
     ) -> Result<Self, SolveError> {
         let num_blocks = block_offsets.len() - 1;
@@ -783,6 +777,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             off_ptrs: off_ptrs.into(),
             off_rows: off_rows.into(),
             off_src_indices: off_src_indices.into(),
+            mc64_scales,
         })
     }
 
@@ -910,6 +905,20 @@ impl<I: SparseIndex> SymbolicLu<I> {
     #[inline]
     pub fn inv_col_perm(&self) -> &[I] {
         &self.inv_col_perm
+    }
+
+    /// Dual MC64 row equilibration multipliers (`len == nrows()`), present when constructed via
+    /// [`Self::analyze_matrix`] / [`Self::from_matrix`] / [`Self::from_matrix_with_options`].
+    #[inline]
+    pub fn row_equilibration(&self) -> Option<&[f64]> {
+        self.mc64_scales.as_ref().map(|(r, _)| r.as_ref())
+    }
+
+    /// Dual MC64 column equilibration multipliers (`len == nrows()`), present when constructed via
+    /// [`Self::analyze_matrix`] / [`Self::from_matrix`] / [`Self::from_matrix_with_options`].
+    #[inline]
+    pub fn col_equilibration(&self) -> Option<&[f64]> {
+        self.mc64_scales.as_ref().map(|(_, c)| c.as_ref())
     }
 
     /// Per-lane Gilbert-Peierls + supernodal `SME2` frontal panel workspace requirement for

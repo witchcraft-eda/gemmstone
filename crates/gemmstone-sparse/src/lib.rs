@@ -49,7 +49,9 @@ pub use cholesky::{
     SparseLdltRef, SparseLdltWorkspace, SymbolicCholesky, compressed_hermitian_norm_1,
     compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
 };
-pub use compressed::{CompressedMat, CompressedPattern, CompressedView, Major, PatternValues};
+pub use compressed::{
+    CompressedIter, CompressedMat, CompressedPattern, CompressedView, Major, PatternValues,
+};
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, PatternBuilder, StampMap, StampSlot};
 pub use gemmstone_core::{
@@ -79,7 +81,10 @@ pub use lu::{
 };
 pub use op::{IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner};
 pub use qr::SparseQr;
-pub use spmv::{spmm, spmv, spmv_real_complex};
+pub use spmv::{
+    spmm, spmm_with_executor, spmv, spmv_real_complex, spmv_real_complex_with_executor,
+    spmv_with_executor,
+};
 
 #[cfg(test)]
 mod tests;

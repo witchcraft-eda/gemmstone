@@ -4,15 +4,16 @@
 //! Transposing flips [`Major::Col`] <-> [`Major::Row`] in O(1) with zero copying.
 use crate::coo::StampSlot;
 use crate::index::SparseIndex;
-use gemmstone_core::{KernelScalar, SolveError, StructureError};
+use gemmstone_core::{Arithmetic, KernelScalar, MatrixView, SolveError, StructureError, Zero};
 use gemmstone_matrix::Mat;
+use std::iter::FusedIterator;
 use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 
 pub use gemmstone_core::Major;
 
 /// Validated, immutable CSC or CSR sparsity pattern with strictly sorted, duplicate-free lanes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct CompressedPattern<I: SparseIndex = usize> {
     major: Major,
     nrows: usize,
@@ -20,6 +21,18 @@ pub struct CompressedPattern<I: SparseIndex = usize> {
     ptrs: Arc<[I]>,
     indices: Arc<[I]>,
     pattern_hash: u128,
+}
+
+impl<I: SparseIndex> PartialEq for CompressedPattern<I> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.major == other.major
+            && self.nrows == other.nrows
+            && self.ncols == other.ncols
+            && self.pattern_hash == other.pattern_hash
+            && (Arc::ptr_eq(&self.ptrs, &other.ptrs) || *self.ptrs == *other.ptrs)
+            && (Arc::ptr_eq(&self.indices, &other.indices) || *self.indices == *other.indices)
+    }
 }
 
 #[inline]
@@ -261,6 +274,63 @@ impl<I: SparseIndex> CompressedPattern<I> {
             pattern_hash: self.pattern_hash,
         }
     }
+
+    /// Convert this pattern to the requested storage orientation (`Major::Col` for CSC,
+    /// `Major::Row` for CSR) while preserving the logical `(row, col)` coordinates.
+    ///
+    /// When the pattern is already stored in `major`, clones the shared `Arc` buffers in O(1).
+    /// Otherwise performs an O(`nrows + ncols + nnz`) counting transpose producing strictly sorted
+    /// lanes.
+    pub fn to_major(&self, major: Major) -> Result<Self, StructureError> {
+        if self.major == major {
+            return Ok(self.clone());
+        }
+        let src_major = self.major_dim();
+        let dst_major = self.minor_dim();
+        let nnz = self.nnz();
+
+        let mut counts = vec![0usize; dst_major];
+        for &minor in self.indices.iter() {
+            counts[minor.to_usize()] += 1;
+        }
+        let mut dst_ptrs = Vec::with_capacity(dst_major + 1);
+        dst_ptrs.push(I::zero());
+        let mut acc = 0usize;
+        for &c in &counts {
+            acc += c;
+            dst_ptrs.push(I::try_from_usize(acc).ok_or(StructureError::IndexOverflow)?);
+        }
+        let mut cursor: Vec<usize> = dst_ptrs[..dst_major].iter().map(|p| p.to_usize()).collect();
+        let mut dst_indices = vec![I::zero(); nnz];
+        for lane in 0..src_major {
+            let lane_i = I::try_from_usize(lane).ok_or(StructureError::IndexOverflow)?;
+            for &minor in self.lane_indices(lane) {
+                let dst_lane = minor.to_usize();
+                let pos = cursor[dst_lane];
+                dst_indices[pos] = lane_i;
+                cursor[dst_lane] = pos + 1;
+            }
+        }
+        Ok(Self::from_validated(
+            major,
+            self.nrows,
+            self.ncols,
+            dst_ptrs,
+            dst_indices,
+        ))
+    }
+
+    /// Convert this pattern to CSC (`Major::Col`), sharing storage in O(1) if already CSC.
+    #[inline]
+    pub fn to_csc(&self) -> Result<Self, StructureError> {
+        self.to_major(Major::Col)
+    }
+
+    /// Convert this pattern to CSR (`Major::Row`), sharing storage in O(1) if already CSR.
+    #[inline]
+    pub fn to_csr(&self) -> Result<Self, StructureError> {
+        self.to_major(Major::Row)
+    }
 }
 
 /// Owned compressed sparse matrix (CSC or CSR) with an immutable pattern and mutable values.
@@ -359,6 +429,38 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
         &mut self.values
     }
 
+    /// Simultaneously borrow the immutable sparsity pattern and mutable value slice without
+    /// cloning the pattern.
+    #[inline]
+    pub fn pattern_and_values_mut(&mut self) -> (&CompressedPattern<I>, &mut [T]) {
+        (&self.pattern, &mut self.values)
+    }
+
+    /// Look up the stored value at logical coordinate `(row, col)` in O(`log deg`), returning
+    /// `None` if `(row, col)` is out of bounds or structurally absent.
+    #[inline]
+    pub fn get(&self, row: usize, col: usize) -> Option<&T> {
+        self.as_view().get(row, col)
+    }
+
+    /// Mutably look up the stored value at logical coordinate `(row, col)` in O(`log deg`),
+    /// returning `None` if `(row, col)` is out of bounds or structurally absent.
+    #[inline]
+    pub fn get_mut(&mut self, row: usize, col: usize) -> Option<&mut T> {
+        let (lane, minor) = match self.pattern.major {
+            Major::Col => (col, row),
+            Major::Row => (row, col),
+        };
+        let offset = self.pattern.find_offset(lane, minor)?;
+        self.values.get_mut(offset)
+    }
+
+    /// Iterate over all stored `(row, col, &value)` entries in compressed storage order.
+    #[inline]
+    pub fn iter(&self) -> CompressedIter<'_, T, I> {
+        self.as_view().iter()
+    }
+
     /// Zero all numerical entries without altering the sparsity pattern or reallocating.
     #[inline]
     pub fn fill_zero(&mut self)
@@ -366,6 +468,247 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
         T: KernelScalar,
     {
         self.values.fill(T::ZERO);
+    }
+
+    /// Replace every stored entry with its complex conjugate in place (a no-op for real scalars).
+    #[inline]
+    pub fn conjugate(&mut self)
+    where
+        T: KernelScalar,
+    {
+        if !T::IS_REAL {
+            for v in &mut self.values {
+                *v = v.conj();
+            }
+        }
+    }
+
+    /// Return a conjugated copy sharing the same immutable sparsity pattern.
+    pub fn conjugated(&self) -> Self
+    where
+        T: KernelScalar,
+    {
+        let mut copy = self.clone();
+        copy.conjugate();
+        copy
+    }
+
+    /// Scale all stored entries in place by `alpha` (`self *= alpha`).
+    #[inline]
+    pub fn scale(&mut self, alpha: T)
+    where
+        T: KernelScalar,
+    {
+        for v in &mut self.values {
+            *v = KernelScalar::mul_fast(alpha, *v);
+        }
+    }
+
+    /// In-place same-pattern accumulation `self += alpha * other` with zero heap allocations.
+    ///
+    /// Rejects orientation mismatches with [`StructureError::WrongMajor`] and structural
+    /// mismatches with [`StructureError::PatternMismatch`].
+    pub fn axpy(&mut self, alpha: T, other: CompressedView<'_, T, I>) -> Result<(), StructureError>
+    where
+        T: KernelScalar,
+    {
+        if other.major != self.pattern.major {
+            return Err(StructureError::WrongMajor {
+                expected: self.pattern.major,
+                actual: other.major,
+            });
+        }
+        if !other.matches_pattern(&self.pattern) {
+            return Err(StructureError::PatternMismatch);
+        }
+        for (dst, &src) in self.values.iter_mut().zip(other.values) {
+            *dst = Arithmetic::mul_add(alpha, src, *dst);
+        }
+        Ok(())
+    }
+
+    /// In-place diagonal equilibration `A <- diag(row_scale) * A * diag(col_scale)`.
+    pub fn scale_rows_cols(
+        &mut self,
+        row_scale: &[T::Real],
+        col_scale: &[T::Real],
+    ) -> Result<(), SolveError>
+    where
+        T: KernelScalar,
+    {
+        if row_scale.len() != self.nrows() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.nrows(), 1),
+                actual: (row_scale.len(), 1),
+            });
+        }
+        if col_scale.len() != self.ncols() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.ncols(), 1),
+                actual: (col_scale.len(), 1),
+            });
+        }
+        match self.pattern.major {
+            Major::Col => {
+                for (col, &cs) in col_scale.iter().enumerate() {
+                    let range = self.pattern.lane_range(col);
+                    let rows = &self.pattern.indices[range.clone()];
+                    let vals = &mut self.values[range];
+                    for (&r, v) in rows.iter().zip(vals.iter_mut()) {
+                        *v = v.scale(row_scale[r.to_usize()] * cs);
+                    }
+                }
+            }
+            Major::Row => {
+                for (row, &rs) in row_scale.iter().enumerate() {
+                    let range = self.pattern.lane_range(row);
+                    let cols = &self.pattern.indices[range.clone()];
+                    let vals = &mut self.values[range];
+                    for (&c, v) in cols.iter().zip(vals.iter_mut()) {
+                        *v = v.scale(rs * col_scale[c.to_usize()]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert to the requested storage orientation (`Major::Col` for CSC, `Major::Row` for CSR),
+    /// preserving logical `(row, col)` entries.
+    #[inline]
+    pub fn to_major(&self, major: Major) -> Result<Self, StructureError>
+    where
+        T: Copy,
+    {
+        self.as_view().to_major(major)
+    }
+
+    /// Convert this matrix to CSC (`Major::Col`).
+    #[inline]
+    pub fn to_csc(&self) -> Result<Self, StructureError>
+    where
+        T: Copy,
+    {
+        self.as_view().to_csc()
+    }
+
+    /// Convert this matrix to CSR (`Major::Row`).
+    #[inline]
+    pub fn to_csr(&self) -> Result<Self, StructureError>
+    where
+        T: Copy,
+    {
+        self.as_view().to_csr()
+    }
+
+    /// Return `self + shift * I` for a square sparse matrix, inserting any missing diagonal
+    /// positions while preserving storage orientation.
+    #[inline]
+    pub fn add_diag(&self, shift: T) -> Result<Self, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.as_view().add_diag(shift)
+    }
+
+    /// Compute the general-pattern sparse linear combination `alpha * self + beta * other`,
+    /// preserving `self`'s orientation (converting `other` if its orientation differs).
+    #[inline]
+    pub fn try_add(
+        &self,
+        alpha: T,
+        other: CompressedView<'_, T, I>,
+        beta: T,
+    ) -> Result<Self, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.as_view().try_add(alpha, other, beta)
+    }
+
+    /// Compute the sparse matrix product `self * rhs` (SpGEMM) in `self`'s storage orientation.
+    #[inline]
+    pub fn try_mul(&self, rhs: CompressedView<'_, T, I>) -> Result<Self, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.as_view().try_mul(rhs)
+    }
+
+    /// Construct a sparse matrix from a dense [`MatrixView`], retaining all nonzero entries.
+    pub fn from_dense(view: MatrixView<'_, T>, major: Major) -> Result<Self, SolveError>
+    where
+        T: KernelScalar,
+    {
+        Self::from_dense_with_tol(view, major, T::Real::ZERO)
+    }
+
+    /// Construct a sparse matrix from a dense [`MatrixView`], retaining entries with `|v| > drop_tol`
+    /// (and all non-finite entries).
+    pub fn from_dense_with_tol(
+        view: MatrixView<'_, T>,
+        major: Major,
+        drop_tol: T::Real,
+    ) -> Result<Self, SolveError>
+    where
+        T: KernelScalar,
+    {
+        if !drop_tol.is_finite() || drop_tol < T::Real::ZERO {
+            return Err(SolveError::InvalidOption {
+                name: "drop_tol",
+                requirement: "finite and nonnegative",
+            });
+        }
+        let (nrows, ncols) = view.shape();
+        if nrows > I::MAX_USIZE
+            || ncols > I::MAX_USIZE
+            || nrows.checked_add(1).is_none()
+            || ncols.checked_add(1).is_none()
+        {
+            return Err(StructureError::IndexOverflow.into());
+        }
+        let (major_dim, minor_dim) = match major {
+            Major::Col => (ncols, nrows),
+            Major::Row => (nrows, ncols),
+        };
+        let mut ptrs = Vec::with_capacity(major_dim + 1);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        ptrs.push(I::zero());
+
+        for lane in 0..major_dim {
+            for minor in 0..minor_dim {
+                let (r, c) = match major {
+                    Major::Col => (minor, lane),
+                    Major::Row => (lane, minor),
+                };
+                let val = view[(r, c)];
+                let keep = if drop_tol == T::Real::ZERO {
+                    val != T::ZERO
+                } else {
+                    let mag = val.abs();
+                    !mag.is_finite() || mag > drop_tol
+                };
+                if keep {
+                    indices.push(I::try_from_usize(minor).ok_or(StructureError::IndexOverflow)?);
+                    values.push(val);
+                }
+            }
+            ptrs.push(I::try_from_usize(values.len()).ok_or(StructureError::IndexOverflow)?);
+        }
+
+        let pattern = CompressedPattern::from_validated(major, nrows, ncols, ptrs, indices);
+        Ok(Self { pattern, values })
+    }
+
+    /// Fallibly materialize into a dense [`Mat<T>`], returning an error on allocation/layout
+    /// overflow rather than panicking.
+    #[inline]
+    pub fn try_to_dense(&self) -> Result<Mat<T>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        self.as_view().try_to_dense()
     }
 
     /// Accumulate `delta` into a pre-compiled [`StampSlot`] in O(1) without searching.
@@ -594,6 +937,387 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
         (&self.indices[start..end], &self.values[start..end])
     }
 
+    /// Binary search for `(lane, minor)` in this sorted view, returning its flat value offset.
+    #[inline]
+    pub fn find_offset(self, lane: usize, minor: usize) -> Option<usize> {
+        if lane >= self.major_dim() {
+            return None;
+        }
+        let target = I::try_from_usize(minor)?;
+        let start = self.ptrs[lane].to_usize();
+        let end = self.ptrs[lane + 1].to_usize();
+        let pos = self.indices[start..end].binary_search(&target).ok()?;
+        Some(start + pos)
+    }
+
+    /// Look up the stored value at logical coordinate `(row, col)` in O(`log deg`), returning
+    /// `None` if `(row, col)` is out of bounds or structurally absent.
+    #[inline]
+    pub fn get(self, row: usize, col: usize) -> Option<&'a T> {
+        let (lane, minor) = match self.major {
+            Major::Col => (col, row),
+            Major::Row => (row, col),
+        };
+        let offset = self.find_offset(lane, minor)?;
+        self.values.get(offset)
+    }
+
+    /// Iterate over all stored `(row, col, &value)` entries in compressed storage order.
+    #[inline]
+    pub fn iter(self) -> CompressedIter<'a, T, I> {
+        let mut iter = CompressedIter {
+            major: self.major,
+            ptrs: self.ptrs,
+            indices: self.indices,
+            values: self.values,
+            lane: 0,
+            pos: 0,
+            lane_end: 0,
+            num_lanes: self.major_dim(),
+        };
+        iter.advance_to_nonempty_lane();
+        iter
+    }
+
+    /// Convert this view to an owned [`CompressedMat`] with the requested storage orientation
+    /// (`Major::Col` for CSC, `Major::Row` for CSR), preserving logical `(row, col)` entries.
+    pub fn to_major(self, major: Major) -> Result<CompressedMat<T, I>, StructureError>
+    where
+        T: Copy,
+    {
+        if self.major == major {
+            return Ok(CompressedMat {
+                pattern: self.to_pattern(),
+                values: self.values.to_vec(),
+            });
+        }
+        let src_major = self.major_dim();
+        let dst_major = self.minor_dim();
+        let nnz = self.nnz();
+
+        let mut counts = vec![0usize; dst_major];
+        for &minor in self.indices.iter() {
+            counts[minor.to_usize()] += 1;
+        }
+        let mut dst_ptrs = Vec::with_capacity(dst_major + 1);
+        dst_ptrs.push(I::zero());
+        let mut acc = 0usize;
+        for &c in &counts {
+            acc += c;
+            dst_ptrs.push(I::try_from_usize(acc).ok_or(StructureError::IndexOverflow)?);
+        }
+        let mut cursor: Vec<usize> = dst_ptrs[..dst_major].iter().map(|p| p.to_usize()).collect();
+        let mut dst_indices = vec![I::zero(); nnz];
+        let mut dst_values = if nnz == 0 {
+            Vec::new()
+        } else {
+            vec![self.values[0]; nnz]
+        };
+
+        for lane in 0..src_major {
+            let lane_i = I::try_from_usize(lane).ok_or(StructureError::IndexOverflow)?;
+            let (minors, vals) = self.lane(lane);
+            for (&minor, &val) in minors.iter().zip(vals) {
+                let dst_lane = minor.to_usize();
+                let pos = cursor[dst_lane];
+                dst_indices[pos] = lane_i;
+                dst_values[pos] = val;
+                cursor[dst_lane] = pos + 1;
+            }
+        }
+        let pattern =
+            CompressedPattern::from_validated(major, self.nrows, self.ncols, dst_ptrs, dst_indices);
+        Ok(CompressedMat {
+            pattern,
+            values: dst_values,
+        })
+    }
+
+    /// Convert this view to an owned CSC (`Major::Col`) matrix.
+    #[inline]
+    pub fn to_csc(self) -> Result<CompressedMat<T, I>, StructureError>
+    where
+        T: Copy,
+    {
+        self.to_major(Major::Col)
+    }
+
+    /// Convert this view to an owned CSR (`Major::Row`) matrix.
+    #[inline]
+    pub fn to_csr(self) -> Result<CompressedMat<T, I>, StructureError>
+    where
+        T: Copy,
+    {
+        self.to_major(Major::Row)
+    }
+
+    /// Return `self + shift * I` for a square sparse matrix, inserting any missing diagonal
+    /// entries into the sorted lanes while preserving storage orientation.
+    pub fn add_diag(self, shift: T) -> Result<CompressedMat<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        if self.nrows != self.ncols {
+            return Err(SolveError::NonSquare);
+        }
+        let n = self.nrows;
+        let mut ptrs = Vec::with_capacity(n + 1);
+        let mut indices = Vec::with_capacity(self.nnz().saturating_add(n));
+        let mut values = Vec::with_capacity(self.nnz().saturating_add(n));
+        ptrs.push(I::zero());
+
+        for lane in 0..n {
+            let diag_i = I::try_from_usize(lane).ok_or(StructureError::IndexOverflow)?;
+            let (minors, vals) = self.lane(lane);
+            let mut emitted_diag = false;
+            for (&m, &v) in minors.iter().zip(vals) {
+                let mu = m.to_usize();
+                if !emitted_diag && mu > lane {
+                    indices.push(diag_i);
+                    values.push(shift);
+                    emitted_diag = true;
+                }
+                if mu == lane {
+                    indices.push(m);
+                    values.push(v + shift);
+                    emitted_diag = true;
+                } else {
+                    indices.push(m);
+                    values.push(v);
+                }
+            }
+            if !emitted_diag {
+                indices.push(diag_i);
+                values.push(shift);
+            }
+            ptrs.push(I::try_from_usize(values.len()).ok_or(StructureError::IndexOverflow)?);
+        }
+
+        let pattern = CompressedPattern::from_validated(self.major, n, n, ptrs, indices);
+        Ok(CompressedMat { pattern, values })
+    }
+
+    /// Compute the general-pattern sparse linear combination `alpha * self + beta * other`.
+    ///
+    /// Preserves `self`'s orientation (converting `other` if its orientation differs) and the
+    /// structural union of both patterns. When both views share an identical pattern, shares the
+    /// pattern `Arc` in O(`nnz`) without rebuilding indices.
+    pub fn try_add(
+        self,
+        alpha: T,
+        other: CompressedView<'_, T, I>,
+        beta: T,
+    ) -> Result<CompressedMat<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        if self.shape() != other.shape() {
+            return Err(SolveError::DimensionMismatch {
+                expected: self.shape(),
+                actual: other.shape(),
+            });
+        }
+        if self.major != other.major {
+            let converted = other.to_major(self.major)?;
+            return self.try_add(alpha, converted.as_view(), beta);
+        }
+
+        // Fast path: identical pattern (O(1) Arc pointer check when shared).
+        let same_pattern = self.pattern_hash == other.pattern_hash
+            && (Arc::ptr_eq(self.ptrs, other.ptrs) || *self.ptrs == *other.ptrs)
+            && (Arc::ptr_eq(self.indices, other.indices) || *self.indices == *other.indices);
+        if same_pattern {
+            let mut values = Vec::with_capacity(self.values.len());
+            for (&a, &b) in self.values.iter().zip(other.values) {
+                values.push(Arithmetic::mul_add(
+                    alpha,
+                    a,
+                    KernelScalar::mul_fast(beta, b),
+                ));
+            }
+            return Ok(CompressedMat {
+                pattern: self.to_pattern(),
+                values,
+            });
+        }
+
+        let major_dim = self.major_dim();
+        let mut ptrs = Vec::with_capacity(major_dim + 1);
+        let mut indices = Vec::with_capacity(self.nnz().max(other.nnz()));
+        let mut values = Vec::with_capacity(self.nnz().max(other.nnz()));
+        ptrs.push(I::zero());
+
+        for lane in 0..major_dim {
+            let (ia, va) = self.lane(lane);
+            let (ib, vb) = other.lane(lane);
+            let (mut pa, mut pb) = (0usize, 0usize);
+            while pa < ia.len() && pb < ib.len() {
+                match ia[pa].cmp(&ib[pb]) {
+                    std::cmp::Ordering::Less => {
+                        indices.push(ia[pa]);
+                        values.push(KernelScalar::mul_fast(alpha, va[pa]));
+                        pa += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        indices.push(ib[pb]);
+                        values.push(KernelScalar::mul_fast(beta, vb[pb]));
+                        pb += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        indices.push(ia[pa]);
+                        values.push(Arithmetic::mul_add(
+                            alpha,
+                            va[pa],
+                            KernelScalar::mul_fast(beta, vb[pb]),
+                        ));
+                        pa += 1;
+                        pb += 1;
+                    }
+                }
+            }
+            while pa < ia.len() {
+                indices.push(ia[pa]);
+                values.push(KernelScalar::mul_fast(alpha, va[pa]));
+                pa += 1;
+            }
+            while pb < ib.len() {
+                indices.push(ib[pb]);
+                values.push(KernelScalar::mul_fast(beta, vb[pb]));
+                pb += 1;
+            }
+            ptrs.push(I::try_from_usize(values.len()).ok_or(StructureError::IndexOverflow)?);
+        }
+
+        let pattern =
+            CompressedPattern::from_validated(self.major, self.nrows, self.ncols, ptrs, indices);
+        Ok(CompressedMat { pattern, values })
+    }
+
+    /// Compute the sparse matrix product `C = self * rhs` (Gustavson SpGEMM) in `self`'s
+    /// storage orientation.
+    ///
+    /// Accepts any CSC/CSR combination for `self` and `rhs`, converting `rhs` to match `self`'s
+    /// orientation when needed. Explicit zero products are omitted while non-finite entries are
+    /// preserved.
+    pub fn try_mul(self, rhs: CompressedView<'_, T, I>) -> Result<CompressedMat<T, I>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        if self.ncols != rhs.nrows {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.ncols, rhs.ncols),
+                actual: rhs.shape(),
+            });
+        }
+        let m = self.nrows;
+        let n = rhs.ncols;
+        if m > I::MAX_USIZE
+            || n > I::MAX_USIZE
+            || m.checked_add(1).is_none()
+            || n.checked_add(1).is_none()
+        {
+            return Err(StructureError::IndexOverflow.into());
+        }
+        if self.major != rhs.major {
+            let converted = rhs.to_major(self.major)?;
+            return self.try_mul(converted.as_view());
+        }
+
+        let (major_dim, minor_dim) = match self.major {
+            Major::Row => (m, n),
+            Major::Col => (n, m),
+        };
+        if m == 0 || n == 0 || self.ncols == 0 || self.nnz() == 0 || rhs.nnz() == 0 {
+            let ptrs = vec![I::zero(); major_dim + 1];
+            let pattern = CompressedPattern::from_validated(self.major, m, n, ptrs, Vec::new());
+            return Ok(CompressedMat {
+                pattern,
+                values: Vec::new(),
+            });
+        }
+
+        let mut ptrs = Vec::with_capacity(major_dim + 1);
+        let mut indices = Vec::with_capacity(self.nnz().max(rhs.nnz()));
+        let mut values = Vec::with_capacity(self.nnz().max(rhs.nnz()));
+        ptrs.push(I::zero());
+
+        let mut marker = vec![usize::MAX; minor_dim];
+        let mut acc = vec![T::ZERO; minor_dim];
+        let mut active: Vec<usize> = Vec::new();
+
+        match self.major {
+            Major::Row => {
+                // CSR * CSR -> CSR: row i of C = sum_{k in row(A, i)} A[i, k] * row(B, k).
+                for i in 0..m {
+                    active.clear();
+                    let (a_cols, a_vals) = self.lane(i);
+                    for (&k_i, &a_ik) in a_cols.iter().zip(a_vals) {
+                        let (b_cols, b_vals) = rhs.lane(k_i.to_usize());
+                        for (&j_i, &b_kj) in b_cols.iter().zip(b_vals) {
+                            let j = j_i.to_usize();
+                            if marker[j] != i {
+                                marker[j] = i;
+                                active.push(j);
+                                acc[j] = KernelScalar::mul_fast(a_ik, b_kj);
+                            } else {
+                                acc[j] = Arithmetic::mul_add(a_ik, b_kj, acc[j]);
+                            }
+                        }
+                    }
+                    active.sort_unstable();
+                    for &j in &active {
+                        let val = acc[j];
+                        acc[j] = T::ZERO;
+                        if val != T::ZERO {
+                            indices
+                                .push(I::try_from_usize(j).ok_or(StructureError::IndexOverflow)?);
+                            values.push(val);
+                        }
+                    }
+                    ptrs.push(
+                        I::try_from_usize(values.len()).ok_or(StructureError::IndexOverflow)?,
+                    );
+                }
+            }
+            Major::Col => {
+                // CSC * CSC -> CSC: col j of C = sum_{k in col(B, j)} B[k, j] * col(A, k).
+                for j in 0..n {
+                    active.clear();
+                    let (b_rows, b_vals) = rhs.lane(j);
+                    for (&k_i, &b_kj) in b_rows.iter().zip(b_vals) {
+                        let (a_rows, a_vals) = self.lane(k_i.to_usize());
+                        for (&i_i, &a_ik) in a_rows.iter().zip(a_vals) {
+                            let i = i_i.to_usize();
+                            if marker[i] != j {
+                                marker[i] = j;
+                                active.push(i);
+                                acc[i] = KernelScalar::mul_fast(a_ik, b_kj);
+                            } else {
+                                acc[i] = Arithmetic::mul_add(a_ik, b_kj, acc[i]);
+                            }
+                        }
+                    }
+                    active.sort_unstable();
+                    for &i in &active {
+                        let val = acc[i];
+                        acc[i] = T::ZERO;
+                        if val != T::ZERO {
+                            indices
+                                .push(I::try_from_usize(i).ok_or(StructureError::IndexOverflow)?);
+                            values.push(val);
+                        }
+                    }
+                    ptrs.push(
+                        I::try_from_usize(values.len()).ok_or(StructureError::IndexOverflow)?,
+                    );
+                }
+            }
+        }
+
+        let pattern = CompressedPattern::from_validated(self.major, m, n, ptrs, indices);
+        Ok(CompressedMat { pattern, values })
+    }
+
     /// O(1) zero-copy transpose flipping `Major::Col <-> Major::Row` and swapping dimensions.
     #[inline]
     pub fn transpose(self) -> Self {
@@ -613,7 +1337,17 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     where
         T: KernelScalar,
     {
-        let mut out = Mat::<T>::zeros(self.nrows, self.ncols);
+        self.try_to_dense()
+            .expect("dense matrix dimensions overflow layout or memory")
+    }
+
+    /// Fallibly materialize into a dense [`Mat<T>`], returning an error if `nrows * ncols`
+    /// overflows layout bounds or memory allocation fails.
+    pub fn try_to_dense(self) -> Result<Mat<T>, SolveError>
+    where
+        T: KernelScalar,
+    {
+        let mut out = Mat::<T>::try_zeros(self.nrows, self.ncols)?;
         match self.major {
             Major::Col => {
                 for col in 0..self.ncols {
@@ -632,9 +1366,70 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
+
+/// Iterator over stored `(row, col, &value)` entries of a [`CompressedView`] or [`CompressedMat`]
+/// in compressed storage order.
+#[derive(Clone, Debug)]
+pub struct CompressedIter<'a, T, I: SparseIndex = usize> {
+    major: Major,
+    ptrs: &'a [I],
+    indices: &'a [I],
+    values: &'a [T],
+    lane: usize,
+    pos: usize,
+    lane_end: usize,
+    num_lanes: usize,
+}
+
+impl<T, I: SparseIndex> CompressedIter<'_, T, I> {
+    #[inline]
+    fn advance_to_nonempty_lane(&mut self) {
+        while self.lane < self.num_lanes {
+            let end = self.ptrs[self.lane + 1].to_usize();
+            if self.pos < end {
+                self.lane_end = end;
+                return;
+            }
+            self.lane += 1;
+        }
+        self.lane_end = self.pos;
+    }
+}
+
+impl<'a, T, I: SparseIndex> Iterator for CompressedIter<'a, T, I> {
+    type Item = (usize, usize, &'a T);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.values.len() {
+            return None;
+        }
+        let minor = self.indices[self.pos].to_usize();
+        let val = &self.values[self.pos];
+        let coord = match self.major {
+            Major::Col => (minor, self.lane),
+            Major::Row => (self.lane, minor),
+        };
+        self.pos += 1;
+        if self.pos >= self.lane_end {
+            self.lane += 1;
+            self.advance_to_nonempty_lane();
+        }
+        Some((coord.0, coord.1, val))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.values.len().saturating_sub(self.pos);
+        (rem, Some(rem))
+    }
+}
+
+impl<T, I: SparseIndex> ExactSizeIterator for CompressedIter<'_, T, I> {}
+impl<T, I: SparseIndex> FusedIterator for CompressedIter<'_, T, I> {}
 
 #[cfg(feature = "serde")]
 impl<I: SparseIndex + serde::Serialize> serde::Serialize for CompressedPattern<I> {
@@ -797,6 +1592,38 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
     /// Borrow the matrix without allocation.
     pub fn as_view(&self) -> CompressedView<'_, T, I> {
         CompressedView::from_parts(self.pattern, &self.values).expect("fixed value count")
+    }
+
+    /// Look up the stored value at logical coordinate `(row, col)` in O(`log deg`).
+    #[inline]
+    pub fn get(&self, row: usize, col: usize) -> Option<&T> {
+        self.as_view().get(row, col)
+    }
+
+    /// Mutably look up the stored value at logical coordinate `(row, col)` in O(`log deg`).
+    #[inline]
+    pub fn get_mut(&mut self, row: usize, col: usize) -> Option<&mut T> {
+        let (lane, minor) = match self.pattern.major {
+            Major::Col => (col, row),
+            Major::Row => (row, col),
+        };
+        let offset = self.pattern.find_offset(lane, minor)?;
+        self.values.get_mut(offset)
+    }
+
+    /// Iterate over all stored `(row, col, &value)` entries in compressed storage order.
+    #[inline]
+    pub fn iter(&self) -> CompressedIter<'_, T, I> {
+        self.as_view().iter()
+    }
+
+    /// Zero all numeric entries without altering the sparsity pattern or reallocating.
+    #[inline]
+    pub fn fill_zero(&mut self)
+    where
+        T: KernelScalar,
+    {
+        self.values.fill(T::ZERO);
     }
     /// Add to a slot after checking its originating pattern.
     pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
