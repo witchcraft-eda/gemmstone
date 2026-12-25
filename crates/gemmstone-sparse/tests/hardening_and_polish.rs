@@ -1035,6 +1035,7 @@ fn ilu0_refactor_scales_diag_shift_properly_on_extreme_1e_minus_200_and_1e200_ro
                 drop_tol: 0.0,
                 max_fill_per_row: 2,
                 diag_shift: 0.1,
+                diagonal_matching: false,
             },
         )
         .unwrap();

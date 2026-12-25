@@ -523,6 +523,7 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
         drop_tol: 1e-6,
         max_fill_per_row: cn,
         diag_shift: 0.0,
+        diagonal_matching: false,
     };
     let ilu0 = Ilu0Preconditioner::factor(mesh_mat.as_view()).unwrap();
     let mut ilut_csc = gemmstone_sparse::IlutWorkspace::new();

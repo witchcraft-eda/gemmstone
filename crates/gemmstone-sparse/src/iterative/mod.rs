@@ -8,6 +8,8 @@ mod spd;
 
 pub use amg::{AmgLevel, AmgOptions, AmgPreconditioner};
 pub use ic0::{Ic0Options, Ic0Preconditioner, Ic0Workspace};
-pub use ilu::{Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace};
+pub use ilu::{
+    Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
+};
 pub use mixed_pcg::{MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg};
 pub use spd::equilibrate_spd_fp32;

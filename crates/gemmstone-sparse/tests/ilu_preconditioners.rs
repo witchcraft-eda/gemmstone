@@ -200,6 +200,7 @@ fn check_ilu0_and_ilut_with_krylov<T: IluTestScalar, I: SparseIndex>() {
                 drop_tol: 1e-4,
                 max_fill_per_row: 12,
                 diag_shift: 0.0,
+                diagonal_matching: false,
             },
         )
         .unwrap();
@@ -350,6 +351,7 @@ fn ilu0_pattern_locked_refactor_and_ilut_diag_shift_and_exact_limit() {
             drop_tol: 1e-4,
             max_fill_per_row: 5,
             diag_shift: 0.1,
+            diagonal_matching: false,
         },
     )
     .unwrap();
@@ -406,6 +408,7 @@ fn ilu0_pattern_locked_refactor_and_ilut_diag_shift_and_exact_limit() {
             drop_tol: 0.0,
             max_fill_per_row: n,
             diag_shift: 0.0,
+            diagonal_matching: false,
         },
     )
     .unwrap();
@@ -545,4 +548,197 @@ fn ilut_factor_into_state_and_symbolic_lu_memstack_scratch() {
         assert_eq!(s1.block_offsets(), s2.block_offsets());
         assert_eq!(s1.num_supernodes(), s2.num_supernodes());
     }
+}
+
+#[test]
+fn ilu_diagonal_matching_shift_schedule_and_block_diag_preconditioner() {
+    use gemmstone_scheduler::{HardwareTopology, SchedulerPolicy, WorkScheduler};
+    use gemmstone_sparse::{BlockDiagPreconditioner, Ilu0Options, IlutWorkspace};
+
+    // 1. Zero-diagonal 4x4 complex saddle-point matrix where every diagonal is structurally 0,
+    //    so unmatched ILU(0)/ILUT fails with `Singular(0)`, while `diagonal_matching: true`
+    //    places strong pivots on the diagonal and solves in 1 GMRES iteration with zero shift!
+    let c = Complex::from_cartesian;
+    let mut coo = Coo::<Complex<f64>, u32>::new(4, 4);
+    coo.push(0, 1, c(2.0, 0.5));
+    coo.push(1, 0, c(-1.5, 0.3));
+    coo.push(1, 2, c(0.4, -0.2));
+    coo.push(2, 3, c(3.0, -0.4));
+    coo.push(3, 2, c(-2.5, 0.6));
+    coo.push(3, 0, c(0.25, 0.1));
+    let (csc, _) = coo.clone().compile_csc().unwrap();
+    let (csr, _) = coo.compile_csr().unwrap();
+
+    for mat in [&csc, &csr] {
+        assert_eq!(
+            Ilu0Preconditioner::factor(mat.as_view()).unwrap_err(),
+            SolveError::singular(0)
+        );
+        let ilu0 = Ilu0Preconditioner::factor_with_options(
+            mat.as_view(),
+            Ilu0Options::default().with_diagonal_matching(true),
+        )
+        .unwrap();
+        assert!(ilu0.row_perm().is_some());
+
+        let ilut = IlutPreconditioner::factor(
+            mat.as_view(),
+            IlutOptions::default()
+                .with_drop_tol(0.0)
+                .with_max_fill_per_row(4)
+                .with_diagonal_matching(true),
+        )
+        .unwrap();
+        assert!(ilut.row_perm().is_some());
+
+        let rhs = [c(1.0, -0.5), c(2.0, 1.0), c(-1.5, 0.25), c(0.75, -1.25)];
+        let mut buf = MemBuffer::new(Gmres::scratch_req(mat, &ilut, 6, Executor::Seq));
+        let mut x = [Complex::ZERO; 4];
+        let out = Gmres::solve_in_place(
+            mat,
+            &ilut,
+            VectorView::from_slice(&rhs),
+            VectorViewMut::from_slice(&mut x),
+            IterativeOptions::default().with_rtol(1e-13).with_restart(6),
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        assert!(out.is_converged());
+        assert_eq!(
+            out.iterations(),
+            1,
+            "full-fill matched ILUT should converge in 1 GMRES step"
+        );
+        let berr = sparse_componentwise_backward_error(
+            mat.as_view(),
+            VectorView::from_slice(&rhs),
+            VectorView::from_slice(&x),
+        )
+        .unwrap();
+        assert!(berr < 1e-13);
+
+        // Matched ILU(0) also accelerates GMRES cleanly without needing any shift.
+        let mut x0 = [Complex::ZERO; 4];
+        let out0 = Gmres::solve_in_place(
+            mat,
+            &ilu0,
+            VectorView::from_slice(&rhs),
+            VectorViewMut::from_slice(&mut x0),
+            IterativeOptions::default().with_rtol(1e-12).with_restart(6),
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        assert!(out0.is_converged() && out0.iterations() <= 4);
+    }
+
+    // 2. Progressive shift schedule recovers from zero pivot on both Ilu0/Ilut & workspaces.
+    let shifts = [0.0, 1e-9, 1e-4];
+    let ilu0_sched = Ilu0Preconditioner::factor_with_shift_schedule(
+        csc.as_view(),
+        Ilu0Options::default(),
+        &shifts,
+    )
+    .unwrap();
+    assert_eq!(ilu0_sched.diag_shift(), 1e-9);
+    let mut ws0 = ilu0_sched.into_workspace();
+    let mut buf0 = MemBuffer::new(Ilu0Preconditioner::<Complex<f64>, u32>::refactor_scratch_req(4));
+    let refac0 = ws0
+        .factor_with_shift_schedule(csc.as_view(), &shifts, MemStack::new(&mut buf0))
+        .unwrap();
+    assert_eq!(refac0.diag_shift(), 1e-9);
+
+    let mut wst = IlutWorkspace::<Complex<f64>, u32>::new();
+    let mut buft = MemBuffer::new(IlutPreconditioner::<Complex<f64>, u32>::factor_scratch_req(
+        4,
+    ));
+    let _ilut_sched = wst
+        .factor_with_shift_schedule(
+            csr.as_view(),
+            IlutOptions::default(),
+            &shifts,
+            MemStack::new(&mut buft),
+        )
+        .unwrap();
+
+    // Non-numeric error (NonSquare) is NOT retried/swallowed.
+    let (rect, _) = Coo::<f64, u32>::new(2, 3).compile_csc().unwrap();
+    assert_eq!(
+        Ilu0Preconditioner::factor_with_shift_schedule(
+            rect.as_view(),
+            Ilu0Options::default(),
+            &shifts
+        )
+        .unwrap_err(),
+        SolveError::NonSquare
+    );
+
+    // 3. BlockDiagPreconditioner composes multiple block preconditioners (serial & parallel).
+    let mut blocks = Vec::new();
+    for b in 0..4usize {
+        let m = 4 + b;
+        let mut bcoo = Coo::<f64, u32>::new(m, m);
+        for i in 0..m {
+            bcoo.push(i, i, 5.0 + (b + i) as f64);
+            if i + 1 < m {
+                bcoo.push(i, i + 1, -1.0);
+                bcoo.push(i + 1, i, -0.75);
+            }
+        }
+        let (bmat, _) = bcoo.compile_csc().unwrap();
+        blocks.push(Ilu0Preconditioner::factor(bmat.as_view()).unwrap());
+    }
+    let bdiag = BlockDiagPreconditioner::new(blocks);
+    assert_eq!(bdiag.num_blocks(), 4);
+    assert_eq!(bdiag.dim(), 4 + 5 + 6 + 7);
+    assert_eq!(bdiag.block_offsets(), &[0, 4, 9, 15, 22]);
+
+    let r_vec: Vec<f64> = (0..22).map(|i| (i as f64 + 1.0) * 0.25).collect();
+    let mut z_seq = vec![0.0_f64; 22];
+    let mut z_par = vec![0.0_f64; 22];
+    let mut sbuf = MemBuffer::new(bdiag.apply_scratch_req(Executor::Seq));
+    bdiag
+        .apply(
+            VectorView::from_slice(&r_vec),
+            VectorViewMut::from_slice(&mut z_seq),
+            Executor::Seq,
+            MemStack::new(&mut sbuf),
+        )
+        .unwrap();
+
+    let mut policy = SchedulerPolicy::from_hardware(HardwareTopology::detect());
+    policy.fast_lanes = 4;
+    let sched = WorkScheduler::with_policy(policy);
+    let exec = sched.fast_executor();
+    let mut pbuf = MemBuffer::new(bdiag.apply_scratch_req(exec));
+    bdiag
+        .apply(
+            VectorView::from_slice(&r_vec),
+            VectorViewMut::from_slice(&mut z_par),
+            exec,
+            MemStack::new(&mut pbuf),
+        )
+        .unwrap();
+    assert_eq!(
+        z_seq, z_par,
+        "parallel BlockDiagPreconditioner must be bit-identical to serial"
+    );
+
+    // Heterogeneous `Box<dyn Preconditioner<f64> + Sync>` blocks also compose seamlessly.
+    let het: BlockDiagPreconditioner<f64, Box<dyn Preconditioner<f64> + Sync>> =
+        BlockDiagPreconditioner::new(vec![
+            Box::new(IdentityPreconditioner::new(3)),
+            Box::new(gemmstone_sparse::JacobiPreconditioner::from_diagonal(&[2.0, 4.0]).unwrap()),
+        ]);
+    let mut z_het = [0.0_f64; 5];
+    let mut hbuf = MemBuffer::new(het.apply_scratch_req(Executor::Seq));
+    het.apply(
+        VectorView::from_slice(&[1.0, 2.0, 3.0, 8.0, 12.0]),
+        VectorViewMut::from_slice(&mut z_het),
+        Executor::Seq,
+        MemStack::new(&mut hbuf),
+    )
+    .unwrap();
+    assert_eq!(z_het, [1.0, 2.0, 3.0, 4.0, 3.0]);
 }

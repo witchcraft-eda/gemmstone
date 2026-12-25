@@ -4,9 +4,10 @@ use crate::compressed::{CompressedMat, CompressedView, Major, PatternValues};
 use crate::index::SparseIndex;
 
 use crate::spmv::{spmm_with_executor, spmv_with_executor};
-use gemmstone_core::{ConjTrans, MatrixViewMut, SolveError};
+use gemmstone_core::{ConjTrans, MatrixViewMut, SolveError, StackReq};
 use gemmstone_core::{Executor, KernelScalar, MatrixView, MemStack, VectorView, VectorViewMut};
 use gemmstone_kernels::Accum;
+use std::marker::PhantomData;
 
 pub use gemmstone_core::{IdentityPreconditioner, LinOp, Preconditioner};
 impl<T: KernelScalar, I: SparseIndex> LinOp<T> for CompressedView<'_, T, I> {
@@ -316,5 +317,163 @@ impl<T: KernelScalar> Preconditioner<T> for JacobiPreconditioner<T> {
             z[i] = KernelScalar::mul_fast(self.inv_diag[i], r[i]);
         }
         Ok(())
+    }
+}
+
+/// Block-diagonal preconditioner composing independent block [`Preconditioner`]s across
+/// contiguous slices of a vector of length `sum(block.dim())`.
+///
+/// Works seamlessly with homogeneous blocks (e.g. `Vec<Ilu0Preconditioner<T, u32>>` or
+/// `Vec<SparseLu<T, u32>>`) as well as heterogeneous trait-object blocks
+/// (`Vec<Box<dyn Preconditioner<T>>>`). When executed with `exec.lanes() > 1` and multiple blocks,
+/// applies blocks concurrently via zero-allocation `Executor::join` binary fission.
+#[derive(Clone, Debug)]
+pub struct BlockDiagPreconditioner<T, P> {
+    blocks: Vec<P>,
+    offsets: Vec<usize>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: KernelScalar, P: Preconditioner<T>> BlockDiagPreconditioner<T, P> {
+    /// Construct a block-diagonal preconditioner from an ordered list of diagonal block
+    /// preconditioners.
+    pub fn new(blocks: Vec<P>) -> Self {
+        let mut offsets = Vec::with_capacity(blocks.len() + 1);
+        offsets.push(0usize);
+        let mut total = 0usize;
+        for blk in &blocks {
+            total = total
+                .checked_add(blk.dim())
+                .expect("BlockDiagPreconditioner total dimension overflow");
+            offsets.push(total);
+        }
+        Self {
+            blocks,
+            offsets,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Number of diagonal blocks.
+    #[inline]
+    pub fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Borrow the underlying block preconditioners.
+    #[inline]
+    pub fn blocks(&self) -> &[P] {
+        &self.blocks
+    }
+
+    /// Mutably borrow the underlying block preconditioners (preserving block dimensions).
+    #[inline]
+    pub fn blocks_mut(&mut self) -> &mut [P] {
+        &mut self.blocks
+    }
+
+    /// Recover the owned block preconditioners.
+    #[inline]
+    pub fn into_blocks(self) -> Vec<P> {
+        self.blocks
+    }
+
+    /// Cumulative start/end offsets of every block (`len == num_blocks() + 1`).
+    #[inline]
+    pub fn block_offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+}
+
+fn apply_blocks_rec<T: KernelScalar, P: Preconditioner<T> + Sync>(
+    blocks: &[P],
+    r: VectorView<'_, T>,
+    z: VectorViewMut<'_, T>,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    if blocks.len() == 1 {
+        return blocks[0].apply(r, z, exec, stack);
+    }
+    if exec.lanes() <= 1 {
+        let mut rem_r = r;
+        let mut rem_z = z;
+        for blk in blocks {
+            exec.check_cancelled()?;
+            let d = blk.dim();
+            let (br, next_r) = rem_r.split_at(d)?;
+            let (bz, next_z) = rem_z.split_at(d)?;
+            blk.apply(br, bz, exec, stack)?;
+            rem_r = next_r;
+            rem_z = next_z;
+        }
+        return Ok(());
+    }
+    let mid = blocks.len() / 2;
+    let split_dim: usize = blocks[..mid].iter().map(Preconditioner::dim).sum();
+    let (left_b, right_b) = blocks.split_at(mid);
+    let (r_left, r_right) = r.split_at(split_dim)?;
+    let (z_left, z_right) = z.split_at(split_dim)?;
+    let (res_l, res_r) = exec.join(
+        stack,
+        |le, ls| apply_blocks_rec(left_b, r_left, z_left, le, ls),
+        |re, rs| apply_blocks_rec(right_b, r_right, z_right, re, rs),
+    );
+    res_l?;
+    res_r
+}
+
+impl<T: KernelScalar, P: Preconditioner<T> + Sync> Preconditioner<T>
+    for BlockDiagPreconditioner<T, P>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        *self.offsets.last().unwrap_or(&0)
+    }
+
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        if self.blocks.is_empty() {
+            return StackReq::EMPTY;
+        }
+        if exec.lanes() <= 1 || self.blocks.len() <= 1 {
+            let mut req = StackReq::EMPTY;
+            for blk in &self.blocks {
+                req = req.or(blk.apply_scratch_req(exec));
+            }
+            req
+        } else {
+            let mut per_lane = StackReq::EMPTY;
+            for blk in &self.blocks {
+                per_lane = per_lane.or(blk.apply_scratch_req(Executor::Seq));
+            }
+            exec.fission_scratch_req(per_lane)
+        }
+    }
+
+    fn apply(
+        &self,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let n = self.dim();
+        if r.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (r.len(), 1),
+            });
+        }
+        if z.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (z.len(), 1),
+            });
+        }
+        apply_blocks_rec(&self.blocks, r, z, exec, stack)
     }
 }

@@ -8,14 +8,53 @@ use crate::compressed::{CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::op::Preconditioner;
 use gemmstone_core::Arithmetic;
-use gemmstone_core::SolveError;
 use gemmstone_core::{
     Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, VectorView,
     VectorViewMut, Zero,
 };
+use gemmstone_core::{NumericError, SolveError};
 
 const NONE: usize = usize::MAX;
 const MISSING_SRC: u32 = u32::MAX;
+
+/// Configuration parameters for zero-fill [`Ilu0Preconditioner`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ilu0Options {
+    /// Relative diagonal perturbation `α ≥ 0` shifting near-zero or missing pivots away from zero
+    /// along their complex phase by `α ‖A[i, :]‖₂`.
+    pub diag_shift: f64,
+    /// When `true`, compute a maximum-product bipartite matching (`MC64`) row permutation `P * A`
+    /// before building the `ILU(0)` pattern so zero-diagonal saddle-point or constraint rows
+    /// receive strong diagonal pivots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub diagonal_matching: bool,
+}
+
+impl Default for Ilu0Options {
+    fn default() -> Self {
+        Self {
+            diag_shift: 0.0,
+            diagonal_matching: false,
+        }
+    }
+}
+
+impl Ilu0Options {
+    /// Set the relative diagonal shift (`>= 0`).
+    #[inline]
+    pub const fn with_diag_shift(mut self, diag_shift: f64) -> Self {
+        self.diag_shift = diag_shift;
+        self
+    }
+
+    /// Enable or disable MC64 maximum-product diagonal matching before factorization.
+    #[inline]
+    pub const fn with_diagonal_matching(mut self, enabled: bool) -> Self {
+        self.diagonal_matching = enabled;
+        self
+    }
+}
 
 /// Configuration parameters for Saad's dual-threshold [`IlutPreconditioner`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -30,6 +69,10 @@ pub struct IlutOptions {
     /// Relative diagonal perturbation `α ≥ 0` shifting near-zero or missing pivots
     /// away from zero along their complex phase by `α max(‖A[i, :]‖₂, 1)`.
     pub diag_shift: f64,
+    /// When `true`, compute a maximum-product bipartite matching (`MC64`) row permutation `P * A`
+    /// before `ILUT` so zero-diagonal rows receive strong diagonal pivots.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub diagonal_matching: bool,
 }
 
 impl Default for IlutOptions {
@@ -38,8 +81,106 @@ impl Default for IlutOptions {
             drop_tol: 1e-4,
             max_fill_per_row: 20,
             diag_shift: 0.0,
+            diagonal_matching: false,
         }
     }
+}
+
+impl IlutOptions {
+    /// Set the relative drop threshold (`>= 0`).
+    #[inline]
+    pub const fn with_drop_tol(mut self, drop_tol: f64) -> Self {
+        self.drop_tol = drop_tol;
+        self
+    }
+
+    /// Set the maximum retained off-diagonal fill entries per row in each of `L` and `U`.
+    #[inline]
+    pub const fn with_max_fill_per_row(mut self, max_fill_per_row: usize) -> Self {
+        self.max_fill_per_row = max_fill_per_row;
+        self
+    }
+
+    /// Set the relative diagonal shift (`>= 0`).
+    #[inline]
+    pub const fn with_diag_shift(mut self, diag_shift: f64) -> Self {
+        self.diag_shift = diag_shift;
+        self
+    }
+
+    /// Enable or disable MC64 maximum-product diagonal matching before factorization.
+    #[inline]
+    pub const fn with_diagonal_matching(mut self, enabled: bool) -> Self {
+        self.diagonal_matching = enabled;
+        self
+    }
+}
+
+#[inline]
+fn is_shift_retryable(err: &SolveError) -> bool {
+    matches!(
+        err,
+        SolveError::Numeric(
+            NumericError::Singular { .. } | NumericError::OutOfRange | NumericError::NonFinite
+        )
+    )
+}
+
+fn validate_shift_schedule(shifts: &[f64]) -> Result<(), SolveError> {
+    if shifts.is_empty() {
+        return Err(SolveError::InvalidOption {
+            name: "diag_shift_schedule",
+            requirement: "nonempty slice of finite nonnegative shifts",
+        });
+    }
+    for &s in shifts {
+        if !s.is_finite() || s < 0.0 {
+            return Err(SolveError::InvalidOption {
+                name: "diag_shift_schedule",
+                requirement: "all shifts finite and nonnegative",
+            });
+        }
+    }
+    Ok(())
+}
+
+type RowPermPair = (Vec<usize>, Vec<usize>);
+
+/// Compute a bijective row permutation `row_perm` (`(P * A)[i, j] = A[row_perm[i], j]`) and its
+/// inverse `inv_row_perm` (`inv_row_perm[orig_r] = i`) placing MC64 maximum-product matched
+/// entries onto the diagonal. Returns `None` when the identity permutation is already matched.
+fn compute_diagonal_row_perm<T: KernelScalar, I: SparseIndex>(
+    mat: CompressedView<'_, T, I>,
+) -> Result<Option<RowPermPair>, SolveError> {
+    let n = mat.nrows();
+    if n <= 1 {
+        return Ok(None);
+    }
+    let wt = crate::lu::max_product_transversal(mat)?;
+    let mut row_perm = wt.col_match;
+    if wt.structural_rank < n {
+        let mut free_rows = Vec::with_capacity(n - wt.structural_rank);
+        for (r, &m) in wt.row_match.iter().enumerate() {
+            if m == usize::MAX {
+                free_rows.push(r);
+            }
+        }
+        let mut next_free = 0usize;
+        for slot in &mut row_perm {
+            if *slot == usize::MAX {
+                *slot = free_rows[next_free];
+                next_free += 1;
+            }
+        }
+    }
+    if row_perm.iter().enumerate().all(|(i, &r)| i == r) {
+        return Ok(None);
+    }
+    let mut inv_row_perm = vec![0usize; n];
+    for (i, &orig_r) in row_perm.iter().enumerate() {
+        inv_row_perm[orig_r] = i;
+    }
+    Ok(Some((row_perm, inv_row_perm)))
 }
 
 /// Zero-fill incomplete LU (`ILU(0)`) preconditioner with pattern-locked zero-allocation
@@ -51,6 +192,7 @@ pub struct Ilu0Preconditioner<T: KernelScalar, I: SparseIndex = usize> {
     input_nnz: usize,
     pattern_hash: u128,
     diag_shift: T::Real,
+    row_perm: Option<Vec<usize>>,
     row_ptrs: Vec<usize>,
     diag_ptrs: Vec<usize>,
     col_indices: Vec<I>,
@@ -76,19 +218,86 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
     }
 
     /// Build an `ILU(0)` preconditioner with an optional non-negative diagonal shift
-    /// `diag_shift` stabilizing zero-diagonal saddle-point or MNA branch rows.
+    /// `diag_shift` stabilizing zero-diagonal saddle-point or branch-constraint rows.
     pub fn factor_with_diag_shift(
         mat: CompressedView<'_, T, I>,
         diag_shift: T::Real,
     ) -> Result<Self, SolveError> {
-        if mat.nrows() != mat.ncols() {
-            return Err(SolveError::NonSquare);
-        }
         if !diag_shift.is_finite() || diag_shift < T::Real::ZERO {
             return Err(SolveError::InvalidOption {
                 name: "diag_shift",
                 requirement: "finite and nonnegative",
             });
+        }
+        let mut pre = Self::build_structure(mat, diag_shift, false)?;
+        let mut buf = gemmstone_core::MemBuffer::new(Self::refactor_scratch_req(pre.n));
+        pre.refactor(mat, MemStack::new(&mut buf))?;
+        Ok(pre)
+    }
+
+    /// Build an `ILU(0)` preconditioner with full [`Ilu0Options`] (including optional MC64
+    /// maximum-product diagonal matching).
+    pub fn factor_with_options(
+        mat: CompressedView<'_, T, I>,
+        options: Ilu0Options,
+    ) -> Result<Self, SolveError> {
+        if !options.diag_shift.is_finite() || options.diag_shift < 0.0 {
+            return Err(SolveError::InvalidOption {
+                name: "diag_shift",
+                requirement: "finite and nonnegative",
+            });
+        }
+        let shift = T::Real::from_f64(options.diag_shift);
+        let mut pre = Self::build_structure(mat, shift, options.diagonal_matching)?;
+        let mut buf = gemmstone_core::MemBuffer::new(Self::refactor_scratch_req(pre.n));
+        pre.refactor(mat, MemStack::new(&mut buf))?;
+        Ok(pre)
+    }
+
+    /// Build an `ILU(0)` preconditioner trying each relative diagonal shift in `shifts` in order
+    /// (e.g. `&[0.0, 1e-9, 1e-4]`) whenever numeric factorization encounters a zero or overflowing
+    /// pivot. Builds the internal CSR structure and optional diagonal matching only once.
+    pub fn factor_with_shift_schedule(
+        mat: CompressedView<'_, T, I>,
+        options: Ilu0Options,
+        shifts: &[f64],
+    ) -> Result<Self, SolveError> {
+        validate_shift_schedule(shifts)?;
+        let mut pre =
+            Self::build_structure(mat, T::Real::from_f64(shifts[0]), options.diagonal_matching)?;
+        let mut buf = gemmstone_core::MemBuffer::new(Self::refactor_scratch_req(pre.n));
+        let mut last_err = None;
+        for &shift in shifts {
+            pre.diag_shift = T::Real::from_f64(shift);
+            match pre.refactor(mat, MemStack::new(&mut buf)) {
+                Ok(()) => return Ok(pre),
+                Err(err) if is_shift_retryable(&err) => last_err = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.expect("nonempty shift schedule"))
+    }
+
+    /// Optional MC64 row permutation `row_perm` (`(P * A)[i, j] = A[row_perm[i], j]`) applied
+    /// when `diagonal_matching` produced a non-identity matching.
+    #[inline]
+    pub fn row_perm(&self) -> Option<&[usize]> {
+        self.row_perm.as_deref()
+    }
+
+    /// Active relative diagonal shift used in the most recent factorization.
+    #[inline]
+    pub fn diag_shift(&self) -> T::Real {
+        self.diag_shift
+    }
+
+    fn build_structure(
+        mat: CompressedView<'_, T, I>,
+        diag_shift: T::Real,
+        diagonal_matching: bool,
+    ) -> Result<Self, SolveError> {
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
         }
         let n = mat.nrows();
         let input_major = mat.major();
@@ -106,6 +315,7 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
                 input_nnz,
                 pattern_hash,
                 diag_shift,
+                row_perm: None,
                 row_ptrs: vec![0],
                 diag_ptrs: Vec::new(),
                 col_indices: Vec::new(),
@@ -115,6 +325,16 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
             });
         }
 
+        let perm_pair = if diagonal_matching {
+            compute_diagonal_row_perm(mat)?
+        } else {
+            None
+        };
+        let (row_perm, inv_row_perm) = match perm_pair {
+            Some((p, inv)) => (Some(p), Some(inv)),
+            None => (None, None),
+        };
+
         // Assemble internal CSR pattern (always including a `(i, i)` diagonal slot per row)
         // along with a direct `src_offsets` gather map from `mat.values()`.
         let mut rows: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
@@ -122,9 +342,11 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
             Major::Row => {
                 let ptrs = mat.ptrs();
                 let idxs = mat.indices();
-                for (r, row_vec) in rows.iter_mut().enumerate() {
-                    let s = ptrs[r].to_usize();
-                    let e = ptrs[r + 1].to_usize();
+                for orig_r in 0..n {
+                    let r = inv_row_perm.as_ref().map_or(orig_r, |inv| inv[orig_r]);
+                    let row_vec = &mut rows[r];
+                    let s = ptrs[orig_r].to_usize();
+                    let e = ptrs[orig_r + 1].to_usize();
                     row_vec.reserve((e - s) + 1);
                     let mut saw_diag = false;
                     for (offset, &idx) in idxs[s..e].iter().enumerate() {
@@ -152,7 +374,8 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
                     let e = ptrs[c + 1].to_usize();
                     for (offset, &idx) in idxs[s..e].iter().enumerate() {
                         let pos = s + offset;
-                        let r = idx.to_usize();
+                        let orig_r = idx.to_usize();
+                        let r = inv_row_perm.as_ref().map_or(orig_r, |inv| inv[orig_r]);
                         rows[r].push((c, pos as u32));
                     }
                 }
@@ -188,22 +411,20 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
             row_ptrs.push(col_indices.len());
         }
 
-        let mut pre = Self {
+        Ok(Self {
             n,
             input_major,
             input_nnz,
             pattern_hash,
             diag_shift,
+            row_perm,
             row_ptrs,
             diag_ptrs,
             col_indices,
             src_offsets,
             lu_values: vec![T::ZERO; total_slots],
             inv_diag: vec![T::ZERO; n],
-        };
-        let mut buf = gemmstone_core::MemBuffer::new(Self::refactor_scratch_req(n));
-        pre.refactor(mat, MemStack::new(&mut buf))?;
-        Ok(pre)
+        })
     }
 
     /// Recompute numeric `ILU(0)` factors in place for a matrix with the exact same sparsity
@@ -384,12 +605,15 @@ impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for Ilu0Preconditioner<T
             return Ok(());
         }
 
-        // 1. Forward solve: L * y = r (unit lower triangular, written directly into `z`).
+        // 1. Forward solve: L * y = P * r (unit lower triangular, written directly into `z`).
         for i in 0..n {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
-            let mut sum = r[i];
+            let mut sum = match &self.row_perm {
+                Some(perm) => r[perm[i]],
+                None => r[i],
+            };
             for p in self.row_ptrs[i]..self.diag_ptrs[i] {
                 let c = self.col_indices[p].to_usize();
                 sum = gemmstone_core::Arithmetic::mul_add(-self.lu_values[p], z[c], sum);
@@ -420,6 +644,7 @@ impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for Ilu0Preconditioner<T
 #[derive(Clone, Debug)]
 pub struct IlutPreconditioner<T: KernelScalar, I: SparseIndex = usize> {
     n: usize,
+    row_perm: Option<Vec<usize>>,
     l_row_ptrs: Vec<usize>,
     l_col_indices: Vec<I>,
     l_values: Vec<T>,
@@ -437,6 +662,7 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
     fn empty() -> Self {
         Self {
             n: 0,
+            row_perm: None,
             l_row_ptrs: Vec::new(),
             l_col_indices: Vec::new(),
             l_values: Vec::new(),
@@ -448,6 +674,13 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
             csc_cols: Vec::new(),
             csc_vals: Vec::new(),
         }
+    }
+
+    /// Optional MC64 row permutation `row_perm` (`(P * A)[i, j] = A[row_perm[i], j]`) applied
+    /// when `options.diagonal_matching` produced a non-identity matching.
+    #[inline]
+    pub fn row_perm(&self) -> Option<&[usize]> {
+        self.row_perm.as_deref()
     }
 
     /// Transient `MemStack` scratch required by [`IlutWorkspace::factor`] for an
@@ -471,6 +704,41 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
         let mut buf = gemmstone_core::MemBuffer::new(StackReq::EMPTY);
         pre.factor_into(mat, options, (&mut buf).into())?;
         Ok(pre)
+    }
+
+    /// Factorize a square `CSC` or `CSR` matrix trying each relative diagonal shift in `shifts`
+    /// in order (e.g. `&[0.0, 1e-9, 1e-4]`) whenever numeric factorization hits a zero or
+    /// overflowing pivot.
+    pub fn factor_with_shift_schedule(
+        mat: CompressedView<'_, T, I>,
+        options: IlutOptions,
+        shifts: &[f64],
+    ) -> Result<Self, SolveError> {
+        validate_shift_schedule(shifts)?;
+        let mut pre = Self::empty();
+        let mut buf = gemmstone_core::MemBuffer::new(StackReq::EMPTY);
+        pre.factor_with_shift_schedule_into(mat, options, shifts, (&mut buf).into())?;
+        Ok(pre)
+    }
+
+    fn factor_with_shift_schedule_into(
+        &mut self,
+        mat: CompressedView<'_, T, I>,
+        options: IlutOptions,
+        shifts: &[f64],
+        mut scratch: gemmstone_core::Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        validate_shift_schedule(shifts)?;
+        let mut last_err = None;
+        for &shift in shifts {
+            let attempt_opts = options.with_diag_shift(shift);
+            match self.factor_into(mat, attempt_opts, scratch.reborrow()) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_shift_retryable(&err) => last_err = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.expect("nonempty shift schedule"))
     }
 
     /// Factorize `mat` into `self`, reusing `self`'s internal `L`/`U` buffer capacities and
@@ -500,6 +768,7 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
         let n = mat.nrows();
         if n == 0 {
             self.n = 0;
+            self.row_perm = None;
             self.l_row_ptrs.clear();
             self.l_row_ptrs.push(0);
             self.l_col_indices.clear();
@@ -519,6 +788,16 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
             }
         }
 
+        let (row_perm, inv_row_perm) = if options.diagonal_matching {
+            match compute_diagonal_row_perm(mat)? {
+                Some((p, inv)) => (Some(p), Some(inv)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        self.row_perm = row_perm;
+
         let stack = scratch.try_as_stack(Self::factor_scratch_req(n))?;
 
         let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
@@ -528,12 +807,16 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
         let (mut upper_cols, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut cand, _) = stack.make_with::<(usize, T)>(n, |_| (0, T::ZERO));
 
+        let use_internal_csr = mat.major() == Major::Col || inv_row_perm.is_some();
         if mat.major() == Major::Col {
             counts_or_cur.fill(0);
             for c in 0..n {
                 let (rows, _) = mat.lane(c);
                 for &r in rows {
-                    counts_or_cur[r.to_usize()] += 1;
+                    let ru = inv_row_perm
+                        .as_ref()
+                        .map_or(r.to_usize(), |inv| inv[r.to_usize()]);
+                    counts_or_cur[ru] += 1;
                 }
             }
             self.csc_ptrs.resize(n + 1, 0);
@@ -549,12 +832,31 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
                 let ci = I::try_from_usize(c).ok_or(SolveError::OutOfRange)?;
                 let (rows, cvals) = mat.lane(c);
                 for (&r, &v) in rows.iter().zip(cvals) {
-                    let ru = r.to_usize();
+                    let ru = inv_row_perm
+                        .as_ref()
+                        .map_or(r.to_usize(), |inv| inv[r.to_usize()]);
                     let dst = counts_or_cur[ru];
                     self.csc_cols[dst] = ci;
                     self.csc_vals[dst] = v;
                     counts_or_cur[ru] = dst + 1;
                 }
+            }
+        } else if let Some(perm) = &self.row_perm {
+            self.csc_ptrs.resize(n + 1, 0);
+            self.csc_ptrs[0] = 0;
+            for (i, &orig_r) in perm.iter().enumerate() {
+                let (cols, _) = mat.lane(orig_r);
+                self.csc_ptrs[i + 1] = self.csc_ptrs[i] + cols.len();
+            }
+            let nnz = self.csc_ptrs[n];
+            self.csc_cols.resize(nnz, I::zero());
+            self.csc_vals.resize(nnz, T::ZERO);
+            for (i, &orig_r) in perm.iter().enumerate() {
+                let (cols, rvals) = mat.lane(orig_r);
+                let s = self.csc_ptrs[i];
+                let e = self.csc_ptrs[i + 1];
+                self.csc_cols[s..e].copy_from_slice(cols);
+                self.csc_vals[s..e].copy_from_slice(rvals);
             }
         }
 
@@ -580,15 +882,13 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
 
         self.inv_diag.resize(n, T::ZERO);
 
-        let is_row_major = mat.major() == Major::Row;
-
         for i in 0..n {
             let mut heap_len = 0usize;
             let mut upper_len = 0usize;
             let mut l_cand_len = 0usize;
             let mut w_diag = T::ZERO;
 
-            let (r_cols, r_vals): (&[I], &[T]) = if is_row_major {
+            let (r_cols, r_vals): (&[I], &[T]) = if !use_internal_csr {
                 mat.lane(i)
             } else {
                 let s = self.csc_ptrs[i];
@@ -887,12 +1187,15 @@ impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for IlutPreconditioner<T
             return Ok(());
         }
 
-        // 1. Unit-lower forward solve `L * y = r` in place inside `z`.
+        // 1. Unit-lower forward solve `L * y = P * r` in place inside `z`.
         for i in 0..n {
             if i % 128 == 0 {
                 exec.check_cancelled()?;
             }
-            let mut sum = r[i];
+            let mut sum = match &self.row_perm {
+                Some(perm) => r[perm[i]],
+                None => r[i],
+            };
             for p in self.l_row_ptrs[i]..self.l_row_ptrs[i + 1] {
                 let c = self.l_col_indices[p].to_usize();
                 sum = gemmstone_core::Arithmetic::mul_add(-self.l_values[p], z[c], sum);
@@ -1035,6 +1338,30 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Workspace<T, I> {
         self.0.refactor(mat, stack)?;
         Ok(&self.0)
     }
+
+    /// Update the values trying each relative diagonal shift in `shifts` in order without
+    /// changing the pattern or reallocating on the heap.
+    pub fn factor_with_shift_schedule<'s>(
+        &mut self,
+        mat: CompressedView<'_, T, I>,
+        shifts: &[f64],
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<&Ilu0Preconditioner<T, I>, SolveError> {
+        validate_shift_schedule(shifts)?;
+        let mut scratch = scratch.into();
+        let stack =
+            scratch.try_as_stack(Ilu0Preconditioner::<T, I>::refactor_scratch_req(self.0.n))?;
+        let mut last_err = None;
+        for &shift in shifts {
+            self.0.diag_shift = T::Real::from_f64(shift);
+            match self.0.refactor(mat, stack) {
+                Ok(()) => return Ok(&self.0),
+                Err(err) if is_shift_retryable(&err) => last_err = Some(err),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.expect("nonempty shift schedule"))
+    }
 }
 
 /// Reusable ILUT storage. Capacity grows as required by the retained fill.
@@ -1059,6 +1386,21 @@ impl<T: KernelScalar, I: SparseIndex> IlutWorkspace<T, I> {
         self.0.factor_into(mat, options, scratch.into())?;
         Ok(&self.0)
     }
+
+    /// Compute the incomplete factors trying each relative diagonal shift in `shifts` in order
+    /// while reusing internal buffer capacities.
+    pub fn factor_with_shift_schedule<'s>(
+        &mut self,
+        mat: CompressedView<'_, T, I>,
+        options: IlutOptions,
+        shifts: &[f64],
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<&IlutPreconditioner<T, I>, SolveError> {
+        self.0
+            .factor_with_shift_schedule_into(mat, options, shifts, scratch.into())?;
+        Ok(&self.0)
+    }
+
     /// Release excess capacity.
     pub fn shrink_to_fit(&mut self) {
         self.0.shrink_to_fit()
@@ -1086,6 +1428,7 @@ mod tests {
             drop_tol: 0.0,
             max_fill_per_row: 4,
             diag_shift: 0.0,
+            diagonal_matching: false,
         };
         let ilut = IlutPreconditioner::factor(mat.as_view(), opts).unwrap();
         assert_eq!(

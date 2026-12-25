@@ -130,11 +130,18 @@ fn sparse_serde_roundtrip_coo_pattern_compressed_mat_and_options() {
         drop_tol: 0.00390625,
         max_fill_per_row: 15,
         diag_shift: 0.0009765625,
+        diagonal_matching: true,
     };
     assert_eq!(
         serde_json::from_str::<IlutOptions>(&serde_json::to_string(&ilut_opts).unwrap()).unwrap(),
         ilut_opts
     );
+    // Legacy serialized IlutOptions without `"diagonal_matching"` defaults to `false`.
+    let legacy_ilut: IlutOptions = serde_json::from_str(
+        r#"{"drop_tol": 0.00390625, "max_fill_per_row": 15, "diag_shift": 0.0009765625}"#,
+    )
+    .unwrap();
+    assert!(!legacy_ilut.diagonal_matching);
 }
 
 #[test]

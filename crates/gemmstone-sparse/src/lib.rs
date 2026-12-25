@@ -65,8 +65,8 @@ pub use gemmstone_matrix::{Col, Mat};
 pub use index::SparseIndex;
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
-    Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg,
-    MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, equilibrate_spd_fp32,
+    Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
+    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, equilibrate_spd_fp32,
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
@@ -80,7 +80,9 @@ pub use lu::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
-pub use op::{IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner};
+pub use op::{
+    BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
+};
 pub use qr::SparseQr;
 pub use spmv::{
     spmm, spmm_with_executor, spmv, spmv_real_complex, spmv_real_complex_with_executor,
