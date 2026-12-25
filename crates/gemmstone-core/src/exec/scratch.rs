@@ -1,4 +1,4 @@
-use crate::SolveError;
+use crate::{Executor, SolveError, SolveWorkspace};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
 
 /// Cache-line alignment (128 bytes for Apple Silicon M-series and x86 spatial prefetchers)
@@ -137,6 +137,89 @@ impl Scratch<'_> {
                 Ok(stack)
             }
         }
+    }
+}
+
+/// Borrowed execution policy paired with temporary scratch storage.
+///
+/// Top-level workspace and solver methods accept `impl Into<ExecContext<'_>>`, allowing
+/// callers to pass:
+/// - `&mut SolveWorkspace<'_>` (carrying both executor and growable/fixed policy),
+/// - `&mut MemBuffer` (sequential execution with growable scratch),
+/// - `&mut MemStack` (sequential execution with strict fixed scratch),
+/// - `Scratch<'_>` (sequential execution with an explicit scratch policy), or
+/// - `(Executor<'_>, S)` where `S: Into<Scratch<'_>>`.
+#[derive(Debug)]
+pub struct ExecContext<'a> {
+    /// Execution policy, lane budget, and cancellation source.
+    pub exec: Executor<'a>,
+    /// Temporary scratch storage policy.
+    pub scratch: Scratch<'a>,
+}
+
+impl<'a> ExecContext<'a> {
+    /// Pair an execution policy with a scratch storage policy.
+    #[inline]
+    pub fn new(exec: Executor<'a>, scratch: impl Into<Scratch<'a>>) -> Self {
+        Self {
+            exec,
+            scratch: scratch.into(),
+        }
+    }
+
+    /// Reborrow this context with a shorter lifetime for sequential sub-calls.
+    #[inline]
+    pub fn reborrow(&mut self) -> ExecContext<'_> {
+        ExecContext {
+            exec: self.exec,
+            scratch: self.scratch.reborrow(),
+        }
+    }
+
+    /// Borrow a stack holding `req`, returning the paired executor alongside it.
+    #[inline]
+    pub fn try_as_stack(
+        &mut self,
+        req: StackReq,
+    ) -> Result<(Executor<'a>, &mut MemStack), SolveError> {
+        let exec = self.exec;
+        let stack = self.scratch.try_as_stack(req)?;
+        Ok((exec, stack))
+    }
+}
+
+impl<'a> From<&'a mut MemBuffer> for ExecContext<'a> {
+    #[inline]
+    fn from(buf: &'a mut MemBuffer) -> Self {
+        Self::new(Executor::Seq, Scratch::Growable(buf))
+    }
+}
+
+impl<'a> From<&'a mut MemStack> for ExecContext<'a> {
+    #[inline]
+    fn from(stack: &'a mut MemStack) -> Self {
+        Self::new(Executor::Seq, Scratch::Fixed(stack))
+    }
+}
+
+impl<'a> From<Scratch<'a>> for ExecContext<'a> {
+    #[inline]
+    fn from(scratch: Scratch<'a>) -> Self {
+        Self::new(Executor::Seq, scratch)
+    }
+}
+
+impl<'a> From<&'a mut SolveWorkspace<'_>> for ExecContext<'a> {
+    #[inline]
+    fn from(ws: &'a mut SolveWorkspace<'_>) -> Self {
+        ws.context()
+    }
+}
+
+impl<'a, S: Into<Scratch<'a>>> From<(Executor<'a>, S)> for ExecContext<'a> {
+    #[inline]
+    fn from((exec, scratch): (Executor<'a>, S)) -> Self {
+        Self::new(exec, scratch)
     }
 }
 

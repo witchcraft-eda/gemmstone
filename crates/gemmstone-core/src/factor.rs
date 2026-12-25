@@ -1,7 +1,7 @@
 //! Direct, square-system solves. Iterative methods retain their initial guess and outcome.
 use crate::{
-    ConjTrans, Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack, Preconditioner,
-    Scratch, SolveError, StackReq, VectorView, VectorViewMut,
+    ConjTrans, ExecContext, Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack,
+    Preconditioner, Scratch, SolveError, StackReq, VectorView, VectorViewMut,
 };
 
 /// A completed square factorization. Implementors validate scratch before modifying a RHS.
@@ -36,6 +36,18 @@ pub trait Factorization<T: KernelScalar> {
         rhs: &[T],
         output: &mut [T],
         exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        self.solve_slice_trans_into(ConjTrans::NoTrans, rhs, output, exec, scratch)
+    }
+
+    /// Solve `op(A) x = b` from one contiguous slice into another, with caller-owned scratch.
+    fn solve_slice_trans_into(
+        &self,
+        mode: ConjTrans,
+        rhs: &[T],
+        output: &mut [T],
+        exec: Executor<'_>,
         mut scratch: Scratch<'_>,
     ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
@@ -49,12 +61,7 @@ pub trait Factorization<T: KernelScalar> {
         }
         let stack = scratch.try_as_stack(self.solve_scratch_req(1, exec))?;
         output.copy_from_slice(rhs);
-        self.solve_vec_with_scratch(
-            VectorViewMut::from_slice(output),
-            ConjTrans::NoTrans,
-            exec,
-            stack.into(),
-        )
+        self.solve_vec_with_scratch(VectorViewMut::from_slice(output), mode, exec, stack.into())
     }
 
     /// Borrow this inverse operator as a preconditioner.
@@ -62,12 +69,103 @@ pub trait Factorization<T: KernelScalar> {
     where
         Self: Sized,
     {
-        Inverse(self)
+        Inverse::new(self)
+    }
+}
+
+impl<T: KernelScalar, F: Factorization<T> + ?Sized> Factorization<T> for &F {
+    #[inline]
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    #[inline]
+    fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        (**self).solve_scratch_req(nrhs, exec)
+    }
+    #[inline]
+    fn solve_with_scratch(
+        &self,
+        rhs: MatrixViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        (**self).solve_with_scratch(rhs, mode, exec, scratch)
+    }
+    #[inline]
+    fn solve_vec_with_scratch(
+        &self,
+        rhs: VectorViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        (**self).solve_vec_with_scratch(rhs, mode, exec, scratch)
+    }
+}
+
+impl<T: KernelScalar, F: Factorization<T> + ?Sized> Factorization<T> for Box<F> {
+    #[inline]
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    #[inline]
+    fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        (**self).solve_scratch_req(nrhs, exec)
+    }
+    #[inline]
+    fn solve_with_scratch(
+        &self,
+        rhs: MatrixViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        (**self).solve_with_scratch(rhs, mode, exec, scratch)
+    }
+    #[inline]
+    fn solve_vec_with_scratch(
+        &self,
+        rhs: VectorViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        (**self).solve_vec_with_scratch(rhs, mode, exec, scratch)
     }
 }
 
 /// A zero-copy adapter from direct solves to preconditioner applications.
 pub struct Inverse<'a, F: ?Sized>(&'a F);
+
+impl<'a, F: ?Sized> Inverse<'a, F> {
+    /// Wrap any borrowed factorization (including `&dyn Factorization<T>`) as a preconditioner.
+    #[inline]
+    pub const fn new(factor: &'a F) -> Self {
+        Self(factor)
+    }
+
+    /// Borrow the underlying factorization.
+    #[inline]
+    pub const fn factor(&self) -> &'a F {
+        self.0
+    }
+}
+
+impl<F: ?Sized> Clone for Inverse<'_, F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F: ?Sized> Copy for Inverse<'_, F> {}
+
+impl<F: std::fmt::Debug + ?Sized> std::fmt::Debug for Inverse<'_, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Inverse").field(&self.0).finish()
+    }
+}
 
 impl<T: KernelScalar, F: Factorization<T> + ?Sized> Preconditioner<T> for Inverse<'_, F> {
     fn dim(&self) -> usize {
@@ -128,6 +226,24 @@ pub struct SolveWorkspace<'a> {
     fixed: bool,
 }
 
+impl std::fmt::Debug for SolveWorkspace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SolveWorkspace")
+            .field("exec", &self.exec)
+            .field("fixed", &self.fixed)
+            .field("buffer_bytes", &self.buffer.len())
+            .finish()
+    }
+}
+
+impl SolveWorkspace<'static> {
+    /// Shorthand for a sequential, growable workspace (`SolveWorkspace::growable(Executor::Seq)`).
+    #[inline]
+    pub fn seq() -> Self {
+        Self::growable(Executor::Seq)
+    }
+}
+
 impl<'a> SolveWorkspace<'a> {
     /// Start empty and retain storage across solves.
     pub fn growable(exec: Executor<'a>) -> Self {
@@ -147,17 +263,33 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Return the execution policy used by this workspace's solves.
+    #[inline]
     pub fn executor(&self) -> Executor<'a> {
         self.exec
     }
 
+    /// Return `true` if this workspace was created with [`Self::prepared`] and refuses to grow.
+    #[inline]
+    pub fn is_fixed(&self) -> bool {
+        self.fixed
+    }
+
     /// Borrow the temporary storage, respecting the workspace's growth policy.
+    #[inline]
     pub fn scratch(&mut self) -> Scratch<'_> {
         if self.fixed {
             Scratch::Fixed(MemStack::new(&mut self.buffer))
         } else {
             Scratch::Growable(&mut self.buffer)
         }
+    }
+
+    /// Borrow both the execution policy and scratch storage as an [`ExecContext`].
+    #[inline]
+    pub fn context(&mut self) -> ExecContext<'_> {
+        let exec = self.exec;
+        let scratch = self.scratch();
+        ExecContext { exec, scratch }
     }
 
     /// Solve a block in place using the workspace's execution policy.
@@ -170,6 +302,16 @@ impl<'a> SolveWorkspace<'a> {
         factor.solve_with_scratch(rhs, mode, self.exec, self.scratch())
     }
 
+    /// Solve a single strided right-hand side in place using the workspace's execution policy.
+    pub fn solve_vec_in_place<T: KernelScalar>(
+        &mut self,
+        factor: &(impl Factorization<T> + ?Sized),
+        rhs: VectorViewMut<'_, T>,
+        mode: ConjTrans,
+    ) -> Result<(), SolveError> {
+        factor.solve_vec_with_scratch(rhs, mode, self.exec, self.scratch())
+    }
+
     /// Check sizes, cancellation and scratch before copying the input.
     pub fn solve_into<T: KernelScalar>(
         &mut self,
@@ -178,5 +320,318 @@ impl<'a> SolveWorkspace<'a> {
         output: &mut [T],
     ) -> Result<(), SolveError> {
         factor.solve_slice_into(rhs, output, self.exec, self.scratch())
+    }
+
+    /// Solve `op(A) x = b` from `rhs` into `output`, checking sizes, cancellation, and scratch first.
+    pub fn solve_trans_into<T: KernelScalar>(
+        &mut self,
+        factor: &(impl Factorization<T> + ?Sized),
+        mode: ConjTrans,
+        rhs: &[T],
+        output: &mut [T],
+    ) -> Result<(), SolveError> {
+        factor.solve_slice_trans_into(mode, rhs, output, self.exec, self.scratch())
+    }
+}
+
+/// Reusable direct-factorization storage that can be paired with a [`SolveWorkspace`]
+/// inside [`LinearSolver`] for single-object factor-and-solve workflows.
+pub trait DirectWorkspace {
+    /// Working scalar type of the linear system.
+    type Scalar: KernelScalar;
+    /// Matrix or view input accepted by [`Self::factor_with_context`].
+    type Input<'a>;
+    /// Completed factorization yielded by a successful update.
+    type Factor: Factorization<Self::Scalar>;
+
+    /// Factor `input` using the supplied execution and scratch context.
+    fn factor_with_context(
+        &mut self,
+        input: Self::Input<'_>,
+        ctx: ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError>;
+
+    /// Borrow the last valid completed factorization, if any.
+    fn current_factor(&self) -> Option<&Self::Factor>;
+
+    /// Pair this workspace with a growable [`SolveWorkspace`] for single-object usage.
+    fn into_solver(self, exec: Executor<'_>) -> LinearSolver<'_, Self>
+    where
+        Self: Sized,
+    {
+        LinearSolver::new(self, exec)
+    }
+}
+
+/// Single-object convenience wrapper bundling reusable factor storage (`W`) with a
+/// [`SolveWorkspace`], split-borrowing them cleanly across [`Self::factor`] and solves.
+pub struct LinearSolver<'a, W> {
+    workspace: W,
+    ctx: SolveWorkspace<'a>,
+}
+
+impl<W: std::fmt::Debug> std::fmt::Debug for LinearSolver<'_, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinearSolver")
+            .field("workspace", &self.workspace)
+            .field("ctx", &self.ctx)
+            .finish()
+    }
+}
+
+impl<W> LinearSolver<'static, W> {
+    /// Pair `workspace` with a sequential growable [`SolveWorkspace`].
+    #[inline]
+    pub fn seq(workspace: W) -> Self {
+        Self {
+            workspace,
+            ctx: SolveWorkspace::seq(),
+        }
+    }
+}
+
+impl<'a, W> LinearSolver<'a, W> {
+    /// Pair `workspace` with a growable [`SolveWorkspace`] using `exec`.
+    #[inline]
+    pub fn new(workspace: W, exec: Executor<'a>) -> Self {
+        Self {
+            workspace,
+            ctx: SolveWorkspace::growable(exec),
+        }
+    }
+
+    /// Pair `workspace` with a fixed-budget prepared [`SolveWorkspace`].
+    pub fn prepared(workspace: W, exec: Executor<'a>, req: StackReq) -> Result<Self, SolveError> {
+        Ok(Self {
+            workspace,
+            ctx: SolveWorkspace::prepared(exec, req)?,
+        })
+    }
+
+    /// Borrow the underlying factor workspace.
+    #[inline]
+    pub fn workspace(&self) -> &W {
+        &self.workspace
+    }
+
+    /// Mutably borrow the underlying factor workspace.
+    #[inline]
+    pub fn workspace_mut(&mut self) -> &mut W {
+        &mut self.workspace
+    }
+
+    /// Borrow the underlying scratch/execution workspace.
+    #[inline]
+    pub fn solve_workspace(&self) -> &SolveWorkspace<'a> {
+        &self.ctx
+    }
+
+    /// Mutably borrow the underlying scratch/execution workspace.
+    #[inline]
+    pub fn solve_workspace_mut(&mut self) -> &mut SolveWorkspace<'a> {
+        &mut self.ctx
+    }
+
+    /// Split back into `(workspace, solve_workspace)`.
+    #[inline]
+    pub fn into_parts(self) -> (W, SolveWorkspace<'a>) {
+        (self.workspace, self.ctx)
+    }
+}
+
+impl<W: DirectWorkspace> LinearSolver<'_, W> {
+    /// Update the factorization using the bundled execution policy and scratch storage.
+    pub fn factor(&mut self, input: W::Input<'_>) -> Result<&W::Factor, SolveError> {
+        self.workspace
+            .factor_with_context(input, self.ctx.context())
+    }
+
+    /// Borrow the last valid completed factorization, if any.
+    #[inline]
+    pub fn current(&self) -> Option<&W::Factor> {
+        self.workspace.current_factor()
+    }
+
+    /// Solve a block right-hand side in place using the last completed factorization.
+    pub fn solve_in_place(
+        &mut self,
+        rhs: MatrixViewMut<'_, W::Scalar>,
+        mode: ConjTrans,
+    ) -> Result<(), SolveError> {
+        let factor = self
+            .workspace
+            .current_factor()
+            .ok_or(SolveError::InvalidFactorization)?;
+        self.ctx.solve_in_place(factor, rhs, mode)
+    }
+
+    /// Solve a single strided right-hand side in place using the last completed factorization.
+    pub fn solve_vec_in_place(
+        &mut self,
+        rhs: VectorViewMut<'_, W::Scalar>,
+        mode: ConjTrans,
+    ) -> Result<(), SolveError> {
+        let factor = self
+            .workspace
+            .current_factor()
+            .ok_or(SolveError::InvalidFactorization)?;
+        self.ctx.solve_vec_in_place(factor, rhs, mode)
+    }
+
+    /// Solve from `rhs` into `output` using the last completed factorization.
+    pub fn solve_into(
+        &mut self,
+        rhs: &[W::Scalar],
+        output: &mut [W::Scalar],
+    ) -> Result<(), SolveError> {
+        let factor = self
+            .workspace
+            .current_factor()
+            .ok_or(SolveError::InvalidFactorization)?;
+        self.ctx.solve_into(factor, rhs, output)
+    }
+
+    /// Solve `op(A) x = b` from `rhs` into `output` using the last completed factorization.
+    pub fn solve_trans_into(
+        &mut self,
+        mode: ConjTrans,
+        rhs: &[W::Scalar],
+        output: &mut [W::Scalar],
+    ) -> Result<(), SolveError> {
+        let factor = self
+            .workspace
+            .current_factor()
+            .ok_or(SolveError::InvalidFactorization)?;
+        self.ctx.solve_trans_into(factor, mode, rhs, output)
+    }
+
+    /// Factor `input` and immediately solve `rhs` into `output`, reusing one scratch buffer.
+    pub fn factor_and_solve_into(
+        &mut self,
+        input: W::Input<'_>,
+        rhs: &[W::Scalar],
+        output: &mut [W::Scalar],
+    ) -> Result<(), SolveError> {
+        let factor = self
+            .workspace
+            .factor_with_context(input, self.ctx.context())?;
+        self.ctx.solve_into(factor, rhs, output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemBuffer;
+
+    #[derive(Debug)]
+    struct ScaleFactor {
+        scale: f64,
+    }
+
+    impl Factorization<f64> for ScaleFactor {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn solve_scratch_req(&self, _nrhs: usize, _exec: Executor<'_>) -> StackReq {
+            StackReq::new::<f64>(2)
+        }
+        fn solve_with_scratch(
+            &self,
+            mut rhs: MatrixViewMut<'_, f64>,
+            mode: ConjTrans,
+            exec: Executor<'_>,
+            mut scratch: Scratch<'_>,
+        ) -> Result<(), SolveError> {
+            exec.check_cancelled()?;
+            let _ = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
+            let factor = match mode {
+                ConjTrans::NoTrans => self.scale,
+                ConjTrans::Trans | ConjTrans::ConjTrans => -self.scale,
+            };
+            for c in 0..rhs.ncols() {
+                for r in 0..rhs.nrows() {
+                    rhs[(r, c)] /= factor;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct ScaleWorkspace(Option<ScaleFactor>);
+
+    impl DirectWorkspace for ScaleWorkspace {
+        type Scalar = f64;
+        type Input<'a> = f64;
+        type Factor = ScaleFactor;
+
+        fn factor_with_context(
+            &mut self,
+            input: f64,
+            mut ctx: ExecContext<'_>,
+        ) -> Result<&Self::Factor, SolveError> {
+            let (exec, _stack) = ctx.try_as_stack(StackReq::new::<f64>(2))?;
+            exec.check_cancelled()?;
+            if input == 0.0 {
+                self.0 = None;
+                return Err(SolveError::singular(0));
+            }
+            Ok(self.0.insert(ScaleFactor { scale: input }))
+        }
+
+        fn current_factor(&self) -> Option<&Self::Factor> {
+            self.0.as_ref()
+        }
+    }
+
+    #[test]
+    fn inverse_supports_dyn_factorization_and_blanket_impls() {
+        let f = ScaleFactor { scale: 2.0 };
+        let dyn_ref: &dyn Factorization<f64> = &f;
+        let inv = Inverse::new(dyn_ref);
+        let inv_copy = inv;
+        let mut buf = MemBuffer::new(inv_copy.apply_scratch_req(Executor::Seq));
+        let mut out = [0.0; 2];
+        inv_copy
+            .apply_trans(
+                ConjTrans::Trans,
+                VectorView::from_slice(&[4.0, 6.0]),
+                VectorViewMut::from_slice(&mut out),
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .unwrap();
+        assert_eq!(out, [-2.0, -3.0]);
+
+        let boxed: Box<dyn Factorization<f64>> = Box::new(ScaleFactor { scale: 4.0 });
+        let mut solve = SolveWorkspace::seq();
+        solve
+            .solve_trans_into(&boxed, ConjTrans::Trans, &[8.0, 12.0], &mut out)
+            .unwrap();
+        assert_eq!(out, [-2.0, -3.0]);
+    }
+
+    #[test]
+    fn linear_solver_split_borrows_and_checks_validity() {
+        let mut solver = ScaleWorkspace(None).into_solver(Executor::Seq);
+        let mut out = [0.0; 2];
+        assert_eq!(
+            solver.solve_into(&[2.0, 4.0], &mut out),
+            Err(SolveError::InvalidFactorization)
+        );
+
+        solver.factor(2.0).unwrap();
+        solver.solve_into(&[4.0, 6.0], &mut out).unwrap();
+        assert_eq!(out, [2.0, 3.0]);
+
+        solver
+            .solve_trans_into(ConjTrans::ConjTrans, &[4.0, 6.0], &mut out)
+            .unwrap();
+        assert_eq!(out, [-2.0, -3.0]);
+
+        solver
+            .factor_and_solve_into(4.0, &[8.0, 12.0], &mut out)
+            .unwrap();
+        assert_eq!(out, [2.0, 3.0]);
     }
 }

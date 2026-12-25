@@ -20,7 +20,10 @@ pub mod prelude {
     pub use crate::DenseSolve;
     #[cfg(feature = "matrix")]
     pub use crate::{Col, Mat, col, mat};
-    pub use crate::{Executor, Factorization, LinOp, Preconditioner, Scratch, SolveWorkspace};
+    pub use crate::{
+        DirectWorkspace, ExecContext, Executor, Factorization, LinOp, LinearSolver, Preconditioner,
+        Scratch, SolveWorkspace,
+    };
 }
 
 /// Borrowed views, owned storage and checked layouts.
@@ -39,9 +42,10 @@ pub mod execution {
         register_metal_uma_probe, unified_memory_available,
     };
     pub use gemmstone_core::{
-        Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN, MatrixUnitGovernor,
-        MatrixUnitLease, MemBuffer, MemStack, ParallelBackend, Scratch, SolveWorkspace, StackReq,
-        default_matrix_governor, fission_scratch_req_for_lanes, register_default_matrix_governor,
+        DirectWorkspace, ExecContext, Executor, Fission, KernelPreference, KernelThresholds,
+        LANE_ALIGN, LinearSolver, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
+        ParallelBackend, Scratch, SolveWorkspace, StackReq, default_matrix_governor,
+        fission_scratch_req_for_lanes, register_default_matrix_governor,
     };
 
     #[cfg(feature = "scheduler")]
@@ -70,14 +74,14 @@ pub mod scalar {
 
 pub use gemmstone_core::{
     Accum, Accuracy, Arithmetic, Complex, Complex32, Complex64, Conj, ConjTrans, Conjugate, Diag,
-    Elementary, Equilibration, Executor, Factorization, Field, Float, Givens,
-    IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp,
-    Magnitude, Major, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut, MemBuffer, MemStack,
-    NumericError, One, OpSide, Preconditioner, Real, RefinementReport, RefinementStatus, Scalar,
-    Scratch, Shape, ShapeError, Side, SolveError, SolveWorkspace, StackReq, Strides,
-    StructureError, VectorView, VectorViewMut, Zero, componentwise_backward_error,
-    estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, reduction,
-    validate_backward_error,
+    DirectWorkspace, Elementary, Equilibration, ExecContext, Executor, Factorization, Field, Float,
+    Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp,
+    LinearSolver, Magnitude, Major, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut,
+    MemBuffer, MemStack, NumericError, One, OpSide, Preconditioner, Real, RefinementReport,
+    RefinementStatus, Scalar, Scratch, Shape, ShapeError, Side, SolveError, SolveWorkspace,
+    StackReq, Strides, StructureError, VectorView, VectorViewMut, Zero,
+    componentwise_backward_error, estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1,
+    reduction, validate_backward_error,
 };
 
 #[cfg(feature = "dense")]

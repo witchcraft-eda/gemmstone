@@ -18,7 +18,7 @@ pub use capabilities::{
     KernelPreference, KernelThresholds, MatrixUnitGovernor, MatrixUnitLease,
     default_matrix_governor, register_default_matrix_governor,
 };
-pub use scratch::{LANE_ALIGN, Scratch, fission_scratch_req_for_lanes};
+pub use scratch::{ExecContext, LANE_ALIGN, Scratch, fission_scratch_req_for_lanes};
 
 /// Object-safe, zero-allocation parallel execution backend backing [`Executor::Backend`].
 ///
@@ -303,6 +303,10 @@ impl<'a> Executor<'a> {
         F: Fn(usize, Executor<'_>, &mut MemStack) + Sync,
     {
         if n == 0 {
+            return;
+        }
+        if n == 1 {
+            f(0, self, stack);
             return;
         }
         match self {

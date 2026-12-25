@@ -32,11 +32,11 @@ pub use equilibrate::{
 };
 pub use error::{NumericError, SolveError, StructureError};
 pub use exec::{
-    Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN, MatrixUnitGovernor,
-    MatrixUnitLease, ParallelBackend, Scratch, default_matrix_governor,
+    ExecContext, Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN,
+    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, default_matrix_governor,
     fission_scratch_req_for_lanes, register_default_matrix_governor,
 };
-pub use factor::{Factorization, Inverse, SolveWorkspace};
+pub use factor::{DirectWorkspace, Factorization, Inverse, LinearSolver, SolveWorkspace};
 pub use givens::{Givens, lanv2_real, lanv2_real_canonical, sym_jacobi_2x2};
 pub use kernel::{KernelReal, KernelScalar};
 pub use layout::{
