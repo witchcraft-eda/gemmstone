@@ -172,6 +172,41 @@ pub fn compute_residual_scaled_trans<T: KernelScalar>(
         ConjTrans::NoTrans => (orig_m, orig_n),
         ConjTrans::Trans | ConjTrans::ConjTrans => (orig_n, orig_m),
     };
+    if rhs.len() != m {
+        return Err(SolveError::DimensionMismatch {
+            expected: (m, 1),
+            actual: (rhs.len(), 1),
+        });
+    }
+    if sol.len() != n {
+        return Err(SolveError::DimensionMismatch {
+            expected: (n, 1),
+            actual: (sol.len(), 1),
+        });
+    }
+    if out.len() != m {
+        return Err(SolveError::DimensionMismatch {
+            expected: (m, 1),
+            actual: (out.len(), 1),
+        });
+    }
+    for i in 0..m {
+        if !rhs[i].is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+    }
+    for j in 0..n {
+        if !sol[j].is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+    }
+    for i in 0..orig_m {
+        for j in 0..orig_n {
+            if !original[(i, j)].is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+        }
+    }
     for (i, slot) in out.iter_mut().enumerate().take(m) {
         let mut acc = ProductAccumulator::<T>::new();
         acc.add_term(rhs[i]);
@@ -190,4 +225,57 @@ pub fn compute_residual_scaled_trans<T: KernelScalar>(
         *slot = val;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_residual_scaled_trans_validates_dimensions_and_finiteness() {
+        let a_data = [2.0_f64, 1.0, 0.0, 3.0];
+        let a = MatrixView::from_row_major(&a_data, 2, 2).unwrap();
+        let b = VectorView::from_slice(&[5.0_f64, 6.0]);
+        let x = VectorView::from_slice(&[1.0_f64, 2.0]);
+
+        let mut short_out = [99.0_f64; 1];
+        assert_eq!(
+            compute_residual_scaled_trans(a, ConjTrans::NoTrans, b, x, &mut short_out),
+            Err(SolveError::DimensionMismatch {
+                expected: (2, 1),
+                actual: (1, 1),
+            })
+        );
+        assert_eq!(short_out, [99.0]);
+
+        let mut out = [99.0_f64; 2];
+        let short_b = VectorView::from_slice(&[5.0_f64]);
+        assert!(matches!(
+            compute_residual_scaled_trans(a, ConjTrans::NoTrans, short_b, x, &mut out),
+            Err(SolveError::DimensionMismatch { .. })
+        ));
+        let short_x = VectorView::from_slice(&[1.0_f64]);
+        assert!(matches!(
+            compute_residual_scaled_trans(a, ConjTrans::NoTrans, b, short_x, &mut out),
+            Err(SolveError::DimensionMismatch { .. })
+        ));
+
+        let nan_b = VectorView::from_slice(&[f64::NAN, 6.0]);
+        assert_eq!(
+            compute_residual_scaled_trans(a, ConjTrans::NoTrans, nan_b, x, &mut out),
+            Err(SolveError::NonFinite)
+        );
+        assert_eq!(out, [99.0, 99.0]);
+
+        let nan_a_data = [2.0_f64, f64::NAN, 0.0, 3.0];
+        let nan_a = MatrixView::from_row_major(&nan_a_data, 2, 2).unwrap();
+        assert_eq!(
+            compute_residual_scaled_trans(nan_a, ConjTrans::NoTrans, b, x, &mut out),
+            Err(SolveError::NonFinite)
+        );
+        assert_eq!(out, [99.0, 99.0]);
+
+        compute_residual_scaled_trans(a, ConjTrans::NoTrans, b, x, &mut out).unwrap();
+        assert_eq!(out, [1.0, 0.0]);
+    }
 }
