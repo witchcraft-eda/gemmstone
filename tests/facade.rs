@@ -6,12 +6,31 @@ use gemmstone::{Executor, MemBuffer, MemStack};
 
 #[cfg(feature = "fixed")]
 #[test]
-fn fixed_system_uses_only_arrays() -> Result<(), gemmstone::fixed::SolveError> {
+fn fixed_system_uses_only_arrays() -> Result<(), gemmstone::SolveError> {
     let lu = gemmstone::fixed::Lu::new([[0.0_f64, 2.0], [4.0, 0.0]])?;
     let mut x = [0.0; 2];
 
     lu.solve(&[6.0, 8.0], &mut x)?;
     assert_eq!(x, [2.0, 3.0]);
+    assert_eq!(lu.solve_array(&[6.0, 8.0])?, [2.0, 3.0]);
+    assert_eq!(lu.determinant(), -8.0);
+
+    let clu = gemmstone::fixed::Lu::new([
+        [
+            gemmstone::Complex64::new(0.0, 2.0),
+            gemmstone::Complex64::new(0.0, 0.0),
+        ],
+        [
+            gemmstone::Complex64::new(0.0, 0.0),
+            gemmstone::Complex64::new(4.0, 0.0),
+        ],
+    ])?;
+    let cx = clu.solve_array(&[
+        gemmstone::Complex64::new(0.0, 6.0),
+        gemmstone::Complex64::new(8.0, 0.0),
+    ])?;
+    assert!((cx[0] - gemmstone::Complex64::new(3.0, 0.0)).norm() < 1e-13);
+    assert!((cx[1] - gemmstone::Complex64::new(2.0, 0.0)).norm() < 1e-13);
 
     Ok(())
 }

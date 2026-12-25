@@ -43,7 +43,7 @@ all-features = true
 
 [features]
 default = ["dense", "sparse", "scheduler"]
-fixed = ["dep:gemmstone-fixed"]
+fixed = ["dep:gemmstone-fixed", "gemmstone-fixed/core"]
 matrix = ["dep:gemmstone-matrix"]
 kernels = ["dep:gemmstone-kernels", "gemmstone-matrix?/kernels"]
 dense = ["matrix", "kernels", "dep:gemmstone-dense"]
