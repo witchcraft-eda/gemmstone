@@ -425,8 +425,30 @@ pub fn solve_with_factors_in_place<T: KernelScalar>(
         rhs.ncols(),
         exec,
     ))?;
-    if !rhs.is_empty() {
-        // Reuse the RHS backup workspace before any writes to the caller's data.
+    validate_row_perm(row_perm, n, stack)?;
+    solve_validated(factors, row_perm, equilibration, rhs, trans, exec, stack)
+}
+
+fn validate_row_perm(row_perm: &[usize], n: usize, stack: &mut MemStack) -> Result<(), SolveError> {
+    if n == 0 {
+        return Ok(());
+    }
+    if n <= 4096 {
+        let mut bits = [0u64; 64];
+        for &row in row_perm {
+            if row >= n {
+                return Err(SolveError::InvalidFactorization);
+            }
+            let word = &mut bits[row >> 6];
+            let mask = 1u64 << (row & 63);
+            if (*word & mask) != 0 {
+                return Err(SolveError::InvalidFactorization);
+            }
+            *word |= mask;
+        }
+        return Ok(());
+    }
+    if stack.can_hold(StackReq::new::<bool>(n)) {
         let (mut seen, _) = stack.make_with::<bool>(n, |_| false);
         for &row in row_perm {
             if row >= n || seen[row] {
@@ -434,8 +456,14 @@ pub fn solve_with_factors_in_place<T: KernelScalar>(
             }
             seen[row] = true;
         }
+        return Ok(());
     }
-    solve_validated(factors, row_perm, equilibration, rhs, trans, exec, stack)
+    for (i, &row) in row_perm.iter().enumerate() {
+        if row >= n || row_perm[..i].contains(&row) {
+            return Err(SolveError::InvalidFactorization);
+        }
+    }
+    Ok(())
 }
 
 fn solve_validated<T: KernelScalar>(
@@ -1072,5 +1100,54 @@ impl<T: KernelScalar> gemmstone_core::Factorization<T> for Lu<T> {
         }
         let stack = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
         self.solve_in_place(rhs, mode, exec, stack)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_with_factors_validates_row_perm_even_for_zero_rhs_columns() {
+        let factors = Mat::identity(3);
+        let mut empty_rhs = Mat::<f64>::zeros(3, 0);
+
+        // Out-of-bounds permutation index must be rejected even when `nrhs == 0`.
+        let err_oob = solve_with_factors_in_place(
+            factors.view(),
+            &[0, 1, 5],
+            None,
+            empty_rhs.view_mut(),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap_err();
+        assert_eq!(err_oob, SolveError::InvalidFactorization);
+
+        // Duplicate permutation index must be rejected even when `nrhs == 0`.
+        let err_dup = solve_with_factors_in_place(
+            factors.view(),
+            &[0, 1, 1],
+            None,
+            empty_rhs.view_mut(),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap_err();
+        assert_eq!(err_dup, SolveError::InvalidFactorization);
+
+        // Valid permutation succeeds with zero scratch when `nrhs == 0`.
+        solve_with_factors_in_place(
+            factors.view(),
+            &[2, 0, 1],
+            None,
+            empty_rhs.view_mut(),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap();
     }
 }
