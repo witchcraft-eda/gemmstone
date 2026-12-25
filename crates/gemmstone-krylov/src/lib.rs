@@ -5,6 +5,7 @@ pub mod arnoldi;
 mod bicgstab;
 mod cg;
 pub mod cycle;
+pub mod eig;
 mod fcg;
 mod fgmres;
 mod gmres;
@@ -21,6 +22,10 @@ pub use arnoldi::{
 };
 pub use bicgstab::BiCgStab;
 pub use cg::Cg;
+pub use eig::{
+    EigenWhich, SparseEigenOptions, SymmetricEigenResult, UnsymmetricEigenResult,
+    implicitly_restarted_arnoldi, thick_restart_lanczos,
+};
 pub use fcg::FlexibleCg;
 pub use fgmres::Fgmres;
 pub use gemmstone_matrix::Col;
