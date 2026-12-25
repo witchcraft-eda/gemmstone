@@ -278,7 +278,21 @@ impl MixedPcgWorkspace {
             r64[i] = rhs[i];
         }
         let b_norm = norm2(r64);
-        let tol = options.atol.max(options.rtol * b_norm);
+        if !b_norm.is_finite() {
+            return Ok(IterativeOutcome::NotConverged {
+                reason: TerminationReason::NonFinite,
+                iterations: 0,
+                last_residual: b_norm,
+            });
+        }
+        let rel_tol = options.rtol * b_norm;
+        if !rel_tol.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+        let tol = options.atol.max(rel_tol);
+        if !tol.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
 
         // Compute exact initial FP64 residual r = b - A * x
         exec.check_cancelled()?;
@@ -287,7 +301,7 @@ impl MixedPcgWorkspace {
             r64[i] -= ap64[i];
         }
         let mut r_norm = norm2(r64);
-        if !b_norm.is_finite() || !tol.is_finite() || !r_norm.is_finite() {
+        if !r_norm.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
                 iterations: 0,
@@ -305,6 +319,13 @@ impl MixedPcgWorkspace {
             return Ok(IterativeOutcome::Converged {
                 iterations: 0,
                 residual: r_norm,
+            });
+        }
+        if options.max_iterations == 0 {
+            return Ok(IterativeOutcome::NotConverged {
+                reason: TerminationReason::MaxIterations,
+                iterations: 0,
+                last_residual: r_norm,
             });
         }
 
@@ -460,6 +481,9 @@ impl MixedPcgWorkspace {
                     iterations: iter,
                     residual: r_norm,
                 });
+            }
+            if iter == options.max_iterations {
+                break;
             }
 
             if !apply_scaled_precond(r64, z64, r32, z32, &mut apply_fp32_precond)? {
@@ -629,5 +653,75 @@ fn spmv_fp64<I: SparseIndex>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Coo;
+
+    #[test]
+    fn mixed_pcg_honors_max_iterations_zero_without_invoking_or_building_preconditioner() {
+        let mut coo = Coo::<f64>::new(2, 2);
+        coo.push(0, 0, 4.0);
+        coo.push(0, 1, -1.0);
+        coo.push(1, 0, -1.0);
+        coo.push(1, 1, 4.0);
+        let mat = coo.compile_csr().unwrap().0;
+
+        let rhs = [1.0_f64, 2.0];
+        let mut x = [0.0_f64; 2];
+        let opts = IterativeOptions {
+            max_iterations: 0,
+            rtol: 1e-12,
+            atol: 0.0,
+            restart: 1,
+        };
+
+        // 1. PreparedMixedPcg must not build its AMG/IC0 preconditioner when max_iterations == 0.
+        let mut prep = MixedPcg::prepare(mat.as_view(), MixedPcgPreconditioner::Amg).unwrap();
+        let out = prep
+            .solve(
+                VectorView::from_slice(&rhs),
+                VectorViewMut::from_slice(&mut x),
+                opts,
+            )
+            .unwrap();
+        assert!(matches!(
+            out,
+            IterativeOutcome::NotConverged {
+                reason: TerminationReason::MaxIterations,
+                iterations: 0,
+                ..
+            }
+        ));
+        assert!(
+            prep.built.is_none(),
+            "max_iterations == 0 must not lazily build the preconditioner"
+        );
+
+        // 2. Custom FP32 preconditioner callback must not be invoked when max_iterations == 0.
+        let mut calls = 0usize;
+        let out2 = MixedPcg::solve_with_fp32_precond(
+            mat.as_view(),
+            &[0.5, 0.5],
+            VectorView::from_slice(&rhs),
+            VectorViewMut::from_slice(&mut x),
+            opts,
+            |_, _| {
+                calls += 1;
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            out2,
+            IterativeOutcome::NotConverged {
+                reason: TerminationReason::MaxIterations,
+                iterations: 0,
+                ..
+            }
+        ));
+        assert_eq!(calls, 0);
     }
 }
