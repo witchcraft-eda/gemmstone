@@ -603,7 +603,7 @@ fn compute_determinant<F: Arithmetic, Row: AsRef<[F]>>(
         if !u_ii.is_finite() {
             return u_ii;
         }
-        let u_abs = u_ii.abs();
+        let u_abs = scalar_abs(u_ii);
         if u_abs == F::Real::ZERO {
             return F::zero();
         }
@@ -611,19 +611,19 @@ fn compute_determinant<F: Arithmetic, Row: AsRef<[F]>>(
             .product(Scaled::new(u_abs))
             .product(Scaled::new(row_scales[i]))
             .product(Scaled::new(column_scales[i]));
-        let unit = u_ii / F::from_real(u_abs);
+        let unit = u_ii.scale_ratio(F::Real::ONE, u_abs);
         phase *= unit;
         if (i & 15) == 15 {
-            let pa = phase.abs();
+            let pa = scalar_abs(phase);
             if pa > F::Real::ZERO {
-                phase /= F::from_real(pa);
+                phase = phase.scale_ratio(F::Real::ONE, pa);
             }
         }
     }
 
-    let pa = phase.abs();
+    let pa = scalar_abs(phase);
     if pa > F::Real::ZERO {
-        phase /= F::from_real(pa);
+        phase = phase.scale_ratio(F::Real::ONE, pa);
     }
     let one = Scaled::new(F::Real::ONE);
     if let Some(imag_unit) = extract_imag_unit(phase) {
@@ -637,6 +637,19 @@ fn compute_determinant<F: Arithmetic, Row: AsRef<[F]>>(
         } else {
             F::from_real(mag_val)
         }
+    }
+}
+
+#[inline]
+fn scalar_abs<F: Arithmetic>(v: F) -> F::Real {
+    let ar = v.real().abs();
+    let ai = v.imag().abs();
+    if ai == F::Real::ZERO {
+        ar
+    } else if ar == F::Real::ZERO {
+        ai
+    } else {
+        v.abs()
     }
 }
 
@@ -667,7 +680,7 @@ fn factorize<F: Arithmetic, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
                 return Err(SolveError::NonFinite);
             }
 
-            let abs = value.abs();
+            let abs = scalar_abs(value);
             if abs > scale {
                 scale = abs;
             }
@@ -687,7 +700,7 @@ fn factorize<F: Arithmetic, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         *scale = F::Real::ZERO;
 
         for row in matrix.iter() {
-            let value = row.as_ref()[column].abs();
+            let value = scalar_abs(row.as_ref()[column]);
 
             if value > *scale {
                 *scale = value;
@@ -710,12 +723,13 @@ fn factorize<F: Arithmetic, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         let mut pivot = column;
 
         for row in column + 1..n {
-            if matrix[row].as_ref()[column].abs() > matrix[pivot].as_ref()[column].abs() {
+            if scalar_abs(matrix[row].as_ref()[column]) > scalar_abs(matrix[pivot].as_ref()[column])
+            {
                 pivot = row;
             }
         }
 
-        if matrix[pivot].as_ref()[column].abs() <= tolerance {
+        if scalar_abs(matrix[pivot].as_ref()[column]) <= tolerance {
             return Err(SolveError::Singular);
         }
         matrix.swap(column, pivot);
@@ -870,7 +884,7 @@ fn solve_core<F: Arithmetic, Row: AsRef<[F]>>(
             // RHS. Retry with a normalized RHS, restoring its scale at the end.
             let scale = rhs
                 .iter()
-                .fold(F::Real::ZERO, |max, value| max.max(value.abs()));
+                .fold(F::Real::ZERO, |max, value| max.max(scalar_abs(*value)));
 
             if scale == F::Real::ZERO || scale == F::Real::ONE {
                 Err(SolveError::OutOfRange)
@@ -883,7 +897,7 @@ fn solve_core<F: Arithmetic, Row: AsRef<[F]>>(
 }
 
 fn div_real_entry<F: Arithmetic>(v: F, d: F::Real) -> Result<F, SolveError> {
-    let q = v / F::from_real(d);
+    let q = v.scale_ratio(F::Real::ONE, d);
     if !q.is_finite() {
         Err(SolveError::OutOfRange)
     } else {
@@ -1307,7 +1321,7 @@ fn validate<F: Arithmetic, Row: AsRef<[F]>>(
                 magnitude.add(p_ir.abs());
             }
             if has_subnormal_component(x) {
-                largest_subnormal_coefficient = largest_subnormal_coefficient.max(a.abs());
+                largest_subnormal_coefficient = largest_subnormal_coefficient.max(scalar_abs(a));
             }
         }
 
