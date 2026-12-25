@@ -95,6 +95,32 @@ impl<T: KernelScalar> Mat<T> {
 }
 
 impl<T: KernelScalar> OpView<'_, T> {
+    /// Multiply this transformed view by a vector without materializing the matrix.
+    pub fn try_mul_vec(self, rhs: VectorView<'_, T>) -> Result<Col<T>, ShapeError> {
+        let (m, k) = self.shape();
+        check_shape((k, 1), (rhs.len(), 1))?;
+        let mut out = Col::try_zeros(m)?;
+        if m == 0 || k == 0 {
+            return Ok(out);
+        }
+        #[cfg(feature = "kernels")]
+        {
+            let (mat, mode) = if self.conj == gemmstone_core::Conj::No {
+                (self.view, ConjTrans::NoTrans)
+            } else {
+                (self.view.transpose(), ConjTrans::ConjTrans)
+            };
+            gemv(mat, mode, rhs, out.view_mut(), Accum::Replace, T::ONE)?;
+        }
+        #[cfg(not(feature = "kernels"))]
+        for i in 0..m {
+            for j in 0..k {
+                out[i] = self.get(i, j).unwrap().mul_add(rhs[j], out[i]);
+            }
+        }
+        Ok(out)
+    }
+
     /// Multiply transformed operands without materializing either view.
     pub fn try_mul(self, rhs: OpView<'_, T>) -> Result<Mat<T>, ShapeError> {
         let (m, k) = self.shape();
@@ -224,6 +250,9 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
         nrhs: usize,
         exec: Executor<'_>,
     ) -> gemmstone_core::StackReq {
+        if nrhs < 2 {
+            return StackReq::EMPTY;
+        }
         let (m, k) = self.shape_for(mode);
         gemm_scratch_req::<T>(m, k, nrhs, exec)
     }
@@ -240,17 +269,6 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
-
-        // Keep the extended-range scalar path for arbitrary scaling factors.
-        if x.ncols() < 2
-            || alpha != T::ONE
-            || !stack.can_hold(self.apply_block_scratch_req(mode, x.ncols(), exec))
-        {
-            return self
-                .view()
-                .apply_block(mode, x, y, accum, alpha, exec, stack);
-        }
-
         let a = match mode {
             ConjTrans::NoTrans => OpView::from(self.view()),
             ConjTrans::Trans => OpView::from(self.view().transpose()),
@@ -261,6 +279,31 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
             if expected != actual {
                 return Err(SolveError::DimensionMismatch { expected, actual });
             }
+        }
+        if x.ncols() == 0 {
+            return Ok(());
+        }
+        if x.ncols() == 1 {
+            return self.apply_trans(
+                mode,
+                x.column(0)?,
+                y.into_column(0)?,
+                accum,
+                alpha,
+                exec,
+                stack,
+            );
+        }
+
+        let req = self.apply_block_scratch_req(mode, x.ncols(), exec);
+        let mut scratch = Scratch::Fixed(stack);
+        let stack = scratch.try_as_stack(req)?;
+
+        // Keep the extended-range scalar path for arbitrary non-unit scaling factors.
+        if alpha != T::ONE {
+            return self
+                .view()
+                .apply_block(mode, x, y, accum, alpha, exec, stack);
         }
 
         gemm_conj(
@@ -282,12 +325,39 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
         &self,
         trans: ConjTrans,
         x: VectorView<'_, T>,
-        y: VectorViewMut<'_, T>,
+        #[cfg_attr(not(feature = "kernels"), allow(unused_mut))] mut y: VectorViewMut<'_, T>,
         accum: Accum,
         alpha: T,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
+        #[cfg(feature = "kernels")]
+        {
+            exec.check_cancelled()?;
+            let (m, k) = self.shape_for(trans);
+            if x.len() != k || y.len() != m {
+                return Err(SolveError::DimensionMismatch {
+                    expected: (m, k),
+                    actual: (y.len(), x.len()),
+                });
+            }
+            if !alpha.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            // Use the SIMD-friendly panel `gemv` kernel for unit-scaled `Replace` solves
+            // when the matrix is large enough to benefit, falling back to extended-range
+            // accumulation if any output becomes non-finite (overflow/NaN).
+            if accum == Accum::Replace
+                && alpha == T::ONE
+                && m.saturating_mul(k) >= 64
+                && x.iter().all(|v| v.is_finite())
+            {
+                gemv(self.view(), trans, x, y.reborrow(), Accum::Replace, T::ONE)?;
+                if y.as_view().iter().all(|v| v.is_finite()) {
+                    return Ok(());
+                }
+            }
+        }
         self.view()
             .apply_trans(trans, x, y, accum, alpha, exec, stack)
     }
@@ -301,6 +371,6 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        self.view().apply(x, y, accum, alpha, exec, stack)
+        self.apply_trans(ConjTrans::NoTrans, x, y, accum, alpha, exec, stack)
     }
 }

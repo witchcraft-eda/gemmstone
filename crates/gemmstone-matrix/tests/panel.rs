@@ -27,6 +27,30 @@ fn packed_and_strided_gemv_have_identical_reduction_order() {
             let sum = (0..17).fold(0.0, |s, j| a[(i, j)].mul_add(x[j], s));
             assert_eq!(v, 2. + sum * 0.5);
         }
+
+        // Transpose of column-major hits the row-major fast path; verify bit-identical match.
+        let mut yt_col = vec![1.0_f32; 17];
+        let mut yt_row = vec![1.0_f32; 17];
+        let xm: Vec<f32> = (0..m).map(|i| (i as f32).sin()).collect();
+        gemv(
+            a.view(),
+            ConjTrans::Trans,
+            VectorView::from_slice(&xm),
+            VectorViewMut::from_slice(&mut yt_col),
+            Accum::Add,
+            0.25,
+        )
+        .unwrap();
+        gemv(
+            b.view(),
+            ConjTrans::Trans,
+            VectorView::from_slice(&xm),
+            VectorViewMut::from_slice(&mut yt_row),
+            Accum::Add,
+            0.25,
+        )
+        .unwrap();
+        assert_eq!(yt_col, yt_row);
     }
 }
 #[test]

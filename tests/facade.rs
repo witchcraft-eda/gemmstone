@@ -58,7 +58,9 @@ fn matrix_serde_round_trips_logical_entries() -> Result<(), serde_json::Error> {
     let encoded = serde_json::to_value(&a)?;
 
     assert_eq!(encoded["data"], serde_json::json!([1., 2., 3., 4., 5., 6.]));
-    assert_eq!(serde_json::from_value::<Mat<f64>>(encoded)?, a);
+    let decoded: Mat<f64> = serde_json::from_value(encoded)?;
+    assert_eq!(decoded, a);
+    assert!(decoded.as_col_major_slice().is_some());
 
     Ok(())
 }

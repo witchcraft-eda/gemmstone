@@ -63,4 +63,71 @@ fn implicit_triangle_and_diagonal_ignore_nan() {
         )
         .unwrap();
     assert_eq!(b, mat![[2.], [3.]]);
+
+    // Right-side triangular solve X * L = B.
+    #[cfg(feature = "kernels")]
+    {
+        let mut rhs_right = mat![[5.0_f64, 2.0]];
+        lower
+            .solve_right_in_place(
+                rhs_right.view_mut(),
+                ConjTrans::NoTrans,
+                Seq,
+                Scratch::Growable(&mut buf),
+            )
+            .unwrap();
+        assert_eq!(rhs_right, mat![[1.0_f64, 2.0]]);
+    }
+
+    // TriangularView, SelfAdjointView, and OpView implement LinOp.
+    use gemmstone_core::{Accum, LinOp, MemStack, VectorView, VectorViewMut};
+    let mut y = [0.0_f64; 2];
+    let mut stack_buf = MemBuffer::new(StackReq::EMPTY);
+    lower
+        .apply(
+            VectorView::from_slice(&[2.0, 3.0]),
+            VectorViewMut::from_slice(&mut y),
+            Accum::Replace,
+            1.0,
+            Seq,
+            MemStack::new(&mut stack_buf),
+        )
+        .unwrap();
+    assert_eq!(y, [2.0, 7.0]);
+
+    let c = Complex64::new;
+    let h = mat![
+        [c(3.0, 99.0), c(f64::NAN, f64::NAN)],
+        [c(1.0, 2.0), c(4.0, -99.0)]
+    ];
+    let sa = h.self_adjoint(Side::Lower).unwrap();
+    let mut yh = [c(0.0, 0.0); 2];
+    sa.apply(
+        VectorView::from_slice(&[c(1.0, 0.0), c(0.0, 1.0)]),
+        VectorViewMut::from_slice(&mut yh),
+        Accum::Replace,
+        c(1.0, 0.0),
+        Seq,
+        MemStack::new(&mut stack_buf),
+    )
+    .unwrap();
+    // H = [[3, 1-2i], [1+2i, 4]] -> H * [1, i]^T = [3 + (1-2i)i, (1+2i) + 4i] = [5+i, 1+6i]
+    assert_eq!(yh, [c(5.0, 1.0), c(1.0, 6.0)]);
+
+    let adj = h.adjoint();
+    let mut ya = [c(0.0, 0.0); 2];
+    let b2 = mat![[c(1.0, 1.0), c(2.0, -1.0)], [c(0.0, 3.0), c(4.0, 0.0)]];
+    b2.adjoint()
+        .apply(
+            VectorView::from_slice(&[c(1.0, 0.0), c(0.0, 1.0)]),
+            VectorViewMut::from_slice(&mut ya),
+            Accum::Replace,
+            c(1.0, 0.0),
+            Seq,
+            MemStack::new(&mut stack_buf),
+        )
+        .unwrap();
+    let expected = b2.adjoint() * &gemmstone_matrix::col![c(1.0, 0.0), c(0.0, 1.0)];
+    assert_eq!(ya, [expected[0], expected[1]]);
+    let _ = adj;
 }

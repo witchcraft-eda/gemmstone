@@ -1,8 +1,12 @@
 //! Borrowed transformations and matrix structure, without materializing unused entries.
 use crate::Mat;
-use gemmstone_core::{Conj, Diag, KernelScalar, MatrixView, Side, SolveError};
+use gemmstone_core::product::{add_entry, finish_row};
+use gemmstone_core::{
+    Accum, Conj, ConjTrans, Diag, Executor, KernelScalar, LinOp, MatrixView, MemStack,
+    ProductAccumulator, Side, SolveError, VectorView, VectorViewMut,
+};
 #[cfg(feature = "kernels")]
-use gemmstone_core::{ConjTrans, Executor, MatrixViewMut, OpSide, Scratch, check_shape};
+use gemmstone_core::{MatrixViewMut, OpSide, Scratch, check_shape};
 #[cfg(feature = "kernels")]
 use gemmstone_kernels::{trsm, trsm_scratch_req};
 
@@ -68,6 +72,107 @@ impl<'a, T: KernelScalar> OpView<'a, T> {
     }
 }
 
+impl<T: KernelScalar> LinOp<T> for OpView<'_, T> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.view.nrows()
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.view.ncols()
+    }
+
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_trans(ConjTrans::NoTrans, x, y, accum, alpha, exec, scratch)
+    }
+
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        mut y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        if self.conj == Conj::No {
+            return self
+                .view
+                .apply_trans(trans, x, y, accum, alpha, exec, scratch);
+        }
+        // Combining `self.conj == Conj::Yes` with `trans`:
+        // - `NoTrans`: `conj(A) * x`
+        // - `Trans`: `A^H * x` (delegate directly to `ConjTrans`!)
+        // - `ConjTrans`: `A^T * x` (delegate directly to `Trans`!)
+        match trans {
+            ConjTrans::Trans => {
+                self.view
+                    .apply_trans(ConjTrans::ConjTrans, x, y, accum, alpha, exec, scratch)
+            }
+            ConjTrans::ConjTrans => {
+                self.view
+                    .apply_trans(ConjTrans::Trans, x, y, accum, alpha, exec, scratch)
+            }
+            ConjTrans::NoTrans => {
+                exec.check_cancelled()?;
+                let (m, k) = self.shape();
+                if x.len() != k || y.len() != m {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (m, k),
+                        actual: (y.len(), x.len()),
+                    });
+                }
+                if !alpha.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                if alpha == T::ZERO || k == 0 {
+                    if accum == Accum::Replace {
+                        y.fill(T::ZERO);
+                    }
+                    return Ok(());
+                }
+                for i in 0..m {
+                    let mut sum = ProductAccumulator::<T>::new();
+                    for j in 0..k {
+                        let a = self.view[(i, j)].conj();
+                        let xv = x[j];
+                        if !a.is_finite() || !xv.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        add_entry(&mut sum, alpha, a, xv);
+                    }
+                    let scaled = finish_row(sum, alpha);
+                    let out = match accum {
+                        Accum::Replace => scaled,
+                        Accum::Add => {
+                            let yv = y[i];
+                            if !yv.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+                            yv + scaled
+                        }
+                    };
+                    if !out.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    y[i] = out;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn stored(side: Side, r: usize, c: usize) -> bool {
     match side {
         Side::Lower => r >= c,
@@ -92,6 +197,24 @@ impl<'a, T: KernelScalar> TriangularView<'a, T> {
         Ok(Self { view, side, diag })
     }
 
+    /// Order `n` of the square triangular matrix.
+    #[inline]
+    pub fn nrows(self) -> usize {
+        self.view.nrows()
+    }
+
+    /// Stored triangle side.
+    #[inline]
+    pub fn side(self) -> Side {
+        self.side
+    }
+
+    /// Diagonal convention (`Unit` or `NonUnit`).
+    #[inline]
+    pub fn diag(self) -> Diag {
+        self.diag
+    }
+
     /// Read an entry including the implicit triangle and diagonal.
     pub fn get(self, r: usize, c: usize) -> Option<T> {
         if r >= self.view.nrows() || c >= self.view.ncols() {
@@ -107,7 +230,7 @@ impl<'a, T: KernelScalar> TriangularView<'a, T> {
         })
     }
 
-    /// Solve a triangular system from the left, honoring transpose or adjoint.
+    /// Solve `op(T) * X = B` from the left in place, honoring transpose or adjoint.
     #[cfg(feature = "kernels")]
     pub fn solve_in_place(
         self,
@@ -135,6 +258,134 @@ impl<'a, T: KernelScalar> TriangularView<'a, T> {
             stack,
         )
     }
+
+    /// Solve `X * op(T) = B` from the right in place, honoring transpose or adjoint.
+    #[cfg(feature = "kernels")]
+    pub fn solve_right_in_place(
+        self,
+        rhs: MatrixViewMut<'_, T>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        mut scratch: Scratch<'_>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        check_shape((rhs.nrows(), self.view.nrows()), rhs.shape())?;
+        let stack = scratch.try_as_stack(trsm_scratch_req::<T>(
+            OpSide::Right,
+            rhs.nrows(),
+            rhs.ncols(),
+            exec,
+        ))?;
+        trsm(
+            OpSide::Right,
+            self.side,
+            self.diag,
+            mode,
+            self.view,
+            rhs,
+            exec,
+            stack,
+        )
+    }
+}
+
+impl<T: KernelScalar> LinOp<T> for TriangularView<'_, T> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.view.nrows()
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.view.ncols()
+    }
+
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_trans(ConjTrans::NoTrans, x, y, accum, alpha, exec, scratch)
+    }
+
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        mut y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        _scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let n = self.view.nrows();
+        if x.len() != n || y.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, n),
+                actual: (y.len(), x.len()),
+            });
+        }
+        if !alpha.is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+        if alpha == T::ZERO || n == 0 {
+            if accum == Accum::Replace {
+                y.fill(T::ZERO);
+            }
+            return Ok(());
+        }
+        let effective_lower = match (self.side, trans) {
+            (Side::Lower, ConjTrans::NoTrans) => true,
+            (Side::Upper, ConjTrans::NoTrans) => false,
+            (Side::Lower, ConjTrans::Trans | ConjTrans::ConjTrans) => false,
+            (Side::Upper, ConjTrans::Trans | ConjTrans::ConjTrans) => true,
+        };
+        let conj = trans == ConjTrans::ConjTrans;
+        for i in 0..n {
+            let mut sum = ProductAccumulator::<T>::new();
+            let (col_start, col_end) = if effective_lower { (0, i + 1) } else { (i, n) };
+            for j in col_start..col_end {
+                let xv = x[j];
+                if !xv.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = if i == j && self.diag == Diag::Unit {
+                    T::ONE
+                } else {
+                    let raw = match trans {
+                        ConjTrans::NoTrans => self.view[(i, j)],
+                        ConjTrans::Trans | ConjTrans::ConjTrans => self.view[(j, i)],
+                    };
+                    if !raw.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    if conj { raw.conj() } else { raw }
+                };
+                add_entry(&mut sum, alpha, a, xv);
+            }
+            let scaled = finish_row(sum, alpha);
+            let out = match accum {
+                Accum::Replace => scaled,
+                Accum::Add => {
+                    let yv = y[i];
+                    if !yv.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    yv + scaled
+                }
+            };
+            if !out.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+            y[i] = out;
+        }
+        Ok(())
+    }
 }
 
 /// A symmetric or Hermitian matrix represented by one triangle and a real diagonal.
@@ -151,6 +402,18 @@ impl<'a, T: KernelScalar> SelfAdjointView<'a, T> {
             return Err(SolveError::NonSquare);
         }
         Ok(Self { view, side })
+    }
+
+    /// Order `n` of the square symmetric/Hermitian matrix.
+    #[inline]
+    pub fn nrows(self) -> usize {
+        self.view.nrows()
+    }
+
+    /// Stored triangle side.
+    #[inline]
+    pub fn side(self) -> Side {
+        self.side
     }
 
     /// Reflect the stored triangle and conjugate reflected entries.
@@ -173,7 +436,98 @@ impl<'a, T: KernelScalar> SelfAdjointView<'a, T> {
     }
 }
 
+impl<T: KernelScalar> LinOp<T> for SelfAdjointView<'_, T> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.view.nrows()
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.view.ncols()
+    }
+
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_trans(ConjTrans::NoTrans, x, y, accum, alpha, exec, scratch)
+    }
+
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        x: VectorView<'_, T>,
+        mut y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        _scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let n = self.view.nrows();
+        if x.len() != n || y.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, n),
+                actual: (y.len(), x.len()),
+            });
+        }
+        if !alpha.is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+        if alpha == T::ZERO || n == 0 {
+            if accum == Accum::Replace {
+                y.fill(T::ZERO);
+            }
+            return Ok(());
+        }
+        // A is Hermitian (A == A^H), so Trans computes conj(A) * x while NoTrans/ConjTrans compute A * x.
+        let conjugate_result = trans == ConjTrans::Trans;
+        for i in 0..n {
+            let mut sum = ProductAccumulator::<T>::new();
+            for j in 0..n {
+                let xv = x[j];
+                if !xv.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let raw = self.get(i, j).unwrap();
+                if !raw.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = if conjugate_result { raw.conj() } else { raw };
+                add_entry(&mut sum, alpha, a, xv);
+            }
+            let scaled = finish_row(sum, alpha);
+            let out = match accum {
+                Accum::Replace => scaled,
+                Accum::Add => {
+                    let yv = y[i];
+                    if !yv.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    yv + scaled
+                }
+            };
+            if !out.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+            y[i] = out;
+        }
+        Ok(())
+    }
+}
+
 impl<T: KernelScalar> Mat<T> {
+    /// Borrow the transpose without copying.
+    pub fn transpose_view(&self) -> OpView<'_, T> {
+        OpView::from(self.view().transpose())
+    }
+
     /// Borrow the conjugate transpose.
     pub fn adjoint(&self) -> OpView<'_, T> {
         OpView::from(self.view()).adjoint()

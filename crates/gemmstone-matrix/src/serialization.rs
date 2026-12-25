@@ -47,7 +47,24 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Mat<T> {
         }
 
         let raw = RawMat::<T>::deserialize(deserializer)?;
-        Self::from_row_major_vec(raw.nrows, raw.ncols, raw.data).map_err(serde::de::Error::custom)
+        let expected = gemmstone_core::checked_count(raw.nrows, raw.ncols)
+            .map_err(serde::de::Error::custom)?;
+        if raw.data.len() != expected {
+            return Err(serde::de::Error::custom(
+                gemmstone_core::ShapeError::LengthMismatch {
+                    expected,
+                    actual: raw.data.len(),
+                },
+            ));
+        }
+        let mut slots: Vec<Option<T>> = raw.data.into_iter().map(Some).collect();
+        let ncols = raw.ncols;
+        Self::try_from_fn(raw.nrows, ncols, |r, c| {
+            slots[r * ncols + c]
+                .take()
+                .expect("every logical cell visited once")
+        })
+        .map_err(serde::de::Error::custom)
     }
 }
 

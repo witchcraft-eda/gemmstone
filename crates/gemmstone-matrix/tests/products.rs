@@ -112,4 +112,80 @@ fn short_fixed_scratch_does_not_touch_output_and_growable_scratch_is_reused() {
         .unwrap();
     assert_eq!(buf.as_ptr(), ptr);
     assert_eq!(out, a);
+
+    // LinOp::apply_block rejects short fixed stacks instead of silently degrading.
+    use gemmstone_core::{Accum, ConjTrans, LinOp};
+    let mut empty = MemBuffer::new(StackReq::EMPTY);
+    let err = a
+        .apply_block(
+            ConjTrans::NoTrans,
+            a.view(),
+            out.view_mut(),
+            Accum::Replace,
+            1.0,
+            exec,
+            MemStack::new(&mut empty),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SolveError::InsufficientScratch { .. }));
+}
+
+#[test]
+fn mat_and_col_ergonomics_assign_mixed_complex_and_overflow_safe_scale() {
+    use gemmstone_matrix::Col;
+
+    let mut m: Mat<f64> = Mat::from([[1.0, 2.0], [3.0, 4.0]]);
+    assert_eq!(m.get(1, 0), Some(&3.0));
+    *m.get_mut(0, 1).unwrap() = 5.0;
+    assert_eq!(m.row(0).unwrap()[1], 5.0);
+    assert_eq!(m.column(1).unwrap()[1], 4.0);
+    assert_eq!(m.diagonal()[1], 4.0);
+    assert_eq!(m.slice(0..1, 0..2).unwrap()[(0, 1)], 5.0);
+
+    m += Mat::ones(2, 2);
+    m -= &Mat::try_identity(2).unwrap();
+    m *= 2.0;
+    m /= 2.0;
+    assert_eq!(m, mat![[1.0, 6.0], [4.0, 4.0]]);
+    assert_eq!(Mat::from_diag(&[2.0, 3.0]), mat![[2.0, 0.0], [0.0, 3.0]]);
+    assert_eq!(
+        Mat::from_col_major_slice(2, 2, &[1.0, 3.0, 2.0, 4.0]).unwrap(),
+        Mat::from_row_major_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]).unwrap()
+    );
+
+    let mut v = Col::from(&[2.0_f64, 4.0][..]);
+    v += Col::ones(2);
+    v -= &col![1.0, 1.0];
+    v *= 3.0;
+    v /= 3.0;
+    assert_eq!(v, col![2.0, 4.0]);
+    assert_eq!(v.get(1), Some(&4.0));
+    v.fill(5.0);
+    assert_eq!(v, col![5.0, 5.0]);
+
+    // Transpose view and OpView * vector
+    let a = mat![[1.0_f64, 2.0], [3.0, 4.0], [5.0, 6.0]];
+    assert_eq!(a.transpose_view() * &col![1.0, 2.0, 3.0], col![22.0, 28.0]);
+    assert_eq!(
+        a.transpose_view() * col![1.0, 2.0, 3.0].view(),
+        col![22.0, 28.0]
+    );
+
+    // Mixed real * complex scalar ops and overflow-safe complex scaling.
+    let mut zm = mat![[Complex64::new(2.0, -4.0)]];
+    assert_eq!(0.5_f64 * &zm, mat![[Complex64::new(1.0, -2.0)]]);
+    zm *= 0.5_f64;
+    zm /= 0.5_f64;
+    assert_eq!(zm, mat![[Complex64::new(2.0, -4.0)]]);
+
+    let mut zv = col![Complex64::new(2.0, -4.0)];
+    assert_eq!(0.5_f64 * &zv, col![Complex64::new(1.0, -2.0)]);
+    zv *= 0.5_f64;
+    zv /= 0.5_f64;
+    assert_eq!(zv, col![Complex64::new(2.0, -4.0)]);
+
+    // Overflow-safe complex scaling at 1e200 * 1e-100 must remain finite.
+    let big = mat![[Complex64::new(1e200, 1e200)]];
+    let scaled = &big * Complex64::new(1e-100, 1e-100);
+    assert!(scaled[(0, 0)].re.is_finite() && scaled[(0, 0)].im.is_finite());
 }

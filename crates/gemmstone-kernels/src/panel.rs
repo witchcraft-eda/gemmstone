@@ -118,7 +118,7 @@ pub fn gemv<T: KernelScalar>(
         *out = if accum == Accum::Replace { v } else { *out + v };
     };
     let mut row = 0;
-    // Keep an independent sum for each row and stream unit-stride columns.
+    // Keep an independent sum for each row and stream unit-stride lanes.
     // The FMA order along k is identical to the strided path.
     const LANES: usize = 8;
     if let (Some(columns), Some(xs), Some(ys)) =
@@ -142,6 +142,47 @@ pub fn gemv<T: KernelScalar>(
             }
             row += LANES;
         }
+    } else if let (Some(rows), Some(xs), Some(ys)) =
+        (a.as_row_major_slice(), x.as_slice(), y.as_mut_slice())
+    {
+        const ROW_LANES: usize = 4;
+        for (out, block) in ys
+            .as_chunks_mut::<ROW_LANES>()
+            .0
+            .iter_mut()
+            .zip(rows.chunks_exact(ROW_LANES * k))
+        {
+            let r0 = &block[0..k];
+            let r1 = &block[k..2 * k];
+            let r2 = &block[2 * k..3 * k];
+            let r3 = &block[3 * k..4 * k];
+            let mut sums = [T::ZERO; ROW_LANES];
+            for j in 0..k {
+                let v = xs[j];
+                let entries = [r0[j], r1[j], r2[j], r3[j]];
+                for i in 0..ROW_LANES {
+                    let a = if conjugate {
+                        entries[i].conj()
+                    } else {
+                        entries[i]
+                    };
+                    sums[i] = Arithmetic::mul_add(a, v, sums[i]);
+                }
+            }
+            for (dst, s) in out.iter_mut().zip(sums) {
+                store(dst, s);
+            }
+            row += ROW_LANES;
+        }
+        for (dst, rslice) in ys[row..].iter_mut().zip(rows[row * k..].chunks_exact(k)) {
+            let mut sum = T::ZERO;
+            for (&entry, &v) in rslice.iter().zip(xs) {
+                let a = if conjugate { entry.conj() } else { entry };
+                sum = Arithmetic::mul_add(a, v, sum);
+            }
+            store(dst, sum);
+        }
+        row = m;
     }
     for i in row..m {
         let mut sum = T::ZERO;

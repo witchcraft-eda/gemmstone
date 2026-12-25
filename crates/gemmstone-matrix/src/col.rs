@@ -140,6 +140,27 @@ impl<T> Col<T> {
         self.data.capacity()
     }
 
+    /// Borrow element `index` if in bounds.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.data.get(index)
+    }
+
+    /// Mutably borrow element `index` if in bounds.
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.data.get_mut(index)
+    }
+
+    /// Overwrite every element with clones of `value`.
+    #[inline]
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.data.fill(value);
+    }
+
     /// Borrow `self` as a [`VectorView`].
     #[inline]
     pub fn view(&self) -> VectorView<'_, T> {
@@ -208,6 +229,22 @@ impl<T: KernelScalar> Col<T> {
         Ok(Self::from_vec(zeroed_buffer(n)?))
     }
 
+    /// Allocate a column vector of length `n` filled with ones (`1`).
+    #[track_caller]
+    pub fn ones(n: usize) -> Self {
+        Self::try_ones(n).expect("cannot allocate column")
+    }
+
+    /// Allocate a column vector of length `n` filled with ones (`1`), returning
+    /// [`ShapeError::AllocationFailed`] if the capacity cannot be reserved.
+    pub fn try_ones(n: usize) -> Result<Self, ShapeError> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(n)
+            .map_err(|_| ShapeError::AllocationFailed { elements: n })?;
+        data.resize(n, T::ONE);
+        Ok(Self::from_vec(data))
+    }
+
     /// Resize `self` to `n` zero entries, performing **zero heap allocations**
     /// whenever `self.capacity() >= n`.
     #[inline]
@@ -217,9 +254,9 @@ impl<T: KernelScalar> Col<T> {
         self.data.resize(n, T::ZERO);
     }
 
-    /// Return a new vector scaled elementwise by `alpha`.
+    /// Return a new vector scaled elementwise by `alpha` using overflow-safe field multiplication.
     pub fn scale(&self, alpha: T) -> Self {
-        Self::from_fn(self.len(), |i| KernelScalar::mul_fast(self.data[i], alpha))
+        Self::from_fn(self.len(), |i| self.data[i] * alpha)
     }
 
     /// Sesquilinear inner product `xᴴ y = Σᵢ conj(xᵢ) yᵢ` accumulated via
@@ -238,6 +275,20 @@ impl<T> From<Vec<T>> for Col<T> {
     #[inline]
     fn from(data: Vec<T>) -> Self {
         Self::from_vec(data)
+    }
+}
+
+impl<T: Clone> From<&[T]> for Col<T> {
+    #[inline]
+    fn from(slice: &[T]) -> Self {
+        Self::from_slice(slice)
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Col<T> {
+    #[inline]
+    fn from(array: [T; N]) -> Self {
+        Self::from_vec(array.into())
     }
 }
 

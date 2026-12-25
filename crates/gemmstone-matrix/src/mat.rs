@@ -3,9 +3,9 @@
 use crate::zeroed_buffer;
 use gemmstone_core::{
     KernelScalar, Layout, MatrixLayout, MatrixStorage, MatrixView, MatrixViewMut,
-    ProductAccumulator, ShapeError, SolveError,
+    ProductAccumulator, ShapeError, SolveError, VectorView, VectorViewMut,
 };
-use std::ops::{Index, IndexMut};
+use std::ops::{Index, IndexMut, Range};
 
 /// Owned dense matrix with general non-negative strides (`Layout`), defaulting to column-major.
 ///
@@ -121,9 +121,45 @@ impl<T: KernelScalar> Mat<T> {
         Self::zeros_with_layout(MatrixLayout::col_major(rows, cols, col_stride)?)
     }
 
+    /// Allocate a packed column-major matrix filled with ones (`1`).
+    #[track_caller]
+    pub fn ones(rows: usize, cols: usize) -> Self {
+        Self::try_ones(rows, cols).expect("cannot allocate matrix")
+    }
+
+    /// Allocate a packed column-major matrix filled with ones (`1`), checking shape and capacity.
+    pub fn try_ones(rows: usize, cols: usize) -> Result<Self, ShapeError> {
+        Self::try_from_fn(rows, cols, |_, _| T::ONE)
+    }
+
     /// Construct an `n × n` column-major identity matrix.
     pub fn identity(n: usize) -> Self {
-        Self::from_fn(n, n, |r, c| if r == c { T::ONE } else { T::ZERO })
+        Self::try_identity(n).expect("cannot allocate identity matrix")
+    }
+
+    /// Construct an `n × n` column-major identity matrix, checking shape and capacity.
+    pub fn try_identity(n: usize) -> Result<Self, ShapeError> {
+        let mut mat = Self::try_zeros(n, n)?;
+        for i in 0..n {
+            mat.storage.as_buffer_mut()[i * n + i] = T::ONE;
+        }
+        Ok(mat)
+    }
+
+    /// Construct an `n × n` diagonal matrix from `diag`.
+    #[track_caller]
+    pub fn from_diag(diag: &[T]) -> Self {
+        Self::try_from_diag(diag).expect("cannot allocate diagonal matrix")
+    }
+
+    /// Construct an `n × n` diagonal matrix from `diag`, checking shape and capacity.
+    pub fn try_from_diag(diag: &[T]) -> Result<Self, ShapeError> {
+        let n = diag.len();
+        let mut mat = Self::try_zeros(n, n)?;
+        for (i, &val) in diag.iter().enumerate() {
+            mat.storage.as_buffer_mut()[i * n + i] = val;
+        }
+        Ok(mat)
     }
 
     /// Reshape `self` to a zero-initialized packed column-major `rows × cols` matrix, reusing the
@@ -156,11 +192,10 @@ impl<T: KernelScalar> Mat<T> {
         Ok(())
     }
 
-    /// Return a new column-major matrix scaled elementwise by `alpha`.
+    /// Return a new column-major matrix scaled elementwise by `alpha` using overflow-safe
+    /// field multiplication.
     pub fn scale(&self, alpha: T) -> Self {
-        Self::from_fn(self.nrows(), self.ncols(), |r, c| {
-            KernelScalar::mul_fast(self[(r, c)], alpha)
-        })
+        Self::from_fn(self.nrows(), self.ncols(), |r, c| self[(r, c)] * alpha)
     }
 
     /// Matrix trace `tr(A) = Σᵢ A[i, i]` accumulated via
@@ -236,6 +271,48 @@ impl<T> Mat<T> {
             .resize_with(rows, cols, f)
             .expect("matrix size overflow");
         mat
+    }
+
+    /// Construct a packed column-major matrix by cloning a flat column-major slice of length `rows * cols`.
+    pub fn from_col_major_slice(rows: usize, cols: usize, data: &[T]) -> Result<Self, ShapeError>
+    where
+        T: Clone,
+    {
+        let layout = Layout::try_col_major(rows, cols)?;
+        let expected = layout.len();
+        if data.len() != expected {
+            return Err(ShapeError::LengthMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(expected)
+            .map_err(|_| ShapeError::AllocationFailed { elements: expected })?;
+        owned.extend_from_slice(data);
+        Self::from_buffer(layout, owned)
+    }
+
+    /// Construct a packed row-major matrix by cloning a flat row-major slice of length `rows * cols`.
+    pub fn from_row_major_slice(rows: usize, cols: usize, data: &[T]) -> Result<Self, ShapeError>
+    where
+        T: Clone,
+    {
+        let layout = Layout::try_row_major(rows, cols)?;
+        let expected = layout.len();
+        if data.len() != expected {
+            return Err(ShapeError::LengthMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(expected)
+            .map_err(|_| ShapeError::AllocationFailed { elements: expected })?;
+        owned.extend_from_slice(data);
+        Self::from_buffer(layout, owned)
     }
 
     /// Adopt exactly `rows * cols` column-major entries without copying.
@@ -370,6 +447,87 @@ impl<T> Mat<T> {
         self.layout().is_empty()
     }
 
+    /// Borrow a single logical entry if `(row, col)` is in bounds.
+    #[inline]
+    pub fn get(&self, row: usize, col: usize) -> Option<&T> {
+        self.view().get(row, col)
+    }
+
+    /// Mutably borrow a single logical entry if `(row, col)` is in bounds.
+    #[inline]
+    pub fn get_mut(&mut self, row: usize, col: usize) -> Option<&mut T> {
+        if row < self.nrows() && col < self.ncols() {
+            Some(&mut self.storage[(row, col)])
+        } else {
+            None
+        }
+    }
+
+    /// Borrow row `index` as a strided [`VectorView`].
+    #[inline]
+    pub fn row(&self, index: usize) -> Result<VectorView<'_, T>, ShapeError> {
+        self.view().row(index)
+    }
+
+    /// Mutably borrow row `index` as a strided [`VectorViewMut`].
+    #[inline]
+    pub fn row_mut(&mut self, index: usize) -> Result<VectorViewMut<'_, T>, ShapeError> {
+        self.view_mut().into_row(index)
+    }
+
+    /// Borrow column `index` as a strided [`VectorView`].
+    #[inline]
+    pub fn column(&self, index: usize) -> Result<VectorView<'_, T>, ShapeError> {
+        self.view().column(index)
+    }
+
+    /// Mutably borrow column `index` as a strided [`VectorViewMut`].
+    #[inline]
+    pub fn column_mut(&mut self, index: usize) -> Result<VectorViewMut<'_, T>, ShapeError> {
+        self.view_mut().into_column(index)
+    }
+
+    /// Borrow a logical submatrix `[rows, cols]`.
+    #[inline]
+    pub fn slice(
+        &self,
+        rows: Range<usize>,
+        cols: Range<usize>,
+    ) -> Result<MatrixView<'_, T>, ShapeError> {
+        self.view().slice(rows, cols)
+    }
+
+    /// Mutably borrow a logical submatrix `[rows, cols]`.
+    #[inline]
+    pub fn slice_mut(
+        &mut self,
+        rows: Range<usize>,
+        cols: Range<usize>,
+    ) -> Result<MatrixViewMut<'_, T>, ShapeError> {
+        self.view_mut().into_slice(rows, cols)
+    }
+
+    /// Borrow the main diagonal (`len = min(nrows, ncols)`) as a strided [`VectorView`].
+    #[inline]
+    pub fn diagonal(&self) -> VectorView<'_, T> {
+        self.view().diagonal()
+    }
+
+    /// Mutably borrow the main diagonal (`len = min(nrows, ncols)`) as a strided [`VectorViewMut`].
+    #[inline]
+    pub fn diagonal_mut(&mut self) -> VectorViewMut<'_, T> {
+        self.view_mut().into_diagonal()
+    }
+
+    /// Overwrite every logical entry with clones of `value`.
+    #[inline]
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.view_mut().fill(value);
+    }
+
     /// Borrow all logical entries with their current strides.
     #[inline]
     pub fn view(&self) -> MatrixView<'_, T> {
@@ -413,6 +571,13 @@ impl<T> Mat<T> {
     #[inline]
     pub fn as_buffer_mut(&mut self) -> &mut [T] {
         self.storage.as_buffer_mut()
+    }
+}
+
+impl<T, const R: usize, const C: usize> From<[[T; C]; R]> for Mat<T> {
+    #[inline]
+    fn from(rows: [[T; C]; R]) -> Self {
+        Self::from_rows(rows)
     }
 }
 
