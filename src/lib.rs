@@ -85,10 +85,10 @@ pub mod dense {
 
 #[cfg(feature = "dense")]
 pub use dense::{
-    BatchedLu, Cholesky, CholeskyOptions, CholeskyWorkspace, ColPivQr, DenseSolve,
-    HermitianDiagPolicy, HermitianEigen, Lu, LuOptions, LuWorkspace, PivotedLdlt,
-    PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur, SingularValues, Svd, SvdJob, solve_lyapunov,
-    solve_sylvester,
+    BatchedLu, Cholesky, CholeskyOptions, CholeskyWorkspace, ColPivQr, DenseSolve, Eigen,
+    ExpmWorkspace, GeneralizedEigen, HermitianDiagPolicy, HermitianEigen, Lq, LqWorkspace, Lu,
+    LuOptions, LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
+    SingularValues, Svd, SvdJob, expm, solve_lyapunov, solve_sylvester,
 };
 
 #[cfg(feature = "fixed")]

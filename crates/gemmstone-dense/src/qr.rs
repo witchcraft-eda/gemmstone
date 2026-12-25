@@ -1,6 +1,6 @@
 //! Blocked Householder QR factorization with Compact WY trailing updates (`Q = I - Y T Y^H`).
 //!
-//! Supports square and overdetermined rectangular systems (`m ≥ n`) for `f32`, `f64`,
+//! Supports arbitrary rectangular systems (`m ≥ n` and underdetermined `m < n`) for `f32`, `f64`,
 //! `Complex<f32>`, and `Complex<f64>` without forming normal equations.
 use crate::col::Col;
 use crate::col_piv_qr::ColPivQr;
@@ -18,13 +18,17 @@ use gemmstone_core::{
 pub(crate) const QR_BLOCK: usize = 64;
 pub(crate) const QR_WY_MIN_COLS: usize = 16;
 
-/// Householder QR factorization (`A = Q * R`, `m ≥ n`).
+/// Householder QR factorization (`A = Q * R`) for general `m × n` matrices.
 ///
-/// `factors` stores `R` in its upper triangle (`0..n, 0..n`) and the unit-diagonal-implicit
-/// Householder vectors below the diagonal; `tau` holds reflector scalars (`len == n`).
+/// `factors` stores the upper-trapezoidal factor `R` (`min(m, n) × n`) on and above its diagonal
+/// and the unit-diagonal-implicit Householder vectors below the diagonal of its leading
+/// `min(m, n)` columns; `tau` holds reflector scalars (`len == min(m, n)`).
 ///
-/// Reuse storage through [`QrWorkspace`]. For rank-deficient problems,
-/// prefer [`ColPivQr`]. See [`Qr::rank_scratch_req`] for diagnostic storage.
+/// Full-rank least-squares solves require `m ≥ n`. For underdetermined minimum-norm solves, use
+/// `Lq`; for rank-deficient problems, prefer [`ColPivQr`]. See [`Qr::rank_scratch_req`] for
+/// diagnostic storage.
+///
+/// Reuse storage through [`QrWorkspace`].
 #[derive(Clone, Debug)]
 pub struct Qr<T: KernelScalar> {
     factors: Mat<T>,
@@ -55,15 +59,20 @@ impl<T: KernelScalar> Qr<T> {
 impl<T: KernelScalar> Qr<T> {
     /// Scratch memory required for [`Qr::factor`], [`QrWorkspace::factor`], or [`Qr::factor_in_place`].
     pub fn factor_scratch_req(m: usize, n: usize, exec: Executor<'_>) -> StackReq {
-        if m == 0 || n == 0 {
+        let k = m.min(n);
+
+        if k == 0 {
             return StackReq::EMPTY;
         }
-        let panel_work = StackReq::new_aligned::<T>(QR_BLOCK.min(n), LANE_ALIGN);
+
         if n <= QR_BLOCK {
-            return panel_work;
+            return StackReq::new_aligned::<T>(n, LANE_ALIGN);
         }
-        let nb = QR_BLOCK.min(n);
+
+        let nb = QR_BLOCK.min(k);
         let trailing = n - nb;
+        let panel_work = StackReq::new_aligned::<T>(nb, LANE_ALIGN);
+
         panel_work.and(wy_scratch_req::<T>(m, nb, trailing, exec))
     }
 
@@ -89,26 +98,29 @@ impl<T: KernelScalar> Qr<T> {
     /// [`Qr::solve_least_squares_into`], [`Qr::apply_q_conj_trans_in_place`],
     /// or [`Qr::apply_q_in_place`]. See [`Qr::rank_scratch_req`] for singular inputs.
     pub fn solve_scratch_req(m: usize, n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
-        if m == 0 || n == 0 || nrhs == 0 {
+        let k = m.min(n);
+
+        if k == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
-        let nb = QR_BLOCK.min(n);
-        let wy_req = if n > QR_BLOCK || (n >= QR_WY_MIN_COLS && nrhs >= QR_WY_MIN_COLS) {
+
+        let nb = QR_BLOCK.min(k);
+        let wy_req = if k > QR_BLOCK || (k >= QR_WY_MIN_COLS && nrhs >= QR_WY_MIN_COLS) {
             wy_scratch_req::<T>(m, nb, nrhs, exec)
         } else {
             StackReq::new_aligned::<T>(nrhs, LANE_ALIGN)
         };
-        let trsm_req = trsm_scratch_req::<T>(OpSide::Left, n, nrhs, exec);
+        let trsm_req = trsm_scratch_req::<T>(OpSide::Left, k, nrhs, exec);
         let rhs_copy_req = StackReq::new_aligned::<T>(m.saturating_mul(nrhs), LANE_ALIGN);
+
         rhs_copy_req.and(wy_req.or(trsm_req))
     }
 
-    /// Factorize `mat` (`m ≥ n`) into an owned [`Qr<T>`] without retaining a clone of `mat`.
+    /// Factorize `mat` (`m × n`) into an owned [`Qr<T>`] without retaining a clone of `mat`.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
-    /// scratch is insufficient, allocation fails, a Householder reflection fails, or execution is
-    /// cancelled.
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// allocation fails, a Householder reflection fails, or execution is cancelled.
     pub fn factor<'s>(
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
@@ -119,31 +131,31 @@ impl<T: KernelScalar> Qr<T> {
         Ok(workspace.factor)
     }
 
-    /// Factorize `mat` (`m ≥ n`) into `self`, reusing internal `factors` and `tau` buffers
-    /// with **zero heap allocations** whenever capacities are `>= (m * n, n)`.
-    ///
+    /// Factorize `mat` (`m × n`) into `self`, reusing internal `factors` and `tau` buffers
+    /// with **zero heap allocations** whenever capacities are `>= (m * n, min(m, n))`.
     pub(crate) fn factor_into(
         &mut self,
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        let n = mat.ncols();
+        let k = mat.nrows().min(mat.ncols());
+
         self.factors.try_resize_and_copy_from(mat)?;
-        crate::owned::reserve(&mut self.tau, n)?;
+        crate::owned::reserve(&mut self.tau, k)?;
         self.tau.clear();
-        self.tau.resize(n, T::ZERO);
+        self.tau.resize(k, T::ZERO);
         Self::factor_in_place(self.factors.view_mut(), &mut self.tau, exec, stack)?;
+
         Ok(())
     }
 
-    /// Factorize `mat` (`m ≥ n`) in place with **zero heap allocations**.
-    /// Fixed scratch can be empty. In that case the unblocked algorithm runs.
+    /// Factorize `mat` (`m × n`) in place with **zero heap allocations**.
+    /// Fixed scratch can be empty, in which case the unblocked algorithm runs.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `mat` has fewer rows than columns, `tau.len() != mat.ncols()`,
-    /// `mat` contains non-finite entries, a Householder reflection fails, or execution is
-    /// cancelled.
+    /// Returns [`SolveError`] if `tau.len() != mat.nrows().min(mat.ncols())`, `mat` contains
+    /// non-finite entries, a Householder reflection fails, or execution is cancelled.
     pub fn factor_in_place<'s>(
         mat: MatrixViewMut<'_, T>,
         tau: &mut [T],
@@ -152,14 +164,16 @@ impl<T: KernelScalar> Qr<T> {
     ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
         let (m, n) = mat.shape();
-        check_tall(m, n)?;
-        if tau.len() != n {
+        let k = m.min(n);
+
+        if tau.len() != k {
             return Err(SolveError::DimensionMismatch {
-                expected: (n, 1),
+                expected: (k, 1),
                 actual: (tau.len(), 1),
             });
         }
-        if m == 0 || n == 0 {
+
+        if k == 0 {
             return Ok(());
         }
 
@@ -169,6 +183,7 @@ impl<T: KernelScalar> Qr<T> {
             gemmstone_core::Scratch::Growable(_) => Self::factor_scratch_req(m, n, exec),
         };
         let stack = scratch.try_as_stack(req)?;
+
         for i in 0..m {
             for j in 0..n {
                 if !mat[(i, j)].is_finite() {
@@ -176,14 +191,18 @@ impl<T: KernelScalar> Qr<T> {
                 }
             }
         }
+
         if n <= QR_BLOCK || !stack.can_hold(Self::factor_scratch_req(m, n, exec)) {
             let work_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+
             if stack.can_hold(work_req) {
                 let (mut work, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
                 return qr_unblocked_panel(mat, tau, &mut work);
             }
+
             return qr_unblocked_panel(mat, tau, &mut []);
         }
+
         qr_blocked(mat, tau, exec, stack)
     }
 
@@ -205,13 +224,14 @@ impl<T: KernelScalar> Qr<T> {
         self.factors.shape()
     }
 
-    /// Packed upper triangular `R` and Householder vectors below its diagonal.
+    /// Packed upper-trapezoidal `R` (`min(m, n) × n`) and Householder vectors below the
+    /// diagonal of the leading `min(m, n)` columns.
     #[inline]
     pub fn factors(&self) -> MatrixView<'_, T> {
         self.factors.view()
     }
 
-    /// One Householder coefficient per column in factorization order.
+    /// One Householder coefficient per reflector (`len == min(m, n)`) in factorization order.
     #[inline]
     pub fn tau(&self) -> &[T] {
         &self.tau
@@ -272,9 +292,9 @@ impl<T: KernelScalar> Qr<T> {
     /// (whose Frobenius norm equals `‖A X − B‖_F`).
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
-    /// numerically rank-deficient, scratch is insufficient, the triangular solve fails, or
-    /// execution is cancelled.
+    /// Returns [`SolveError`] if `m < n`, `rhs` has mismatched rows or non-finite entries, the
+    /// factor is numerically rank-deficient, scratch is insufficient, the triangular solve fails,
+    /// or execution is cancelled.
     pub fn solve_least_squares_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -300,9 +320,9 @@ impl<T: KernelScalar> Qr<T> {
     /// See [`Qr::rank_scratch_req`] for singular inputs.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `rhs` or `sol` dimensions mismatch, `rhs` contains non-finite
-    /// entries, the factor is numerically rank-deficient, scratch is insufficient, the triangular
-    /// solve fails, or execution is cancelled.
+    /// Returns [`SolveError`] if `m < n`, `rhs` or `sol` dimensions mismatch, `rhs` contains
+    /// non-finite entries, the factor is numerically rank-deficient, scratch is insufficient, the
+    /// triangular solve fails, or execution is cancelled.
     pub fn solve_least_squares_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -311,6 +331,7 @@ impl<T: KernelScalar> Qr<T> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
+        check_tall(self.nrows(), self.ncols())?;
         crate::owned::check_least_squares(self.shape(), rhs.shape(), sol.shape())?;
 
         let mut scratch = scratch.into();
@@ -337,9 +358,9 @@ impl<T: KernelScalar> Qr<T> {
     /// and return the owned `n × nrhs` solution matrix `X`.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
-    /// rank-deficient, allocation fails, scratch is insufficient, execution is cancelled, or the
-    /// solve fails.
+    /// Returns [`SolveError`] if `m < n`, `rhs` has mismatched rows or non-finite entries, the
+    /// factor is rank-deficient, allocation fails, scratch is insufficient, execution is
+    /// cancelled, or the solve fails.
     pub fn solve_least_squares<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -348,49 +369,53 @@ impl<T: KernelScalar> Qr<T> {
     ) -> Result<Mat<T>, SolveError> {
         exec.check_cancelled()?;
         let (m, n) = self.shape();
+        check_tall(m, n)?;
         crate::owned::check_rhs(m, rhs.shape())?;
-        let mut sol = Mat::try_zeros(n, rhs.ncols())?;
 
+        let mut sol = Mat::try_zeros(n, rhs.ncols())?;
         self.solve_least_squares_into(rhs, sol.view_mut(), exec, scratch)?;
+
         Ok(sol)
     }
 
-    /// Factorize `mat` (`m ≥ n`) with internally managed scratch memory on [`Executor::Seq`].
+    /// Factorize `mat` (`m × n`) with internally managed scratch memory on [`Executor::Seq`].
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
-    /// allocation fails, or a Householder reflection fails.
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, allocation fails, or a
+    /// Householder reflection fails.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::factor(mat, Executor::Seq, &mut crate::owned::scratch())
     }
 
-    /// Solve the full-rank linear least-squares problem `min_X ‖A X − rhs‖_F`
+    /// Solve the full-rank linear least-squares problem `min_X ‖A X − rhs‖_F` (`m >= n`)
     /// and return the owned `n × nrhs` solution matrix.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
-    /// rank-deficient, allocation fails, or the triangular solve fails.
+    /// Returns [`SolveError`] if `m < n`, `rhs` has mismatched rows or non-finite entries, the
+    /// factor is rank-deficient, allocation fails, or the triangular solve fails.
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         self.solve_least_squares(rhs, Executor::Seq, &mut crate::owned::scratch())
     }
 
-    /// Solve the full-rank linear least-squares problem `min_x ‖A x − rhs‖₂`
+    /// Solve the full-rank linear least-squares problem `min_x ‖A x − rhs‖₂` (`m >= n`)
     /// and return the owned length-`n` solution column vector.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `rhs` has mismatched length or non-finite entries, the factor is
-    /// rank-deficient, allocation fails, or the triangular solve fails.
+    /// Returns [`SolveError`] if `m < n`, `rhs` has mismatched length or non-finite entries, the
+    /// factor is rank-deficient, allocation fails, or the triangular solve fails.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         let (m, n) = self.shape();
+        check_tall(m, n)?;
         crate::owned::check_rhs(m, (rhs.len(), 1))?;
-        let mut sol = Col::try_zeros(n)?;
 
+        let mut sol = Col::try_zeros(n)?;
         self.solve_least_squares_into(
             rhs.as_matrix(),
             sol.as_mat_view_mut(),
             Executor::Seq,
             &mut crate::owned::scratch(),
         )?;
+
         Ok(sol)
     }
 }
@@ -530,16 +555,19 @@ fn solve_full_rank<T: KernelScalar>(
     )
 }
 
-/// Unblocked Householder QR on a `m × n` panel (`m >= n`).
+/// Unblocked Householder QR on a general `m × n` panel.
 pub(crate) fn qr_unblocked_panel<T: KernelScalar>(
     mut panel: MatrixViewMut<'_, T>,
     tau: &mut [T],
     work: &mut [T],
 ) -> Result<(), SolveError> {
     let (m, n) = panel.shape();
-    for (k, slot) in tau.iter_mut().enumerate().take(n) {
+    let k_max = m.min(n);
+
+    for (k, slot) in tau.iter_mut().enumerate().take(k_max) {
         let t = householder_column(panel.reborrow(), k, k)?;
         *slot = t;
+
         if k + 1 < n && t != T::ZERO {
             let (left, right) = panel.reborrow().split_at_columns(k + 1)?;
             let v_tail = left.as_view().slice((k + 1)..m, k..(k + 1))?.column(0)?;
@@ -547,6 +575,7 @@ pub(crate) fn qr_unblocked_panel<T: KernelScalar>(
             apply_householder_left(v_tail, t, trailing, work)?;
         }
     }
+
     Ok(())
 }
 
@@ -557,11 +586,13 @@ fn qr_blocked<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let (m, n) = mat.shape();
-    let (mut panel_work, stack) =
-        stack.make_aligned_with::<T>(QR_BLOCK.min(n), LANE_ALIGN, |_| T::ZERO);
-    for k in (0..n).step_by(QR_BLOCK) {
+    let k_max = m.min(n);
+    let nb = QR_BLOCK.min(k_max);
+    let (mut panel_work, stack) = stack.make_aligned_with::<T>(nb, LANE_ALIGN, |_| T::ZERO);
+
+    for k in (0..k_max).step_by(QR_BLOCK) {
         exec.check_cancelled()?;
-        let kb = QR_BLOCK.min(n - k);
+        let kb = QR_BLOCK.min(k_max - k);
 
         // 1. Panel QR on mat[k..m, k..k+kb]
         {
@@ -584,6 +615,7 @@ fn qr_blocked<T: KernelScalar>(
             )?;
         }
     }
+
     Ok(())
 }
 
@@ -596,24 +628,29 @@ pub(crate) fn apply_q_in_place_raw<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let (m, n) = factors.shape();
+    let k_max = m.min(n);
     let nc = rhs.ncols();
+
     if rhs.nrows() != m {
         return Err(SolveError::DimensionMismatch {
             expected: (m, nc),
             actual: rhs.shape(),
         });
     }
-    if tau.len() < n {
+
+    if tau.len() < k_max {
         return Err(SolveError::DimensionMismatch {
-            expected: (n, 1),
+            expected: (k_max, 1),
             actual: (tau.len(), 1),
         });
     }
-    for &tk in &tau[..n] {
+
+    for &tk in &tau[..k_max] {
         if !tk.is_finite() {
             return Err(SolveError::NonFinite);
         }
     }
+
     for j in 0..nc {
         for i in 0..m {
             if !rhs[(i, j)].is_finite() {
@@ -621,7 +658,8 @@ pub(crate) fn apply_q_in_place_raw<T: KernelScalar>(
             }
         }
     }
-    for k in 0..n {
+
+    for k in 0..k_max {
         if tau[k] != T::ZERO {
             for r in (k + 1)..m {
                 if !factors[(r, k)].is_finite() {
@@ -630,43 +668,47 @@ pub(crate) fn apply_q_in_place_raw<T: KernelScalar>(
             }
         }
     }
-    if n == 0 || nc == 0 {
+
+    if k_max == 0 || nc == 0 {
         return Ok(());
     }
 
-    let nb = QR_BLOCK.min(n);
-    let can_block = (n > QR_BLOCK || (n >= QR_WY_MIN_COLS && nc >= QR_WY_MIN_COLS))
+    let nb = QR_BLOCK.min(k_max);
+    let can_block = (k_max > QR_BLOCK || (k_max >= QR_WY_MIN_COLS && nc >= QR_WY_MIN_COLS))
         && stack.can_hold(wy_scratch_req::<T>(m, nb, nc, exec));
 
     if can_block {
         if conj_trans {
-            for k in (0..n).step_by(QR_BLOCK) {
+            for k in (0..k_max).step_by(QR_BLOCK) {
                 exec.check_cancelled()?;
-                let kb = QR_BLOCK.min(n - k);
+                let kb = QR_BLOCK.min(k_max - k);
                 let panel = factors.slice(k..m, k..k + kb)?;
                 let dst = rhs.slice_mut(k..m, 0..nc)?;
                 apply_wy_block_left(panel, &tau[k..k + kb], dst, true, exec, stack)?;
             }
         } else {
-            let num_blocks = n.div_ceil(QR_BLOCK);
+            let num_blocks = k_max.div_ceil(QR_BLOCK);
+
             for b in (0..num_blocks).rev() {
                 exec.check_cancelled()?;
                 let k = b * QR_BLOCK;
-                let kb = QR_BLOCK.min(n - k);
+                let kb = QR_BLOCK.min(k_max - k);
                 let panel = factors.slice(k..m, k..k + kb)?;
                 let dst = rhs.slice_mut(k..m, 0..nc)?;
                 apply_wy_block_left(panel, &tau[k..k + kb], dst, false, exec, stack)?;
             }
         }
+
         return Ok(());
     }
 
     let work_req = StackReq::new_aligned::<T>(nc, LANE_ALIGN);
+
     if stack.can_hold(work_req) {
         let (mut work, _) = stack.make_aligned_with::<T>(nc, LANE_ALIGN, |_| T::ZERO);
-        apply_unblocked_q_loop(factors, &tau[..n], rhs, conj_trans, &mut work)
+        apply_unblocked_q_loop(factors, &tau[..k_max], rhs, conj_trans, &mut work)
     } else {
-        apply_unblocked_q_loop(factors, &tau[..n], rhs, conj_trans, &mut [])
+        apply_unblocked_q_loop(factors, &tau[..k_max], rhs, conj_trans, &mut [])
     }
 }
 
@@ -678,9 +720,11 @@ fn apply_unblocked_q_loop<T: KernelScalar>(
     work: &mut [T],
 ) -> Result<(), SolveError> {
     let (m, n) = factors.shape();
+    let k_max = m.min(n);
     let nc = rhs.ncols();
+
     if conj_trans {
-        for (k, &tk) in tau.iter().enumerate().take(n) {
+        for (k, &tk) in tau.iter().enumerate().take(k_max) {
             if tk != T::ZERO {
                 let v_tail = factors.slice((k + 1)..m, k..(k + 1))?.column(0)?;
                 let dst = rhs.slice_mut(k..m, 0..nc)?;
@@ -688,8 +732,9 @@ fn apply_unblocked_q_loop<T: KernelScalar>(
             }
         }
     } else {
-        for k in (0..n).rev() {
+        for k in (0..k_max).rev() {
             let tk_conj = tau[k].conj();
+
             if tk_conj != T::ZERO {
                 let v_tail = factors.slice((k + 1)..m, k..(k + 1))?.column(0)?;
                 let dst = rhs.slice_mut(k..m, 0..nc)?;
@@ -697,6 +742,7 @@ fn apply_unblocked_q_loop<T: KernelScalar>(
             }
         }
     }
+
     Ok(())
 }
 
@@ -731,9 +777,8 @@ impl<T: KernelScalar> QrWorkspace<T> {
     /// Reuse storage and check scratch before any buffers are overwritten.
     ///
     /// # Errors
-    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
-    /// scratch is insufficient, allocation fails, a Householder reflection fails, or execution is
-    /// cancelled.
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// allocation fails, a Householder reflection fails, or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -742,12 +787,12 @@ impl<T: KernelScalar> QrWorkspace<T> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         let (m, n) = mat.shape();
-        check_tall(m, n)?;
 
         let stack = scratch.try_as_stack(Qr::<T>::factor_scratch_req(m, n, exec))?;
         self.valid = false;
         self.factor.factor_into(mat, exec, stack)?;
         self.valid = true;
+
         Ok(&self.factor)
     }
 }

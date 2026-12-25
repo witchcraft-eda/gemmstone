@@ -35,16 +35,15 @@ fn lu_rejects_bad_inputs_and_recovers() {
         )
         .unwrap();
     assert_eq!(f.solve(rhs.view()).unwrap(), rhs);
-    assert_eq!(
-        ws.factor_with(
+    let rect = ws
+        .factor_with(
             rhs.view(),
             gemmstone_dense::LuOptions::default().equilibrate(false),
             (Seq, &mut buf),
         )
-        .unwrap_err(),
-        SolveError::NonSquare
-    );
-    assert!(ws.current().is_none());
+        .unwrap();
+    assert_eq!(rect.shape(), (2, 1));
+    assert_eq!(rect.solve(rhs.view()).unwrap_err(), SolveError::NonSquare);
     let bad = mat![[1e-20, 1.], [1e-20, 2.]];
     assert_eq!(
         ws.factor_with(
@@ -55,6 +54,7 @@ fn lu_rejects_bad_inputs_and_recovers() {
         .unwrap_err(),
         SolveError::singular(0)
     );
+    assert!(ws.current().is_none());
     let f = ws
         .factor_with(
             eye.view(),
@@ -144,7 +144,9 @@ fn qr_rejects_partial_reflectors_and_recovers() {
     let mut qr = QrWorkspace::new();
     let mut cpqr = ColPivQrWorkspace::new();
     let wide = Mat::zeros(1, 2);
-    assert!(qr.factor(wide.view(), (Seq, &mut b)).is_err());
+    let qr_wide = qr.factor(wide.view(), (Seq, &mut b)).unwrap();
+    assert_eq!(qr_wide.shape(), (1, 2));
+    assert!(qr_wide.solve(Mat::zeros(1, 1).view()).is_err());
     let overflow = mat![[f64::MAX, 1.], [f64::MAX, 0.]];
     assert_eq!(
         qr.factor(overflow.view(), (Seq, &mut b)).unwrap_err(),

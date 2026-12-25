@@ -52,10 +52,12 @@ pub mod cholesky;
 pub mod col_piv_qr;
 pub mod equilibrate;
 pub mod error;
+pub mod expm;
 pub mod givens;
 pub mod householder;
 pub mod ldlt;
 pub mod least_squares;
+pub mod lq;
 pub mod lu;
 #[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
@@ -76,6 +78,7 @@ pub use col_piv_qr::{
 };
 pub use equilibrate::Equilibration;
 pub use error::{ConjTrans, Diag, OpSide, Side, SolveError};
+pub use expm::{ExpmWorkspace, expm, expm_into, expm_scratch_req};
 pub use gemmstone_core::{
     Arithmetic, Complex, Conjugate, DirectWorkspace, Elementary, ExecContext, Executor,
     Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,
@@ -93,6 +96,7 @@ pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, Saddl
 pub use least_squares::{
     LeastSquares, LeastSquaresMethod, LeastSquaresOptions, LeastSquaresReport,
 };
+pub use lq::{Lq, LqRef, LqWorkspace, solve_min_norm_raw};
 pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
 pub use mat::Mat;
 #[cfg(feature = "mixed-lu")]
@@ -113,6 +117,6 @@ pub use refine::{
     componentwise_backward_error_trans, validate_backward_error,
 };
 pub use schur::{Schur, SchurRef, SchurWorkspace};
-pub use spectral::{hermitian_eigen, qz, schur, svd, sylvester};
+pub use spectral::{Eigen, GeneralizedEigen, eigen, hermitian_eigen, qz, schur, svd, sylvester};
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};

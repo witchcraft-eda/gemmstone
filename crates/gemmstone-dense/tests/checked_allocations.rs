@@ -121,25 +121,34 @@ fn nonsquare_inputs_are_rejected_before_sizing_fixed_scratch() {
     let stack = MemStack::new(&mut buffer);
 
     for error in [
-        Lu::factor_with_scratch(
-            a,
-            gemmstone_dense::LuOptions::default().equilibrate(false),
-            exec,
-            &mut *stack,
-        )
-        .unwrap_err(),
         Cholesky::factor(a, Side::Lower, exec, &mut *stack).unwrap_err(),
         Schur::compute(a, exec, &mut *stack).unwrap_err(),
         GeneralizedSchur::compute(a, a, exec, &mut *stack).unwrap_err(),
         HermitianEigen::compute(a, Side::Lower, exec, &mut *stack).unwrap_err(),
+        gemmstone_dense::expm(a).unwrap_err(),
     ] {
         assert_eq!(error, SolveError::NonSquare);
     }
+    let small_rect = MatrixView::from_row_major(&[1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3).unwrap();
+    let rect_lu = Lu::factor_with_scratch(
+        small_rect,
+        gemmstone_dense::LuOptions::default().equilibrate(false),
+        exec,
+        &mut *stack,
+    )
+    .unwrap();
+    assert_eq!(rect_lu.shape(), small_rect.shape());
+    assert_eq!(
+        rect_lu
+            .solve(Mat::<f64>::zeros(small_rect.nrows(), 1).view())
+            .unwrap_err(),
+        SolveError::NonSquare
+    );
 }
 
 #[test]
-fn wide_qr_inputs_are_rejected_before_sizing_scratch() {
-    use gemmstone_dense::{MemStack, QrWorkspace};
+fn wide_qr_factors_succeed_and_least_squares_rejects_before_sizing_scratch() {
+    use gemmstone_dense::QrWorkspace;
 
     let wide = MatrixView::from_row_major(&[1.0, 2.0], 1, 2).unwrap();
     let mut buffer = MemBuffer::new(StackReq::EMPTY);
@@ -147,18 +156,16 @@ fn wide_qr_inputs_are_rejected_before_sizing_scratch() {
         expected: (2, 2),
         actual: (1, 2),
     };
-    assert_eq!(Qr::new(wide).unwrap_err(), expected);
+    let qr = Qr::new(wide).unwrap();
+    assert_eq!(qr.shape(), (1, 2));
+    assert_eq!(qr.tau().len(), 1);
     assert_eq!(
-        Qr::factor(wide, Executor::Seq, MemStack::new(&mut buffer)).unwrap_err(),
+        qr.solve(Mat::<f64>::zeros(1, 1).view()).unwrap_err(),
         expected
     );
-    assert_eq!(
-        QrWorkspace::new()
-            .factor(wide, (Executor::Seq, &mut buffer))
-            .unwrap_err(),
-        expected
-    );
-    assert!(buffer.is_empty());
+    let mut ws = QrWorkspace::new();
+    let qr_ws = ws.factor(wide, (Executor::Seq, &mut buffer)).unwrap();
+    assert_eq!(qr_ws.shape(), (1, 2));
 }
 
 #[test]
