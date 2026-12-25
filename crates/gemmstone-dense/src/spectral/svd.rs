@@ -806,9 +806,13 @@ fn compute_tall_svd_in_place<T: KernelScalar>(
 
     singular_values.clear();
     crate::owned::reserve(singular_values, n)?;
+    let s_max = d[0];
+    let roundoff_zero = T::Real::EPSILON
+        * T::Real::from_usize(m.max(n).max(1).saturating_mul(64)).unwrap_or(T::Real::ONE)
+        * s_max;
     for &sv in d.iter().take(n) {
         let scaled = sv * max_abs;
-        if !scaled.is_finite() || (sv != T::Real::ZERO && scaled == T::Real::ZERO) {
+        if !scaled.is_finite() || (sv > roundoff_zero && scaled == T::Real::ZERO) {
             return Err(SolveError::OutOfRange);
         }
         singular_values.push(scaled);
@@ -1318,5 +1322,75 @@ impl<T: KernelScalar> SvdWorkspace<T> {
         ))?;
         self.0.compute_into(mat, Some(job), exec, stack)?;
         Ok(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemBuffer;
+
+    #[test]
+    fn svd_tiny_scale_rank_deficient_matrices_do_not_error_out_of_range() {
+        // Rank-1 matrices scaled near `MIN_POSITIVE` whose roundoff-sized trailing singular
+        // values underflow to `0.0` when multiplied back by `max_abs`.
+        let scale64 = 1e-308_f64;
+        let a64 = Mat::from_row_major_vec(
+            3,
+            3,
+            vec![
+                1.0 * scale64,
+                2.0 * scale64,
+                3.0 * scale64,
+                2.0 * scale64,
+                4.0 * scale64,
+                6.0 * scale64,
+                3.0 * scale64,
+                6.0 * scale64,
+                9.0 * scale64,
+            ],
+        )
+        .unwrap();
+        let mut buf64 = MemBuffer::new(Svd::<f64>::compute_scratch_req(
+            3,
+            3,
+            SvdJob::Thin,
+            Executor::Seq,
+        ));
+        let svd64 = Svd::compute(
+            a64.view(),
+            SvdJob::Thin,
+            Executor::Seq,
+            MemStack::new(&mut buf64),
+        )
+        .expect("tiny-scale rank-deficient f64 matrix must succeed");
+        let s64 = svd64.singular_values();
+        assert!((s64[0] - 14.0 * scale64).abs() <= 1e-13 * 14.0 * scale64);
+        assert!(s64[1] <= 1e-13 * s64[0]);
+        assert!(s64[2] <= 1e-13 * s64[0]);
+
+        let scale32 = 1e-37_f32;
+        let a32 = Mat::from_row_major_vec(
+            2,
+            2,
+            vec![scale32, 2.0 * scale32, 2.0 * scale32, 4.0 * scale32],
+        )
+        .unwrap();
+        let mut buf32 = MemBuffer::new(Svd::<f32>::compute_scratch_req(
+            2,
+            2,
+            SvdJob::Thin,
+            Executor::Seq,
+        ));
+        let svd32 = Svd::compute(
+            a32.view(),
+            SvdJob::Thin,
+            Executor::Seq,
+            MemStack::new(&mut buf32),
+        )
+        .expect("tiny-scale rank-deficient f32 matrix must succeed");
+        let s32 = svd32.singular_values();
+        assert!((s32[0] - 5.0 * scale32).abs() <= 1e-5 * 5.0 * scale32);
+        assert!(s32[1] <= 1e-5 * s32[0]);
     }
 }
