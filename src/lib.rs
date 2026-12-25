@@ -50,16 +50,17 @@ pub mod execution {
 
     #[cfg(feature = "scheduler")]
     pub use gemmstone_scheduler::{
-        AccelPolicy, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelToken, Cancelled,
-        DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-        DEFAULT_METAL_SLICE_PACE_US, DispatchOptions, GenerationEpoch, HardwareArbiter,
-        HardwareTopology, InteractiveLease, InteractiveLeaseGuard, JobPriority, PerfLevel,
-        PerfTierKind, PoolPartition, SchedulerPartition, SchedulerPolicy, SchedulerStatsSnapshot,
-        Sme2Governor, Sme2Permit, Sme2StatsSnapshot, TaskContext, ThreadPool, ThreadQos,
-        WorkScheduler, current_ambient_cancel, current_ambient_priority, current_lane_cap,
-        global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, recommended_performance_lanes,
-        set_current_thread_qos, set_global_lane_cap, try_yield_one_pending_task,
-        with_ambient_context, with_lane_cap, with_serial_scope,
+        AccelPolicy, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelToken,
+        Cancelled, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
+        DEFAULT_METAL_SLICE_PACE_US, Dispatch, DispatchOptions, GenerationEpoch, HardwareArbiter,
+        HardwareTopology, InteractiveLease, InteractiveLeaseGuard, JobPriority, LaneDispatch,
+        MapCancel, NoCancel, PerfLevel, PerfTierKind, PoolPartition, SchedulerPartition,
+        SchedulerPolicy, SchedulerStatsSnapshot, Sme2Governor, Sme2Permit, Sme2StatsSnapshot,
+        TaskContext, ThreadPool, ThreadQos, WorkScheduler, current_ambient_cancel,
+        current_ambient_priority, current_lane_cap, global_lane_cap, is_ambient_cancelled,
+        is_in_parallel_scope, recommended_performance_lanes, set_current_thread_qos,
+        set_global_lane_cap, try_yield_one_pending_task, with_ambient_context, with_lane_cap,
+        with_serial_scope,
     };
 }
 

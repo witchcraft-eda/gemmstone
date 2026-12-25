@@ -84,12 +84,25 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
             vals[0].write(i as f64);
             total.fetch_add(i + 1, SeqCst);
         });
+
         scheduler.par_for_each_indexed(32, JobPriority::Batch, |i, ctx| {
             assert_eq!(ctx.stack.as_ptr() as usize % LANE_ALIGN, 0);
             let (vals, _) = ctx.stack.make_aligned_uninit::<f64>(64, LANE_ALIGN);
             vals[0].write(i as f64);
             total.fetch_add(i + 1, SeqCst);
         });
+
+        let mut scratch_items = [0usize; 16];
+        scheduler
+            .interactive()
+            .try_for_each_mut(&mut scratch_items, |slot, _| -> Result<(), ()> {
+                *slot = 1;
+                Ok(())
+            })
+            .unwrap();
+
+        let (a, b) = scheduler.interactive().join(|| 1usize, || 2usize);
+        total.fetch_add(a + b + scratch_items.iter().sum::<usize>(), SeqCst);
     }
     TRACK.store(false, SeqCst);
 
@@ -100,5 +113,5 @@ fn work_scheduler_steady_state_par_for_each_is_zero_allocation() {
         FIRST_SIZE.load(SeqCst),
         FIRST_ALIGN.load(SeqCst)
     );
-    assert_eq!(total.load(SeqCst), 16 * (1..=32).sum::<usize>());
+    assert_eq!(total.load(SeqCst), 16 * (1..=32).sum::<usize>() + 8 * 19);
 }

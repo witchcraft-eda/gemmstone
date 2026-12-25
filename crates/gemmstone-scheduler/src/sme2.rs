@@ -58,9 +58,11 @@ pub struct Sme2Governor {
     thresholds: KernelThresholds,
     arbiter: ArbiterBinding,
     available: CachePadded<AtomicUsize>,
-    waiters: CachePadded<AtomicUsize>,
+    interactive_waiters: CachePadded<AtomicUsize>,
+    batch_waiters: CachePadded<AtomicUsize>,
     wait_mu: Mutex<()>,
-    wait_cv: Condvar,
+    interactive_cv: Condvar,
+    batch_cv: Condvar,
     sme2_acquired: CachePadded<AtomicU64>,
     neon_spilled: CachePadded<AtomicU64>,
     sme2_batched: CachePadded<AtomicU64>,
@@ -125,9 +127,11 @@ impl Sme2Governor {
             thresholds,
             arbiter,
             available: CachePadded::new(AtomicUsize::new(cap)),
-            waiters: CachePadded::new(AtomicUsize::new(0)),
+            interactive_waiters: CachePadded::new(AtomicUsize::new(0)),
+            batch_waiters: CachePadded::new(AtomicUsize::new(0)),
             wait_mu: Mutex::new(()),
-            wait_cv: Condvar::new(),
+            interactive_cv: Condvar::new(),
+            batch_cv: Condvar::new(),
             sme2_acquired: CachePadded::new(AtomicU64::new(0)),
             neon_spilled: CachePadded::new(AtomicU64::new(0)),
             sme2_batched: CachePadded::new(AtomicU64::new(0)),
@@ -135,13 +139,41 @@ impl Sme2Governor {
         }
     }
 
+    /// Wake parked waiters on the global governor only if it has already been initialized.
+    #[inline]
+    pub(crate) fn notify_global_if_initialized() {
+        if let Some(gov) = GLOBAL_SME2_GOVERNOR.get() {
+            gov.notify_all_waiters();
+        }
+    }
+
     /// Wake any parked waiters (called by [`HardwareArbiter`] when an [`InteractiveLease`](crate::InteractiveLease) releases).
     #[inline]
     pub fn notify_all_waiters(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::SeqCst) > 0 {
+        let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
+        let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
+        if has_interactive || has_batch {
             let _g = self.wait_mu.lock();
-            self.wait_cv.notify_all();
+            if has_interactive || self.interactive_waiters.load(Ordering::SeqCst) > 0 {
+                self.interactive_cv.notify_all();
+            }
+            if has_batch || self.batch_waiters.load(Ordering::SeqCst) > 0 {
+                self.batch_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    fn current_batch_reserved_no_notify(&self) -> (usize, bool) {
+        match &self.arbiter {
+            ArbiterBinding::None => (0, false),
+            ArbiterBinding::Global => {
+                HardwareArbiter::global().sme2_reserved_for_limit_no_notify(self.max_permits)
+            }
+            ArbiterBinding::Local(arbiter) => {
+                arbiter.sme2_reserved_for_limit_no_notify(self.max_permits)
+            }
         }
     }
 
@@ -193,16 +225,29 @@ impl Sme2Governor {
         priority: JobPriority,
         arbiter: &HardwareArbiter,
     ) -> Option<Sme2Permit<'_>> {
-        let reserved = if priority == JobPriority::Batch {
-            arbiter.sme2_reserved_for_limit(self.max_permits)
+        let (permit, lease_cleared) = self.try_acquire_with_arbiter_no_notify(priority, arbiter);
+        if lease_cleared {
+            self.notify_all_waiters();
+        }
+        permit
+    }
+
+    #[inline]
+    fn try_acquire_with_arbiter_no_notify(
+        &self,
+        priority: JobPriority,
+        arbiter: &HardwareArbiter,
+    ) -> (Option<Sme2Permit<'_>>, bool) {
+        let (reserved, lease_cleared) = if priority == JobPriority::Batch {
+            arbiter.sme2_reserved_for_limit_no_notify(self.max_permits)
         } else {
-            0
+            (0, false)
         };
         let permit = self.try_acquire_with_reserved(reserved);
         if permit.is_none() && reserved > 0 && self.available.load(Ordering::Relaxed) > 0 {
             arbiter.record_batch_sme2_reservation();
         }
-        permit
+        (permit, lease_cleared)
     }
 
     #[inline]
@@ -256,9 +301,11 @@ impl Sme2Governor {
     /// Acquire an `SME2` permit for explicit `priority`.
     pub fn acquire_or_yield_for(&self, priority: JobPriority) -> Sme2Permit<'_> {
         match &self.arbiter {
-            ArbiterBinding::None => {
-                self.acquire_or_yield_inner(|| self.try_acquire_with_reserved(0), || false)
-            }
+            ArbiterBinding::None => self.acquire_or_yield_inner(
+                priority,
+                || (self.try_acquire_with_reserved(0), false),
+                || (false, false),
+            ),
             ArbiterBinding::Global => {
                 self.acquire_or_yield_with_arbiter(priority, HardwareArbiter::global())
             }
@@ -273,61 +320,99 @@ impl Sme2Governor {
         arbiter: &HardwareArbiter,
     ) -> Sme2Permit<'_> {
         self.acquire_or_yield_inner(
-            || self.try_acquire_with_arbiter(priority, arbiter),
+            priority,
+            || self.try_acquire_with_arbiter_no_notify(priority, arbiter),
             || {
-                priority == JobPriority::Batch
-                    && arbiter.sme2_reserved_for_limit(self.max_permits) > 0
+                if priority == JobPriority::Batch {
+                    let (reserved, cleared) =
+                        arbiter.sme2_reserved_for_limit_no_notify(self.max_permits);
+                    (reserved > 0, cleared)
+                } else {
+                    (false, false)
+                }
             },
         )
     }
 
     fn acquire_or_yield_inner<'a, TryFn, ResFn>(
         &'a self,
+        priority: JobPriority,
         try_fn: TryFn,
         has_reservation: ResFn,
     ) -> Sme2Permit<'a>
     where
-        TryFn: Fn() -> Option<Sme2Permit<'a>>,
-        ResFn: Fn() -> bool,
+        TryFn: Fn() -> (Option<Sme2Permit<'a>>, bool),
+        ResFn: Fn() -> (bool, bool),
     {
-        if let Some(permit) = try_fn() {
+        let (first_permit, first_cleared) = try_fn();
+        if first_cleared {
+            self.notify_all_waiters();
+        }
+        if let Some(permit) = first_permit {
             return permit;
         }
+
         self.sme2_waited.fetch_add(1, Ordering::Relaxed);
+        let (waiter_counter, cv) = match priority {
+            JobPriority::Interactive => (&self.interactive_waiters, &self.interactive_cv),
+            JobPriority::Batch => (&self.batch_waiters, &self.batch_cv),
+        };
+
         loop {
             for _ in 0..32 {
-                if let Some(permit) = try_fn() {
+                let (permit, cleared) = try_fn();
+                if cleared {
+                    self.notify_all_waiters();
+                }
+                if let Some(permit) = permit {
                     return permit;
                 }
                 std::hint::spin_loop();
             }
+
             if try_yield_one_pending_task() {
                 continue;
             }
-            // Park quietly on the turnstile until an active holder drops its permit or lease expires.
+
+            // Park quietly on the priority-separated turnstile until an active holder drops its
+            // permit or an interactive lease expires.
             struct WaiterGuard<'g>(&'g AtomicUsize);
             impl Drop for WaiterGuard<'_> {
                 fn drop(&mut self) {
                     self.0.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            self.waiters.fetch_add(1, Ordering::SeqCst);
-            let _waiter_guard = WaiterGuard(&self.waiters);
+
+            waiter_counter.fetch_add(1, Ordering::SeqCst);
+            let _waiter_guard = WaiterGuard(waiter_counter);
             let mut guard = self.wait_mu.lock().expect("sme2 wait mutex poisoned");
+
             loop {
-                if let Some(permit) = try_fn() {
+                let (permit, cleared) = try_fn();
+                if cleared {
+                    self.batch_cv.notify_all();
+                }
+                if let Some(permit) = permit {
                     drop(guard);
                     return permit;
                 }
-                if has_reservation() {
-                    let (g, _) = self
-                        .wait_cv
-                        .wait_timeout(guard, Duration::from_millis(5))
-                        .expect("sme2 wait mutex poisoned");
-                    guard = g;
-                } else {
-                    guard = self.wait_cv.wait(guard).expect("sme2 wait mutex poisoned");
+
+                if priority == JobPriority::Batch {
+                    let (reserved, res_cleared) = has_reservation();
+                    if res_cleared {
+                        self.batch_cv.notify_all();
+                        continue;
+                    }
+                    if reserved {
+                        let (g, _) = cv
+                            .wait_timeout(guard, Duration::from_millis(5))
+                            .expect("sme2 wait mutex poisoned");
+                        guard = g;
+                        continue;
+                    }
                 }
+
+                guard = cv.wait(guard).expect("sme2 wait mutex poisoned");
             }
         }
     }
@@ -381,14 +466,25 @@ impl Sme2Governor {
         } else if reentrant {
             return;
         }
-        {
-            self.available.fetch_add(1, Ordering::SeqCst);
-            if self.waiters.load(Ordering::SeqCst) > 0 {
-                // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
-                // `notify_all()` ensures an interactive waiter is never stranded when a batch
-                // waiter wakes first and observes `available <= reserved`.
-                let _g = self.wait_mu.lock();
-                self.wait_cv.notify_all();
+
+        self.available.fetch_add(1, Ordering::SeqCst);
+        let has_interactive = self.interactive_waiters.load(Ordering::SeqCst) > 0;
+        let has_batch = self.batch_waiters.load(Ordering::SeqCst) > 0;
+
+        if has_interactive || has_batch {
+            // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
+            // Prioritize Interactive waiters over Batch waiters, waking one waiter per permit.
+            let _g = self.wait_mu.lock();
+
+            if self.interactive_waiters.load(Ordering::SeqCst) > 0 {
+                self.interactive_cv.notify_one();
+            } else if self.batch_waiters.load(Ordering::SeqCst) > 0 {
+                let (reserved, lease_cleared) = self.current_batch_reserved_no_notify();
+                if lease_cleared {
+                    self.batch_cv.notify_all();
+                } else if self.available.load(Ordering::SeqCst) > reserved {
+                    self.batch_cv.notify_one();
+                }
             }
         }
     }
@@ -675,9 +771,12 @@ mod tests {
                 tx_ui_got.send(()).unwrap();
             });
 
-            // Wait until all 5 waiters are parked on `wait_cv`.
+            // Wait until all 5 waiters are parked on the interactive/batch condvars.
             let start = std::time::Instant::now();
-            while gov.waiters.load(Ordering::SeqCst) < 5 {
+            while gov.interactive_waiters.load(Ordering::SeqCst)
+                + gov.batch_waiters.load(Ordering::SeqCst)
+                < 5
+            {
                 assert!(
                     start.elapsed() < Duration::from_secs(2),
                     "waiters failed to park"
@@ -699,6 +798,64 @@ mod tests {
         });
 
         assert_eq!(gov.available_permits(), 2);
+    }
+
+    #[test]
+    fn interactive_waiter_wakes_before_earlier_batch_waiters_without_lease() {
+        let gov = Arc::new(Sme2Governor::with_limit(1));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        thread::scope(|s| {
+            let (tx_held, rx_held) = std::sync::mpsc::channel();
+            let (tx_release, rx_release) = std::sync::mpsc::channel();
+            let gh = Arc::clone(&gov);
+            s.spawn(move || {
+                let _p = gh.try_acquire_for(JobPriority::Batch).expect("holder");
+                tx_held.send(()).unwrap();
+                let _ = rx_release.recv();
+            });
+            rx_held.recv().unwrap();
+
+            // Park 2 Batch waiters first.
+            for _ in 0..2 {
+                let gb = Arc::clone(&gov);
+                let ord = Arc::clone(&order);
+                s.spawn(move || {
+                    let _p = gb.acquire_or_yield_for(JobPriority::Batch);
+                    ord.lock().unwrap().push("batch");
+                });
+            }
+
+            let start = std::time::Instant::now();
+            while gov.batch_waiters.load(Ordering::SeqCst) < 2 {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+
+            // Park 1 Interactive waiter afterward.
+            let gi = Arc::clone(&gov);
+            let ord = Arc::clone(&order);
+            s.spawn(move || {
+                let _p = gi.acquire_or_yield_for(JobPriority::Interactive);
+                ord.lock().unwrap().push("interactive");
+            });
+
+            while gov.interactive_waiters.load(Ordering::SeqCst) < 1 {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::yield_now();
+            }
+
+            // Allow all waiters to settle into `Condvar::wait` before releasing.
+            thread::sleep(Duration::from_millis(5));
+            tx_release.send(()).unwrap();
+        });
+
+        let recorded = order.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0], "interactive",
+            "Interactive waiter should wake before parked Batch waiters, got {recorded:?}"
+        );
     }
 
     #[test]

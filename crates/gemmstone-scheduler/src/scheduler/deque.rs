@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, Thread};
 
 // Zero-allocation stack-linked TLS list of `JobSlot`s currently executing on this thread.
 // Prevents cooperative yielding (`try_yield_one_pending_task`) from re-entering a slot whose
@@ -73,6 +73,9 @@ pub(super) fn is_slot_active_on_current_thread(slot: &JobSlot) -> bool {
 }
 
 pub(super) const SLOTS_PER_LANE: usize = 32;
+/// Brief driver spin (~25 us on Apple Silicon, matching `FastPool`'s worker spin) before parking
+/// so micro-barriers stay syscall-free while long/skewed tails park cleanly with 0% CPU burn.
+const DRIVER_SPIN_LIMIT: u32 = 4096;
 pub(super) const STATE_MASK: u64 = 0b11;
 pub(super) const SLOT_FREE: u64 = 0;
 pub(super) const SLOT_RESERVED: u64 = 1;
@@ -113,6 +116,10 @@ pub(super) struct JobSlot {
     scratch_lanes: Box<[AtomicBool]>,
     /// First panic payload captured from any worker.
     pub(super) panic_payload: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Fast-path flag indicating the driver thread is registering or parked on `driver_waiter`.
+    driver_waiting: AtomicBool,
+    /// Driver thread parked waiting for `in_flight` to reach `0`.
+    driver_waiter: Mutex<Option<Thread>>,
 }
 
 pub(super) struct JobPayload {
@@ -147,12 +154,25 @@ impl Drop for InFlight<'_> {
         if let Some(idx) = self.scratch_lane {
             self.slot.scratch_lanes[idx].store(false, Ordering::Release);
         }
-        self.slot.control.fetch_sub(INFLIGHT_ONE, Ordering::Release);
+
+        let prev = self.slot.control.fetch_sub(INFLIGHT_ONE, Ordering::AcqRel);
+        if ((prev & INFLIGHT_MASK) >> INFLIGHT_SHIFT) == 1 {
+            // Pairs with `park_if_in_flight`'s SeqCst store to `driver_waiting` + fence + load.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.slot.driver_waiting.load(Ordering::SeqCst) {
+                self.slot.wake_driver();
+            }
+        }
     }
 }
 
 impl JobSlot {
     pub(super) fn new(lanes: usize) -> Self {
+        let driver_waiter = Mutex::new(None);
+        // Pre-initialize the OS lock once during scheduler construction so the first driver park
+        // on macOS (where `std::sync::Mutex` lazily boxes its `os_unfair_lock`) is zero-allocation.
+        drop(driver_waiter.lock());
+
         Self {
             control: CachePadded::new(AtomicU64::new(SLOT_FREE)),
             next_item: CachePadded::new(AtomicUsize::new(0)),
@@ -175,7 +195,49 @@ impl JobSlot {
             }),
             scratch_lanes: (0..lanes).map(|_| AtomicBool::new(false)).collect(),
             panic_payload: Mutex::new(None),
+            driver_waiting: AtomicBool::new(false),
+            driver_waiter,
         }
+    }
+
+    #[cold]
+    fn wake_driver(&self) {
+        let waiter = {
+            let mut guard = self
+                .driver_waiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+
+        if let Some(t) = waiter {
+            t.unpark();
+        }
+    }
+
+    /// Park the calling driver thread until `in_flight_count() == 0` (or spurious wake).
+    fn park_if_in_flight(&self) {
+        {
+            let mut guard = self
+                .driver_waiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(thread::current());
+        }
+
+        self.driver_waiting.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        if self.in_flight_count() > 0 {
+            thread::park();
+        }
+
+        self.driver_waiting.store(false, Ordering::Release);
+        let mut guard = self
+            .driver_waiter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     #[inline]
@@ -183,12 +245,34 @@ impl JobSlot {
         ((self.control.load(Ordering::Acquire) & INFLIGHT_MASK) >> INFLIGHT_SHIFT) as usize
     }
 
-    /// Execute one chunk (`grain` items) from this slot if still active.
+    /// Execute one chunk (`grain` items) from this slot as a stealing worker if still active.
     /// Returns `(did_work, items_executed)`.
+    #[inline]
     pub(super) fn try_run_one_chunk(
         &self,
         lane_id: usize,
         is_fast_core: bool,
+        arena: &mut MemBuffer,
+    ) -> (bool, usize) {
+        self.try_run_one_chunk_inner(lane_id, is_fast_core, false, arena)
+    }
+
+    /// Execute one chunk (`grain` items) from this slot on the slot's driving thread.
+    #[inline]
+    pub(super) fn try_run_one_driver_chunk(
+        &self,
+        lane_id: usize,
+        is_fast_core: bool,
+        arena: &mut MemBuffer,
+    ) -> (bool, usize) {
+        self.try_run_one_chunk_inner(lane_id, is_fast_core, true, arena)
+    }
+
+    fn try_run_one_chunk_inner(
+        &self,
+        lane_id: usize,
+        is_fast_core: bool,
+        is_driver: bool,
         arena: &mut MemBuffer,
     ) -> (bool, usize) {
         if is_slot_active_on_current_thread(self)
@@ -218,7 +302,7 @@ impl JobSlot {
             scratch_lane: None,
         };
 
-        if !is_fast_core && !self.allow_ecores.load(Ordering::Acquire) {
+        if !is_driver && !is_fast_core && !self.allow_ecores.load(Ordering::Acquire) {
             return (false, 0);
         }
 
@@ -258,7 +342,7 @@ impl JobSlot {
             };
             in_flight.scratch_lane = Some(idx);
         }
-        let start = if is_fast_core {
+        let start = if is_fast_core || is_driver {
             self.next_item.fetch_add(grain, Ordering::Relaxed)
         } else {
             let cutoff = total.saturating_sub(payload.ecore_tail_reserve);
@@ -365,11 +449,12 @@ impl SlotGuard<'_> {
         }
         let mut spins = 0u32;
         while self.slot.in_flight_count() > 0 {
-            if spins < 256 {
+            if spins < DRIVER_SPIN_LIMIT {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
-                thread::yield_now();
+                self.slot.park_if_in_flight();
+                spins = 0;
             }
         }
         // All workers have drained (`in_flight == 0` under `SLOT_DRAINING`), so reading status
@@ -526,6 +611,7 @@ where
         && !opts.fast_cores_only
         && eff_bg > 0
         && max_lanes > fast_limit_for_job
+        && num_chunks > fast_lanes
         && core.policy.should_use_ecores(n, opts.est_task_us);
     if use_ecores {
         if let Some(scheduler) = scheduler_opt {
@@ -578,7 +664,11 @@ where
             grain,
             max_lanes,
             use_scratch_lanes: allow_budgeted_nesting,
-            ecore_tail_reserve: if use_ecores { fast_lanes } else { 0 },
+            ecore_tail_reserve: if use_ecores {
+                fast_lanes.saturating_mul(grain)
+            } else {
+                0
+            },
             scratch_req: opts.scratch_req,
             priority: opts.priority,
             cancel: opts.cancel.clone(),
@@ -637,21 +727,45 @@ where
     with_driver_arena(min_driver_bytes, opts.scratch_req, |arena| {
         let mut driver_items = 0u64;
         let mut drive_spins = 0u32;
+
         loop {
-            let (worked, items) = slot.try_run_one_chunk(0, true, arena);
-            if worked {
-                driver_items += items as u64;
-                drive_spins = 0;
-                continue;
-            }
-            if slot.next_item.load(Ordering::Acquire) >= n || slot.stop.load(Ordering::Acquire) {
-                break;
-            }
             if opts.cancel.is_cancelled() {
                 slot.was_cancelled.store(true, Ordering::Release);
                 slot.stop.store(true, Ordering::Release);
                 break;
             }
+
+            if !allow_budgeted_nesting
+                && driver_is_fast
+                && opts.priority == JobPriority::Batch
+                && core.interactive_mask.load(Ordering::Acquire) != 0
+            {
+                let helped = core.try_run_interactive_task(driver_lane_id, arena);
+                if helped > 0 {
+                    driver_items += helped as u64;
+                    drive_spins = 0;
+                    continue;
+                }
+            }
+
+            let (worked, items) =
+                slot.try_run_one_driver_chunk(driver_lane_id, driver_is_fast, arena);
+            if worked {
+                driver_items += items as u64;
+                drive_spins = 0;
+                continue;
+            }
+
+            if slot.next_item.load(Ordering::Acquire) >= n || slot.stop.load(Ordering::Acquire) {
+                break;
+            }
+
+            if opts.cancel.is_cancelled() {
+                slot.was_cancelled.store(true, Ordering::Release);
+                slot.stop.store(true, Ordering::Release);
+                break;
+            }
+
             if drive_spins < 256 {
                 std::hint::spin_loop();
                 drive_spins += 1;
@@ -662,27 +776,38 @@ where
 
         let mut spins = 0u32;
         while slot.in_flight_count() > 0 {
-            if driver_is_fast
+            if !allow_budgeted_nesting
+                && driver_is_fast
                 && opts.priority == JobPriority::Batch
                 && core.interactive_mask.load(Ordering::Acquire) != 0
             {
-                let helped = core.try_run_one_task(driver_lane_id, true, arena);
+                let helped = core.try_run_interactive_task(driver_lane_id, arena);
                 if helped > 0 {
                     driver_items += helped as u64;
+                    spins = 0;
                     continue;
                 }
             }
-            if spins < 256 {
+
+            if spins < DRIVER_SPIN_LIMIT {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
-                thread::yield_now();
+                slot.park_if_in_flight();
+                spins = 0;
             }
         }
+
         if driver_items > 0 {
-            core.stats
-                .fast_tasks
-                .fetch_add(driver_items, Ordering::Relaxed);
+            if driver_is_fast {
+                core.stats
+                    .fast_tasks
+                    .fetch_add(driver_items, Ordering::Relaxed);
+            } else {
+                core.stats
+                    .ecore_tasks
+                    .fetch_add(driver_items, Ordering::Relaxed);
+            }
         }
     });
 
@@ -1156,5 +1281,126 @@ mod tests {
             .into_iter()
             .sum();
         assert_eq!(sum, (1..=32).sum::<usize>());
+    }
+
+    #[test]
+    fn driver_parks_and_wakes_cleanly_on_skewed_tail() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+        let completed = AtomicUsize::new(0);
+
+        for _ in 0..3 {
+            completed.store(0, Ordering::Relaxed);
+            scheduler.par_for_each_indexed(8, JobPriority::Batch, |i, ctx| {
+                if ctx.lane_id > 0 && i == 1 {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+
+            assert_eq!(completed.load(Ordering::Acquire), 8);
+        }
+
+        // Confirm no slot retains a stale `driver_waiting` flag or thread handle.
+        for slot in &scheduler.core.batch_slots[..] {
+            assert!(!slot.driver_waiting.load(Ordering::Acquire));
+            assert!(slot.driver_waiter.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn batch_driver_helps_interactive_mid_batch_before_exhausting_batch() {
+        let scheduler = Arc::new(WorkScheduler::with_policy(test_policy(2, 0)));
+        let driver_tid = thread::current().id();
+        let driver_in_first_chunk = Arc::new(AtomicBool::new(false));
+        let ui_ready = Arc::new(AtomicBool::new(false));
+        let driver_helped_ui_early = Arc::new(AtomicBool::new(false));
+        let batch_items_done = Arc::new(AtomicUsize::new(0));
+
+        let s_ui = Arc::clone(&scheduler);
+        let dfc = Arc::clone(&driver_in_first_chunk);
+        let ur = Arc::clone(&ui_ready);
+        let dhu = Arc::clone(&driver_helped_ui_early);
+        let bid = Arc::clone(&batch_items_done);
+
+        let ui_thread = thread::spawn(move || {
+            while !dfc.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+
+            let ui_started = AtomicBool::new(false);
+            s_ui.par_for_each_with_options(
+                16,
+                DispatchOptions::interactive().with_grain(1),
+                |_, _| {
+                    if !ui_started.swap(true, Ordering::AcqRel) {
+                        ur.store(true, Ordering::Release);
+                    }
+                    if thread::current().id() == driver_tid && bid.load(Ordering::Acquire) < 16 {
+                        dhu.store(true, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                },
+            )
+            .unwrap();
+        });
+
+        scheduler
+            .par_for_each_with_options(
+                16,
+                DispatchOptions::batch(100).fast_only().with_grain(1),
+                |_, ctx| {
+                    if ctx.lane_id == 0 && !driver_in_first_chunk.swap(true, Ordering::AcqRel) {
+                        while !ui_ready.load(Ordering::Acquire) {
+                            thread::yield_now();
+                        }
+                    } else if ctx.lane_id > 0 {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    batch_items_done.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .unwrap();
+
+        ui_thread.join().unwrap();
+
+        assert_eq!(batch_items_done.load(Ordering::Acquire), 16);
+        assert!(
+            driver_helped_ui_early.load(Ordering::SeqCst),
+            "Batch driver should help Interactive work between batch chunks"
+        );
+    }
+
+    #[test]
+    fn ecore_tail_reserve_scales_with_grain() {
+        let mut policy = test_policy(2, 2);
+        policy.ecore_min_batch_items = 4;
+        policy.ecore_min_task_us = 100;
+        let scheduler = WorkScheduler::with_policy(policy);
+
+        // `num_chunks == 2 <= fast_lanes` must not even spawn E-cores.
+        scheduler
+            .par_for_each_with_options(16, DispatchOptions::batch(500).with_grain(8), |_, _| {})
+            .unwrap();
+        assert!(!scheduler.ecores_spawned());
+
+        // With `n = 48, grain = 8, fast_lanes = 2`, the final `2 * 8 = 16` items (`32..48`)
+        // must remain strictly reserved for fast cores.
+        let ecore_touched_tail = AtomicBool::new(false);
+        scheduler
+            .par_for_each_with_options(48, DispatchOptions::batch(500).with_grain(8), |i, ctx| {
+                if !ctx.is_fast_core && i >= 32 {
+                    ecore_touched_tail.store(true, Ordering::SeqCst);
+                }
+                if ctx.is_fast_core {
+                    thread::sleep(Duration::from_micros(200));
+                }
+            })
+            .unwrap();
+
+        assert!(scheduler.ecores_spawned());
+        assert!(
+            !ecore_touched_tail.load(Ordering::SeqCst),
+            "E-cores must never steal chunks inside `fast_lanes * grain` tail reserve"
+        );
     }
 }

@@ -9,6 +9,7 @@
 
 mod context;
 mod deque;
+mod dispatch;
 mod worker;
 
 pub use context::{
@@ -18,6 +19,7 @@ pub use context::{
     set_global_lane_cap, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 pub use deque::SchedulerPartition;
+pub use dispatch::{CancelPolicy, Dispatch, LaneDispatch, MapCancel, NoCancel};
 pub use worker::try_yield_one_pending_task;
 
 use crate::arbiter::HardwareArbiter;
@@ -195,6 +197,7 @@ impl WorkScheduler {
         }
         touch_ambient_tls();
         touch_scheduler_tls();
+        let _ = thread::current();
 
         Self {
             fast_partitions,
@@ -403,6 +406,41 @@ impl WorkScheduler {
             .max(LANE_ALIGN);
         let align = min_req.align_bytes().max(LANE_ALIGN);
         prewarm_driver_arena_tls(base_bytes, align);
+    }
+
+    /// Start a fluent parallel [`Dispatch`] builder configured from `opts`.
+    #[must_use]
+    #[inline]
+    pub fn dispatch(&self, opts: DispatchOptions) -> Dispatch<'_> {
+        Dispatch::new(self, opts)
+    }
+
+    /// Start a fluent `Lane 0 Interactive` (`fast_cores_only`) [`Dispatch`] builder.
+    #[must_use]
+    #[inline]
+    pub fn interactive(&self) -> Dispatch<'_> {
+        self.dispatch(DispatchOptions::interactive())
+    }
+
+    /// Start a fluent `Lane 1 Batch` [`Dispatch`] builder with estimated per-item cost `est_task_us`.
+    #[must_use]
+    #[inline]
+    pub fn batch(&self, est_task_us: u64) -> Dispatch<'_> {
+        self.dispatch(DispatchOptions::batch(est_task_us))
+    }
+
+    /// Start a fluent fast-tier [`Dispatch`] builder inheriting ambient priority and cancel token.
+    #[must_use]
+    #[inline]
+    pub fn ambient_fast(&self) -> Dispatch<'_> {
+        self.dispatch(DispatchOptions::from_ambient_fast())
+    }
+
+    /// Start a fluent batch [`Dispatch`] builder inheriting ambient priority and cancel token.
+    #[must_use]
+    #[inline]
+    pub fn ambient_batch(&self, est_task_us: u64) -> Dispatch<'_> {
+        self.dispatch(DispatchOptions::from_ambient_batch(est_task_us))
     }
 
     /// Execute `f(index, &mut ctx)` across `0..n` using this scheduler's persistent workers.

@@ -201,6 +201,22 @@ impl SchedulerCore {
         false
     }
 
+    /// Pop and run one `Lane 0 Interactive` chunk without touching `Lane 1 Batch` slots.
+    /// Returns the number of items executed (`0` if no interactive work was claimed).
+    pub(super) fn try_run_interactive_task(&self, lane_id: usize, arena: &mut MemBuffer) -> usize {
+        let mut imask = self.interactive_mask.load(Ordering::Acquire);
+        while imask != 0 {
+            let idx = imask.trailing_zeros() as usize;
+            imask &= imask - 1;
+            let (worked, items) =
+                self.interactive_slots[idx].try_run_one_chunk(lane_id, true, arena);
+            if worked {
+                return items;
+            }
+        }
+        0
+    }
+
     /// Pop and run one chunk, strictly prioritizing `Lane 0 Interactive` before `Lane 1 Batch`.
     /// Returns the number of items executed (`0` if no work was claimed).
     pub(super) fn try_run_one_task(
@@ -211,15 +227,9 @@ impl SchedulerCore {
     ) -> usize {
         // 1. Always check Lane 0 Interactive first (FastPool & driver only).
         if is_fast_core {
-            let mut imask = self.interactive_mask.load(Ordering::Acquire);
-            while imask != 0 {
-                let idx = imask.trailing_zeros() as usize;
-                imask &= imask - 1;
-                let (worked, items) =
-                    self.interactive_slots[idx].try_run_one_chunk(lane_id, true, arena);
-                if worked {
-                    return items;
-                }
+            let items = self.try_run_interactive_task(lane_id, arena);
+            if items > 0 {
+                return items;
             }
         }
 

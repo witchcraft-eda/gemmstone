@@ -292,16 +292,52 @@ impl HardwareArbiter {
         drop(guard);
 
         if count == 0 {
-            match &self.governor {
-                GovernorBinding::Global => Sme2Governor::global().notify_all_waiters(),
-                GovernorBinding::Local(slot) => {
-                    if let Some(gov) = slot.get().and_then(Weak::upgrade) {
-                        gov.notify_all_waiters();
-                    }
+            self.notify_governor_waiters();
+        }
+        removed
+    }
+
+    fn notify_governor_waiters(&self) {
+        match &self.governor {
+            GovernorBinding::Global => Sme2Governor::notify_global_if_initialized(),
+            GovernorBinding::Local(slot) => {
+                if let Some(gov) = slot.get().and_then(Weak::upgrade) {
+                    gov.notify_all_waiters();
                 }
             }
         }
-        removed
+    }
+
+    #[cold]
+    fn clear_expired_fast_path(&self, expired_max_ns: u64, notify_governor: bool) -> bool {
+        let cleared = self
+            .max_lease_expiry_ns
+            .compare_exchange(expired_max_ns, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+
+        if cleared && notify_governor {
+            self.notify_governor_waiters();
+        }
+
+        cleared
+    }
+
+    /// Lock-free lease check that clears an expired fast-path timestamp without calling back into
+    /// [`Sme2Governor::notify_all_waiters`]. Returns `(is_active, just_cleared_expired_timestamp)`.
+    /// Used by [`Sme2Governor`] while holding its turnstile mutex to avoid re-entrant locking.
+    #[inline]
+    pub(crate) fn is_interactive_lease_active_no_notify(&self) -> (bool, bool) {
+        let max_exp = self.max_lease_expiry_ns.load(Ordering::Acquire);
+        if max_exp == 0 {
+            return (false, false);
+        }
+
+        if now_monotonic_ns() < max_exp {
+            (true, false)
+        } else {
+            let cleared = self.clear_expired_fast_path(max_exp, false);
+            (false, cleared)
+        }
     }
 
     /// Acquire an RAII [`InteractiveLeaseGuard`] that pulses an [`InteractiveLease`] immediately
@@ -332,7 +368,13 @@ impl HardwareArbiter {
         if max_exp == 0 {
             return false;
         }
-        now_monotonic_ns() < max_exp
+
+        if now_monotonic_ns() < max_exp {
+            true
+        } else {
+            let _ = self.clear_expired_fast_path(max_exp, true);
+            false
+        }
     }
 
     /// Remaining milliseconds on the longest-lived active [`InteractiveLease`] (`0` if unleased).
@@ -342,8 +384,10 @@ impl HardwareArbiter {
         if max_exp == 0 {
             return 0;
         }
+
         let now = now_monotonic_ns();
         if now >= max_exp {
+            let _ = self.clear_expired_fast_path(max_exp, true);
             0
         } else {
             (max_exp - now).div_ceil(1_000_000)
@@ -434,6 +478,17 @@ impl HardwareArbiter {
             };
             Some(batch_fast.saturating_add(eff).max(1))
         }
+    }
+
+    /// Non-notifying variant of [`Self::sme2_reserved_for_limit`] safe to call while holding
+    /// [`Sme2Governor`]'s turnstile lock. Returns `(reserved_permits, just_cleared_expired_lease)`.
+    #[inline]
+    pub(crate) fn sme2_reserved_for_limit_no_notify(&self, max_permits: usize) -> (usize, bool) {
+        let (active, cleared) = self.is_interactive_lease_active_no_notify();
+        if !active || max_permits < 2 {
+            return (0, cleared);
+        }
+        ((max_permits / 3).max(1).min(max_permits - 1), false)
     }
 
     /// Number of `SME2` permits reserved exclusively for `JobPriority::Interactive` given a
@@ -767,8 +822,47 @@ mod tests {
 
         arbiter.pulse_interactive_lease("client-c", Duration::from_millis(25));
         assert_eq!(arbiter.mode(), ArbiterMode::InteractiveReserved);
+        assert_ne!(arbiter.max_lease_expiry_ns.load(Ordering::Acquire), 0);
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(arbiter.mode(), ArbiterMode::FullThroughputBatch);
+        assert_eq!(
+            arbiter.max_lease_expiry_ns.load(Ordering::Acquire),
+            0,
+            "expired lease fast-path timestamp should reset to 0 lazily"
+        );
         assert!(arbiter.active_interactive_leases().is_empty());
+    }
+
+    #[test]
+    fn natural_ttl_expiry_lazily_wakes_bound_governor_batch_waiter() {
+        let mut policy = m6_policy();
+        policy.fast_lanes = 2;
+        policy.efficiency_lanes = 0;
+        policy.max_concurrent_sme2 = 2;
+        let sched = crate::WorkScheduler::with_policy(policy);
+        let arbiter = sched.arbiter();
+        let gov = sched.sme2_governor();
+
+        arbiter.pulse_interactive_lease("ttl-client", Duration::from_millis(20));
+        // Hold 1 of 2 permits so `available == 1 == reserved` blocks Batch until lease expires.
+        let _held = gov
+            .try_acquire_for(JobPriority::Interactive)
+            .expect("interactive permit");
+
+        std::thread::scope(|s| {
+            let (tx_done, rx_done) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _p = gov.acquire_or_yield_for(JobPriority::Batch);
+                tx_done.send(()).unwrap();
+            });
+
+            std::thread::sleep(Duration::from_millis(30));
+
+            assert!(!arbiter.is_interactive_lease_active());
+            assert_eq!(arbiter.max_lease_expiry_ns.load(Ordering::Acquire), 0);
+            rx_done
+                .recv_timeout(Duration::from_secs(1))
+                .expect("batch waiter should wake once expired lease clears");
+        });
     }
 }

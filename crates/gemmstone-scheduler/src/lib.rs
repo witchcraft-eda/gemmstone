@@ -22,11 +22,11 @@ pub use gemmstone_core::{
 pub use policy::SchedulerPolicy;
 pub use pool::{PoolPartition, ThreadPool, recommended_performance_lanes};
 pub use scheduler::{
-    CachePadded, CancelToken, Cancelled, DispatchOptions, GenerationEpoch, JobPriority,
-    SchedulerPartition, SchedulerStatsSnapshot, TaskContext, WorkScheduler, current_ambient_cancel,
-    current_ambient_priority, current_lane_cap, global_lane_cap, is_ambient_cancelled,
-    is_in_parallel_scope, set_global_lane_cap, try_yield_one_pending_task, with_ambient_context,
-    with_lane_cap, with_serial_scope,
+    CachePadded, CancelPolicy, CancelToken, Cancelled, Dispatch, DispatchOptions, GenerationEpoch,
+    JobPriority, LaneDispatch, MapCancel, NoCancel, SchedulerPartition, SchedulerStatsSnapshot,
+    TaskContext, WorkScheduler, current_ambient_cancel, current_ambient_priority, current_lane_cap,
+    global_lane_cap, is_ambient_cancelled, is_in_parallel_scope, set_global_lane_cap,
+    try_yield_one_pending_task, with_ambient_context, with_lane_cap, with_serial_scope,
 };
 pub use sme2::{Sme2Governor, Sme2Permit, Sme2StatsSnapshot};
 pub use topology::{HardwareTopology, PerfLevel, PerfTierKind, ThreadQos, set_current_thread_qos};
