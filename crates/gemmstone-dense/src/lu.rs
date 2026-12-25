@@ -59,6 +59,8 @@ pub struct Lu<T: KernelScalar> {
     factors: Mat<T>,
     /// `row_perm[i]` is the original row index residing at row `i` of `factors`.
     row_perm: Vec<usize>,
+    /// Cached safe reciprocals `1 / U[j, j]` (`T::ZERO` when out of normal range).
+    u_inv_diag: Vec<T>,
     equilibration_buf: Equilibration<T::Real>,
     is_equilibrated: bool,
 }
@@ -70,10 +72,47 @@ impl<T: KernelScalar> Lu<T> {
         Self {
             factors: Mat::empty(),
             row_perm: Vec::new(),
+            u_inv_diag: Vec::new(),
             equilibration_buf: Equilibration::empty(),
             is_equilibrated: false,
         }
     }
+}
+
+#[inline]
+fn safe_inv_diag_from<T: KernelScalar>(diag: T, inv_diag: T) -> T {
+    if !inv_diag.is_finite() || inv_diag == T::ZERO {
+        return T::ZERO;
+    }
+
+    let min_norm = T::Real::MIN_POSITIVE * T::Real::from_f64(1024.0);
+    let diag_max = diag.real().abs().max(diag.imag().abs());
+    let inv_max = inv_diag.real().abs().max(inv_diag.imag().abs());
+
+    if diag_max >= min_norm && inv_max >= min_norm {
+        inv_diag
+    } else {
+        T::ZERO
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn checked_div_cold<T: KernelScalar>(v: T, diag: T) -> Result<T, SolveError> {
+    gemmstone_core::equilibrate::checked_div_field(v, diag)
+}
+
+#[inline(always)]
+fn div_diag_cached<T: KernelScalar>(v: T, diag: T, inv_diag: T) -> Result<T, SolveError> {
+    if inv_diag != T::ZERO {
+        let m = KernelScalar::mul_fast(v, inv_diag);
+
+        if m.is_finite() && (m != T::ZERO || v == T::ZERO) {
+            return Ok(m);
+        }
+    }
+
+    checked_div_cold(v, diag)
 }
 
 impl<T: KernelScalar> Lu<T> {
@@ -175,6 +214,9 @@ impl<T: KernelScalar> Lu<T> {
         crate::owned::reserve(&mut self.row_perm, n)?;
         self.row_perm.clear();
         self.row_perm.resize(n, 0);
+        crate::owned::reserve(&mut self.u_inv_diag, n)?;
+        self.u_inv_diag.clear();
+        self.u_inv_diag.resize(n, T::ZERO);
 
         equilibration.apply_to_matrix(self.factors.view_mut())?;
         self.equilibration_buf
@@ -188,6 +230,7 @@ impl<T: KernelScalar> Lu<T> {
         factor_in_place_inner(
             self.factors.view_mut(),
             &mut self.row_perm,
+            Some(&mut self.u_inv_diag),
             true,
             pivot_tol,
             exec,
@@ -241,6 +284,9 @@ impl<T: KernelScalar> Lu<T> {
         crate::owned::reserve(&mut self.row_perm, n)?;
         self.row_perm.clear();
         self.row_perm.resize(n, 0);
+        crate::owned::reserve(&mut self.u_inv_diag, n)?;
+        self.u_inv_diag.clear();
+        self.u_inv_diag.resize(n, T::ZERO);
         if equilibrate {
             self.equilibration_buf
                 .compute_and_apply_reuse(self.factors.view_mut())?;
@@ -251,6 +297,7 @@ impl<T: KernelScalar> Lu<T> {
         factor_in_place_inner(
             self.factors.view_mut(),
             &mut self.row_perm,
+            Some(&mut self.u_inv_diag),
             equilibrate,
             pivot_tol,
             exec,
@@ -287,7 +334,7 @@ impl<T: KernelScalar> Lu<T> {
             gemmstone_core::Scratch::Growable(_) => Self::factor_scratch_req(mat.nrows(), exec),
         };
         let stack = scratch.try_as_stack(req)?;
-        factor_in_place_inner(mat, row_perm, false, None, exec, stack)
+        factor_in_place_inner(mat, row_perm, None, false, None, exec, stack)
     }
 
     /// Order of the square matrix in the workspace.
@@ -333,6 +380,7 @@ impl<T: KernelScalar> Lu<T> {
             self.factors.view(),
             &self.row_perm,
             self.equilibration(),
+            Some(&self.u_inv_diag),
             rhs,
             trans,
             exec,
@@ -549,7 +597,16 @@ pub fn solve_with_factors_in_place<T: KernelScalar>(
         exec,
     ))?;
     validate_row_perm(row_perm, n, stack)?;
-    solve_validated(factors, row_perm, equilibration, rhs, trans, exec, stack)
+    solve_validated(
+        factors,
+        row_perm,
+        equilibration,
+        None,
+        rhs,
+        trans,
+        exec,
+        stack,
+    )
 }
 
 fn validate_row_perm(row_perm: &[usize], n: usize, stack: &mut MemStack) -> Result<(), SolveError> {
@@ -589,10 +646,12 @@ fn validate_row_perm(row_perm: &[usize], n: usize, stack: &mut MemStack) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_validated<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     row_perm: &[usize],
     equilibration: Option<&Equilibration<T::Real>>,
+    u_inv_diag: Option<&[T]>,
     mut rhs: MatrixViewMut<'_, T>,
     trans: ConjTrans,
     exec: Executor<'_>,
@@ -609,29 +668,46 @@ fn solve_validated<T: KernelScalar>(
     if n == 0 || nrhs == 0 {
         return Ok(());
     }
-    for j in 0..nrhs {
-        for i in 0..n {
-            if !rhs[(i, j)].is_finite() {
+
+    // Validate finiteness and back up original RHS into MemStack so OutOfRange can retry
+    // with normalized columns (contiguous fast path for single-RHS unit-stride vectors).
+    let (orig, stack) = if nrhs == 1 && rhs.layout().row_stride() == 1 {
+        let rhs_slice = rhs
+            .as_view()
+            .column(0)?
+            .as_slice()
+            .expect("unit row stride column");
+
+        for &v in rhs_slice {
+            if !v.is_finite() {
                 return Err(SolveError::NonFinite);
             }
         }
-    }
 
-    // Back up original RHS into MemStack so OutOfRange can retry with normalized columns.
-    let (orig, stack) =
-        stack.make_aligned_with::<T>(n * nrhs, LANE_ALIGN, |idx| rhs[(idx / nrhs, idx % nrhs)]);
+        stack.make_aligned_with::<T>(n, LANE_ALIGN, |idx| rhs_slice[idx])
+    } else {
+        for j in 0..nrhs {
+            for i in 0..n {
+                if !rhs[(i, j)].is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+            }
+        }
+
+        stack.make_aligned_with::<T>(n * nrhs, LANE_ALIGN, |idx| rhs[(idx / nrhs, idx % nrhs)])
+    };
 
     // Fast batched attempt across all RHS columns with rhs_scale = 1.
     let batch_res = {
         let (mut work_buf, sub_stack) =
             stack.make_aligned_with::<T>(n * nrhs, LANE_ALIGN, |_| T::ZERO);
-        let mut work = MatrixViewMut::from_row_major(&mut work_buf, n, nrhs)?;
         solve_batch_attempt(
             factors,
             row_perm,
             equilibration,
+            u_inv_diag,
             &orig,
-            work.reborrow(),
+            &mut work_buf,
             rhs.reborrow(),
             trans,
             exec,
@@ -703,30 +779,38 @@ fn solve_batch_attempt<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     row_perm: &[usize],
     equilibration: Option<&Equilibration<T::Real>>,
+    u_inv_diag: Option<&[T]>,
     orig: &[T],
-    mut work: MatrixViewMut<'_, T>,
+    work_buf: &mut [T],
     mut rhs: MatrixViewMut<'_, T>,
     trans: ConjTrans,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
-    let (n, nrhs) = work.shape();
+    let (n, nrhs) = rhs.shape();
 
-    if nrhs == 1 && factors.layout().row_stride() == 1 {
-        let mut work_col = work.column_mut(0)?;
+    if factors.layout().row_stride() == 1 && (nrhs == 1 || (n <= LU_BLOCK && nrhs <= 8)) {
+        let work_col = &mut work_buf[..n];
 
-        if let Some(work_slice) = work_col.as_mut_slice() {
-            return solve_small_col_major_vec(
+        for col in 0..nrhs {
+            solve_small_col_major_col(
                 factors,
                 row_perm,
                 equilibration,
+                u_inv_diag,
                 orig,
-                work_slice,
-                rhs,
+                nrhs,
+                col,
+                work_col,
+                rhs.reborrow(),
                 trans,
-            );
+            )?;
         }
+
+        return Ok(());
     }
+
+    let mut work = MatrixViewMut::from_row_major(work_buf, n, nrhs)?;
     let _batch_permit = if nrhs >= exec.kernel_thresholds().multi_rhs_batch_min && n > 64 {
         exec.record_batch();
         exec.try_acquire_matrix_unit()
@@ -844,13 +928,18 @@ fn solve_batch_attempt<T: KernelScalar>(
     Ok(())
 }
 
-/// Fast stride-1 column-major triangular solve for small (`n <= LU_BLOCK`) single-RHS systems,
-/// avoiding `trsm` dispatch overhead while preserving exact overflow/underflow checks.
-fn solve_small_col_major_vec<T: KernelScalar>(
+/// Fast stride-1 column-major triangular solve for single-RHS and small-dimension multi-RHS
+/// systems, reusing cached `u_inv_diag` reciprocals and avoiding `trsm` dispatch & validation
+/// overhead while preserving exact overflow/underflow checks.
+#[allow(clippy::too_many_arguments)]
+fn solve_small_col_major_col<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     row_perm: &[usize],
     equilibration: Option<&Equilibration<T::Real>>,
+    u_inv_diag: Option<&[T]>,
     orig: &[T],
+    nrhs: usize,
+    col: usize,
     work: &mut [T],
     mut rhs: MatrixViewMut<'_, T>,
     trans: ConjTrans,
@@ -861,16 +950,22 @@ fn solve_small_col_major_vec<T: KernelScalar>(
         ConjTrans::NoTrans => {
             if let Some(eq) = equilibration {
                 for (i, &orig_row) in row_perm.iter().enumerate() {
-                    let v = orig[orig_row];
+                    let v = orig[orig_row * nrhs + col];
                     let w = checked_div_scale(v, eq.row_scales[orig_row])?;
+
                     if v.abs() >= T::Real::MIN_POSITIVE && w.abs() < T::Real::MIN_POSITIVE {
                         return Err(SolveError::OutOfRange);
                     }
+
                     work[i] = w;
+                }
+            } else if nrhs == 1 {
+                for (i, &orig_row) in row_perm.iter().enumerate() {
+                    work[i] = orig[orig_row];
                 }
             } else {
                 for (i, &orig_row) in row_perm.iter().enumerate() {
-                    work[i] = orig[orig_row];
+                    work[i] = orig[orig_row * nrhs + col];
                 }
             }
 
@@ -897,13 +992,14 @@ fn solve_small_col_major_vec<T: KernelScalar>(
                 }
             }
 
-            // Backward upper solve U * x = y (contiguous NEON-vectorizable AXPY).
+            // Backward upper solve U * x = y (contiguous NEON-vectorizable AXPY + cached 1/U_jj).
             for j in (0..n).rev() {
                 let col_j = factors
                     .column(j)?
                     .as_slice()
                     .expect("unit row stride column");
-                let xj = gemmstone_core::equilibrate::checked_div_field(work[j], col_j[j])?;
+                let inv_j = u_inv_diag.map_or(T::ZERO, |inv| inv[j]);
+                let xj = div_diag_cached(work[j], col_j[j], inv_j)?;
                 work[j] = xj;
 
                 if xj == T::ZERO {
@@ -919,7 +1015,7 @@ fn solve_small_col_major_vec<T: KernelScalar>(
 
             if let Some(eq) = equilibration {
                 if rhs.layout().row_stride() == 1 {
-                    let mut rhs_col = rhs.column_mut(0)?;
+                    let mut rhs_col = rhs.column_mut(col)?;
                     let rhs_slice = rhs_col.as_mut_slice().expect("unit row stride");
 
                     for i in 0..n {
@@ -927,49 +1023,60 @@ fn solve_small_col_major_vec<T: KernelScalar>(
                     }
                 } else {
                     for i in 0..n {
-                        rhs[(i, 0)] = checked_div_scale(work[i], eq.col_scales[i])?;
+                        rhs[(i, col)] = checked_div_scale(work[i], eq.col_scales[i])?;
                     }
                 }
             } else if rhs.layout().row_stride() == 1 {
-                let mut rhs_col = rhs.column_mut(0)?;
+                let mut rhs_col = rhs.column_mut(col)?;
                 rhs_col
                     .as_mut_slice()
                     .expect("unit row stride")
                     .copy_from_slice(&work[..n]);
             } else {
                 for (i, &val) in work[..n].iter().enumerate() {
-                    rhs[(i, 0)] = val;
+                    rhs[(i, col)] = val;
                 }
             }
         }
         ConjTrans::Trans | ConjTrans::ConjTrans => {
             let conj = trans == ConjTrans::ConjTrans;
+
             if let Some(eq) = equilibration {
                 for i in 0..n {
-                    let v = orig[i];
+                    let v = orig[i * nrhs + col];
                     let w = checked_div_scale(v, eq.col_scales[i])?;
+
                     if v.abs() >= T::Real::MIN_POSITIVE && w.abs() < T::Real::MIN_POSITIVE {
                         return Err(SolveError::OutOfRange);
                     }
+
                     work[i] = w;
                 }
-            } else {
+            } else if nrhs == 1 {
                 work[..n].copy_from_slice(&orig[..n]);
+            } else {
+                for (i, slot) in work[..n].iter_mut().enumerate() {
+                    *slot = orig[i * nrhs + col];
+                }
             }
 
-            // Forward op(U) * y = b (contiguous dot product down column j).
+            // Forward op(U) * y = b (contiguous dot product down column j + cached 1/op(U_jj)).
             for j in 0..n {
                 let col_j = factors
                     .column(j)?
                     .as_slice()
                     .expect("unit row stride column");
                 let mut sum = work[j];
+
                 for (&u_raw, &wi) in col_j[..j].iter().zip(&work[..j]) {
                     let u_ij = if conj { u_raw.conj() } else { u_raw };
                     sum = Arithmetic::mul_add(-u_ij, wi, sum);
                 }
+
                 let diag = if conj { col_j[j].conj() } else { col_j[j] };
-                work[j] = gemmstone_core::equilibrate::checked_div_field(sum, diag)?;
+                let inv_j =
+                    u_inv_diag.map_or(T::ZERO, |inv| if conj { inv[j].conj() } else { inv[j] });
+                work[j] = div_diag_cached(sum, diag, inv_j)?;
             }
 
             // Backward op(L) * x = y (contiguous dot product down column j).
@@ -979,27 +1086,31 @@ fn solve_small_col_major_vec<T: KernelScalar>(
                     .as_slice()
                     .expect("unit row stride column");
                 let mut sum = work[j];
+
                 for (&l_raw, &wi) in col_j[j + 1..n].iter().zip(&work[j + 1..n]) {
                     let l_ij = if conj { l_raw.conj() } else { l_raw };
                     sum = Arithmetic::mul_add(-l_ij, wi, sum);
                 }
+
                 if !sum.is_finite() {
                     return Err(SolveError::OutOfRange);
                 }
+
                 work[j] = sum;
             }
 
             if let Some(eq) = equilibration {
                 for (i, &orig_row) in row_perm.iter().enumerate() {
-                    rhs[(orig_row, 0)] = checked_div_scale(work[i], eq.row_scales[orig_row])?;
+                    rhs[(orig_row, col)] = checked_div_scale(work[i], eq.row_scales[orig_row])?;
                 }
             } else {
                 for (i, &orig_row) in row_perm.iter().enumerate() {
-                    rhs[(orig_row, 0)] = work[i];
+                    rhs[(orig_row, col)] = work[i];
                 }
             }
         }
     }
+
     Ok(())
 }
 
@@ -1111,6 +1222,7 @@ fn solve_single_col_attempt<T: KernelScalar>(
 fn factor_in_place_inner<T: KernelScalar>(
     mut mat: MatrixViewMut<'_, T>,
     row_perm: &mut [usize],
+    mut u_inv_diag: Option<&mut [T]>,
     equilibrated: bool,
     pivot_tol: Option<T::Real>,
     exec: Executor<'_>,
@@ -1224,7 +1336,7 @@ fn factor_in_place_inner<T: KernelScalar>(
     };
 
     if n <= LU_BLOCK || !stack.can_hold(Lu::<T>::factor_scratch_req(n, exec)) {
-        return lu_unblocked_panel(mat, n, row_perm, None, tolerance);
+        return lu_unblocked_panel(mat, n, row_perm, None, u_inv_diag, tolerance);
     }
 
     let (mut panel_pivs, stack) = stack.make_with::<usize>(LU_BLOCK, |_| 0);
@@ -1236,11 +1348,13 @@ fn factor_in_place_inner<T: KernelScalar>(
         // 1. Factorize panel A[k..n, k..k+kb] with partial pivoting, recording local swaps.
         {
             let panel = mat.slice_mut(k..n, k..k + kb)?;
+            let inv_slice = u_inv_diag.as_deref_mut().map(|inv| &mut inv[k..k + kb]);
             lu_unblocked_panel(
                 panel,
                 kb,
                 &mut row_perm[k..n],
                 Some(&mut panel_pivs[..kb]),
+                inv_slice,
                 tolerance,
             )
             .map_err(|e| e.map_pivot(|j| k + j))?;
@@ -1319,6 +1433,7 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
     width: usize,
     row_perm: &mut [usize],
     mut local_swaps: Option<&mut [usize]>,
+    mut u_inv_diag: Option<&mut [T]>,
     tolerance: T::Real,
 ) -> Result<(), SolveError> {
     let m = panel.nrows();
@@ -1330,7 +1445,6 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
     // updates all stream contiguously down each column with zero inner-loop finiteness branches
     // so LLVM vectorizes the O(n³) rank-1 AXPY updates to NEON.
     if panel.layout().row_stride() == 1 {
-        let min_norm = T::Real::MIN_POSITIVE * T::Real::from_f64(1024.0);
         let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
         let tol_sq = tolerance * tolerance;
         let tol_sq_ok = tolerance == T::Real::ZERO || (tol_sq.is_finite() && tol_sq >= min_sq);
@@ -1426,12 +1540,15 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
                 let col_j = col_j_view.as_mut_slice().expect("unit row stride column");
                 let pivot = col_j[j];
                 let inv_piv = KernelScalar::div_fast(T::ONE, pivot);
-                let piv_max = pivot.real().abs().max(pivot.imag().abs());
-                let inv_max = inv_piv.real().abs().max(inv_piv.imag().abs());
+                let safe_inv = safe_inv_diag_from(pivot, inv_piv);
 
-                if inv_piv.is_finite() && piv_max >= min_norm && inv_max >= min_norm {
+                if let Some(inv_out) = u_inv_diag.as_deref_mut() {
+                    inv_out[j] = safe_inv;
+                }
+
+                if safe_inv != T::ZERO {
                     for v in &mut col_j[j + 1..m] {
-                        *v = KernelScalar::mul_fast(*v, inv_piv);
+                        *v = KernelScalar::mul_fast(*v, safe_inv);
                     }
                 } else {
                     for v in &mut col_j[j + 1..m] {
@@ -1500,6 +1617,11 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
         }
 
         let pivot = panel[(j, j)];
+
+        if let Some(inv_out) = u_inv_diag.as_deref_mut() {
+            inv_out[j] = safe_inv_diag_from(pivot, KernelScalar::div_fast(T::ONE, pivot));
+        }
+
         for r in (j + 1)..m {
             let factor = div_entry_field(panel[(r, j)], pivot)?;
             panel[(r, j)] = factor;

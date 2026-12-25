@@ -369,9 +369,13 @@ fn bench_dense_lu() {
         let opts = DenseLuOptions::default().equilibrate(false);
         let mut ws = LuWorkspace::<Complex64>::new();
         let req = Lu::<Complex64>::factor_scratch_req(n, Executor::Seq)
-            .or(Lu::<Complex64>::solve_scratch_req_for(n, 1, Executor::Seq));
+            .or(Lu::<Complex64>::solve_scratch_req_for(n, 3, Executor::Seq));
         let mut buf = MemBuffer::new(req);
         let mut rhs = vec![Complex64::new(1.0, 0.25); n];
+        let rhs3_init = Mat::<Complex64>::from_fn(n, 3, |r, c| {
+            Complex64::new(1.0 + 0.05 * (r + c) as f64, -0.25)
+        });
+        let mut rhs3 = rhs3_init.clone();
 
         let factor_us = median_us(9, 50, || {
             ws.factor_with(mat.view(), opts, (Executor::Seq, MemStack::new(&mut buf)))
@@ -391,8 +395,32 @@ fn bench_dense_lu() {
             black_box(&rhs);
         });
 
+        let solve_tr_us = median_us(9, 200, || {
+            rhs.fill(Complex64::new(1.0, 0.25));
+            lu.solve_vec_in_place(
+                VectorViewMut::from_slice(&mut rhs),
+                ConjTrans::Trans,
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .unwrap();
+            black_box(&rhs);
+        });
+
+        let solve_3rhs_us = median_us(9, 100, || {
+            rhs3.view_mut().copy_from(rhs3_init.view()).unwrap();
+            lu.solve_in_place(
+                rhs3.view_mut(),
+                ConjTrans::NoTrans,
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .unwrap();
+            black_box(&rhs3);
+        });
+
         println!(
-            "  Complex64 n={n:3} (no-eq): factor={factor_us:7.2} us | solve={solve_us:6.2} us"
+            "  Complex64 n={n:3} (no-eq): factor={factor_us:7.2} us | solve_nt={solve_us:5.2} us | solve_tr={solve_tr_us:5.2} us | solve_3rhs={solve_3rhs_us:5.2} us"
         );
     }
 
