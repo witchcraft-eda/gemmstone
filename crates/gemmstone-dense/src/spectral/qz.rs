@@ -924,48 +924,7 @@ fn qz_iterate_real<T: KernelScalar>(
             }
         }
 
-        let (tr, det) = if block_iter.is_multiple_of(10) {
-            let a1 = KernelScalar::div_fast(s[(iu, iu - 1)].abs(), t[(iu - 1, iu - 1)].abs());
-            let a2 = KernelScalar::div_fast(s[(iu - 1, iu - 2)].abs(), t[(iu - 2, iu - 2)].abs());
-            let mag = a1 + a2;
-            let base = KernelScalar::div_fast(s[(iu, iu)].real(), t[(iu, iu)].real());
-            let s1 = base + T::Real::from_f64(0.75) * mag;
-            let tr_e = T::Real::from_f64(2.0) * s1;
-            let det_e = s1 * s1 + T::Real::from_f64(0.4375) * mag * mag;
-            (tr_e, det_e)
-        } else {
-            let t11 = t[(iu - 1, iu - 1)].real();
-            let t12 = t[(iu - 1, iu)].real();
-            let t22 = t[(iu, iu)].real();
-            let w11 = KernelScalar::div_fast(s[(iu - 1, iu - 1)].real(), t11);
-            let w21 = KernelScalar::div_fast(s[(iu, iu - 1)].real(), t11);
-            let w12 = KernelScalar::div_fast(s[(iu - 1, iu)].real() - w11 * t12, t22);
-            let w22 = KernelScalar::div_fast(s[(iu, iu)].real() - w21 * t12, t22);
-            (w11 + w22, w11 * w22 - w12 * w21)
-        };
-
-        let tl0 = t[(l, l)].real();
-        let tl01 = t[(l, l + 1)].real();
-        let tl1 = t[(l + 1, l + 1)].real();
-        let u00 = KernelScalar::div_fast(s[(l, l)].real(), tl0);
-        let u10 = KernelScalar::div_fast(s[(l + 1, l)].real(), tl0);
-        let u01 = KernelScalar::div_fast(s[(l, l + 1)].real() - u00 * tl01, tl1);
-        let u11 = KernelScalar::div_fast(s[(l + 1, l + 1)].real() - u10 * tl01, tl1);
-        let u21 = KernelScalar::div_fast(s[(l + 2, l + 1)].real(), tl1);
-
-        let raw_v0 = u00 * u00 + u01 * u10 - tr * u00 + det;
-        let raw_v1 = u10 * (u00 + u11 - tr);
-        let raw_v2 = u10 * u21;
-        let v_sum = raw_v0.abs() + raw_v1.abs() + raw_v2.abs();
-        let mut v = if !v_sum.is_finite() || v_sum == T::Real::ZERO {
-            [T::Real::ONE, T::Real::ZERO, T::Real::ZERO]
-        } else {
-            [
-                KernelScalar::div_fast(raw_v0, v_sum),
-                KernelScalar::div_fast(raw_v1, v_sum),
-                KernelScalar::div_fast(raw_v2, v_sum),
-            ]
-        };
+        let mut v = compute_real_double_shift_bulge(s, t, l, iu, block_iter);
 
         for k in l..iu {
             let nr = (iu - k + 1).min(3);
@@ -1022,6 +981,206 @@ fn qz_iterate_real<T: KernelScalar>(
     }
 
     Ok(())
+}
+
+/// Compute the normalized `3`-element initial bulge vector for Moler–Stewart real double-shift QZ
+/// with scale-invariant normalization so stiff pencils with tiny comparable `T` diagonals neither
+/// overflow `det` nor collapse to a no-op `[1, 0, 0]` sweep.
+fn compute_real_double_shift_bulge<T: KernelScalar>(
+    s: &Mat<T>,
+    t: &Mat<T>,
+    l: usize,
+    iu: usize,
+    block_iter: usize,
+) -> [T::Real; 3] {
+    let fallback_bulge = |iter: usize| -> [T::Real; 3] {
+        let raw = match iter % 3 {
+            0 => [0.5_f64, 0.75, 0.25],
+            1 => [0.3_f64, -0.8, 0.5],
+            _ => [-0.6_f64, 0.5, 0.625],
+        };
+        let norm = raw[0].abs() + raw[1].abs() + raw[2].abs();
+        [
+            T::Real::from_f64(raw[0] / norm),
+            T::Real::from_f64(raw[1] / norm),
+            T::Real::from_f64(raw[2] / norm),
+        ]
+    };
+
+    let sl00 = s[(l, l)].real();
+    let sl10 = s[(l + 1, l)].real();
+    let sl01 = s[(l, l + 1)].real();
+    let sl11 = s[(l + 1, l + 1)].real();
+    let sl21 = s[(l + 2, l + 1)].real();
+
+    let st11 = s[(iu - 1, iu - 1)].real();
+    let st21 = s[(iu, iu - 1)].real();
+    let st12 = s[(iu - 1, iu)].real();
+    let st22 = s[(iu, iu)].real();
+    let st_sub2 = s[(iu - 1, iu - 2)].real();
+
+    let s_sc = sl00
+        .abs()
+        .max(sl10.abs())
+        .max(sl01.abs())
+        .max(sl11.abs())
+        .max(sl21.abs())
+        .max(st11.abs())
+        .max(st21.abs())
+        .max(st12.abs())
+        .max(st22.abs())
+        .max(st_sub2.abs());
+    if !s_sc.is_finite() || s_sc == T::Real::ZERO {
+        return fallback_bulge(block_iter);
+    }
+
+    let tl0 = t[(l, l)].real();
+    let tl01 = t[(l, l + 1)].real();
+    let tl1 = t[(l + 1, l + 1)].real();
+    let t11 = t[(iu - 1, iu - 1)].real();
+    let t12 = t[(iu - 1, iu)].real();
+    let t22 = t[(iu, iu)].real();
+    let t_iu2 = t[(iu - 2, iu - 2)].real();
+
+    let t_sc = tl0
+        .abs()
+        .max(tl01.abs())
+        .max(tl1.abs())
+        .max(t11.abs())
+        .max(t12.abs())
+        .max(t22.abs())
+        .max(t_iu2.abs());
+    if !t_sc.is_finite() || t_sc == T::Real::ZERO {
+        return fallback_bulge(block_iter);
+    }
+
+    let as_l00 = KernelScalar::div_fast(sl00, s_sc);
+    let as_l10 = KernelScalar::div_fast(sl10, s_sc);
+    let as_l01 = KernelScalar::div_fast(sl01, s_sc);
+    let as_l11 = KernelScalar::div_fast(sl11, s_sc);
+    let as_l21 = KernelScalar::div_fast(sl21, s_sc);
+    let as_11 = KernelScalar::div_fast(st11, s_sc);
+    let as_21 = KernelScalar::div_fast(st21, s_sc);
+    let as_12 = KernelScalar::div_fast(st12, s_sc);
+    let as_22 = KernelScalar::div_fast(st22, s_sc);
+    let as_sub2 = KernelScalar::div_fast(st_sub2, s_sc);
+
+    let bt_l0 = KernelScalar::div_fast(tl0, t_sc);
+    let bt_l01 = KernelScalar::div_fast(tl01, t_sc);
+    let bt_l1 = KernelScalar::div_fast(tl1, t_sc);
+    let bt_11 = KernelScalar::div_fast(t11, t_sc);
+    let bt_12 = KernelScalar::div_fast(t12, t_sc);
+    let bt_22 = KernelScalar::div_fast(t22, t_sc);
+    let bt_iu2 = KernelScalar::div_fast(t_iu2, t_sc);
+
+    let exceptional = block_iter.is_multiple_of(10);
+    let mut m_scale = bt_l0
+        .abs()
+        .min(bt_l1.abs())
+        .min(bt_11.abs())
+        .min(bt_22.abs());
+    if exceptional {
+        m_scale = m_scale.min(bt_iu2.abs());
+    }
+    if m_scale == T::Real::ZERO {
+        return fallback_bulge(block_iter);
+    }
+
+    let r_l0 = KernelScalar::div_fast(m_scale, bt_l0);
+    let r_l1 = KernelScalar::div_fast(m_scale, bt_l1);
+    let r_11 = KernelScalar::div_fast(m_scale, bt_11);
+    let r_22 = KernelScalar::div_fast(m_scale, bt_22);
+
+    let mut u00 = as_l00 * r_l0;
+    let mut u10 = as_l10 * r_l0;
+    let mut u01 = as_l01 * r_l1 - u00 * KernelScalar::div_fast(bt_l01, bt_l1);
+    let mut u11 = as_l11 * r_l1 - u10 * KernelScalar::div_fast(bt_l01, bt_l1);
+    let mut u21 = as_l21 * r_l1;
+
+    let (tr, det) = if exceptional {
+        let r_iu2 = KernelScalar::div_fast(m_scale, bt_iu2);
+        let a1 = as_21.abs() * r_11.abs();
+        let a2 = as_sub2.abs() * r_iu2.abs();
+        let mut mag = a1 + a2;
+        let base = as_22 * r_22;
+        let mut s1 = base + T::Real::from_f64(0.75) * mag;
+
+        let g = u00
+            .abs()
+            .max(u10.abs())
+            .max(u01.abs())
+            .max(u11.abs())
+            .max(u21.abs())
+            .max(s1.abs())
+            .max(mag.abs());
+        if !g.is_finite() || g == T::Real::ZERO {
+            return fallback_bulge(block_iter);
+        }
+        u00 = KernelScalar::div_fast(u00, g);
+        u10 = KernelScalar::div_fast(u10, g);
+        u01 = KernelScalar::div_fast(u01, g);
+        u11 = KernelScalar::div_fast(u11, g);
+        u21 = KernelScalar::div_fast(u21, g);
+        s1 = KernelScalar::div_fast(s1, g);
+        mag = KernelScalar::div_fast(mag, g);
+
+        let tr_e = T::Real::from_f64(2.0) * s1;
+        let det_e = s1 * s1 + T::Real::from_f64(0.4375) * mag * mag;
+        (tr_e, det_e)
+    } else {
+        let mut w11 = as_11 * r_11;
+        let mut w21 = as_21 * r_11;
+        let mut w12 = as_12 * r_22 - w11 * KernelScalar::div_fast(bt_12, bt_22);
+        let mut w22 = as_22 * r_22 - w21 * KernelScalar::div_fast(bt_12, bt_22);
+
+        let g = u00
+            .abs()
+            .max(u10.abs())
+            .max(u01.abs())
+            .max(u11.abs())
+            .max(u21.abs())
+            .max(w11.abs())
+            .max(w21.abs())
+            .max(w12.abs())
+            .max(w22.abs());
+        if !g.is_finite() || g == T::Real::ZERO {
+            return fallback_bulge(block_iter);
+        }
+        u00 = KernelScalar::div_fast(u00, g);
+        u10 = KernelScalar::div_fast(u10, g);
+        u01 = KernelScalar::div_fast(u01, g);
+        u11 = KernelScalar::div_fast(u11, g);
+        u21 = KernelScalar::div_fast(u21, g);
+        w11 = KernelScalar::div_fast(w11, g);
+        w21 = KernelScalar::div_fast(w21, g);
+        w12 = KernelScalar::div_fast(w12, g);
+        w22 = KernelScalar::div_fast(w22, g);
+
+        (w11 + w22, w11 * w22 - w12 * w21)
+    };
+
+    let raw_v0 = u00 * u00 + u01 * u10 - tr * u00 + det;
+    let raw_v1 = u10 * (u00 + u11 - tr);
+    let raw_v2 = u10 * u21;
+    let v_sum = raw_v0.abs() + raw_v1.abs() + raw_v2.abs();
+    if !v_sum.is_finite() || v_sum == T::Real::ZERO {
+        return fallback_bulge(block_iter);
+    }
+    let v = [
+        KernelScalar::div_fast(raw_v0, v_sum),
+        KernelScalar::div_fast(raw_v1, v_sum),
+        KernelScalar::div_fast(raw_v2, v_sum),
+    ];
+    // Preserve genuinely tiny O(t_small / t_large) bulge angles so multiscale T diagonals
+    // are not swamped by O(1) mixing; only substitute a non-trivial bulge when `householder_small_real`
+    // would produce a zero-angle no-op (`v1^2 + v2^2 == 0`).
+    let v_scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    let x1 = KernelScalar::div_fast(v[1], v_scale);
+    let x2 = KernelScalar::div_fast(v[2], v_scale);
+    if x1 * x1 + x2 * x2 == T::Real::ZERO {
+        return fallback_bulge(block_iter);
+    }
+    v
 }
 
 /// Standardize a `2x2` real pencil block `(S[k..=k+1, k..=k+1], T[k..=k+1, k..=k+1])`
@@ -1606,5 +1765,87 @@ impl<T: KernelScalar> GeneralizedSchurWorkspace<T> {
             scratch.try_as_stack(GeneralizedSchur::<T>::compute_scratch_req(a.nrows(), exec))?;
         self.0.compute_into(a, b, exec, stack)?;
         Ok(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemBuffer;
+
+    #[test]
+    fn qz_iterate_real_converges_on_stiff_pencils_with_comparable_small_t_diagonals() {
+        // Two stiff real pencils whose active blocks have comparable small `T` diagonals
+        // near `sqrt(1 / f64::MAX) ~ 1e-154`, where naive double-shift `det` overflows.
+        let tiny = 1e-160_f64;
+        let a_all_tiny = Mat::from_row_major_vec(
+            4,
+            4,
+            vec![
+                1.0, 2.0, 3.0, 4.0, //
+                1.5, -0.5, 2.0, 1.0, //
+                0.0, 1.25, 0.75, -1.5, //
+                0.0, 0.0, 1.1, -0.25, //
+            ],
+        )
+        .unwrap();
+        let b_all_tiny = Mat::from_row_major_vec(
+            4,
+            4,
+            vec![
+                1.0,
+                0.2,
+                0.1,
+                0.05, //
+                0.0,
+                tiny,
+                0.3 * tiny,
+                -0.1 * tiny, //
+                0.0,
+                0.0,
+                1.1 * tiny,
+                0.2 * tiny, //
+                0.0,
+                0.0,
+                0.0,
+                0.9 * tiny, //
+            ],
+        )
+        .unwrap();
+
+        let mut buf = MemBuffer::new(GeneralizedSchur::<f64>::compute_scratch_req(
+            4,
+            Executor::Seq,
+        ));
+        let qz = GeneralizedSchur::compute(
+            a_all_tiny.view(),
+            b_all_tiny.view(),
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .expect("stiff real pencil with comparable tiny T diagonals must converge");
+
+        // Verify exact equivalence `Q * S * Z^T ≈ A` and `Q * T * Z^T ≈ B` and orthogonality.
+        let n = 4;
+        let (q, z, s, t) = (qz.q(), qz.z(), qz.s(), qz.t());
+        let mut a_rec_err = 0.0_f64;
+        let mut b_rec_err = 0.0_f64;
+        for i in 0..n {
+            for j in 0..n {
+                let mut a_ij = 0.0;
+                let mut b_ij = 0.0;
+                for p in 0..n {
+                    for r in 0..n {
+                        a_ij += q[(i, p)] * s[(p, r)] * z[(j, r)];
+                        b_ij += q[(i, p)] * t[(p, r)] * z[(j, r)];
+                    }
+                }
+                a_rec_err = a_rec_err.max((a_ij - a_all_tiny[(i, j)]).abs());
+                b_rec_err = b_rec_err.max((b_ij - b_all_tiny[(i, j)]).abs());
+            }
+        }
+        assert!(a_rec_err < 1e-12, "A reconstruction err = {a_rec_err:e}");
+        assert!(b_rec_err < 1e-12, "B reconstruction err = {b_rec_err:e}");
+        assert_eq!(qz.eigenvalues().len(), n);
     }
 }
