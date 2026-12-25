@@ -677,3 +677,302 @@ fn generic_ic0_and_configurable_amg_preconditioners() {
     );
     let _ = Preconditioner::<f64>::dim(&mp);
 }
+
+#[test]
+fn pattern_slots_gather_stamp_and_snapshot_restore() {
+    use gemmstone_sparse::PatternSlots;
+
+    // Assemble a 3x3 pattern with duplicate coordinates mapped to distinct external source slots.
+    let mut pb = PatternBuilder::<u32>::new(3, 3);
+    pb.push(0, 0); // src_slot 10
+    pb.push(0, 0); // src_slot 11 (duplicate)
+    pb.push(0, 2); // src_slot 12
+    pb.push(1, 1); // src_slot 13
+    pb.push(2, 0); // src_slot 14
+    pb.push(2, 2); // src_slot 15
+    pb.push(2, 2); // src_slot 16 (duplicate)
+    let (pat, map) = pb.compile_csc().unwrap();
+
+    let src_slots = [10, 11, 12, 13, 14, 15, 16];
+    let slots = PatternSlots::from_stamp_map(&pat, &map, &src_slots).unwrap();
+    assert_eq!(slots.nnz(), 5);
+    assert_eq!(slots.min_source_len(), 17);
+
+    let mut external = vec![0.0_f64; 17];
+    external[10] = 2.0;
+    external[11] = 3.5; // sum at (0,0) = 5.5
+    external[12] = -1.0;
+    external[13] = 4.0;
+    external[14] = 0.25;
+    external[15] = 6.0;
+    external[16] = 1.5; // sum at (2,2) = 7.5
+
+    let mut mat = CompressedMat::<f64, u32>::zeros_with_pattern(pat.clone());
+    slots.gather_into_mat(&external, &mut mat).unwrap();
+    assert_eq!(mat.get(0, 0), Some(&5.5));
+    assert_eq!(mat.get(0, 2), Some(&-1.0));
+    assert_eq!(mat.get(1, 1), Some(&4.0));
+    assert_eq!(mat.get(2, 0), Some(&0.25));
+    assert_eq!(mat.get(2, 2), Some(&7.5));
+
+    // Snapshot & restore on CompressedMat and PatternValues.
+    let mut snap = Vec::new();
+    mat.snapshot_into(&mut snap);
+    assert_eq!(snap, mat.snapshot());
+    slots.stamp_into_mat(&external, &mut mat).unwrap();
+    assert_eq!(mat.get(0, 0), Some(&11.0));
+    assert_eq!(mat.get(2, 2), Some(&15.0));
+    mat.restore_from(&snap).unwrap();
+    assert_eq!(mat.get(0, 0), Some(&5.5));
+    assert_eq!(mat.get(2, 2), Some(&7.5));
+
+    let mut pv = pat.filled(0.0_f64);
+    slots.gather_into_values(&external, &mut pv).unwrap();
+    let pv_snap = pv.snapshot();
+    pv.fill_zero();
+    assert_eq!(pv.get(0, 0), Some(&0.0));
+    pv.restore_from(&pv_snap).unwrap();
+    assert_eq!(pv.get(0, 0), Some(&5.5));
+
+    // Short source slice and length mismatch on restore are cleanly rejected.
+    assert!(matches!(
+        slots.gather_into_mat(&external[..16], &mut mat),
+        Err(StructureError::IndexOutOfBounds { .. })
+    ));
+    assert!(matches!(
+        mat.restore_from(&snap[..2]),
+        Err(StructureError::PointerValueMismatch { .. })
+    ));
+}
+
+#[test]
+fn symbolic_lu_unmatched_indices_and_native_csr_sparse_lu() {
+    use gemmstone_sparse::{RefactorStatus, SparseLuWorkspace};
+
+    // 1. Rank-deficient matrix: row 2 and column 1 are empty -> exact unmatched indices.
+    let mut rd = Coo::<f64, u32>::new(4, 4);
+    rd.push(0, 0, 2.0);
+    rd.push(1, 2, 3.0);
+    rd.push(3, 3, 4.0);
+    rd.push(0, 3, 0.5);
+    let (rd_csc, _) = rd.clone().compile_csc().unwrap();
+    let (rd_csr, _) = rd.compile_csr().unwrap();
+
+    for pat in [rd_csc.pattern(), rd_csr.pattern()] {
+        let sym = SymbolicLu::new(pat).unwrap();
+        assert_eq!(sym.structural_rank(), 3);
+        assert_eq!(sym.unmatched_rows(), &[2]);
+        assert_eq!(sym.unmatched_cols(), &[1]);
+        assert_eq!(sym.unmatched_indices(), (&[2usize][..], &[1usize][..]));
+    }
+    for use_btf in [false, true] {
+        let sym_m = SymbolicLu::from_matrix_with_options(
+            rd_csr.as_view(),
+            SymbolicLuOptions {
+                ordering: Ordering::Amd,
+                use_btf,
+            },
+        )
+        .unwrap();
+        assert_eq!(sym_m.structural_rank(), 3);
+        assert_eq!(sym_m.unmatched_rows(), &[2]);
+        assert_eq!(sym_m.unmatched_cols(), &[1]);
+    }
+
+    // 2. Native CSR SparseLu & SparseLuWorkspace matches CSC across factor, refactor, and refine.
+    let n = 10usize;
+    let mut coo = Coo::<f64, u32>::new(n, n);
+    for i in 0..n {
+        coo.push(i, i, 5.0 + 0.3 * i as f64);
+        if i + 1 < n {
+            coo.push(i, i + 1, -1.2);
+            coo.push(i + 1, i, -0.7);
+        }
+        if i + 3 < n {
+            coo.push(i, i + 3, 0.4);
+        }
+    }
+    let (csc, _) = coo.clone().compile_csc().unwrap();
+    let (mut csr, _) = coo.compile_csr().unwrap();
+
+    let lu_csc = SparseLu::new(csc.as_view()).unwrap();
+    let lu_csr = SparseLu::new(csr.as_view()).unwrap();
+    assert_eq!(lu_csr.symbolic().pattern().major(), Major::Row);
+
+    let rhs: Vec<f64> = (0..n).map(|i| (i as f64 + 1.0) * 0.5).collect();
+    let mut x_csc = vec![0.0; n];
+    let mut x_csr = vec![0.0; n];
+    lu_csc.solve_into(&rhs, &mut x_csc).unwrap();
+    lu_csr.solve_into(&rhs, &mut x_csr).unwrap();
+    for i in 0..n {
+        assert!((x_csc[i] - x_csr[i]).abs() < 1e-13);
+    }
+
+    // Value-aware CSR workspace + fast zero-alloc refactor + refine_in_place.
+    let mut ws =
+        SparseLuWorkspace::<f64, u32>::analyze_matrix(csr.as_view(), LuOptions::default()).unwrap();
+    let mut buf = MemBuffer::new(
+        ws.factor_scratch_req(Executor::Seq)
+            .or(ws.symbolic().solve_scratch_req::<f64>(1, Executor::Seq)),
+    );
+    ws.factor(csr.as_view(), &mut buf).unwrap();
+    // Perturb values in CSR and confirm fast pattern-reusing refactor succeeds.
+    for v in csr.values_mut().iter_mut() {
+        *v *= 1.05;
+    }
+    let fac = ws.factor(csr.as_view(), &mut buf).unwrap();
+    assert_eq!(fac.status(), Some(RefactorStatus::Reused));
+    let mut sol = rhs.clone();
+    fac.solve_slice_in_place(&mut sol, Executor::Seq, &mut buf)
+        .unwrap();
+    let rep = fac
+        .refine_in_place(
+            csr.as_view(),
+            VectorView::from_slice(&rhs),
+            VectorViewMut::from_slice(&mut sol),
+            3,
+            Executor::Seq,
+            &mut buf,
+        )
+        .unwrap();
+    assert!(rep.final_backward_error < 1e-14);
+
+    // Passing CSC to a CSR-analyzed workspace still reports WrongMajor.
+    assert!(matches!(
+        ws.factor(csc.as_view(), &mut buf),
+        Err(SolveError::Structure(StructureError::WrongMajor {
+            expected: Major::Row,
+            actual: Major::Col,
+        }))
+    ));
+}
+
+#[test]
+fn sparse_lu_real_factors_solve_complex_rhs_and_reset_pivots_from() {
+    use gemmstone_core::MatrixViewMut;
+    use gemmstone_sparse::{RefactorStatus, SparseLuWorkspace};
+
+    let n = 18usize;
+    let mut coo = Coo::<f64, u32>::new(n, n);
+    for blk in 0..2 {
+        let base = blk * 8;
+        for i in 0..8 {
+            let r = base + i;
+            coo.push(r, r, 4.0 + 0.2 * i as f64);
+            if i + 1 < 8 {
+                coo.push(r, r + 1, -0.9);
+                coo.push(r + 1, r, -0.6);
+            }
+        }
+    }
+    // Singletons + inter-block coupling to exercise full BTF path.
+    coo.push(16, 16, 3.5);
+    coo.push(17, 17, 2.5);
+    coo.push(2, 10, -0.3);
+    coo.push(4, 16, 0.2);
+    coo.push(12, 17, -0.4);
+    let (mut mat, _) = coo.compile_csc().unwrap();
+
+    let lu = SparseLu::new(mat.as_view()).unwrap();
+    let c = Complex::from_cartesian;
+
+    // Test both single-RHS and batched multi-RHS (nrhs = 20) across NoTrans, Trans, ConjTrans.
+    for nrhs in [1usize, 20usize] {
+        let mut buf = MemBuffer::new(lu.solve_complex_scratch_req(nrhs, Executor::Seq));
+        for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+            let mut x_true = vec![c(0.0, 0.0); n * nrhs];
+            for i in 0..n {
+                for j in 0..nrhs {
+                    x_true[i * nrhs + j] = c(
+                        ((i * 5 + j * 3) % 19) as f64 - 9.0,
+                        ((i * 7 + j * 11) % 17) as f64 - 8.0,
+                    );
+                }
+            }
+            // Compute B = op(A) * X_true column by column via spmv_real_complex.
+            let mut b_data = vec![c(0.0, 0.0); n * nrhs];
+            for j in 0..nrhs {
+                let x_col: Vec<Complex<f64>> = (0..n).map(|i| x_true[i * nrhs + j]).collect();
+                let mut b_col = vec![c(0.0, 0.0); n];
+                gemmstone_sparse::spmv_real_complex(
+                    mat.as_view(),
+                    mode,
+                    VectorView::from_slice(&x_col),
+                    VectorViewMut::from_slice(&mut b_col),
+                    Accum::Replace,
+                    c(1.0, 0.0),
+                )
+                .unwrap();
+                for i in 0..n {
+                    b_data[i * nrhs + j] = b_col[i];
+                }
+            }
+            let mut rhs_work = b_data.clone();
+            lu.solve_complex_in_place(
+                MatrixViewMut::from_row_major(&mut rhs_work, n, nrhs).unwrap(),
+                mode,
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .unwrap();
+            for i in 0..n {
+                for j in 0..nrhs {
+                    let diff = rhs_work[i * nrhs + j] - x_true[i * nrhs + j];
+                    assert!(
+                        diff.re.hypot(diff.im) < 1e-12,
+                        "nrhs={nrhs} mode={mode:?} ({i},{j}) err={:e}",
+                        diff.re.hypot(diff.im)
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify `solve_complex_slice_in_place` convenience too.
+    let mut b_vec: Vec<Complex<f64>> = (0..n).map(|i| c(1.0 + i as f64, -0.5 * i as f64)).collect();
+    let b_orig = b_vec.clone();
+    let mut vbuf = MemBuffer::new(lu.solve_complex_scratch_req(1, Executor::Seq));
+    lu.solve_complex_slice_in_place(&mut b_vec, ConjTrans::NoTrans, Executor::Seq, &mut vbuf)
+        .unwrap();
+    let mut ax = vec![c(0.0, 0.0); n];
+    gemmstone_sparse::spmv_real_complex(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&b_vec),
+        VectorViewMut::from_slice(&mut ax),
+        Accum::Replace,
+        c(1.0, 0.0),
+    )
+    .unwrap();
+    for i in 0..n {
+        let diff = ax[i] - b_orig[i];
+        assert!(diff.re.hypot(diff.im) < 1e-12);
+    }
+
+    // Test `SparseLuWorkspace::reset_pivots_from` across forked workspaces + warm reuse.
+    let mut ws_base = SparseLuWorkspace::<f64, u32>::analyze(mat.pattern()).unwrap();
+    let mut fbuf = MemBuffer::new(ws_base.factor_scratch_req(Executor::Seq));
+    let base_factor = ws_base.factor(mat.as_view(), &mut fbuf).unwrap().clone();
+
+    let mut ws_lane = ws_base.fork::<f64>();
+    assert!(ws_lane.current().is_none());
+    ws_lane.reset_pivots_from(&base_factor).unwrap();
+    assert!(ws_lane.current().is_some());
+
+    // Perturb values slightly: lane workspace immediately hits `RefactorStatus::Reused`!
+    for v in mat.values_mut().iter_mut() {
+        *v *= 1.02;
+    }
+    let refactored = ws_lane.factor(mat.as_view(), &mut fbuf).unwrap();
+    assert_eq!(refactored.status(), Some(RefactorStatus::Reused));
+
+    // Warm reset back to `base_factor` reuses buffers cleanly.
+    ws_lane.reset_pivots_from(&base_factor).unwrap();
+
+    // Foreign symbolic plan is rejected with `SymbolicMismatch`.
+    let other_lu = SparseLu::new(mat.as_view()).unwrap();
+    assert_eq!(
+        ws_lane.reset_pivots_from(&other_lu),
+        Err(SolveError::SymbolicMismatch)
+    );
+}

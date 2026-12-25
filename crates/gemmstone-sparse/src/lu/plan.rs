@@ -3,8 +3,8 @@
 use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
 use crate::{CompressedPattern, CompressedView, SparseIndex};
 use gemmstone_core::{
-    ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelScalar, MatrixViewMut,
-    MemBuffer, MemStack, Scratch, SolveError, StackReq, VectorViewMut,
+    Complex, ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelReal,
+    KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch, SolveError, StackReq, VectorViewMut,
 };
 use std::sync::Arc;
 
@@ -167,6 +167,34 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     /// Borrow the last completed factor, if no subsequent update invalidated it.
     pub fn current(&self) -> Option<SparseLuRef<'_, T, I>> {
         self.numeric.as_ref().filter(|factor| factor.lu.valid)
+    }
+
+    /// Seed or reset this workspace's pivot order, `L`/`U` sparsity pattern, and refactorization
+    /// tapes from a completed `source` sharing the same [`SymbolicLu`] plan.
+    ///
+    /// Reuses existing internal factor buffer capacities when possible, avoiding heap allocations
+    /// on warm resets during parameter or frequency sweeps.
+    pub fn reset_pivots_from(&mut self, source: &SparseLu<T, I>) -> Result<(), SolveError> {
+        if !Arc::ptr_eq(&self.analysis.symbolic.plan, &source.analysis.symbolic.plan) {
+            return Err(SolveError::SymbolicMismatch);
+        }
+        if !source.lu.valid {
+            return Err(SolveError::InvalidFactorization);
+        }
+        match &mut self.numeric {
+            Some(dst) => {
+                dst.lu.copy_from(&source.lu);
+                dst.status = source.status;
+            }
+            slot @ None => {
+                *slot = Some(SparseLu {
+                    analysis: self.analysis.clone(),
+                    lu: source.lu.clone(),
+                    status: source.status,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -454,6 +482,58 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
             exec,
             scratch.into(),
         )
+    }
+}
+
+impl<R: KernelReal, I: SparseIndex> SparseLu<R, I>
+where
+    Complex<R>: KernelScalar<Real = R>,
+{
+    /// Scratch memory required for [`Self::solve_complex_in_place`] with `nrhs` complex columns.
+    #[inline]
+    pub fn solve_complex_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        self.symbolic().solve_scratch_req::<Complex<R>>(nrhs, exec)
+    }
+
+    /// Solve `op(A) * Z = B` in place for a complex right-hand-side matrix `B` reusing real LU
+    /// factors in a single pass over `L` and `U` with **zero heap allocations**.
+    pub fn solve_complex_in_place<'s>(
+        &self,
+        rhs: MatrixViewMut<'_, Complex<R>>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        gemmstone_matrix::solve::check_rhs(self.dim(), rhs.shape())?;
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(self.solve_complex_scratch_req(rhs.ncols(), exec))?;
+        self.lu
+            .solve_complex_in_place(self.symbolic(), rhs, mode, exec, stack)
+    }
+
+    /// Solve `op(A) * z = b` in place for a complex right-hand-side vector `b` reusing real LU
+    /// factors with **zero heap allocations**.
+    pub fn solve_complex_vec_in_place<'s>(
+        &self,
+        rhs: VectorViewMut<'_, Complex<R>>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_complex_in_place(rhs.into_matrix(), mode, exec, scratch)
+    }
+
+    /// Solve `op(A) * z = b` in place for a contiguous complex slice reusing real LU factors
+    /// with **zero heap allocations**.
+    pub fn solve_complex_slice_in_place<'s>(
+        &self,
+        rhs: &mut [Complex<R>],
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_complex_vec_in_place(VectorViewMut::from_slice(rhs), mode, exec, scratch)
     }
 }
 

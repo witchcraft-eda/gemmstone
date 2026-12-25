@@ -1,7 +1,8 @@
 //! Triplet (COO) sparse assembly and pattern-locked EDA stamping (`StampMap`, `StampSlot`).
-use crate::compressed::{CompressedMat, CompressedPattern, Major};
+use crate::compressed::{CompressedMat, CompressedPattern, Major, PatternValues};
 use crate::index::SparseIndex;
 use gemmstone_core::{KernelScalar, ProductAccumulator, StructureError};
+use std::ops::AddAssign;
 
 // The pointer/index hash is unchanged by a zero-copy transpose and does
 // not encode the minor dimension. Check both the layout and shape too.
@@ -91,6 +92,206 @@ impl StampMap {
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz
+    }
+}
+
+/// Zero-allocation slot-bound gather and accumulation map linking external dense source arrays
+/// (e.g. element/device conductance buffers) directly to a fixed [`CompressedPattern`].
+///
+/// Entries with a single contributor copy in one linear pass (`dst[k] = src[primary[k]]`),
+/// while duplicate coordinates mapped to the same compressed slot accumulate via `extra_slots`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternSlots<I: SparseIndex = usize> {
+    pattern: CompressedPattern<I>,
+    primary_slots: Vec<usize>,
+    extra_slots: Vec<(usize, usize)>,
+    min_src_len: usize,
+}
+
+impl<I: SparseIndex> PatternSlots<I> {
+    /// Build a reusable gather/stamp plan mapping each triplet `k` in `map` to `src_slots[k]`.
+    ///
+    /// Rejects foreign stamp maps, mismatched `src_slots.len() != map.len()`, or patterns
+    /// containing entries with no mapped source slot.
+    pub fn from_stamp_map(
+        pattern: &CompressedPattern<I>,
+        map: &StampMap,
+        src_slots: &[usize],
+    ) -> Result<Self, StructureError> {
+        if map.pattern != StampPattern::of(pattern) {
+            return Err(StructureError::PatternMismatch);
+        }
+        if src_slots.len() != map.offsets.len() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: map.offsets.len(),
+                values_len: src_slots.len(),
+            });
+        }
+        let nnz = pattern.nnz();
+        let mut primary_slots = vec![usize::MAX; nnz];
+        let mut extra_slots = Vec::new();
+        let mut min_src_len = 0usize;
+        for (&dst_pos, &src_slot) in map.offsets.iter().zip(src_slots.iter()) {
+            let next_len = src_slot
+                .checked_add(1)
+                .ok_or(StructureError::IndexOverflow)?;
+            if next_len > min_src_len {
+                min_src_len = next_len;
+            }
+            if primary_slots[dst_pos] == usize::MAX {
+                primary_slots[dst_pos] = src_slot;
+            } else {
+                extra_slots.push((dst_pos, src_slot));
+            }
+        }
+        if primary_slots.contains(&usize::MAX) {
+            return Err(StructureError::PatternMismatch);
+        }
+        Ok(Self {
+            pattern: pattern.clone(),
+            primary_slots,
+            extra_slots,
+            min_src_len,
+        })
+    }
+
+    /// Build a gather/stamp plan where triplet `k` in `map` reads directly from `src[k]`.
+    pub fn from_map(
+        pattern: &CompressedPattern<I>,
+        map: &StampMap,
+    ) -> Result<Self, StructureError> {
+        let src_slots: Vec<usize> = (0..map.len()).collect();
+        Self::from_stamp_map(pattern, map, &src_slots)
+    }
+
+    /// Immutable sparsity pattern bound to this gather plan.
+    #[inline]
+    pub fn pattern(&self) -> &CompressedPattern<I> {
+        &self.pattern
+    }
+
+    /// Number of unique compressed nonzero slots written by this plan.
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.primary_slots.len()
+    }
+
+    /// Minimum source slice length required by [`Self::gather_into_slice`] and friends.
+    #[inline]
+    pub fn min_source_len(&self) -> usize {
+        self.min_src_len
+    }
+
+    /// Overwrite `dst` (length `self.nnz()`) by gathering and summing mapped source slots from
+    /// `src` with **zero heap allocations**.
+    #[inline]
+    pub fn gather_into_slice<T: Copy + AddAssign>(
+        &self,
+        src: &[T],
+        dst: &mut [T],
+    ) -> Result<(), StructureError> {
+        if dst.len() != self.primary_slots.len() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: self.primary_slots.len(),
+                values_len: dst.len(),
+            });
+        }
+        if src.len() < self.min_src_len {
+            return Err(StructureError::IndexOutOfBounds {
+                index: self.min_src_len - 1,
+                bound: src.len(),
+            });
+        }
+        for (d, &slot) in dst.iter_mut().zip(self.primary_slots.iter()) {
+            *d = src[slot];
+        }
+        for &(pos, slot) in &self.extra_slots {
+            dst[pos] += src[slot];
+        }
+        Ok(())
+    }
+
+    /// Overwrite `dst.values_mut()` by gathering mapped source slots from `src` after verifying
+    /// pattern equality (O(1) when sharing an `Arc` pattern).
+    #[inline]
+    pub fn gather_into_mat<T: Copy + AddAssign>(
+        &self,
+        src: &[T],
+        dst: &mut CompressedMat<T, I>,
+    ) -> Result<(), StructureError> {
+        if dst.pattern() != &self.pattern {
+            return Err(StructureError::PatternMismatch);
+        }
+        self.gather_into_slice(src, dst.values_mut())
+    }
+
+    /// Overwrite `dst.values_mut()` on a [`PatternValues`] buffer after verifying pattern equality.
+    #[inline]
+    pub fn gather_into_values<T: Copy + AddAssign>(
+        &self,
+        src: &[T],
+        dst: &mut PatternValues<'_, T, I>,
+    ) -> Result<(), StructureError> {
+        if dst.pattern() != &self.pattern {
+            return Err(StructureError::PatternMismatch);
+        }
+        self.gather_into_slice(src, dst.values_mut())
+    }
+
+    /// Additively accumulate mapped `deltas` into `dst` (without clearing `dst` first) with
+    /// **zero heap allocations**.
+    #[inline]
+    pub fn stamp_into_slice<T: Copy + AddAssign>(
+        &self,
+        deltas: &[T],
+        dst: &mut [T],
+    ) -> Result<(), StructureError> {
+        if dst.len() != self.primary_slots.len() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: self.primary_slots.len(),
+                values_len: dst.len(),
+            });
+        }
+        if deltas.len() < self.min_src_len {
+            return Err(StructureError::IndexOutOfBounds {
+                index: self.min_src_len - 1,
+                bound: deltas.len(),
+            });
+        }
+        for (d, &slot) in dst.iter_mut().zip(self.primary_slots.iter()) {
+            *d += deltas[slot];
+        }
+        for &(pos, slot) in &self.extra_slots {
+            dst[pos] += deltas[slot];
+        }
+        Ok(())
+    }
+
+    /// Additively accumulate mapped `deltas` into a [`CompressedMat`] after verifying pattern equality.
+    #[inline]
+    pub fn stamp_into_mat<T: Copy + AddAssign>(
+        &self,
+        deltas: &[T],
+        dst: &mut CompressedMat<T, I>,
+    ) -> Result<(), StructureError> {
+        if dst.pattern() != &self.pattern {
+            return Err(StructureError::PatternMismatch);
+        }
+        self.stamp_into_slice(deltas, dst.values_mut())
+    }
+
+    /// Additively accumulate mapped `deltas` into a [`PatternValues`] buffer after verifying
+    /// pattern equality.
+    #[inline]
+    pub fn stamp_into_values<T: Copy + AddAssign>(
+        &self,
+        deltas: &[T],
+        dst: &mut PatternValues<'_, T, I>,
+    ) -> Result<(), StructureError> {
+        if dst.pattern() != &self.pattern {
+            return Err(StructureError::PatternMismatch);
+        }
+        self.stamp_into_slice(deltas, dst.values_mut())
     }
 }
 

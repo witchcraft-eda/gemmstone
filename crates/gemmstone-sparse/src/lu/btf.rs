@@ -49,6 +49,10 @@ pub struct BtfDecomposition {
     pub structural_rank: usize,
     /// Count of `1 × 1` singleton blocks (solved directly by scalar division without LU).
     pub num_singletons: usize,
+    /// Original row indices left unmatched by the maximum transversal (empty when full rank).
+    pub unmatched_rows: Vec<usize>,
+    /// Original column indices left unmatched by the maximum transversal (empty when full rank).
+    pub unmatched_cols: Vec<usize>,
 }
 
 impl BtfDecomposition {
@@ -907,19 +911,22 @@ fn tarjan_btf_from_matching<I: SparseIndex>(
     structural_rank: usize,
     stack: &mut MemStack,
 ) -> BtfDecomposition {
+    let mut unmatched_rows = Vec::new();
+    let mut unmatched_cols = Vec::new();
     if structural_rank < n {
-        let (mut free_cols, _) = stack.make_with::<usize>(n, |_| 0);
-        let mut free_len = 0usize;
+        let deficit = n - structural_rank;
+        unmatched_rows.reserve(deficit);
+        unmatched_cols.reserve(deficit);
         for (c, &m) in col_match.iter().enumerate() {
             if m == UNMATCHED {
-                free_cols[free_len] = c;
-                free_len += 1;
+                unmatched_cols.push(c);
             }
         }
         let mut free_idx = 0usize;
-        for slot in row_match.iter_mut() {
+        for (r, slot) in row_match.iter_mut().enumerate() {
             if *slot == UNMATCHED {
-                *slot = free_cols[free_idx];
+                unmatched_rows.push(r);
+                *slot = unmatched_cols[free_idx];
                 free_idx += 1;
             }
         }
@@ -1015,6 +1022,8 @@ fn tarjan_btf_from_matching<I: SparseIndex>(
         block_offsets,
         structural_rank,
         num_singletons,
+        unmatched_rows,
+        unmatched_cols,
     }
 }
 
@@ -1051,6 +1060,8 @@ pub(crate) fn btf_decompose_with_scratch<I: SparseIndex>(
             block_offsets: vec![0],
             structural_rank: 0,
             num_singletons: 0,
+            unmatched_rows: Vec::new(),
+            unmatched_cols: Vec::new(),
         };
     }
 
@@ -1092,6 +1103,8 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
                 block_offsets: vec![0],
                 structural_rank: 0,
                 num_singletons: 0,
+                unmatched_rows: Vec::new(),
+                unmatched_cols: Vec::new(),
             },
             Vec::new(),
             Vec::new(),
@@ -1138,19 +1151,22 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
             stack,
         )
     } else {
+        let mut unmatched_rows = Vec::new();
+        let mut unmatched_cols = Vec::new();
         if structural_rank < n {
-            let (mut free_rows, _) = stack.make_with::<usize>(n, |_| 0);
-            let mut free_len = 0usize;
+            let deficit = n - structural_rank;
+            unmatched_rows.reserve(deficit);
+            unmatched_cols.reserve(deficit);
             for (r, &m) in row_match.iter().enumerate() {
                 if m == UNMATCHED {
-                    free_rows[free_len] = r;
-                    free_len += 1;
+                    unmatched_rows.push(r);
                 }
             }
             let mut free_idx = 0usize;
-            for slot in col_match.iter_mut() {
+            for (c, slot) in col_match.iter_mut().enumerate() {
                 if *slot == UNMATCHED {
-                    *slot = free_rows[free_idx];
+                    unmatched_cols.push(c);
+                    *slot = unmatched_rows[free_idx];
                     free_idx += 1;
                 }
             }
@@ -1161,6 +1177,8 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
             block_offsets: vec![0, n],
             structural_rank,
             num_singletons: usize::from(n == 1),
+            unmatched_rows,
+            unmatched_cols,
         }
     };
 

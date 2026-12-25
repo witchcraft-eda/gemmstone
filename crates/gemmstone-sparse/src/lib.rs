@@ -53,7 +53,7 @@ pub use compressed::{
     CompressedIter, CompressedMat, CompressedPattern, CompressedView, Major, PatternValues,
 };
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
-pub use coo::{Coo, PatternBuilder, StampMap, StampSlot};
+pub use coo::{Coo, PatternBuilder, PatternSlots, StampMap, StampSlot};
 pub use gemmstone_core::{
     Accum, Arithmetic, Complex, ConjTrans, Conjugate, DirectWorkspace, Elementary, ExecContext,
     Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,

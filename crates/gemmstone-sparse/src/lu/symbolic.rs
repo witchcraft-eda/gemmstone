@@ -285,6 +285,8 @@ pub struct SymbolicLu<I: SparseIndex = usize> {
     use_btf: bool,
     structural_rank: usize,
     num_singletons: usize,
+    unmatched_rows: Arc<[usize]>,
+    unmatched_cols: Arc<[usize]>,
     /// `row_perm[k]` is the original row placed at ordered BTF position `k`.
     row_perm: Arc<[usize]>,
     /// `col_perm[k]` is the original column placed at ordered BTF position `k`.
@@ -384,6 +386,8 @@ impl<I: SparseIndex> SymbolicLu<I> {
             use_btf: options.use_btf,
             structural_rank: 0,
             num_singletons: 0,
+            unmatched_rows: Vec::new().into(),
+            unmatched_cols: Vec::new().into(),
             row_perm: Vec::new().into(),
             col_perm: Vec::new().into(),
             inv_col_perm: Vec::new().into(),
@@ -400,8 +404,12 @@ impl<I: SparseIndex> SymbolicLu<I> {
         }
     }
 
-    /// Stage 1: Validate a square CSC pattern, optionally decompose into BTF, compute
+    /// Stage 1: Validate a square CSC or CSR pattern, optionally decompose into BTF, compute
     /// AMD / COLAMD fill-reducing orderings, and build block-local value-gathering maps.
+    ///
+    /// CSR patterns are transposed once during symbolic analysis so subsequent `factor`,
+    /// `refactor`, and `solve` calls read directly from the caller's CSR value slice with zero
+    /// runtime transpose or allocation overhead.
     ///
     /// Pass a growable buffer or a fixed stack sized with [`Self::analyze_scratch_req`].
     pub fn analyze<'s>(
@@ -411,7 +419,9 @@ impl<I: SparseIndex> SymbolicLu<I> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
-        super::check_square_csc(pattern)?;
+        if pattern.nrows() != pattern.ncols() {
+            return Err(SolveError::NonSquare);
+        }
         let n = pattern.nrows();
         let nnz = pattern.nnz();
         let coordinates = pattern.clone();
@@ -420,33 +430,45 @@ impl<I: SparseIndex> SymbolicLu<I> {
             return Ok(Self::empty_plan(coordinates, options));
         }
 
-        let ptrs = pattern.ptrs();
-        let indices = pattern.indices();
+        let (csc_pattern, src_remap) = pattern.to_major_with_perm(Major::Col)?;
+        let ptrs = csc_pattern.ptrs();
+        let indices = csc_pattern.indices();
 
         let req = Self::analyze_scratch_req(n, exec);
         let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(req)?;
 
         // 1. Compute BTF (if enabled) or single full block.
-        let (row_perm, col_perm_usize, block_offsets, structural_rank, num_singletons) =
-            if options.use_btf {
-                let btf = btf_decompose_with_scratch(n, ptrs, indices, stack);
-                (
-                    btf.row_perm,
-                    btf.col_perm,
-                    btf.block_offsets,
-                    btf.structural_rank,
-                    btf.num_singletons,
-                )
-            } else {
-                (
-                    (0..n).collect(),
-                    (0..n).collect(),
-                    vec![0, n],
-                    n,
-                    usize::from(n == 1),
-                )
-            };
+        let (
+            row_perm,
+            col_perm_usize,
+            block_offsets,
+            structural_rank,
+            num_singletons,
+            unmatched_rows,
+            unmatched_cols,
+        ) = if options.use_btf {
+            let btf = btf_decompose_with_scratch(n, ptrs, indices, stack);
+            (
+                btf.row_perm,
+                btf.col_perm,
+                btf.block_offsets,
+                btf.structural_rank,
+                btf.num_singletons,
+                btf.unmatched_rows,
+                btf.unmatched_cols,
+            )
+        } else {
+            (
+                (0..n).collect(),
+                (0..n).collect(),
+                vec![0, n],
+                n,
+                usize::from(n == 1),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
 
         Self::build_from_btf(
             exec.kernel_thresholds().supernode_min_cols,
@@ -455,21 +477,25 @@ impl<I: SparseIndex> SymbolicLu<I> {
             coordinates,
             ptrs,
             indices,
+            src_remap.as_deref(),
             options,
             row_perm,
             col_perm_usize,
             block_offsets,
             structural_rank,
             num_singletons,
+            unmatched_rows,
+            unmatched_cols,
             None,
             stack,
         )
     }
 
-    /// Value-aware Stage 1 analysis of a square `CSC` matrix view: runs [`crate::lu::max_product_transversal`]
-    /// (`MC64`) whether `options.use_btf` is `true` or `false` so dominant physical entries sit
-    /// directly on the diagonal instead of tiny leakage entries, and retains the resulting MC64
-    /// dual row/column equilibration scales ([`Self::row_equilibration`], [`Self::col_equilibration`]).
+    /// Value-aware Stage 1 analysis of a square `CSC` or `CSR` matrix view: runs
+    /// [`crate::lu::max_product_transversal`] (`MC64`) whether `options.use_btf` is `true` or
+    /// `false` so dominant physical entries sit directly on the diagonal instead of tiny leakage
+    /// entries, and retains the resulting MC64 dual row/column equilibration scales
+    /// ([`Self::row_equilibration`], [`Self::col_equilibration`]).
     pub fn analyze_matrix<'s, T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: SymbolicLuOptions,
@@ -477,13 +503,6 @@ impl<I: SparseIndex> SymbolicLu<I> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
-        if mat.major() != Major::Col {
-            return Err(StructureError::WrongMajor {
-                expected: Major::Col,
-                actual: mat.major(),
-            }
-            .into());
-        }
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
@@ -505,10 +524,18 @@ impl<I: SparseIndex> SymbolicLu<I> {
         let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(req)?;
 
-        let ptrs = mat.ptrs();
-        let indices = mat.indices();
+        let (csc_pattern, src_remap) = coordinates.to_major_with_perm(Major::Col)?;
+        let csc_vals_owned: Option<Vec<T>> = src_remap
+            .as_ref()
+            .map(|map| map.iter().map(|&idx| mat.values()[idx]).collect());
+        let csc_view = match &csc_vals_owned {
+            Some(vals) => CompressedView::from_parts(&csc_pattern, vals)?,
+            None => mat,
+        };
+        let ptrs = csc_pattern.ptrs();
+        let indices = csc_pattern.indices();
         let (btf, row_scale, col_scale) =
-            btf_decompose_weighted_with_scratch(mat, options.use_btf, stack)?;
+            btf_decompose_weighted_with_scratch(csc_view, options.use_btf, stack)?;
 
         Self::build_from_btf(
             exec.kernel_thresholds().supernode_min_cols,
@@ -517,12 +544,15 @@ impl<I: SparseIndex> SymbolicLu<I> {
             coordinates,
             ptrs,
             indices,
+            src_remap.as_deref(),
             options,
             btf.row_perm,
             btf.col_perm,
             btf.block_offsets,
             btf.structural_rank,
             btf.num_singletons,
+            btf.unmatched_rows,
+            btf.unmatched_cols,
             Some((row_scale.into(), col_scale.into())),
             stack,
         )
@@ -536,12 +566,15 @@ impl<I: SparseIndex> SymbolicLu<I> {
         coordinates: CompressedPattern<I>,
         ptrs: &[I],
         indices: &[I],
+        src_remap: Option<&[usize]>,
         options: SymbolicLuOptions,
         mut row_perm: Vec<usize>,
         mut col_perm_usize: Vec<usize>,
         block_offsets: Vec<usize>,
         structural_rank: usize,
         num_singletons: usize,
+        unmatched_rows: Vec<usize>,
+        unmatched_cols: Vec<usize>,
         mc64_scales: Option<EquilibrationScales>,
         stack: &mut MemStack,
     ) -> Result<Self, SolveError> {
@@ -691,14 +724,15 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 let p_end = ptrs[orig_c + 1].to_usize();
                 let mut diag_src = None;
                 for pos in p_start..p_end {
+                    let src_pos = src_remap.map_or(pos, |m| m[pos]);
                     let ord_r = inv_row[indices[pos].to_usize()];
                     if ord_r == start {
-                        diag_src = Some(pos);
+                        diag_src = Some(src_pos);
                     } else {
                         debug_assert!(ord_r < start, "BTF must be block upper triangular");
                         let r_i = I::try_from_usize(ord_r).ok_or(StructureError::IndexOverflow)?;
                         off_rows.push(r_i);
-                        off_src_indices.push(pos);
+                        off_src_indices.push(src_pos);
                     }
                 }
                 off_ptrs.push(off_rows.len());
@@ -717,18 +751,19 @@ impl<I: SparseIndex> SymbolicLu<I> {
                     let p_start = ptrs[orig_c].to_usize();
                     let p_end = ptrs[orig_c + 1].to_usize();
                     for pos in p_start..p_end {
+                        let src_pos = src_remap.map_or(pos, |m| m[pos]);
                         let ord_r = inv_row[indices[pos].to_usize()];
                         if ord_r >= start && ord_r < end {
                             let lr = I::try_from_usize(ord_r - start)
                                 .ok_or(StructureError::IndexOverflow)?;
                             local_rows.push(lr);
-                            src_indices.push(pos);
+                            src_indices.push(src_pos);
                         } else {
                             debug_assert!(ord_r < start, "BTF must be block upper triangular");
                             let r_i =
                                 I::try_from_usize(ord_r).ok_or(StructureError::IndexOverflow)?;
                             off_rows.push(r_i);
-                            off_src_indices.push(pos);
+                            off_src_indices.push(src_pos);
                         }
                     }
                     col_ptrs.push(local_rows.len());
@@ -765,6 +800,8 @@ impl<I: SparseIndex> SymbolicLu<I> {
             use_btf: options.use_btf,
             structural_rank,
             num_singletons,
+            unmatched_rows: unmatched_rows.into(),
+            unmatched_cols: unmatched_cols.into(),
             row_perm: row_perm.into(),
             col_perm: col_perm.into(),
             inv_col_perm: inv_col_perm.into(),
@@ -819,6 +856,26 @@ impl<I: SparseIndex> SymbolicLu<I> {
     #[inline]
     pub fn structural_rank(&self) -> usize {
         self.structural_rank
+    }
+
+    /// Original row indices left unmatched by the maximum transversal (empty when full rank
+    /// or when matching was skipped with `use_btf == false` in [`Self::analyze`]).
+    #[inline]
+    pub fn unmatched_rows(&self) -> &[usize] {
+        &self.unmatched_rows
+    }
+
+    /// Original column indices left unmatched by the maximum transversal (empty when full rank
+    /// or when matching was skipped with `use_btf == false` in [`Self::analyze`]).
+    #[inline]
+    pub fn unmatched_cols(&self) -> &[usize] {
+        &self.unmatched_cols
+    }
+
+    /// Pair of `(unmatched_rows, unmatched_cols)` in original 0-based matrix coordinates.
+    #[inline]
+    pub fn unmatched_indices(&self) -> (&[usize], &[usize]) {
+        (&self.unmatched_rows, &self.unmatched_cols)
     }
 
     /// Number of diagonal blocks, including singletons.

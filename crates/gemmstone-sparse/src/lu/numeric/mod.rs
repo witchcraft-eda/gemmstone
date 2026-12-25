@@ -21,7 +21,7 @@ pub use diagnostics::{
 
 use std::sync::Arc;
 
-use crate::compressed::{CompressedView, Major};
+use crate::compressed::CompressedView;
 use crate::index::SparseIndex;
 use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
 use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
@@ -81,6 +81,22 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             tape: RefactorTape::default(),
             snode_plan: SupernodalRefactorPlan::default(),
         }
+    }
+
+    fn copy_from(&mut self, src: &Self) {
+        self.size = src.size;
+        self.l_ptrs.clone_from(&src.l_ptrs);
+        self.l_indices.clone_from(&src.l_indices);
+        self.l_values.clone_from(&src.l_values);
+        self.u_ptrs.clone_from(&src.u_ptrs);
+        self.u_indices.clone_from(&src.u_indices);
+        self.u_values.clone_from(&src.u_values);
+        self.u_diag.clone_from(&src.u_diag);
+        self.row_perm.clone_from(&src.row_perm);
+        self.inv_row_perm.clone_from(&src.inv_row_perm);
+        self.tape.scatter_pairs.clone_from(&src.tape.scatter_pairs);
+        self.tape.valid = src.tape.valid;
+        self.snode_plan.clone_from(&src.snode_plan);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -256,6 +272,24 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         Ok(())
     }
 
+    pub(super) fn copy_from(&mut self, src: &Self) {
+        debug_assert!(Arc::ptr_eq(&self.plan, &src.plan));
+        self.n = src.n;
+        self.valid = src.valid;
+        self.off_values.clone_from(&src.off_values);
+        if self.blocks.len() == src.blocks.len() {
+            for (dst_b, src_b) in self.blocks.iter_mut().zip(src.blocks.iter()) {
+                match (dst_b, src_b) {
+                    (BlockNumeric::Singleton(d), BlockNumeric::Singleton(s)) => *d = *s,
+                    (BlockNumeric::Factor(d), BlockNumeric::Factor(s)) => d.copy_from(s),
+                    (slot, s) => *slot = s.clone(),
+                }
+            }
+        } else {
+            self.blocks.clone_from(&src.blocks);
+        }
+    }
+
     /// Re-run full Stage 2 factorization using the original symbolic plan or a clone.
     /// A failure after mutation invalidates the factors until the next successful build.
     pub fn factor_into(
@@ -267,7 +301,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         self.check_plan(symbolic)?;
-        validate_csc_square(mat, symbolic)?;
+        validate_square_pattern(mat, symbolic)?;
         exec.check_cancelled()?;
         self.valid = false;
 
@@ -364,7 +398,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             return Ok(RefactorStatus::Repivoted);
         }
         self.check_plan(symbolic)?;
-        validate_csc_square(mat, symbolic)?;
+        validate_square_pattern(mat, symbolic)?;
         exec.check_cancelled()?;
         self.valid = false;
 
@@ -496,7 +530,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
     }
 }
 
-fn validate_csc_square<T, I: SparseIndex>(
+fn validate_square_pattern<T, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     symbolic: &SymbolicLu<I>,
 ) -> Result<(), SolveError> {
@@ -509,7 +543,7 @@ fn validate_csc_square<T, I: SparseIndex>(
             actual: mat.shape(),
         });
     }
-    if mat.major() != Major::Col
+    if mat.major() != symbolic.pattern().major()
         || mat.nnz() != symbolic.nnz()
         || mat.pattern_hash() != symbolic.pattern_hash()
     {

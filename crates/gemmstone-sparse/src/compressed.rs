@@ -282,8 +282,17 @@ impl<I: SparseIndex> CompressedPattern<I> {
     /// Otherwise performs an O(`nrows + ncols + nnz`) counting transpose producing strictly sorted
     /// lanes.
     pub fn to_major(&self, major: Major) -> Result<Self, StructureError> {
+        self.to_major_with_perm(major).map(|(p, _)| p)
+    }
+
+    /// Convert this pattern to `major`, also returning the offset map `dst_to_src` where
+    /// `dst_values[pos] = src_values[dst_to_src[pos]]` whenever a transpose occurred.
+    pub(crate) fn to_major_with_perm(
+        &self,
+        major: Major,
+    ) -> Result<(Self, Option<Vec<usize>>), StructureError> {
         if self.major == major {
-            return Ok(self.clone());
+            return Ok((self.clone(), None));
         }
         let src_major = self.major_dim();
         let dst_major = self.minor_dim();
@@ -302,21 +311,22 @@ impl<I: SparseIndex> CompressedPattern<I> {
         }
         let mut cursor: Vec<usize> = dst_ptrs[..dst_major].iter().map(|p| p.to_usize()).collect();
         let mut dst_indices = vec![I::zero(); nnz];
+        let mut dst_to_src = vec![0usize; nnz];
         for lane in 0..src_major {
             let lane_i = I::try_from_usize(lane).ok_or(StructureError::IndexOverflow)?;
-            for &minor in self.lane_indices(lane) {
+            let start = self.ptrs[lane].to_usize();
+            let end = self.ptrs[lane + 1].to_usize();
+            for (offset, &minor) in self.indices[start..end].iter().enumerate() {
                 let dst_lane = minor.to_usize();
                 let pos = cursor[dst_lane];
                 dst_indices[pos] = lane_i;
+                dst_to_src[pos] = start + offset;
                 cursor[dst_lane] = pos + 1;
             }
         }
-        Ok(Self::from_validated(
-            major,
-            self.nrows,
-            self.ncols,
-            dst_ptrs,
-            dst_indices,
+        Ok((
+            Self::from_validated(major, self.nrows, self.ncols, dst_ptrs, dst_indices),
+            Some(dst_to_src),
         ))
     }
 
@@ -570,6 +580,42 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Snapshot numeric entries into a newly allocated vector for later [`Self::restore_from`].
+    #[inline]
+    pub fn snapshot(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.values.clone()
+    }
+
+    /// Snapshot numeric entries into `dst`, reusing its capacity with zero heap allocations
+    /// once warm.
+    #[inline]
+    pub fn snapshot_into(&self, dst: &mut Vec<T>)
+    where
+        T: Clone,
+    {
+        dst.clone_from(&self.values);
+    }
+
+    /// Restore numeric entries in place from a previously captured snapshot slice
+    /// with zero heap allocations.
+    #[inline]
+    pub fn restore_from(&mut self, src: &[T]) -> Result<(), StructureError>
+    where
+        T: Clone,
+    {
+        if src.len() != self.values.len() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: self.values.len(),
+                values_len: src.len(),
+            });
+        }
+        self.values.clone_from_slice(src);
         Ok(())
     }
 
@@ -1624,6 +1670,42 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
         T: KernelScalar,
     {
         self.values.fill(T::ZERO);
+    }
+
+    /// Snapshot numeric entries into a newly allocated vector for later [`Self::restore_from`].
+    #[inline]
+    pub fn snapshot(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        self.values.clone()
+    }
+
+    /// Snapshot numeric entries into `dst`, reusing its capacity with zero heap allocations
+    /// once warm.
+    #[inline]
+    pub fn snapshot_into(&self, dst: &mut Vec<T>)
+    where
+        T: Clone,
+    {
+        dst.clone_from(&self.values);
+    }
+
+    /// Restore numeric entries in place from a previously captured snapshot slice
+    /// with zero heap allocations.
+    #[inline]
+    pub fn restore_from(&mut self, src: &[T]) -> Result<(), StructureError>
+    where
+        T: Clone,
+    {
+        if src.len() != self.values.len() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: self.values.len(),
+                values_len: src.len(),
+            });
+        }
+        self.values.clone_from_slice(src);
+        Ok(())
     }
     /// Add to a slot after checking its originating pattern.
     pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
