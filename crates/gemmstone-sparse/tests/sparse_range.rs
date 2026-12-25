@@ -251,3 +251,83 @@ fn scaled_reduction_protects_the_whole_row_in_sparse_and_dense_operators() {
         }
     }
 }
+
+#[test]
+fn cached_bounds_invalidate_on_mutation_and_preserve_extended_range() {
+    use gemmstone_sparse::{Executor, MemStack, spmv_with_executor};
+
+    let mut coo = Coo::<f64, u32>::new(1, 4);
+    for col in 0..4 {
+        coo.push(0, col, 1.0);
+    }
+    let (mut mat, map) = coo.compile_csr().unwrap();
+    let x = [6e153_f64; 4];
+    let mut y = [0.0_f64; 1];
+
+    // Warm the cached bounds with ordinary values in [1.0, 1.0].
+    spmv_with_executor(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&[1.0; 4]),
+        VectorViewMut::from_slice(&mut y),
+        Accum::Replace,
+        0.25,
+        Executor::Seq,
+    )
+    .unwrap();
+    assert_eq!(y[0], 1.0);
+
+    // Mutating via `values_mut` must invalidate cached bounds so extreme values trigger
+    // extended-range accumulation instead of overflowing to infinity.
+    mat.values_mut().fill(6e153_f64);
+    spmv_with_executor(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x),
+        VectorViewMut::from_slice(&mut y),
+        Accum::Replace,
+        0.25,
+        Executor::Seq,
+    )
+    .unwrap();
+    let expected = 3.6e307_f64;
+    assert!(
+        (y[0] / expected - 1.0).abs() <= f64::EPSILON,
+        "got {:?}, expected {expected:?}",
+        y[0]
+    );
+
+    // Same check for `PatternValues` mutated via `try_stamp`.
+    let mut pv = mat.pattern().filled(1.0_f64);
+    spmv_with_executor(
+        pv.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&[1.0; 4]),
+        VectorViewMut::from_slice(&mut y),
+        Accum::Replace,
+        0.25,
+        Executor::Seq,
+    )
+    .unwrap();
+    assert_eq!(y[0], 1.0);
+
+    for k in 0..4 {
+        pv.try_stamp(map.slot(k), 6e153_f64 - 1.0).unwrap();
+    }
+    spmv_with_executor(
+        pv.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x),
+        VectorViewMut::from_slice(&mut y),
+        Accum::Replace,
+        0.25,
+        Executor::Seq,
+    )
+    .unwrap();
+    assert!(
+        (y[0] / expected - 1.0).abs() <= f64::EPSILON,
+        "PatternValues got {:?}, expected {expected:?}",
+        y[0]
+    );
+    let _ = MemStack::new(&mut []);
+}

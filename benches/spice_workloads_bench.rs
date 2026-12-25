@@ -11,7 +11,7 @@
 
 use gemmstone::dense::{ConjTrans, Lu, LuOptions as DenseLuOptions, LuWorkspace, Mat};
 use gemmstone::execution::WorkScheduler;
-use gemmstone::iterative::{Gmres, IterativeOptions};
+use gemmstone::iterative::{Cg, Gmres, IterativeOptions};
 use gemmstone::kernels::Accum;
 use gemmstone::sparse::{
     BatchRefactorTape, BlockDiagPreconditioner, BtfQzOptions, CompressedMat, Coo,
@@ -611,8 +611,22 @@ fn bench_iterative_and_rf() {
         black_box(&y_mat);
     });
 
+    let spmv_scaled_us = median_us(9, 100, || {
+        spmv_with_executor(
+            csr_real.as_view(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&x_r),
+            VectorViewMut::from_slice(&mut y_r),
+            Accum::Replace,
+            2.5,
+            Executor::Seq,
+        )
+        .unwrap();
+        black_box(&y_r);
+    });
+
     println!(
-        "  CSR n={n} nnz={}: spmv_seq={spmv_csr_seq_us:6.1} us | spmv_par={spmv_csr_par_us:6.1} us | spmm({nrhs})_seq={spmm_seq_us:7.1} us | spmm({nrhs})_par={spmm_par_us:7.1} us",
+        "  CSR n={n} nnz={}: spmv_seq={spmv_csr_seq_us:6.1} us | spmv_scaled={spmv_scaled_us:6.1} us | spmv_par={spmv_csr_par_us:6.1} us | spmm({nrhs})_seq={spmm_seq_us:7.1} us | spmm({nrhs})_par={spmm_par_us:7.1} us",
         csr_real.nnz()
     );
 
@@ -815,6 +829,54 @@ fn bench_iterative_and_rf() {
     });
 
     println!("  GMRES(40) Complex64 n={m_gmres}: 40-iter cycle={gmres_us:8.1} us");
+
+    // Preconditioned CG f64 on SPD 2D mesh (n = 4096, 40 iterations)
+    let cg_side = 64usize;
+    let cg_n = cg_side * cg_side;
+    let mut cg_coo = Coo::<f64, u32>::new(cg_n, cg_n);
+
+    for r in 0..cg_side {
+        for c in 0..cg_side {
+            let u = r * cg_side + c;
+            cg_coo.push(u, u, 4.05);
+
+            if c + 1 < cg_side {
+                cg_coo.push(u, u + 1, -1.0);
+                cg_coo.push(u + 1, u, -1.0);
+            }
+
+            if r + 1 < cg_side {
+                cg_coo.push(u, u + cg_side, -1.0);
+                cg_coo.push(u + cg_side, u, -1.0);
+            }
+        }
+    }
+
+    let (cg_mat, _) = cg_coo.compile_csr().unwrap();
+    let cg_pre = IdentityPreconditioner::new(cg_n);
+    let cg_rhs = vec![1.0_f64; cg_n];
+    let mut cg_x = vec![0.0_f64; cg_n];
+    let cg_opts = IterativeOptions::<f64>::default()
+        .with_max_iterations(40)
+        .with_rtol(1e-14);
+    let mut cg_buf = MemBuffer::new(Cg::scratch_req(&cg_mat, &cg_pre, Executor::Seq));
+
+    let cg_us = median_us(9, 10, || {
+        cg_x.fill(0.0);
+        let out = Cg::solve_in_place(
+            &cg_mat,
+            &cg_pre,
+            VectorView::from_slice(&cg_rhs),
+            VectorViewMut::from_slice(&mut cg_x),
+            cg_opts,
+            Executor::Seq,
+            MemStack::new(&mut cg_buf),
+        )
+        .unwrap();
+        let _ = black_box(out);
+    });
+
+    println!("  CG(40)    f64       n={cg_n}: 40-iter sweep={cg_us:8.1} us");
 }
 
 fn bench_btf_qz() {

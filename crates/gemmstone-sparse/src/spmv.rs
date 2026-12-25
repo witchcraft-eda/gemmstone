@@ -35,7 +35,26 @@ fn oriented<A, I: SparseIndex>(
     }
 }
 
-use gemmstone_core::product::{add_entry, extended_row, finish_row, needs_extended};
+use gemmstone_core::product::{ProductBounds, add_entry, extended_row, finish_row};
+
+#[inline]
+fn sparse_needs_extended<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
+    a: CompressedView<'_, A, I>,
+    alpha: T,
+    depth: usize,
+    mut x: impl Iterator<Item = T>,
+) -> bool {
+    if alpha == T::ONE || alpha == -T::ONE {
+        return false;
+    }
+
+    if !alpha.is_finite() {
+        return true;
+    }
+
+    let bounds = ProductBounds::for_dot(alpha, depth);
+    !a.values_within_bounds(bounds) || x.any(|v| !bounds.contains(v))
+}
 
 fn extended_spmv<A: KernelScalar, T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, A, I>,
@@ -347,12 +366,7 @@ fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
         return Ok(());
     }
 
-    if needs_extended(
-        alpha,
-        op_cols,
-        a.values().iter().copied(),
-        x.iter().copied(),
-    ) {
+    if sparse_needs_extended(a, alpha, op_cols, x.iter().copied()) {
         return extended_spmv(a, x, y, alpha, exec, lift);
     }
 
@@ -892,12 +906,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
         return Ok(());
     }
 
-    if needs_extended(
-        alpha,
-        op_cols,
-        a.values().iter().copied(),
-        x.iter().copied(),
-    ) {
+    if sparse_needs_extended(a, alpha, op_cols, x.iter().copied()) {
         for j in 0..nrhs {
             spmv_with_executor(a, trans, x.column(j)?, y.column_mut(j)?, accum, alpha, exec)?;
         }
