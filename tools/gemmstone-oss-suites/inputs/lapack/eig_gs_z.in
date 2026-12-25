@@ -1,6 +1,6 @@
 ZGS               Data for Complex16 Generalized Schur Form Driver (gemmstone Qz)
-6                 Number of matrix dimensions
-0 1 2 6 12 20     Matrix dimensions
+7                 Number of matrix dimensions
+0 1 2 6 12 20 40  Matrix dimensions
 1 1 1 2 1         Parameters NB, NBMIN, NXOVER, NS, NBCOL
 10                Threshold for test ratios
 T                 Put T to test the error exits

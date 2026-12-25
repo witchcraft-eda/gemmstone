@@ -477,7 +477,17 @@ unsafe fn gecon_impl<T: KernelScalar>(
         })
     });
     unsafe {
-        *rcond_ptr = res.unwrap_or(T::Real::ZERO);
+        *rcond_ptr = match res {
+            Ok(v) => v,
+            Err(
+                SolveError::Numeric(gemmstone::NumericError::Singular { .. })
+                | SolveError::OutOfRange,
+            ) => T::Real::ZERO,
+            Err(e) => {
+                eprintln!("[BUG] gecon unexpected error (n={nu}): {e:?}");
+                T::Real::ZERO
+            }
+        };
     }
 }
 
@@ -866,7 +876,20 @@ unsafe fn pocon_impl<T: KernelScalar>(
             solve_with_cholesky_in_place(a, side, v.into_matrix(), exec, st)
         })
     });
-    unsafe { *rcond_ptr = res.unwrap_or(T::Real::ZERO) };
+    unsafe {
+        *rcond_ptr = match res {
+            Ok(v) => v,
+            Err(
+                SolveError::Numeric(gemmstone::NumericError::Singular { .. })
+                | SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite { .. })
+                | SolveError::OutOfRange,
+            ) => T::Real::ZERO,
+            Err(e) => {
+                eprintln!("[BUG] pocon unexpected error (n={nu}): {e:?}");
+                T::Real::ZERO
+            }
+        };
+    }
 }
 
 // ---------- xGEQRF ----------

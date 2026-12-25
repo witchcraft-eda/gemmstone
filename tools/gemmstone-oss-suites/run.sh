@@ -214,7 +214,13 @@ run_blas3_suite() {
         cd "$blas3_dir"
         rm -f "${p}blat3_big.out"
         local err_log="$blas3_dir/${p}blat3_big_${backend}_${threads}t.err"
+        local par_flops=""
+        if [[ "$threads" -gt 1 ]]; then
+          # Lower the parallel FLOP crossover so N<=65 Netlib decks exercise multi-lane BLAS-3.
+          par_flops="16384"
+        fi
         GEMMSTONE_SHIM_STATS=1 GEMMSTONE_TEST_BACKEND="$backend" GEMMSTONE_TEST_THREADS="$threads" \
+          GEMMSTONE_TEST_MIN_PARALLEL_FLOPS="$par_flops" \
           "./xblat3$p" <"$SCRIPT_DIR/inputs/blas3/${p}blat3_big.in" 2>"$err_log"
         if grep -qE "([1-9][0-9]* FAILED|FAILS TO PASS|FATAL)" "${p}blat3_big.out" || ! grep -q "END OF TESTS" "${p}blat3_big.out"; then
           echo "FAIL: BLAS-3 extended ($p, backend=$backend, threads=$threads)" >&2
@@ -235,9 +241,9 @@ check_lapack_output() {
   local label="$1"
   local out_file="$2"
   local err_file="$3"
-  if grep -qE "failed to pass|Error code from|\[BUG\]" "$out_file" || grep -q "\[BUG\]" "$err_file"; then
+  if grep -qE "failed to pass|Error code from|\[BUG\]|\[WARN\]" "$out_file" || grep -qE "\[BUG\]|\[WARN\]" "$err_file"; then
     echo "FAIL: $label — see $out_file and $err_file" >&2
-    grep -E "failed to pass|Error code from|\[BUG\]" "$out_file" "$err_file" | head -n 30 >&2 || true
+    grep -E "failed to pass|Error code from|\[BUG\]|\[WARN\]" "$out_file" "$err_file" | head -n 30 >&2 || true
     exit 1
   fi
   if ! grep -q "All tests for" "$out_file"; then
@@ -343,7 +349,12 @@ run_sparse_suite() {
   echo "=== [3/3] SuiteSparse Open-Source Matrix Suite ==="
   ensure_suitesparse
   ensure_lockfile "$SCRIPT_DIR/sparse-suite-runner"
-  cargo run --manifest-path "$SCRIPT_DIR/sparse-suite-runner/Cargo.toml" "${CARGO_FLAGS[@]}" -- "$SUITESPARSE_DIR"
+  local sparse_threads="$NCPU"
+  if [[ "$sparse_threads" -gt 4 ]]; then
+    sparse_threads=4
+  fi
+  GEMMSTONE_TEST_THREADS="${GEMMSTONE_TEST_THREADS:-$sparse_threads}" \
+    cargo run --manifest-path "$SCRIPT_DIR/sparse-suite-runner/Cargo.toml" "${CARGO_FLAGS[@]}" -- "$SUITESPARSE_DIR"
 }
 
 if [[ $RUN_BLAS3 -eq 1 || $RUN_LAPACK -eq 1 || $RUN_MIXED -eq 1 ]]; then

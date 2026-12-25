@@ -1,3 +1,5 @@
+#![allow(clippy::missing_safety_doc)]
+
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
@@ -32,7 +34,7 @@ pub fn call_xerbla(name: &[u8], info: i32) {
 }
 
 #[inline]
-pub fn upper_ascii(ptr: *const c_char) -> u8 {
+pub(crate) fn upper_ascii(ptr: *const c_char) -> u8 {
     unsafe { (*ptr as u8).to_ascii_uppercase() }
 }
 
@@ -49,9 +51,15 @@ pub fn backend_policy() -> GemmBackendPolicy {
 }
 
 pub fn gemm_opts() -> GemmDispatchOptions {
+    static MIN_PAR_FLOPS: OnceLock<Option<usize>> = OnceLock::new();
+    let min_parallel_flops = *MIN_PAR_FLOPS.get_or_init(|| {
+        std::env::var("GEMMSTONE_TEST_MIN_PARALLEL_FLOPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+    });
     GemmDispatchOptions {
         backend: backend_policy(),
-        min_parallel_flops: None,
+        min_parallel_flops,
         max_parallel_lanes: None,
     }
 }
@@ -91,6 +99,12 @@ impl gemmstone::execution::ParallelBackend for TestBackend<'_> {
             GemmBackendPolicy::ForceSme2 => KernelPreference::MatrixUnit,
             GemmBackendPolicy::ForcePortableNeon => KernelPreference::Vector,
             GemmBackendPolicy::ForceScalar => KernelPreference::Scalar,
+        }
+    }
+    fn matrix_governor(&self) -> Option<&dyn gemmstone::execution::MatrixUnitGovernor> {
+        match self.0 {
+            Executor::Backend(b) => b.matrix_governor(),
+            Executor::Seq => None,
         }
     }
     fn fission_part(

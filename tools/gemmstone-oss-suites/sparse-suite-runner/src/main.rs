@@ -5,8 +5,8 @@ use gemmstone::iterative::{BiCgStab, Cg, Gmres, IterativeOptions, Minres};
 use gemmstone::sparse::{
     CholeskyOptions, CompressedMat, ConjTrans, Coo, Ilu0Preconditioner, IlutOptions,
     IlutPreconditioner, JacobiPreconditioner, LuOptions, MixedPcg, MixedPcgPreconditioner,
-    Ordering, SolveError, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky,
-    SymbolicLu, compressed_norm_1, sparse_componentwise_backward_error,
+    Ordering, SolveError, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky, SymbolicLu,
+    compressed_norm_1, sparse_componentwise_backward_error,
     sparse_componentwise_backward_error_trans, spmv,
 };
 use gemmstone::{
@@ -473,6 +473,7 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
     name: &str,
     mat: &CompressedMat<T, u32>,
     x_true: &[T],
+    exec: Executor<'_>,
     stats: &mut Stats,
 ) {
     let n = mat.nrows();
@@ -491,24 +492,24 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
 
     // 1. Standard KLU path: SymbolicLu::analyze (BTF + AMD)
     let opts_amd = LuOptions::new(Ordering::Amd, true);
-    let mut abuf = MemBuffer::new(SymbolicLu::<u32>::analyze_scratch_req(n, Executor::Seq));
+    let mut abuf = MemBuffer::new(SymbolicLu::<u32>::analyze_scratch_req(n, exec));
     match SymbolicLu::analyze(
         mat.pattern(),
         opts_amd.symbolic,
-        Executor::Seq,
+        exec,
         MemStack::new(&mut abuf),
     ) {
         Ok(sym) => {
             let req = sym
-                .factor_scratch_req::<T>(Executor::Seq)
-                .or(sym.solve_scratch_req::<T>(1, Executor::Seq))
-                .or(sym.refactor_scratch_req::<T>(Executor::Seq));
+                .factor_scratch_req::<T>(exec)
+                .or(sym.solve_scratch_req::<T>(1, exec))
+                .or(sym.refactor_scratch_req::<T>(exec));
             let mut sbuf = MemBuffer::new(req);
             match SparseLu::factor(
                 mat.as_view(),
                 &sym,
                 opts_amd.numeric,
-                Executor::Seq,
+                exec,
                 MemStack::new(&mut sbuf),
             ) {
                 Ok(lu) => {
@@ -516,7 +517,7 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                     if let Err(e) = lu.solve_vec_in_place(
                         VectorViewMut::from_slice(&mut x),
                         ConjTrans::NoTrans,
-                        Executor::Seq,
+                        exec,
                         MemStack::new(&mut sbuf),
                     ) {
                         stats.lu_amd_fail += 1;
@@ -553,7 +554,7 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                             .solve_vec_in_place(
                                 VectorViewMut::from_slice(&mut xt),
                                 ConjTrans::ConjTrans,
-                                Executor::Seq,
+                                exec,
                                 MemStack::new(&mut sbuf),
                             )
                             .is_ok();
@@ -601,18 +602,14 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                                 T::ONE,
                             )
                             .unwrap();
-                            match lu.refactor(
-                                mat2.as_view(),
-                                Executor::Seq,
-                                MemStack::new(&mut sbuf),
-                            ) {
+                            match lu.refactor(mat2.as_view(), exec, MemStack::new(&mut sbuf)) {
                                 Ok(lu) => {
                                     let mut x2 = b2.clone();
                                     if lu
                                         .solve_vec_in_place(
                                             VectorViewMut::from_slice(&mut x2),
                                             ConjTrans::NoTrans,
-                                            Executor::Seq,
+                                            exec,
                                             MemStack::new(&mut sbuf),
                                         )
                                         .is_ok()
@@ -655,9 +652,7 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                 }
             }
         }
-        Err(SolveError::Numeric(gemmstone::NumericError::Singular {
-            ..
-        })) => {
+        Err(SolveError::Numeric(gemmstone::NumericError::Singular { .. })) => {
             stats.lu_amd_sing += 1;
         }
         Err(e) => {
@@ -669,17 +664,17 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
     }
 
     // 2. Value-aware MC64 path: SymbolicLu::analyze_matrix
-    match SymbolicLu::analyze_matrix(mat.as_view(), opts_amd.symbolic, Executor::Seq, &mut abuf) {
+    match SymbolicLu::analyze_matrix(mat.as_view(), opts_amd.symbolic, exec, &mut abuf) {
         Ok(sym) => {
             let req = sym
-                .factor_scratch_req::<T>(Executor::Seq)
-                .or(sym.solve_scratch_req::<T>(1, Executor::Seq));
+                .factor_scratch_req::<T>(exec)
+                .or(sym.solve_scratch_req::<T>(1, exec));
             let mut sbuf = MemBuffer::new(req);
             match SparseLu::factor(
                 mat.as_view(),
                 &sym,
                 opts_amd.numeric,
-                Executor::Seq,
+                exec,
                 MemStack::new(&mut sbuf),
             ) {
                 Ok(lu) => {
@@ -687,7 +682,7 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
                     match lu.solve_vec_in_place(
                         VectorViewMut::from_slice(&mut x),
                         ConjTrans::NoTrans,
-                        Executor::Seq,
+                        exec,
                         MemStack::new(&mut sbuf),
                     ) {
                         Ok(()) => {
@@ -734,43 +729,66 @@ fn test_sparse_lu<T: KernelScalar<Real = f64>>(
     // 3. COLAMD ordering (skip huge matrices to keep test fast)
     if n <= 2000 {
         let opts_col = LuOptions::new(Ordering::Colamd, true);
-        if let Ok(sym) = SymbolicLu::analyze(
+        match SymbolicLu::analyze(
             mat.pattern(),
             opts_col.symbolic,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut abuf),
         ) {
-            let req = sym
-                .factor_scratch_req::<T>(Executor::Seq)
-                .or(sym.solve_scratch_req::<T>(1, Executor::Seq));
-            let mut sbuf = MemBuffer::new(req);
-            if let Ok(lu) = SparseLu::factor(
-                mat.as_view(),
-                &sym,
-                opts_col.numeric,
-                Executor::Seq,
-                MemStack::new(&mut sbuf),
-            ) {
-                let mut x = b.clone();
-                if lu
-                    .solve_vec_in_place(
-                        VectorViewMut::from_slice(&mut x),
-                        ConjTrans::NoTrans,
-                        Executor::Seq,
-                        MemStack::new(&mut sbuf),
-                    )
-                    .is_ok()
-                {
-                    let rr = rel_residual(mat, &x, &b, ConjTrans::NoTrans);
-                    if rr.is_finite() && rr < 1e-10 {
-                        stats.lu_colamd_pass += 1;
-                    } else {
+            Ok(sym) => {
+                let req = sym
+                    .factor_scratch_req::<T>(exec)
+                    .or(sym.solve_scratch_req::<T>(1, exec));
+                let mut sbuf = MemBuffer::new(req);
+                match SparseLu::factor(
+                    mat.as_view(),
+                    &sym,
+                    opts_col.numeric,
+                    exec,
+                    MemStack::new(&mut sbuf),
+                ) {
+                    Ok(lu) => {
+                        let mut x = b.clone();
+                        match lu.solve_vec_in_place(
+                            VectorViewMut::from_slice(&mut x),
+                            ConjTrans::NoTrans,
+                            exec,
+                            MemStack::new(&mut sbuf),
+                        ) {
+                            Ok(()) => {
+                                let rr = rel_residual(mat, &x, &b, ConjTrans::NoTrans);
+                                if rr.is_finite() && rr < 1e-10 {
+                                    stats.lu_colamd_pass += 1;
+                                } else {
+                                    stats.lu_colamd_fail += 1;
+                                    stats
+                                        .failures
+                                        .push(format!("[LU-COLAMD] {name}: rr={rr:.2e}"));
+                                }
+                            }
+                            Err(e) => {
+                                stats.lu_colamd_fail += 1;
+                                stats
+                                    .failures
+                                    .push(format!("[LU-COLAMD] {name}: solve error {e:?}"));
+                            }
+                        }
+                    }
+                    Err(SolveError::Numeric(gemmstone::NumericError::Singular { .. })) => {}
+                    Err(e) => {
                         stats.lu_colamd_fail += 1;
                         stats
                             .failures
-                            .push(format!("[LU-COLAMD] {name}: rr={rr:.2e}"));
+                            .push(format!("[LU-COLAMD] {name}: factor error {e:?}"));
                     }
                 }
+            }
+            Err(SolveError::Numeric(gemmstone::NumericError::Singular { .. })) => {}
+            Err(e) => {
+                stats.lu_colamd_fail += 1;
+                stats
+                    .failures
+                    .push(format!("[LU-COLAMD] {name}: analyze error {e:?}"));
             }
         }
     }
@@ -782,6 +800,7 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
     csr: &CompressedMat<T, u32>,
     x_true: &[T],
     is_real: bool,
+    exec: Executor<'_>,
     stats: &mut Stats,
 ) {
     let n = mat.nrows();
@@ -800,16 +819,13 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
     .unwrap();
 
     // 1. SparseCholesky (AMD)
-    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(
-        n,
-        Executor::Seq,
-    ));
+    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n, exec));
     let sym = match SymbolicCholesky::analyze(
         mat.pattern(),
         CholeskyOptions {
             ordering: Ordering::Amd,
         },
-        Executor::Seq,
+        exec,
         MemStack::new(&mut abuf),
     ) {
         Ok(s) => s,
@@ -821,18 +837,18 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
     };
 
     let req = sym
-        .factor_scratch_req::<T>(Executor::Seq)
-        .or(sym.solve_scratch_req::<T>(1, Executor::Seq));
+        .factor_scratch_req::<T>(exec)
+        .or(sym.solve_scratch_req::<T>(1, exec));
     let mut sbuf = MemBuffer::new(req);
 
     let mut is_spd = false;
-    match SparseCholesky::factor(mat.as_view(), &sym, Executor::Seq, MemStack::new(&mut sbuf)) {
+    match SparseCholesky::factor(mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)) {
         Ok(chol) => {
             is_spd = true;
             let mut x = b.clone();
             match chol.solve_vec_in_place(
                 VectorViewMut::from_slice(&mut x),
-                Executor::Seq,
+                exec,
                 MemStack::new(&mut sbuf),
             ) {
                 Ok(()) => {
@@ -860,12 +876,12 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
     }
 
     // 2. SparseLdlt
-    match SparseLdlt::factor(mat.as_view(), &sym, Executor::Seq, MemStack::new(&mut sbuf)) {
+    match SparseLdlt::factor(mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)) {
         Ok(ldlt) => {
             let mut x = b.clone();
             match ldlt.solve_vec_in_place(
                 VectorViewMut::from_slice(&mut x),
-                Executor::Seq,
+                exec,
                 MemStack::new(&mut sbuf),
             ) {
                 Ok(()) => {
@@ -901,42 +917,43 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
     }
 
     // 3. Krylov CG on SPD matrices (and Minres on all symmetric/Hermitian matrices)
-    if is_spd && n <= 5000 {
-        if let Ok(jac) = JacobiPreconditioner::from_compressed(csr.as_view()) {
-            let mut x = vec![T::ZERO; n];
-            let opts = IterativeOptions {
-                max_iterations: (n * 4).clamp(200, 4000),
-                rtol: 1e-10,
-                atol: 0.0,
-                restart: 30,
-                ..IterativeOptions::default()
-            };
-            let mut kbuf = MemBuffer::new(Cg::scratch_req(&csr.as_view(), &jac, Executor::Seq));
-            match Cg::solve_in_place(
-                &csr.as_view(),
-                &jac,
-                VectorView::from_slice(&b),
-                VectorViewMut::from_slice(&mut x),
-                opts,
-                Executor::Seq,
-                MemStack::new(&mut kbuf),
-            ) {
-                Ok(out) if out.is_converged() => {
-                    let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
-                    if rr < 1e-8 {
-                        stats.cg_pass += 1;
-                    } else {
-                        stats.cg_fail += 1;
-                        stats
-                            .failures
-                            .push(format!("[CG] {name}: converged but rr={rr:.2e}"));
-                    }
-                }
-                Ok(_) => stats.cg_nonconv += 1,
-                Err(e) => {
+    if is_spd
+        && n <= 5000
+        && let Ok(jac) = JacobiPreconditioner::from_compressed(csr.as_view())
+    {
+        let mut x = vec![T::ZERO; n];
+        let opts = IterativeOptions {
+            max_iterations: (n * 4).clamp(200, 4000),
+            rtol: 1e-10,
+            atol: 0.0,
+            restart: 30,
+            ..IterativeOptions::default()
+        };
+        let mut kbuf = MemBuffer::new(Cg::scratch_req(&csr.as_view(), &jac, exec));
+        match Cg::solve_in_place(
+            &csr.as_view(),
+            &jac,
+            VectorView::from_slice(&b),
+            VectorViewMut::from_slice(&mut x),
+            opts,
+            exec,
+            MemStack::new(&mut kbuf),
+        ) {
+            Ok(out) if out.is_converged() => {
+                let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
+                if rr < 1e-8 {
+                    stats.cg_pass += 1;
+                } else {
                     stats.cg_fail += 1;
-                    stats.failures.push(format!("[CG] {name}: {e:?}"));
+                    stats
+                        .failures
+                        .push(format!("[CG] {name}: converged but rr={rr:.2e}"));
                 }
+            }
+            Ok(_) => stats.cg_nonconv += 1,
+            Err(e) => {
+                stats.cg_fail += 1;
+                stats.failures.push(format!("[CG] {name}: {e:?}"));
             }
         }
     }
@@ -952,14 +969,14 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
             ..IterativeOptions::default()
         };
         let id = gemmstone::sparse::IdentityPreconditioner::new(n);
-        let mut kbuf = MemBuffer::new(Minres::scratch_req(&csr.as_view(), &id, Executor::Seq));
+        let mut kbuf = MemBuffer::new(Minres::scratch_req(&csr.as_view(), &id, exec));
         match Minres::solve_in_place(
             &csr.as_view(),
             &id,
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
             opts,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut kbuf),
         ) {
             Ok(out) if out.is_converged() => {
@@ -988,30 +1005,27 @@ fn test_mixed_pcg_real(
     name: &str,
     csr: &CompressedMat<f64, u32>,
     x_true: &[f64],
+    exec: Executor<'_>,
     stats: &mut Stats,
 ) {
     let n = csr.nrows();
-    if n < 2 || n > 5000 {
+    if !(2..=5000).contains(&n) {
         return;
     }
     // Check SPD quickly with SparseCholesky
-    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(
-        n,
-        Executor::Seq,
-    ));
+    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n, exec));
     let Ok(sym) = SymbolicCholesky::analyze(
         csr.pattern(),
         CholeskyOptions {
             ordering: Ordering::Amd,
         },
-        Executor::Seq,
+        exec,
         MemStack::new(&mut abuf),
     ) else {
         return;
     };
-    let mut sbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));
-    if SparseCholesky::factor(csr.as_view(), &sym, Executor::Seq, MemStack::new(&mut sbuf)).is_err()
-    {
+    let mut sbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(exec));
+    if SparseCholesky::factor(csr.as_view(), &sym, exec, MemStack::new(&mut sbuf)).is_err() {
         return;
     }
 
@@ -1040,12 +1054,23 @@ fn test_mixed_pcg_real(
         ("Jacobi", MixedPcgPreconditioner::Jacobi),
     ] {
         let mut x = vec![0.0; n];
-        match MixedPcg::solve(
-            csr.as_view(),
+        let mut prep = match MixedPcg::prepare(csr.as_view(), prec) {
+            Ok(p) => p,
+            Err(SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite { .. })) => {
+                continue;
+            }
+            Err(e) => {
+                stats
+                    .failures
+                    .push(format!("[MixedPcg-{tag}] {name}: prepare err {e:?}"));
+                continue;
+            }
+        };
+        match prep.solve_with_executor(
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
-            prec,
             opts,
+            exec,
         ) {
             Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
@@ -1070,7 +1095,9 @@ fn test_mixed_pcg_real(
                 println!("  [MixedPcg-{tag}] {name} (n={n}): non-converged ({out:?})");
             }
             Err(e) => {
-                println!("  [MixedPcg-{tag}] {name} (n={n}): err {e:?}");
+                stats
+                    .failures
+                    .push(format!("[MixedPcg-{tag}] {name}: solve err {e:?}"));
             }
         }
     }
@@ -1080,10 +1107,11 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
     name: &str,
     csr: &CompressedMat<T, u32>,
     x_true: &[T],
+    exec: Executor<'_>,
     stats: &mut Stats,
 ) {
     let n = csr.nrows();
-    if n < 2 || n > 1500 {
+    if !(2..=1500).contains(&n) {
         return;
     }
     let mut b = vec![T::ZERO; n];
@@ -1111,18 +1139,18 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             &csr.as_view(),
             &ilu0,
             opts.restart,
-            Executor::Seq,
+            exec,
         ));
-        if let Ok(out) = Gmres::solve_in_place(
+        match Gmres::solve_in_place(
             &csr.as_view(),
             &ilu0,
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
             opts,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut buf),
         ) {
-            if out.is_converged() {
+            Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
                 if rr < 1e-8 {
                     stats.gmres_ilu0_pass += 1;
@@ -1131,6 +1159,12 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
                         "[GMRES+ILU0] {name}: claimed converged but rr={rr:.2e}"
                     ));
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                stats
+                    .failures
+                    .push(format!("[GMRES+ILU0] {name}: unexpected error {e:?}"));
             }
         }
     }
@@ -1146,18 +1180,18 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             &csr.as_view(),
             &ilut,
             opts.restart,
-            Executor::Seq,
+            exec,
         ));
-        if let Ok(out) = Gmres::solve_in_place(
+        match Gmres::solve_in_place(
             &csr.as_view(),
             &ilut,
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
             opts,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut buf),
         ) {
-            if out.is_converged() {
+            Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
                 if rr < 1e-8 {
                     stats.gmres_ilut_pass += 1;
@@ -1167,21 +1201,27 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
                     ));
                 }
             }
+            Ok(_) => {}
+            Err(e) => {
+                stats
+                    .failures
+                    .push(format!("[GMRES+ILUT] {name}: unexpected error {e:?}"));
+            }
         }
 
         // BiCgStab + ILUT
         x.fill(T::ZERO);
-        let mut bbuf = MemBuffer::new(BiCgStab::scratch_req(&csr.as_view(), &ilut, Executor::Seq));
-        if let Ok(out) = BiCgStab::solve_in_place(
+        let mut bbuf = MemBuffer::new(BiCgStab::scratch_req(&csr.as_view(), &ilut, exec));
+        match BiCgStab::solve_in_place(
             &csr.as_view(),
             &ilut,
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
             opts,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut bbuf),
         ) {
-            if out.is_converged() {
+            Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
                 if rr < 1e-8 {
                     stats.bicgstab_ilut_pass += 1;
@@ -1190,6 +1230,12 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
                         "[BiCgStab+ILUT] {name}: claimed converged but rr={rr:.2e}"
                     ));
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                stats
+                    .failures
+                    .push(format!("[BiCgStab+ILUT] {name}: unexpected error {e:?}"));
             }
         }
 
@@ -1200,18 +1246,18 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
             &a_view,
             &ilut,
             opts.restart,
-            Executor::Seq,
+            exec,
         ));
-        if let Ok(out) = gemmstone::iterative::Fgmres::solve_in_place(
+        match gemmstone::iterative::Fgmres::solve_in_place(
             &a_view,
             &ilut,
             VectorView::from_slice(&b),
             VectorViewMut::from_slice(&mut x),
             opts,
-            Executor::Seq,
+            exec,
             MemStack::new(&mut fbuf),
         ) {
-            if out.is_converged() {
+            Ok(out) if out.is_converged() => {
                 let rr = rel_residual(csr, &x, &b, ConjTrans::NoTrans);
                 if rr < 1e-8 {
                     stats.fgmres_ilut_pass += 1;
@@ -1220,6 +1266,12 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
                         "[FGMRES+ILUT] {name}: claimed converged but rr={rr:.2e}"
                     ));
                 }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                stats
+                    .failures
+                    .push(format!("[FGMRES+ILUT] {name}: unexpected error {e:?}"));
             }
         }
     }
@@ -1278,9 +1330,21 @@ fn main() {
         }
     }
 
+    let threads: usize = std::env::var("GEMMSTONE_TEST_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let pool = (threads > 1).then(|| gemmstone::execution::ThreadPool::new(threads));
+    let exec = match &pool {
+        Some(p) => Executor::from_backend(p),
+        None => Executor::Seq,
+    };
+
     println!(
-        "Loaded {} SuiteSparse open-source test matrices",
-        matrices.len()
+        "Loaded {} SuiteSparse open-source test matrices (lanes={})",
+        matrices.len(),
+        exec.lanes()
     );
     let mut stats = Stats::default();
     let mut square_tested = 0usize;
@@ -1322,14 +1386,14 @@ fn main() {
                 let (csr, _) = coo_csr.compile_csr().expect("compile_csr");
                 let x_true = make_truth::<f64>(nrows, false);
 
-                test_sparse_lu(&name, &csc, &x_true, &mut stats);
+                test_sparse_lu(&name, &csc, &x_true, exec, &mut stats);
 
                 let is_sym = symmetric_hint || check_symmetric_real(&csc);
                 if is_sym {
-                    test_symmetric_solvers(&name, &csc, &csr, &x_true, true, &mut stats);
-                    test_mixed_pcg_real(&name, &csr, &x_true, &mut stats);
+                    test_symmetric_solvers(&name, &csc, &csr, &x_true, true, exec, &mut stats);
+                    test_mixed_pcg_real(&name, &csr, &x_true, exec, &mut stats);
                 }
-                test_unsymmetric_krylov(&name, &csr, &x_true, &mut stats);
+                test_unsymmetric_krylov(&name, &csr, &x_true, exec, &mut stats);
             }
             LoadedMatrix::Complex {
                 name,
@@ -1355,13 +1419,13 @@ fn main() {
                 let (csr, _) = coo_csr.compile_csr().expect("compile_csr");
                 let x_true = make_truth_complex(nrows);
 
-                test_sparse_lu(&name, &csc, &x_true, &mut stats);
+                test_sparse_lu(&name, &csc, &x_true, exec, &mut stats);
 
                 let is_herm = hermitian_hint || check_hermitian_complex(&csc);
                 if is_herm {
-                    test_symmetric_solvers(&name, &csc, &csr, &x_true, false, &mut stats);
+                    test_symmetric_solvers(&name, &csc, &csr, &x_true, false, exec, &mut stats);
                 }
-                test_unsymmetric_krylov(&name, &csr, &x_true, &mut stats);
+                test_unsymmetric_krylov(&name, &csr, &x_true, exec, &mut stats);
             }
         }
     }

@@ -564,7 +564,7 @@ impl RealTrsen for f32 {
         let job = b'N' as c_char;
         let mut s = 0.0f32;
         let mut sep = 0.0f32;
-        let lwork = (n.max(1)) as i32;
+        let lwork = n.max(1);
         let mut work = vec![0.0f32; lwork as usize];
         let mut iwork = [0i32; 1];
         let liwork = 1i32;
@@ -671,7 +671,7 @@ impl RealTrsen for f64 {
         let job = b'N' as c_char;
         let mut s = 0.0f64;
         let mut sep = 0.0f64;
-        let lwork = (n.max(1)) as i32;
+        let lwork = n.max(1);
         let mut work = vec![0.0f64; lwork as usize];
         let mut iwork = [0i32; 1];
         let liwork = 1i32;
@@ -1521,8 +1521,8 @@ unsafe fn gges_real_impl<R: RealTrsen>(
                             b_mut[(i, j)] *= t_scale;
                         }
                     }
-                    for i in 0..nu {
-                        bt[i] *= t_scale;
+                    for b in bt.iter_mut().take(nu) {
+                        *b *= t_scale;
                     }
                 }
                 if std::env::var("GEMMSTONE_DEBUG_QZ").as_deref() == Ok("1") && nu == 2 {
