@@ -106,6 +106,11 @@ fn pow2_exact_real<R: KernelReal>(exp: i32) -> R {
 /// Multiplies strictly by exact powers of two (`0` ULP mantissa rounding error), keeping every
 /// generalized eigenvalue `λ = α / β` of `A x = λ B x` mathematically invariant while compressing
 /// extreme multi-decade scaling spreads across rows and columns.
+///
+/// # Errors
+/// Returns [`SolveError::NonSquare`] if `a` or `b` is not square,
+/// [`SolveError::DimensionMismatch`] if `a` and `b` have different sizes, or
+/// [`SolveError::NonFinite`] if either matrix contains a non-finite entry.
 pub fn balance_pencil<T: KernelScalar>(
     mut a: MatrixViewMut<'_, T>,
     mut b: MatrixViewMut<'_, T>,
@@ -288,6 +293,11 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with
     /// internally managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scaling loses a nonzero component ([`SolveError::OutOfRange`]), allocation
+    /// fails, or QZ iteration fails to converge.
     pub fn new(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::compute_with_options(
             a,
@@ -300,6 +310,11 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with explicit
     /// [`QzOptions`] (such as two-sided power-of-two balancing) and internally managed scratch.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scaling loses a nonzero component ([`SolveError::OutOfRange`]), allocation
+    /// fails, or QZ iteration fails to converge.
     pub fn new_with_options(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
@@ -322,6 +337,12 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
     }
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scratch is insufficient, scaling loses a nonzero component
+    /// ([`SolveError::OutOfRange`]), allocation fails, execution is cancelled, or QZ iteration
+    /// fails to converge.
     pub fn compute<'s>(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
@@ -333,6 +354,12 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with explicit
     /// [`QzOptions`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scratch is insufficient, scaling loses a nonzero component
+    /// ([`SolveError::OutOfRange`]), allocation fails, execution is cancelled, or QZ iteration
+    /// fails to converge.
     pub fn compute_with_options<'s>(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
@@ -629,6 +656,10 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
     ///
     /// Automatically undoes [`PencilBalance`] column scaling (`v = D_c Z y`) when balancing was
     /// enabled via [`QzOptions::balance`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError::OutOfRange`] if back-substitution of a `2 × 2` generalized Schur
+    /// block overflows.
     pub fn right_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
         qz_right_eigenvectors(
             self.z.view(),
@@ -645,6 +676,10 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
     ///
     /// Automatically undoes [`PencilBalance`] row scaling (`u = D_r Q w`) when balancing was
     /// enabled via [`QzOptions::balance`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError::OutOfRange`] if back-substitution of a `2 × 2` generalized Schur
+    /// block overflows.
     pub fn left_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
         qz_left_eigenvectors(
             self.q.view(),
@@ -2363,6 +2398,11 @@ impl<T: KernelScalar> GeneralizedSchurWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scratch is insufficient, scaling loses a nonzero component, allocation fails,
+    /// execution is cancelled, or QZ iteration fails to converge.
     pub fn compute<'c>(
         &mut self,
         a: MatrixView<'_, T>,
@@ -2373,6 +2413,11 @@ impl<T: KernelScalar> GeneralizedSchurWorkspace<T> {
     }
 
     /// Reuse storage with explicit [`QzOptions`] (such as two-sided power-of-two balancing).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite, scratch is insufficient, scaling loses a nonzero component, allocation fails,
+    /// execution is cancelled, or QZ iteration fails to converge.
     pub fn compute_with_options<'c>(
         &mut self,
         a: MatrixView<'_, T>,

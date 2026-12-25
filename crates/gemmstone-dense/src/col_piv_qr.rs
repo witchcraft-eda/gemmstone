@@ -106,6 +106,10 @@ impl<T: KernelScalar> ColPivQr<T> {
 
     /// Factorize `mat` (`m × n`, arbitrary aspect ratio) into an owned [`ColPivQr<T>`]
     /// without retaining a separate copy of `mat`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, allocation fails, scratch is
+    /// insufficient, an intermediate Householder step overflows, or execution is cancelled.
     pub fn factor<'s>(
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
@@ -152,6 +156,11 @@ impl<T: KernelScalar> ColPivQr<T> {
     ///
     /// - `tau` must have length `min(m, n)`.
     /// - `col_perm` must have length `n` and receives the pivot permutation.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `tau` or `col_perm` has mismatched length, `mat` contains
+    /// non-finite entries, scratch is insufficient, a Householder reflection fails, or execution
+    /// is cancelled.
     pub fn factor_in_place<'s>(
         mut mat: MatrixViewMut<'_, T>,
         tau: &mut [T],
@@ -568,6 +577,10 @@ impl<T: KernelScalar> ColPivQr<T> {
     }
 
     /// Materialize the full `m × m` unitary/orthogonal factor `Q`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if allocation fails, scratch is insufficient, applying reflectors
+    /// produces a non-finite value, or execution is cancelled.
     pub fn q_full<'s>(
         &self,
         exec: Executor<'_>,
@@ -589,6 +602,10 @@ impl<T: KernelScalar> ColPivQr<T> {
     }
 
     /// Materialize the thin `m × min(m, n)` unitary/orthogonal factor `Q_1`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if allocation fails, scratch is insufficient, applying reflectors
+    /// produces a non-finite value, or execution is cancelled.
     pub fn q_thin<'s>(
         &self,
         exec: Executor<'_>,
@@ -611,6 +628,10 @@ impl<T: KernelScalar> ColPivQr<T> {
 
     /// Apply `Q` from the left in place (`rhs <- Q * rhs`, `rhs` has `m` rows)
     /// with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows() != self.nrows()`, scratch is insufficient, applying
+    /// the reflectors produces a non-finite value, or execution is cancelled.
     pub fn apply_q_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -634,6 +655,10 @@ impl<T: KernelScalar> ColPivQr<T> {
 
     /// Apply `Q^H` from the left in place (`rhs <- Q^H * rhs`, `rhs` has `m` rows)
     /// with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows() != self.nrows()`, scratch is insufficient, applying
+    /// the reflectors produces a non-finite value, or execution is cancelled.
     pub fn apply_q_conj_trans_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -662,6 +687,11 @@ impl<T: KernelScalar> ColPivQr<T> {
     /// Truncates `R` to its leading `r × r` nonsingular block `R_{11}` (using `rtol` or
     /// [`Self::default_rtol`] when `None`), solves `R_{11} * Y_1 = (Q^H * B)[0..r, :]`,
     /// sets `Y_2 = 0` on truncated/free columns `r..n`, and scatters `X = P * [Y_1; 0]`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rtol` is negative or non-finite, `rhs` or `sol` dimensions do
+    /// not match `self.shape()`, `rhs` contains non-finite entries, scratch is insufficient, the
+    /// triangular solve fails, or execution is cancelled.
     pub fn solve_least_squares_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -694,6 +724,9 @@ impl<T: KernelScalar> ColPivQr<T> {
     }
 
     /// Single-vector convenience wrapper around [`Self::solve_least_squares_into`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_least_squares_into`].
     pub fn solve_vec_least_squares_into<'s>(
         &self,
         rhs: VectorView<'_, T>,
@@ -706,12 +739,20 @@ impl<T: KernelScalar> ColPivQr<T> {
     }
 
     /// Factorize `mat` (`m × n`) with internally managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, allocation fails, or a
+    /// Householder reflection overflows.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::factor(mat, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Solve the rank-truncated linear least-squares problem `min_X ‖A X − rhs‖_F`
     /// using [`Self::default_rtol`] and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, allocation
+    /// fails, or the triangular solve fails.
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         let (m, n) = self.shape();
         crate::owned::check_rhs(m, rhs.shape())?;
@@ -729,6 +770,10 @@ impl<T: KernelScalar> ColPivQr<T> {
 
     /// Solve the rank-truncated linear least-squares problem `min_x ‖A x − rhs‖₂`
     /// using [`Self::default_rtol`] and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length or non-finite entries, allocation
+    /// fails, or the triangular solve fails.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         let (m, n) = self.shape();
         crate::owned::check_rhs(m, (rhs.len(), 1))?;
@@ -747,6 +792,12 @@ impl<T: KernelScalar> ColPivQr<T> {
 
 /// Rank-truncated least-squares solve directly from caller-owned [`ColPivQr`] buffers
 /// (`factors`, `tau`, `col_perm`) with **zero heap allocations**, returning the effective rank.
+///
+/// # Errors
+/// Returns [`SolveError`] if `rtol` is invalid, `tau`, `col_perm`, `rhs`, or `sol` dimensions do
+/// not match `factors`, `col_perm` is not a valid permutation of `0..n`, any input buffer contains
+/// non-finite entries, scratch is insufficient, the triangular solve fails, or execution is
+/// cancelled.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_col_piv_qr_least_squares_raw<T: KernelScalar>(
     factors: MatrixView<'_, T>,
@@ -1035,6 +1086,10 @@ impl<T: KernelScalar> ColPivQrWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, allocation fails, scratch is
+    /// insufficient, a Householder reflection fails, or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,

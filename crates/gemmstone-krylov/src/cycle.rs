@@ -84,6 +84,10 @@ impl<T: KernelScalar, const FLEXIBLE: bool> Cycle<'_, T, FLEXIBLE> {
     /// Initialize a cycle from `r0` and pass the remaining stack to `f`.
     /// An empty cycle or a zero initial residual calls `f(None, stack)` without
     /// consuming scratch.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `r0.len() != n`, `r0` has a non-finite norm, or `stack` has less
+    /// space than [`Self::scratch_req`].
     pub fn with<R>(
         n: usize,
         max_steps: usize,
@@ -154,6 +158,10 @@ impl<T: KernelScalar, const FLEXIBLE: bool> Cycle<'_, T, FLEXIBLE> {
 impl<T: KernelScalar> Cycle<'_, T, false> {
     /// Write `A M⁻¹ v` into the supplied work vector. Returns `None` without
     /// invoking the callback after breakdown or the step limit.
+    ///
+    /// # Errors
+    /// Propagates any [`SolveError`] from `apply`, or returns [`SolveError::NonFinite`] if
+    /// orthogonalization or the Givens rotation produces a non-finite value.
     pub fn advance(
         &mut self,
         apply: impl FnOnce(&[T], &mut [T]) -> Result<(), SolveError>,
@@ -166,6 +174,10 @@ impl<T: KernelScalar> Cycle<'_, T, false> {
     }
 
     /// Write the current least-squares direction into a vector of length `n`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `dx.len() != n` or if solving the upper-triangular Hessenberg
+    /// least-squares system encounters a zero, non-finite, or overflowing pivot.
     pub fn compute_krylov_direction(&mut self, dx: &mut [T]) -> Result<(), SolveError> {
         check_length(self.work.len(), dx.len())?;
         self.basis.compute_direction(dx)
@@ -175,6 +187,10 @@ impl<T: KernelScalar> Cycle<'_, T, false> {
 impl<T: KernelScalar> Cycle<'_, T, true> {
     /// Write `z = M⁻¹ v` and `w = A z` into the supplied buffers. Returns
     /// `None` without invoking the callback after breakdown or the step limit.
+    ///
+    /// # Errors
+    /// Propagates any [`SolveError`] from `apply`, or returns [`SolveError::NonFinite`] if `z`,
+    /// `w`, orthogonalization, or the Givens rotation produces a non-finite value.
     pub fn advance(
         &mut self,
         apply: impl FnOnce(&[T], &mut [T], &mut [T]) -> Result<(), SolveError>,
@@ -194,6 +210,10 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
 
     /// Write the current candidate into `x_out` without changing `x_base`.
     /// Both vectors must have length `n`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `x_base` or `x_out` does not have length `n`, or if solving the
+    /// upper-triangular Hessenberg least-squares system fails.
     pub fn write_candidate(&mut self, x_base: &[T], x_out: &mut [T]) -> Result<(), SolveError> {
         let n = self.work.len();
         check_length(n, x_base.len())?;
@@ -206,6 +226,10 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
     }
 
     /// Add the current correction to a vector of length `n`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `x.len() != n` or if solving the upper-triangular Hessenberg
+    /// least-squares system fails.
     pub fn add_correction(&mut self, x: &mut [T]) -> Result<(), SolveError> {
         let n = self.work.len();
         check_length(n, x.len())?;

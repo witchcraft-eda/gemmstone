@@ -233,6 +233,9 @@ fn log_ratio_cost(max_frac: f64, max_exp: i32, frac: f64, exp: i32) -> f64 {
 /// clamped safely within the finite normal positive range `[R::MIN_POSITIVE, R::MAX]`.
 #[inline]
 fn exp_div_clamped<R: KernelReal>(x: f64, denom_frac: f64, denom_exp: i32) -> R {
+    const LN2_HI: f64 = 0.693_147_167_563_438_4;
+    const LN2_LO: f64 = 1.299_650_689_388_988_9e-8;
+
     let min_pos = R::MIN_POSITIVE.to_f64();
     let max_val = R::MAX.to_f64();
     if !x.is_finite() {
@@ -249,8 +252,6 @@ fn exp_div_clamped<R: KernelReal>(x: f64, denom_frac: f64, denom_exp: i32) -> R 
         return R::MAX;
     }
     let k_f = (x * std::f64::consts::LOG2_E).round();
-    const LN2_HI: f64 = 0.693_147_167_563_438_4;
-    const LN2_LO: f64 = 1.299_650_689_388_988_9e-8;
     let rem = (-k_f).mul_add(LN2_LO, (-k_f).mul_add(LN2_HI, x));
     let base = rem.exp() / denom_frac;
     let total_exp = (k_f as i32).saturating_sub(denom_exp);
@@ -369,6 +370,11 @@ fn heap_pop_min(
 
 /// Compute value-aware maximum-product bipartite matching and positive dual equilibration
 /// factors (`MC64` / Duff–Koster shortest augmenting path) on a square `CSC` or `CSR` view.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, or [`SolveError::NonFinite`] if any
+/// matrix entry is NaN or infinite.
 pub fn max_product_transversal<T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
 ) -> Result<WeightedTransversal<T::Real>, SolveError> {
@@ -377,6 +383,12 @@ pub fn max_product_transversal<T: KernelScalar, I: SparseIndex>(
 
 /// Compute value-aware maximum-product bipartite matching and positive dual equilibration
 /// factors (`MC64`) using the supplied scratch for Dijkstra and dual buffers.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+/// matrix entry is NaN or infinite, or [`SolveError::InsufficientScratch`] if a fixed scratch
+/// buffer is smaller than [`max_product_transversal_scratch_req`].
 pub fn max_product_transversal_with_scratch<'s, T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     scratch: impl Into<gemmstone_core::Scratch<'s>>,
@@ -733,6 +745,11 @@ fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
 ///
 /// Returns `(row_match, col_match, structural_rank)` where `row_match[r] = c` iff
 /// `(r, c)` is in the matching (or `UNMATCHED`).
+///
+/// # Errors
+///
+/// Returns [`SolveError`] if `pattern` is not column-major (`StructureError::WrongMajor`) or
+/// [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn max_transversal<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
 ) -> Result<(Vec<usize>, Vec<usize>, usize), SolveError> {
@@ -1030,6 +1047,11 @@ fn tarjan_btf_from_matching<I: SparseIndex>(
 /// Compute Block Upper Triangular Form (`P * A * Q`) for an `n × n` CSC pattern.
 ///
 /// Uses maximum transversal (`max_transversal`) followed by iterative Tarjan SCCs.
+///
+/// # Errors
+///
+/// Returns [`SolveError`] if `pattern` is not column-major (`StructureError::WrongMajor`) or
+/// [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn btf_decompose<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
 ) -> Result<BtfDecomposition, SolveError> {

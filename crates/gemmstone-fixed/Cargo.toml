@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["linear-algebra", "lu", "no-std", "fixed-size", "solver"]
 description = "Allocation-free pivoted LU solves with fixed array storage"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

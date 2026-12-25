@@ -1,3 +1,6 @@
+//! Integration tests for packed and padded `Mat` and `Col` storage construction, resizing, and
+//! allocation failure handling.
+
 use gemmstone_core::{MatrixView, VectorView};
 use gemmstone_matrix::{Col, Mat, ShapeError, mat};
 

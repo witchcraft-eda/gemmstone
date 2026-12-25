@@ -1,6 +1,7 @@
+//! Integration tests for sparse and dense BTF-decomposed QZ generalized eigenvalue solves.
 #![cfg(feature = "dense")]
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{Complex, Executor, Magnitude, SolveError};
-use gemmstone_scheduler::ThreadPool;
 use gemmstone_sparse::{BtfQzOptions, Coo, Mat, btf_qz, btf_qz_dense};
 
 #[test]

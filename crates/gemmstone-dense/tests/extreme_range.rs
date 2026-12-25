@@ -1,3 +1,5 @@
+//! Integration tests for Givens rotations, SVD, and QZ decompositions across extreme exponent ranges.
+
 use gemmstone_core::Arithmetic as _;
 use gemmstone_core::Magnitude;
 use gemmstone_dense::{

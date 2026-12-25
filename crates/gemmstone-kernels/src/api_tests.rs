@@ -3,11 +3,11 @@ use crate::{
     Accum, Conj, MixedInput, gemm, gemm_conj, gemm_mixed, gemm_mixed_scratch_req, gemm_scratch_req,
     panel::axpy_contiguous,
 };
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{
     Complex, Executor, KernelScalar, Layout, Magnitude, MatrixView, MatrixViewMut, MemBuffer,
     MemStack, ShapeError, StackReq,
 };
-use gemmstone_scheduler::ThreadPool;
 
 #[test]
 fn axpy_checks_lengths_even_for_zero_scale() {
@@ -679,7 +679,7 @@ fn column_split_parallel_gemm_and_degenerate_shape_checks() {
 
 #[test]
 fn gemm_256_on_work_scheduler_completes_under_cancelled_ambient_context() {
-    use gemmstone_scheduler::{
+    use cauldrun_scheduler::{
         CancelToken, JobPriority, SchedulerPolicy, WorkScheduler, with_ambient_context,
     };
     use std::sync::Arc;
@@ -852,7 +852,7 @@ fn generic_field_bound_dispatches_gemm_and_gemm_conj_directly_without_gemm_scala
 #[test]
 fn scaled_products_within_range_agree_across_layouts_and_backends() {
     use crate::{GemmBackendPolicy, GemmDispatchOptions, gemm_with_options};
-    use GemmBackendPolicy::{Auto, ForcePortableNeon, ForceScalar, ForceSme2};
+    use GemmBackendPolicy::{Auto, ForceScalar, ForceSme2, ForceVector};
 
     // Both scaling orders stay in range even though large / small would overflow.
     let large = 2.0_f64.powi(600);
@@ -875,7 +875,7 @@ fn scaled_products_within_range_agree_across_layouts_and_backends() {
                     MatrixView::from_strided(&a, m, k, (k * stride) as isize, stride as isize)
                         .unwrap();
                 let right = MatrixView::from_row_major(&b, k, n).unwrap();
-                for backend in [Auto, ForceScalar, ForcePortableNeon, ForceSme2] {
+                for backend in [Auto, ForceScalar, ForceVector, ForceSme2] {
                     let mut out = vec![f64::NAN; m * n];
                     gemm_with_options(
                         left,

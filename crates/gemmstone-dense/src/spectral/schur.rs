@@ -29,9 +29,6 @@ use gemmstone_core::{
 const SCHUR_WY_BLOCK: usize = 32;
 const SCHUR_WY_THRESHOLD: usize = 64;
 
-/// Backwards-compatible alias for [`Schur<T>`].
-pub type RealSchur<T> = Schur<T>;
-
 /// Real or complex Schur decomposition `A = Q T Qᴴ` (`T: KernelScalar`).
 ///
 /// - For real `T` (`f32`, `f64`), `Q` is orthogonal and `T` is real quasi-upper-triangular
@@ -74,11 +71,19 @@ impl<T: KernelScalar> Schur<T> {
 
     /// Compute the Schur decomposition `A = Q T Qᴴ` of square matrix `mat` with internally
     /// managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square or contains non-finite entries, allocation
+    /// fails, or QR iteration fails to converge.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::compute(mat, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Compute the Schur decomposition `A = Q T Qᴴ` of square matrix `mat`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square or contains non-finite entries, scratch is
+    /// insufficient, allocation fails, execution is cancelled, or QR iteration fails to converge.
     pub fn compute<'s>(
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
@@ -280,14 +285,12 @@ impl<T: KernelScalar> Schur<T> {
         self.eigenvalues_iter().collect()
     }
 
-    /// Alias for [`Self::eigenvalues`].
-    pub fn complex_eigenvalues(&self) -> Vec<Complex<T::Real>> {
-        self.eigenvalues()
-    }
-
     /// Compute unit-norm right eigenvectors `V` (`A V = V Λ`) from the Schur decomposition
     /// (`TREVC`), returning an `n × n` complex matrix whose column `j` corresponds to eigenvalue
     /// `j` from [`Self::eigenvalues`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError::OutOfRange`] if back-substitution of a `2 × 2` Schur block overflows.
     pub fn right_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
         schur_right_eigenvectors(self.q.view(), self.t.view())
     }
@@ -295,6 +298,9 @@ impl<T: KernelScalar> Schur<T> {
     /// Compute unit-norm left eigenvectors `U` (`Uᴴ A = Λ Uᴴ`, equivalently `Aᴴ U = U Λᴴ`)
     /// from the Schur decomposition (`TREVC`), returning an `n × n` complex matrix whose column
     /// `j` corresponds to eigenvalue `j` from [`Self::eigenvalues`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError::OutOfRange`] if back-substitution of a `2 × 2` Schur block overflows.
     pub fn left_eigenvectors(&self) -> Result<Mat<Complex<T::Real>>, SolveError> {
         schur_left_eigenvectors(self.q.view(), self.t.view())
     }
@@ -305,6 +311,11 @@ impl<T: KernelScalar> Schur<T> {
     ///
     /// For real `T`, conjugate eigenvalue pairs in `2 × 2` blocks stay together and are selected
     /// if `select` returns `true` for either conjugate member. Returns `(reordered_schur, m)`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::ConvergenceFailure`] (or [`SolveError::OutOfRange`]) if swapping
+    /// adjacent Schur blocks is numerically ill-conditioned and fails the subdiagonal residual
+    /// verification.
     pub fn reorder(
         &self,
         mut select: impl FnMut(Complex<T::Real>) -> bool,
@@ -1419,6 +1430,10 @@ impl<T: KernelScalar> SchurWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square or contains non-finite entries, scratch is
+    /// insufficient, allocation fails, execution is cancelled, or QR iteration fails to converge.
     pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,

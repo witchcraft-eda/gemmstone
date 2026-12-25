@@ -253,6 +253,15 @@ fn validate_trsm_inputs<T: KernelScalar>(
 }
 
 /// Solve `op(A) * X = B` (`OpSide::Left`) or `X * op(A) = B` (`OpSide::Right`) in place in `b`.
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if `a`
+/// is not square, [`SolveError::DimensionMismatch`] if `b`'s active dimension does not match
+/// `a.nrows()`, [`SolveError::NonFinite`] if `b` or the referenced triangle of `a` contains a
+/// non-finite entry, [`SolveError::Numeric`] (with `NumericError::Singular`) if
+/// `diag == Diag::NonUnit` and a diagonal entry of `a` is zero, or [`SolveError::OutOfRange`] if
+/// substitution or division overflows or loses precision.
 #[allow(clippy::too_many_arguments)]
 pub fn trsm<T: KernelScalar>(
     op_side: OpSide,
@@ -346,7 +355,7 @@ fn trsm_inner<T: KernelScalar>(
         return trsm_unblocked(op_side, side, diag, trans, a, b);
     }
 
-    let policy = exec.kernel_thresholds();
+    let policy = gemmstone_core::KernelThresholds::for_executor(exec);
 
     if op_side == OpSide::Left && n >= policy.multi_rhs_batch_min {
         let block_cols = policy.multi_rhs_block_cols.clamp(8, 16);

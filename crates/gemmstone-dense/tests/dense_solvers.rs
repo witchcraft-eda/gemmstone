@@ -4,18 +4,18 @@
 //!   (0, 1, 2, 7, 31, 32, 65, 130, 257) and non-standard strides (row/col/padded/transposed/negative)
 //! - Ported `solver_range` numerical edge cases (subnormal grid, `MAX/4` + `from_bits(1)`,
 //!   singular, non-finite, ill-conditioned, normalized-RHS retry, iterative refinement)
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::Arithmetic as _;
 use gemmstone_core::Conjugate;
 use gemmstone_core::Magnitude;
 use gemmstone_dense::{
-    Cholesky, Complex, ConjTrans, Diag, Executor, Float, KernelScalar, Lu, Mat, MatrixView,
-    MemBuffer, MemStack, One, OpSide, Qr, RealSchur, RefinementStatus, Side, SolveError, SymEigen,
+    Cholesky, Complex, ConjTrans, Diag, Executor, Float, HermitianEigen, KernelScalar, Lu, Mat,
+    MatrixView, MemBuffer, MemStack, One, OpSide, Qr, RefinementStatus, Schur, Side, SolveError,
     VectorView, VectorViewMut, Zero, componentwise_backward_error, solve_least_squares_raw,
     solve_with_cholesky_in_place, solve_with_factors_in_place, trsm, trsm_scratch_req,
     validate_backward_error,
 };
 use gemmstone_kernels::{Accum, gemm, gemm_scratch_req};
-use gemmstone_scheduler::ThreadPool;
 
 trait TestField: KernelScalar {
     fn from_re_im(re: f64, im: f64) -> Self;
@@ -1460,12 +1460,13 @@ fn sym_eigen_f64_f32_sides_repeated_and_extreme_scales() {
                 upper_only[(j, i)] = f64::NAN;
             }
         }
-        let mut buf = MemBuffer::new(SymEigen::<f64>::compute_scratch_req(n, Executor::Seq));
+        let mut buf = MemBuffer::new(HermitianEigen::<f64>::compute_scratch_req(n, Executor::Seq));
         for (src, side) in [
             (lower_only.view(), Side::Lower),
             (upper_only.view(), Side::Upper),
         ] {
-            let eig = SymEigen::compute(src, side, Executor::Seq, MemStack::new(&mut buf)).unwrap();
+            let eig =
+                HermitianEigen::compute(src, side, Executor::Seq, MemStack::new(&mut buf)).unwrap();
             let vals = eig.eigenvalues();
             let q = eig.eigenvectors();
             assert_eq!(vals.len(), n);
@@ -1514,8 +1515,8 @@ fn sym_eigen_f64_f32_sides_repeated_and_extreme_scales() {
             ],
         )
         .unwrap();
-        let mut buf = MemBuffer::new(SymEigen::<f64>::compute_scratch_req(3, Executor::Seq));
-        let eig = SymEigen::compute(
+        let mut buf = MemBuffer::new(HermitianEigen::<f64>::compute_scratch_req(3, Executor::Seq));
+        let eig = HermitianEigen::compute(
             a.view(),
             Side::Lower,
             Executor::Seq,
@@ -1538,8 +1539,8 @@ fn sym_eigen_f64_f32_sides_repeated_and_extreme_scales() {
         vec![4.0_f32, 1.0, -2.0, 1.0, 3.0, 0.5, -2.0, 0.5, 5.0],
     )
     .unwrap();
-    let mut buf32 = MemBuffer::new(SymEigen::<f32>::compute_scratch_req(3, Executor::Seq));
-    let eig32 = SymEigen::compute(
+    let mut buf32 = MemBuffer::new(HermitianEigen::<f32>::compute_scratch_req(3, Executor::Seq));
+    let eig32 = HermitianEigen::compute(
         a32.view(),
         Side::Upper,
         Executor::Seq,
@@ -1562,8 +1563,8 @@ fn sym_eigen_f64_f32_sides_repeated_and_extreme_scales() {
 fn real_schur_handles_cyclic_skew_companion_random_and_extreme_scales() {
     let verify_schur = |a: &Mat<f64>, label: &str| -> Vec<Complex<f64>> {
         let n = a.nrows();
-        let mut buf = MemBuffer::new(RealSchur::<f64>::compute_scratch_req(n, Executor::Seq));
-        let schur = RealSchur::compute(a.view(), Executor::Seq, MemStack::new(&mut buf))
+        let mut buf = MemBuffer::new(Schur::<f64>::compute_scratch_req(n, Executor::Seq));
+        let schur = Schur::compute(a.view(), Executor::Seq, MemStack::new(&mut buf))
             .unwrap_or_else(|e| panic!("{label}: Schur failed: {e:?}"));
         let q = schur.q();
         let t = schur.t();
@@ -1617,7 +1618,7 @@ fn real_schur_handles_cyclic_skew_companion_random_and_extreme_scales() {
             max_rec <= 1e-10 * a_norm.max(1.0),
             "{label}: rec={max_rec} (norm={a_norm})"
         );
-        schur.complex_eigenvalues()
+        schur.eigenvalues()
     };
 
     // 1. 5x5 cyclic permutation matrix (exceptional shifts; 5th roots of unity).
@@ -1723,10 +1724,9 @@ fn real_schur_handles_cyclic_skew_companion_random_and_extreme_scales() {
         ],
     )
     .unwrap();
-    let mut buf32 = MemBuffer::new(RealSchur::<f32>::compute_scratch_req(4, Executor::Seq));
-    let schur32 =
-        RealSchur::compute(comp32.view(), Executor::Seq, MemStack::new(&mut buf32)).unwrap();
-    let mut e32 = schur32.complex_eigenvalues();
+    let mut buf32 = MemBuffer::new(Schur::<f32>::compute_scratch_req(4, Executor::Seq));
+    let schur32 = Schur::compute(comp32.view(), Executor::Seq, MemStack::new(&mut buf32)).unwrap();
+    let mut e32 = schur32.eigenvalues();
     e32.sort_by(|a, b| {
         a.real()
             .total_cmp(&b.real())
@@ -1954,8 +1954,8 @@ fn sym_eigen_graded_tridiagonal_preserves_small_eigenvalue() {
         vec![1e10_f64, 1e-6, 0.0, 1e-6, 1e-10, 1e-12, 0.0, 1e-12, 2e-10],
     )
     .unwrap();
-    let mut buf = MemBuffer::new(SymEigen::<f64>::compute_scratch_req(3, Executor::Seq));
-    let eig = SymEigen::compute(
+    let mut buf = MemBuffer::new(HermitianEigen::<f64>::compute_scratch_req(3, Executor::Seq));
+    let eig = HermitianEigen::compute(
         a.view(),
         Side::Lower,
         Executor::Seq,
@@ -1972,8 +1972,8 @@ fn sym_eigen_graded_tridiagonal_preserves_small_eigenvalue() {
 fn real_schur_standardizes_near_coincident_real_2x2_and_trans_refinement() {
     // 2x2 block with same-sign b, c and tiny discriminant b*c << 4*eps*scale^2 MUST triangularize.
     let a = Mat::from_row_major_vec(2, 2, vec![1.0_f64, 1e-10, 1e-10, 1.0]).unwrap();
-    let mut buf = MemBuffer::new(RealSchur::<f64>::compute_scratch_req(2, Executor::Seq));
-    let schur = RealSchur::compute(a.view(), Executor::Seq, MemStack::new(&mut buf)).unwrap();
+    let mut buf = MemBuffer::new(Schur::<f64>::compute_scratch_req(2, Executor::Seq));
+    let schur = Schur::compute(a.view(), Executor::Seq, MemStack::new(&mut buf)).unwrap();
     assert_eq!(
         schur.t()[(1, 0)],
         0.0,

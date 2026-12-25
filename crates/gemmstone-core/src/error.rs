@@ -95,6 +95,28 @@ impl From<LayoutError> for SolveError {
     }
 }
 
+impl From<cauldrun_core::Cancelled> for SolveError {
+    #[inline]
+    fn from(_: cauldrun_core::Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
+impl From<cauldrun_core::ScratchError> for SolveError {
+    #[inline]
+    fn from(error: cauldrun_core::ScratchError) -> Self {
+        match error {
+            cauldrun_core::ScratchError::InsufficientScratch {
+                required_bytes,
+                available_bytes,
+            } => Self::InsufficientScratch {
+                required_bytes,
+                available_bytes,
+            },
+        }
+    }
+}
+
 impl From<broomstick_sum::LengthMismatch> for SolveError {
     fn from(error: broomstick_sum::LengthMismatch) -> Self {
         Self::DimensionMismatch {

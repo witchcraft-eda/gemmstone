@@ -234,6 +234,17 @@ impl<I: SparseIndex> CompressedPattern<I> {
     /// - `ptrs.len() == major_dim + 1` and `ptrs[0] == 0`
     /// - Monotonic non-decreasing `ptrs` with `ptrs[major_dim] == indices.len()`
     /// - Every lane has strictly increasing minor indices `< minor_dim` (no duplicates).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if dimensions exceed `I::MAX_USIZE` or
+    /// `major_dim + 1` overflows `usize`, [`StructureError::InvalidPointerLength`] if
+    /// `ptrs.len() != major_dim + 1`, [`StructureError::FirstPointerNotZero`] if `ptrs[0] != 0`,
+    /// [`StructureError::NonMonotonicPointers`] if `ptrs` decreases,
+    /// [`StructureError::PointerIndexMismatch`] if pointers exceed or disagree with
+    /// `indices.len()`, [`StructureError::IndexOutOfBounds`] if a minor index is `>= minor_dim`,
+    /// or [`StructureError::DuplicateIndex`] / [`StructureError::UnsortedIndices`] if indices in a
+    /// lane are not strictly ascending.
     pub fn new(
         major: Major,
         nrows: usize,
@@ -468,6 +479,11 @@ impl<I: SparseIndex> CompressedPattern<I> {
     /// When the pattern is already stored in `major`, clones the shared `Arc` buffers in O(1).
     /// Otherwise performs an O(`nrows + ncols + nnz`) counting transpose producing strictly sorted
     /// lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     pub fn to_major(&self, major: Major) -> Result<Self, StructureError> {
         self.to_major_with_perm(major).map(|(p, _)| p)
     }
@@ -518,12 +534,22 @@ impl<I: SparseIndex> CompressedPattern<I> {
     }
 
     /// Convert this pattern to CSC (`Major::Col`), sharing storage in O(1) if already CSC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csc(&self) -> Result<Self, StructureError> {
         self.to_major(Major::Col)
     }
 
     /// Convert this pattern to CSR (`Major::Row`), sharing storage in O(1) if already CSR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csr(&self) -> Result<Self, StructureError> {
         self.to_major(Major::Row)
@@ -540,6 +566,11 @@ pub struct CompressedMat<T, I: SparseIndex = usize> {
 
 impl<T, I: SparseIndex> CompressedMat<T, I> {
     /// Validate and construct an owned compressed sparse matrix from raw CSC/CSR components.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation [`StructureError`] from [`CompressedPattern::new`], or returns
+    /// [`StructureError::PointerValueMismatch`] if `values.len() != indices.len()`.
     pub fn new(
         major: Major,
         nrows: usize,
@@ -553,6 +584,10 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// Pair a validated [`CompressedPattern`] with its value buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `values.len() != pattern.nnz()`.
     pub fn from_pattern_and_values(
         pattern: CompressedPattern<I>,
         values: Vec<T>,
@@ -716,6 +751,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     ///
     /// Rejects orientation mismatches with [`StructureError::WrongMajor`] and structural
     /// mismatches with [`StructureError::PatternMismatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::WrongMajor`] if `other` has a different storage orientation, or
+    /// [`StructureError::PatternMismatch`] if its sparsity pattern differs from `self.pattern()`.
     pub fn axpy(&mut self, alpha: T, other: CompressedView<'_, T, I>) -> Result<(), StructureError>
     where
         T: KernelScalar,
@@ -737,6 +777,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// In-place diagonal equilibration `A <- diag(row_scale) * A * diag(col_scale)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `row_scale.len() != self.nrows()` or
+    /// `col_scale.len() != self.ncols()`.
     pub fn scale_rows_cols(
         &mut self,
         row_scale: &[T::Real],
@@ -804,6 +849,10 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Restore numeric entries in place from a previously captured snapshot slice
     /// with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `src.len() != self.nnz()`.
     #[inline]
     pub fn restore_from(&mut self, src: &[T]) -> Result<(), StructureError>
     where
@@ -822,6 +871,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Convert to the requested storage orientation (`Major::Col` for CSC, `Major::Row` for CSR),
     /// preserving logical `(row, col)` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_major(&self, major: Major) -> Result<Self, StructureError>
     where
@@ -831,6 +885,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// Convert this matrix to CSC (`Major::Col`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csc(&self) -> Result<Self, StructureError>
     where
@@ -840,6 +899,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// Convert this matrix to CSR (`Major::Row`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csr(&self) -> Result<Self, StructureError>
     where
@@ -850,6 +914,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Return `self + shift * I` for a square sparse matrix, inserting any missing diagonal
     /// positions while preserving storage orientation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `self` is not square, or [`SolveError::Structure`]
+    /// wrapping [`StructureError::IndexOverflow`] if updated diagonal indices or pointers overflow
+    /// `I`.
     #[inline]
     pub fn add_diag(&self, shift: T) -> Result<Self, SolveError>
     where
@@ -860,6 +930,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Compute the general-pattern sparse linear combination `alpha * self + beta * other`,
     /// preserving `self`'s orientation (converting `other` if its orientation differs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.shape() != other.shape()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if converting
+    /// orientations or forming the structural union overflows `I`.
     #[inline]
     pub fn try_add(
         &self,
@@ -874,6 +950,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// Compute the sparse matrix product `self * rhs` (SpGEMM) in `self`'s storage orientation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.ncols() != rhs.nrows()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if result dimensions,
+    /// indices, or pointers overflow `I`.
     #[inline]
     pub fn try_mul(&self, rhs: CompressedView<'_, T, I>) -> Result<Self, SolveError>
     where
@@ -883,6 +965,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     }
 
     /// Construct a sparse matrix from a dense [`MatrixView`], retaining all nonzero entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if matrix
+    /// dimensions, indices, or nonzero counts overflow `I`.
     pub fn from_dense(view: MatrixView<'_, T>, major: Major) -> Result<Self, SolveError>
     where
         T: KernelScalar,
@@ -892,6 +979,12 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Construct a sparse matrix from a dense [`MatrixView`], retaining entries with `|v| > drop_tol`
     /// (and all non-finite entries).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `drop_tol` is negative or non-finite, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if dimensions,
+    /// indices, or nonzero counts overflow `I`.
     pub fn from_dense_with_tol(
         view: MatrixView<'_, T>,
         major: Major,
@@ -954,6 +1047,11 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
 
     /// Fallibly materialize into a dense [`Mat<T>`], returning an error on allocation/layout
     /// overflow rather than panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if `self.nrows() * self.ncols()` overflows dense layout
+    /// bounds or memory allocation fails.
     #[inline]
     pub fn try_to_dense(&self) -> Result<Mat<T>, SolveError>
     where
@@ -979,6 +1077,10 @@ impl<T, I: SparseIndex> CompressedMat<T, I> {
     /// Add `delta` after checking the slot's shape, storage axis and cached
     /// 128-bit pattern fingerprint. A mismatch returns [`StructureError::ForeignStampSlot`]
     /// without changing the matrix. The check and the update are allocation-free.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::ForeignStampSlot`] if `slot` does not belong to `self.pattern()`.
     #[inline]
     pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
     where
@@ -1050,6 +1152,10 @@ impl<T, I: SparseIndex> Clone for CompressedView<'_, T, I> {
 
 impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     /// Pair a pattern with a borrowed value per stored position, rejecting length mismatches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `values.len() != pattern.nnz()`.
     #[inline]
     pub fn from_parts(
         pattern: &'a CompressedPattern<I>,
@@ -1248,6 +1354,11 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
 
     /// Convert this view to an owned [`CompressedMat`] with the requested storage orientation
     /// (`Major::Col` for CSC, `Major::Row` for CSR), preserving logical `(row, col)` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     pub fn to_major(self, major: Major) -> Result<CompressedMat<T, I>, StructureError>
     where
         T: Copy,
@@ -1303,6 +1414,11 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     }
 
     /// Convert this view to an owned CSC (`Major::Col`) matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csc(self) -> Result<CompressedMat<T, I>, StructureError>
     where
@@ -1312,6 +1428,11 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     }
 
     /// Convert this view to an owned CSR (`Major::Row`) matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if converted lane pointers or minor indices
+    /// overflow `I`.
     #[inline]
     pub fn to_csr(self) -> Result<CompressedMat<T, I>, StructureError>
     where
@@ -1322,6 +1443,11 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
 
     /// Return `self + shift * I` for a square sparse matrix, inserting any missing diagonal
     /// entries into the sorted lanes while preserving storage orientation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `self` is not square, or [`SolveError::Structure`]
+    /// wrapping [`StructureError::IndexOverflow`] if diagonal indices or pointers overflow `I`.
     pub fn add_diag(self, shift: T) -> Result<CompressedMat<T, I>, SolveError>
     where
         T: KernelScalar,
@@ -1375,6 +1501,12 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     /// Preserves `self`'s orientation (converting `other` if its orientation differs) and the
     /// structural union of both patterns. When both views share an identical pattern, shares the
     /// pattern `Arc` in O(`nnz`) without rebuilding indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.shape() != other.shape()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if converting
+    /// orientations or forming the structural union overflows `I`.
     pub fn try_add(
         self,
         alpha: T,
@@ -1477,6 +1609,12 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
     /// Accepts any CSC/CSR combination for `self` and `rhs`, converting `rhs` to match `self`'s
     /// orientation when needed. Explicit zero products are omitted while non-finite entries are
     /// preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.ncols() != rhs.nrows()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if result dimensions,
+    /// indices, or pointers overflow `I`.
     pub fn try_mul(self, rhs: CompressedView<'_, T, I>) -> Result<CompressedMat<T, I>, SolveError>
     where
         T: KernelScalar,
@@ -1627,6 +1765,11 @@ impl<'a, T, I: SparseIndex> CompressedView<'a, T, I> {
 
     /// Fallibly materialize into a dense [`Mat<T>`], returning an error if `nrows * ncols`
     /// overflows layout bounds or memory allocation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if `self.nrows() * self.ncols()` overflows dense layout
+    /// bounds or memory allocation fails.
     pub fn try_to_dense(self) -> Result<Mat<T>, SolveError>
     where
         T: KernelScalar,
@@ -1849,6 +1992,10 @@ impl<I: SparseIndex> CompressedPattern<I> {
         }
     }
     /// Adopt an existing value vector after validating its length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `values.len() != self.nnz()`.
     pub fn bind<T>(&self, values: Vec<T>) -> Result<PatternValues<'_, T, I>, StructureError> {
         CompressedView::from_parts(self, &values)?;
         Ok(PatternValues {
@@ -1946,6 +2093,10 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
 
     /// Restore numeric entries in place from a previously captured snapshot slice
     /// with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `src.len() != self.values().len()`.
     #[inline]
     pub fn restore_from(&mut self, src: &[T]) -> Result<(), StructureError>
     where
@@ -1962,6 +2113,10 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
         Ok(())
     }
     /// Add to a slot after checking its originating pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::ForeignStampSlot`] if `slot` does not belong to `self.pattern()`.
     pub fn try_stamp(&mut self, slot: StampSlot, delta: T) -> Result<(), StructureError>
     where
         T: AddAssign,
@@ -1976,6 +2131,11 @@ impl<'a, T, I: SparseIndex> PatternValues<'a, T, I> {
     /// Form `self = alpha * a + beta * b` without allocating or restamping.
     /// Both patterns must match before the first write. Shared patterns take
     /// constant time to validate. Equivalent patterns compare structurally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `a` or `b` has a sparsity pattern different
+    /// from `self.pattern()`.
     pub fn zip_linear<A: Copy, B: Copy, L, R>(
         &mut self,
         a: &PatternValues<'_, A, I>,

@@ -652,6 +652,104 @@ impl Preconditioner<f64> for PoisonPrecond {
 
 #[test]
 fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards() {
+    fn check_complex_hermitian_indefinite<R>()
+    where
+        R: KernelReal + gemmstone_core::Coordinate,
+        Complex<R>: KernelScalar<Real = R>,
+    {
+        let n = 16usize;
+        let mut coo = Coo::<Complex<R>, u32>::new(n, n);
+        let mut spd_diag = Vec::with_capacity(n);
+        for i in 0..n {
+            // Alternating positive, negative, and zero diagonals!
+            let diag_re = match i % 4 {
+                0 => 4.5,
+                1 => -3.25,
+                2 => 2.75,
+                _ => 0.0,
+            };
+            if diag_re != 0.0 {
+                coo.push(i, i, Complex::from_cartesian(R::from_f64(diag_re), R::ZERO));
+            }
+            spd_diag.push(Complex::from_cartesian(
+                R::from_f64(diag_re.abs().max(1.0)),
+                R::ZERO,
+            ));
+            if i + 1 < n {
+                let off = Complex::from_cartesian(R::from_f64(-0.6), R::from_f64(0.45));
+                coo.push(i, i + 1, off);
+                coo.push(i + 1, i, off.conj());
+            }
+            if i + 3 < n {
+                let off2 = Complex::from_cartesian(R::from_f64(0.25), R::from_f64(-0.35));
+                coo.push(i, i + 3, off2);
+                coo.push(i + 3, i, off2.conj());
+            }
+        }
+        let (mat, _) = coo.compile_csc().unwrap();
+        let jac = JacobiPreconditioner::from_diagonal(&spd_diag).unwrap();
+        let x_true: Vec<Complex<R>> = (0..n)
+            .map(|i| {
+                Complex::from_cartesian(
+                    R::from_f64(0.5 * ((i % 7) as f64) - 1.5),
+                    R::from_f64(0.3 * ((i % 5) as f64) - 0.6),
+                )
+            })
+            .collect();
+        let mut b = vec![Complex::<R>::ZERO; n];
+        spmv(
+            mat.as_view(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&x_true),
+            VectorViewMut::from_slice(&mut b),
+            Accum::Replace,
+            Complex::<R>::from_real(R::ONE),
+        )
+        .unwrap();
+
+        let rtol = if std::mem::size_of::<R>() == 4 {
+            R::from_f64(1e-4)
+        } else {
+            R::from_f64(1e-11)
+        };
+        let opts = IterativeOptions {
+            max_iterations: 200,
+            rtol,
+            atol: R::ZERO,
+            restart: 20,
+            ..IterativeOptions::default()
+        };
+        let mut x = vec![Complex::<R>::ZERO; n];
+        let mut buf = MemBuffer::new(Minres::scratch_req(&mat, &jac, Executor::Seq));
+        let out = Minres::solve_in_place(
+            &mat,
+            &jac,
+            VectorView::from_slice(&b),
+            VectorViewMut::from_slice(&mut x),
+            opts,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        assert!(
+            out.is_converged(),
+            "Complex Hermitian indefinite Minres failed: {out:?}"
+        );
+        let err_tol = if std::mem::size_of::<R>() == 4 {
+            5e-3
+        } else {
+            1e-9
+        };
+        for i in 0..n {
+            assert!(
+                (x[i] - x_true[i]).abs().to_f64() < err_tol,
+                "mismatch at {i}: {:?} vs {:?}",
+                x[i],
+                x_true[i]
+            );
+        }
+    }
+
     // 1. Classic symmetric indefinite KKT / MNA saddle-point matrix:
     //    A = [[2, 1, 1], [1, 3, -1], [1, -1, 0]] (eigenvalues: two positive, one negative!)
     let mut coo_kkt = Coo::<f64, u32>::new(3, 3);
@@ -804,103 +902,6 @@ fn minres_solves_real_and_complex_indefinite_systems_and_enforces_all_safeguards
 
     // 3. Complex Hermitian indefinite systems (`Complex<f64>` and `Complex<f32>`), including
     //    zero-diagonal saddle rows!
-    fn check_complex_hermitian_indefinite<R>()
-    where
-        R: KernelReal + gemmstone_core::Coordinate,
-        Complex<R>: KernelScalar<Real = R>,
-    {
-        let n = 16usize;
-        let mut coo = Coo::<Complex<R>, u32>::new(n, n);
-        let mut spd_diag = Vec::with_capacity(n);
-        for i in 0..n {
-            // Alternating positive, negative, and zero diagonals!
-            let diag_re = match i % 4 {
-                0 => 4.5,
-                1 => -3.25,
-                2 => 2.75,
-                _ => 0.0,
-            };
-            if diag_re != 0.0 {
-                coo.push(i, i, Complex::from_cartesian(R::from_f64(diag_re), R::ZERO));
-            }
-            spd_diag.push(Complex::from_cartesian(
-                R::from_f64(diag_re.abs().max(1.0)),
-                R::ZERO,
-            ));
-            if i + 1 < n {
-                let off = Complex::from_cartesian(R::from_f64(-0.6), R::from_f64(0.45));
-                coo.push(i, i + 1, off);
-                coo.push(i + 1, i, off.conj());
-            }
-            if i + 3 < n {
-                let off2 = Complex::from_cartesian(R::from_f64(0.25), R::from_f64(-0.35));
-                coo.push(i, i + 3, off2);
-                coo.push(i + 3, i, off2.conj());
-            }
-        }
-        let (mat, _) = coo.compile_csc().unwrap();
-        let jac = JacobiPreconditioner::from_diagonal(&spd_diag).unwrap();
-        let x_true: Vec<Complex<R>> = (0..n)
-            .map(|i| {
-                Complex::from_cartesian(
-                    R::from_f64(0.5 * ((i % 7) as f64) - 1.5),
-                    R::from_f64(0.3 * ((i % 5) as f64) - 0.6),
-                )
-            })
-            .collect();
-        let mut b = vec![Complex::<R>::ZERO; n];
-        spmv(
-            mat.as_view(),
-            ConjTrans::NoTrans,
-            VectorView::from_slice(&x_true),
-            VectorViewMut::from_slice(&mut b),
-            Accum::Replace,
-            Complex::<R>::from_real(R::ONE),
-        )
-        .unwrap();
-
-        let rtol = if std::mem::size_of::<R>() == 4 {
-            R::from_f64(1e-4)
-        } else {
-            R::from_f64(1e-11)
-        };
-        let opts = IterativeOptions {
-            max_iterations: 200,
-            rtol,
-            atol: R::ZERO,
-            restart: 20,
-            ..IterativeOptions::default()
-        };
-        let mut x = vec![Complex::<R>::ZERO; n];
-        let mut buf = MemBuffer::new(Minres::scratch_req(&mat, &jac, Executor::Seq));
-        let out = Minres::solve_in_place(
-            &mat,
-            &jac,
-            VectorView::from_slice(&b),
-            VectorViewMut::from_slice(&mut x),
-            opts,
-            Executor::Seq,
-            MemStack::new(&mut buf),
-        )
-        .unwrap();
-        assert!(
-            out.is_converged(),
-            "Complex Hermitian indefinite Minres failed: {out:?}"
-        );
-        let err_tol = if std::mem::size_of::<R>() == 4 {
-            5e-3
-        } else {
-            1e-9
-        };
-        for i in 0..n {
-            assert!(
-                (x[i] - x_true[i]).abs().to_f64() < err_tol,
-                "mismatch at {i}: {:?} vs {:?}",
-                x[i],
-                x_true[i]
-            );
-        }
-    }
     check_complex_hermitian_indefinite::<f64>();
     check_complex_hermitian_indefinite::<f32>();
 

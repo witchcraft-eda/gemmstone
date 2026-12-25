@@ -71,6 +71,11 @@ impl<T> Col<T> {
     }
 
     /// Copy a strided vector after reserving the full output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::AllocationFailed`] if reserving storage for `view.len()` elements
+    /// fails.
     pub fn try_from_view(view: VectorView<'_, T>) -> Result<Self, ShapeError>
     where
         T: Clone,
@@ -92,6 +97,11 @@ impl<T> Col<T> {
     }
 
     /// Reuse existing capacity and leave the column intact if reservation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::AllocationFailed`] if reserving storage for `view.len()` elements
+    /// fails.
     pub fn try_resize_and_copy_from(&mut self, view: VectorView<'_, T>) -> Result<(), ShapeError>
     where
         T: Clone,
@@ -224,8 +234,11 @@ impl<T: KernelScalar> Col<T> {
         Self::try_zeros(n).expect("cannot allocate column")
     }
 
-    /// Allocate a zero-filled column, returning [`ShapeError::AllocationFailed`]
-    /// if the requested capacity cannot be reserved.
+    /// Allocate a zero-filled column of length `n`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::AllocationFailed`] if reserving storage for `n` elements fails.
     pub fn try_zeros(n: usize) -> Result<Self, ShapeError> {
         Ok(Self::from_vec(zeroed_buffer(n)?))
     }
@@ -236,8 +249,11 @@ impl<T: KernelScalar> Col<T> {
         Self::try_ones(n).expect("cannot allocate column")
     }
 
-    /// Allocate a column vector of length `n` filled with ones (`1`), returning
-    /// [`ShapeError::AllocationFailed`] if the capacity cannot be reserved.
+    /// Allocate a column vector of length `n` filled with ones (`1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::AllocationFailed`] if reserving storage for `n` elements fails.
     pub fn try_ones(n: usize) -> Result<Self, ShapeError> {
         let mut data = Vec::new();
         data.try_reserve_exact(n)
@@ -262,12 +278,24 @@ impl<T: KernelScalar> Col<T> {
 
     /// Sesquilinear inner product `xᴴ y = Σᵢ conj(xᵢ) yᵢ` accumulated via
     /// extended-range [`gemmstone_core::ProductAccumulator`] to avoid intermediate overflow and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.len() != other.len()`,
+    /// [`SolveError::NonFinite`] if any entry of `self` or `other` is non-finite, or
+    /// [`SolveError::OutOfRange`] if the accumulated sum overflows `T`.
     pub fn dot(&self, other: VectorView<'_, T>) -> Result<T, SolveError> {
         gemmstone_core::reduction::dot(self.view(), other, gemmstone_core::Accuracy::Extended)
     }
 
     /// Bilinear (unconjugated) inner product `xᵀ y = Σᵢ xᵢ yᵢ` accumulated via
     /// extended-range [`ProductAccumulator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `self.len() != other.len()`,
+    /// [`SolveError::NonFinite`] if any entry of `self` or `other` is non-finite, or
+    /// [`SolveError::OutOfRange`] if the accumulated sum overflows `T`.
     pub fn dot_unconj(&self, other: VectorView<'_, T>) -> Result<T, SolveError> {
         if self.len() != other.len() {
             return Err(SolveError::DimensionMismatch {
@@ -337,11 +365,23 @@ impl<T: KernelScalar> Col<T> {
     }
 
     /// Compute the Hermitian rank-1 outer product `self * otherᴴ`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `self.len() * other.len()` overflows `usize`,
+    /// [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn outer(&self, other: VectorView<'_, T>) -> Result<Mat<T>, ShapeError> {
         Mat::outer(self.view(), other)
     }
 
     /// Compute the unconjugated rank-1 outer product `self * otherᵀ`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `self.len() * other.len()` overflows `usize`,
+    /// [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn outer_unconj(&self, other: VectorView<'_, T>) -> Result<Mat<T>, ShapeError> {
         Mat::outer_unconj(self.view(), other)
     }

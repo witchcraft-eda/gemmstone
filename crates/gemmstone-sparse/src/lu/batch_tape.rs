@@ -115,6 +115,13 @@ impl BatchRefactorTape {
     /// Accepts any [`KernelScalar`] (`f32`, `f64`, `Complex<f32>`, `Complex<f64>`) and preserves
     /// every structural nonzero in `mat`'s sparsity pattern (including explicit zeros) so
     /// dynamically varying entries across batch lanes always have valid slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+    /// entry is NaN or infinite, [`SolveError`] if nominal LU factorization fails (e.g. singular
+    /// pivot or overflow), or [`SolveError`] wrapping [`StructureError::IndexOverflow`] if
+    /// dimensions or tape operation counts exceed `u32::MAX`.
     pub fn compile_from_sparse<T: KernelScalar, I: SparseIndex>(
         mat: CompressedView<'_, T, I>,
     ) -> Result<Self, SolveError> {
@@ -122,6 +129,13 @@ impl BatchRefactorTape {
     }
 
     /// Compile a branchless tape from a nominal sparse matrix with explicit [`LuOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.numeric` is invalid,
+    /// [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any entry
+    /// is NaN or infinite, [`SolveError`] if nominal LU factorization fails, or [`SolveError`]
+    /// wrapping [`StructureError::IndexOverflow`] if dimensions or tape counts exceed `u32::MAX`.
     pub fn compile_from_sparse_with_options<T: KernelScalar, I: SparseIndex>(
         mat: CompressedView<'_, T, I>,
         options: LuOptions,
@@ -139,6 +153,12 @@ impl BatchRefactorTape {
     /// Compile a branchless tape inheriting the exact BTF/AMD ordering, numerical pivot row
     /// permutation, and structural sparsity pattern of an already-factored [`SparseLu`] of any
     /// scalar type (`f32`, `f64`, `Complex<f32>`, `Complex<f64>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if `lu` is invalid, or [`SolveError`]
+    /// wrapping [`StructureError::IndexOverflow`] if matrix dimensions, slot count, or tape
+    /// operation counts exceed `u32::MAX`.
     pub fn compile_from_lu<T: KernelScalar, I: SparseIndex>(
         lu: &SparseLu<T, I>,
     ) -> Result<Self, SolveError> {
@@ -191,6 +211,13 @@ impl BatchRefactorTape {
     ///
     /// Structural slots are generated from all nonzero entries of `mat` (plus the diagonal) and
     /// their exact symbolic LU fill-in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+    /// entry is NaN or infinite, [`SolveError::singular`] if a zero or non-finite pivot occurs,
+    /// [`SolveError::OutOfRange`] if an elimination multiplier overflows, or [`SolveError`]
+    /// wrapping [`StructureError::IndexOverflow`] if dimensions or op counts exceed `u32::MAX`.
     pub fn compile_from_dense(mat: MatrixView<'_, f64>) -> Result<Self, SolveError> {
         let (nrows, ncols) = mat.shape();
         if nrows != ncols {
@@ -566,8 +593,11 @@ impl BatchRefactorTape {
 
     /// Pre-resolve every compressed entry offset of `pattern` to its tape slot index.
     ///
-    /// Fails with [`StructureError::PatternMismatch`] if `pattern` has mismatched dimensions or
-    /// contains an entry absent from the tape.
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern` does not match `self.nrows()`, or
+    /// [`SolveError`] wrapping [`StructureError::PatternMismatch`] if `pattern` contains an entry
+    /// absent from the tape.
     pub fn map_pattern_slots<I: SparseIndex>(
         &self,
         pattern: &CompressedPattern<I>,
@@ -606,6 +636,13 @@ impl BatchRefactorTape {
 
     /// Zero all tape slots for `lane` and scatter `mat_values` using a `pattern_slots` map from
     /// [`Self::map_pattern_slots`] into SoA buffer `slots` (`slots[slot * stride + lane]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern_slots.len() != mat_values.len()`,
+    /// `lane >= stride`, or `slots.len() < self.num_slots() * stride`; [`SolveError::OutOfRange`]
+    /// on size multiplication overflow; or [`SolveError`] wrapping
+    /// [`StructureError::PatternMismatch`] if a slot index exceeds `self.num_slots()`.
     pub fn scatter_compressed_lane(
         &self,
         pattern_slots: &[u32],
@@ -651,6 +688,13 @@ impl BatchRefactorTape {
 
     /// Scatter an entire batch of compressed value slices sharing `pattern_slots` into SoA
     /// `slots` (`slots[slot * stride + lane]`), zeroing fill-in slots automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_values.len()`, any lane's
+    /// value slice length differs from `pattern_slots.len()`, or `slots` is too short;
+    /// [`SolveError::OutOfRange`] on size overflow; or [`SolveError`] wrapping
+    /// [`StructureError::PatternMismatch`] if any slot index is out of range.
     pub fn scatter_compressed_batch(
         &self,
         pattern_slots: &[u32],
@@ -673,6 +717,11 @@ impl BatchRefactorTape {
 
     /// Permute original-order RHS vectors `rhs_orig[orig_r * stride + lane]` into pivoted order
     /// `rhs_piv[piv_r * stride + lane]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or either slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
     pub fn permute_rhs_soa(
         &self,
         rhs_orig: &[f64],
@@ -691,6 +740,11 @@ impl BatchRefactorTape {
 
     /// Unpermute pivoted-order solutions `sol_piv[piv_c * stride + lane]` back into original
     /// unknown order `sol_orig[orig_c * stride + lane]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or either slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
     pub fn unpermute_sol_soa(
         &self,
         sol_piv: &[f64],
@@ -709,6 +763,13 @@ impl BatchRefactorTape {
 
     /// Zero all tape slots for `lane` and scatter complex `mat_values` into planar-SoA buffers
     /// `(slots_re, slots_im)` (`slots_re[slot * stride + lane]`, `slots_im[slot * stride + lane]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern_slots.len() != mat_values.len()`,
+    /// `lane >= stride`, or `slots_re`/`slots_im` is shorter than `self.num_slots() * stride`;
+    /// [`SolveError::OutOfRange`] on size overflow; or [`SolveError`] wrapping
+    /// [`StructureError::PatternMismatch`] if a slot index is out of range.
     #[allow(clippy::too_many_arguments)]
     pub fn scatter_compressed_lane_complex(
         &self,
@@ -767,6 +828,13 @@ impl BatchRefactorTape {
     }
 
     /// Scatter a batch of complex compressed value slices into planar-SoA buffers `(slots_re, slots_im)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_values.len()`, any lane slice
+    /// length differs from `pattern_slots.len()`, or `slots_re`/`slots_im` is too short;
+    /// [`SolveError::OutOfRange`] on size overflow; or [`SolveError`] wrapping
+    /// [`StructureError::PatternMismatch`] if a slot index is out of range.
     pub fn scatter_compressed_batch_complex(
         &self,
         pattern_slots: &[u32],
@@ -799,6 +867,11 @@ impl BatchRefactorTape {
     }
 
     /// Permute planar-SoA complex RHS vectors `(rhs_orig_re, rhs_orig_im)` into pivoted order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
     #[allow(clippy::too_many_arguments)]
     pub fn permute_rhs_soa_complex(
         &self,
@@ -814,6 +887,11 @@ impl BatchRefactorTape {
     }
 
     /// Unpermute planar-SoA complex solutions `(sol_piv_re, sol_piv_im)` back into original order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
     #[allow(clippy::too_many_arguments)]
     pub fn unpermute_sol_soa_complex(
         &self,
@@ -831,6 +909,11 @@ impl BatchRefactorTape {
     /// Factor a single lane's compacted `slots` in place.
     ///
     /// Returns `Ok(false)` if any pivot drops below `min_pivot` or becomes non-finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()`.
     #[inline]
     pub fn factor_single(&self, slots: &mut [f64], min_pivot: f64) -> Result<bool, SolveError> {
         validate_min_pivot(min_pivot)?;
@@ -847,6 +930,12 @@ impl BatchRefactorTape {
     ///
     /// Returns `Ok(false)` if any diagonal pivot is below `min_pivot` or a solution entry is
     /// non-finite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()` or
+    /// `rhs_piv.len() < self.nrows()`.
     #[inline]
     pub fn solve_pivoted_single(
         &self,
@@ -871,6 +960,12 @@ impl BatchRefactorTape {
     }
 
     /// Factor a single lane's `slots` and solve `L U z = rhs_piv` in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()` or
+    /// `rhs_piv.len() < self.nrows()`.
     #[inline]
     pub fn factor_and_solve_pivoted_single(
         &self,
@@ -887,6 +982,12 @@ impl BatchRefactorTape {
     /// Solve `A x = rhs_orig` in original coordinates for a single lane using factored `slots`,
     /// writing the unpermuted solution to `sol_orig` with zero heap allocations for `n <= 256`
     /// (or any `n` via [`Self::solve_single_with_work`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()`,
+    /// `rhs_orig.len() != self.nrows()`, or `sol_orig.len() != self.nrows()`.
     pub fn solve_single(
         &self,
         slots: &[f64],
@@ -905,6 +1006,13 @@ impl BatchRefactorTape {
 
     /// Zero-allocation version of [`Self::solve_single`] using a caller-supplied `work` buffer
     /// of length `>= self.nrows()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()`,
+    /// `rhs_orig.len() != self.nrows()`, `sol_orig.len() != self.nrows()`, or
+    /// `work.len() < self.nrows()`.
     pub fn solve_single_with_work(
         &self,
         slots: &[f64],
@@ -963,6 +1071,13 @@ impl BatchRefactorTape {
     ///
     /// Writes per-lane pivot stability into `ok_lanes[0..batch_size]` and returns the count of
     /// stable lanes. Unstable lanes (`ok_lanes[t] == false`) should fall back to full pivoting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`,
+    /// `slots.len() < self.num_slots() * stride`, or `ok_lanes.len() < batch_size`, or
+    /// [`SolveError::OutOfRange`] on size overflow.
     pub fn factor_soa(
         &self,
         slots: &mut [f64],
@@ -1028,6 +1143,12 @@ impl BatchRefactorTape {
     ///
     /// Writes per-lane solve validity into `ok_lanes[0..batch_size]` and returns the count of
     /// valid lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `slots`, `rhs_piv`, or
+    /// `ok_lanes` is too short, or [`SolveError::OutOfRange`] on size overflow.
     pub fn solve_pivoted_soa(
         &self,
         slots: &[f64],
@@ -1105,6 +1226,12 @@ impl BatchRefactorTape {
     /// Each cache-line wide SIMD tile (`16` / `8` lanes) stays L1-resident across factorization,
     /// forward substitution, and back substitution. Writes per-lane validity into
     /// `ok_lanes[0..batch_size]` and returns the number of stable lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `slots`, `rhs_piv`, or
+    /// `ok_lanes` is too short, or [`SolveError::OutOfRange`] on size overflow.
     pub fn factor_and_solve_pivoted_soa(
         &self,
         slots: &mut [f64],
@@ -1200,6 +1327,13 @@ impl BatchRefactorTape {
 
     /// Zero and scatter one lane of `mat_values` into a zero-copy L1-slabbed `slots` buffer
     /// (`slab_idx * num_slots * SOA_SLAB_WIDTH + slot * SOA_SLAB_WIDTH + local_lane`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern_slots.len() != mat_values.len()`,
+    /// `lane >= batch_size`, or `slabs.len() < self.slab_slots_len(batch_size)`, or
+    /// [`SolveError`] wrapping [`StructureError::PatternMismatch`] if a slot index is out of
+    /// range.
     pub fn scatter_compressed_slab_lane(
         &self,
         pattern_slots: &[u32],
@@ -1254,6 +1388,13 @@ impl BatchRefactorTape {
 
     /// Zero and scatter one complex lane into zero-copy L1-slabbed planar buffers
     /// `(slabs_re, slabs_im)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern_slots.len() != mat_values.len()`,
+    /// `lane >= batch_size`, or `slabs_re`/`slabs_im` is shorter than
+    /// `self.slab_slots_len(batch_size)`, or [`SolveError`] wrapping
+    /// [`StructureError::PatternMismatch`] if a slot index is out of range.
     #[allow(clippy::too_many_arguments)]
     pub fn scatter_compressed_slab_lane_complex(
         &self,
@@ -1374,6 +1515,14 @@ impl BatchRefactorTape {
     /// Parallel `Executor::join` flat-SoA factorization producing bit-identical results to
     /// [`Self::factor_soa`] with zero heap allocations when `scratch` is pre-sized via
     /// [`Self::factor_soa_scratch_req`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride`,
+    /// `slots`, or `ok_lanes` is too small, [`SolveError::OutOfRange`] on size overflow, or
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::factor_soa_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn factor_soa_with_executor<'s>(
         &self,
@@ -1438,6 +1587,14 @@ impl BatchRefactorTape {
     /// Parallel `Executor::join` flat-SoA pivoted triangular solve producing bit-identical results
     /// to [`Self::solve_pivoted_soa`] with zero heap allocations when `scratch` is pre-sized via
     /// [`Self::solve_soa_scratch_req`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride`,
+    /// `slots`, `rhs_piv`, or `ok_lanes` is too small, [`SolveError::OutOfRange`] on size
+    /// overflow, or [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_soa_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn solve_pivoted_soa_with_executor<'s>(
         &self,
@@ -1495,6 +1652,14 @@ impl BatchRefactorTape {
 
     /// Parallel `Executor::join` fused flat-SoA factorization + pivoted triangular solve
     /// producing bit-identical results to [`Self::factor_and_solve_pivoted_soa`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride`,
+    /// `slots`, `rhs_piv`, or `ok_lanes` is too small, [`SolveError::OutOfRange`] on size
+    /// overflow, or [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::factor_and_solve_soa_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_pivoted_soa_with_executor<'s>(
         &self,
@@ -1569,6 +1734,12 @@ impl BatchRefactorTape {
 
     /// Zero-copy, zero-scratch parallel factorization on contiguous `SOA_SLAB_WIDTH`-wide
     /// L1-resident slabs (`slab_idx * num_slots * 16 + slot * 16 + local_lane`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, or [`SolveError::DimensionMismatch`] if
+    /// `ok_lanes.len() < batch_size` or `slabs_slots.len() < self.slab_slots_len(batch_size)`.
     pub fn factor_slabs_with_executor(
         &self,
         slabs_slots: &mut [f64],
@@ -1620,6 +1791,12 @@ impl BatchRefactorTape {
 
     /// Zero-copy, zero-scratch parallel fused factorization + pivoted solve on contiguous
     /// `SOA_SLAB_WIDTH`-wide L1-resident slabs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, or [`SolveError::DimensionMismatch`] if `ok_lanes`,
+    /// `slabs_slots`, or `slabs_rhs` is shorter than required for `batch_size`.
     pub fn factor_and_solve_slabs_with_executor(
         &self,
         slabs_slots: &mut [f64],
@@ -1682,6 +1859,12 @@ impl BatchRefactorTape {
     /// Factor `batch_size` complex matrices in place in planar-SoA layout
     /// (`slots_re[slot * stride + lane]`, `slots_im[slot * stride + lane]`) using 16/8-wide
     /// cache-line SIMD tiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `slots_re`/`slots_im` is too
+    /// short, or `ok_lanes.len() < batch_size`, or [`SolveError::OutOfRange`] on size overflow.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_soa_complex(
         &self,
@@ -1755,6 +1938,12 @@ impl BatchRefactorTape {
     }
 
     /// Solve `L U z = rhs_piv` in place for `batch_size` complex lanes in planar-SoA layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size` or any slot, RHS, or status
+    /// slice is too short, or [`SolveError::OutOfRange`] on size overflow.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_pivoted_soa_complex(
         &self,
@@ -1844,6 +2033,12 @@ impl BatchRefactorTape {
     }
 
     /// Fused planar-SoA complex factorization + pivoted triangular solve over `batch_size` lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size` or any slot, RHS, or status
+    /// slice is too short, or [`SolveError::OutOfRange`] on size overflow.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_pivoted_soa_complex(
         &self,
@@ -1950,6 +2145,14 @@ impl BatchRefactorTape {
 
     /// Parallel `Executor::join` planar-SoA complex factorization producing bit-identical results
     /// to [`Self::factor_soa_complex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride`,
+    /// `slots_re`/`slots_im`, or `ok_lanes` is too small, [`SolveError::OutOfRange`] on size
+    /// overflow, or [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::factor_soa_complex_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn factor_soa_complex_with_executor<'s>(
         &self,
@@ -2030,6 +2233,14 @@ impl BatchRefactorTape {
 
     /// Parallel `Executor::join` planar-SoA complex pivoted solve producing bit-identical results
     /// to [`Self::solve_pivoted_soa_complex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride` or
+    /// any slot, RHS, or status slice is too small, [`SolveError::OutOfRange`] on size overflow,
+    /// or [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_soa_complex_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn solve_pivoted_soa_complex_with_executor<'s>(
         &self,
@@ -2117,6 +2328,14 @@ impl BatchRefactorTape {
 
     /// Parallel `Executor::join` fused planar-SoA complex factorization + pivoted solve producing
     /// bit-identical results to [`Self::factor_and_solve_pivoted_soa_complex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, [`SolveError::DimensionMismatch`] if `stride` or
+    /// any slot, RHS, or status slice is too small, [`SolveError::OutOfRange`] on size overflow,
+    /// or [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::factor_and_solve_soa_complex_scratch_req`].
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_pivoted_soa_complex_with_executor<'s>(
         &self,
@@ -2233,6 +2452,12 @@ impl BatchRefactorTape {
 
     /// Zero-copy, zero-scratch parallel fused complex factorization + pivoted solve on contiguous
     /// `SOA_SLAB_WIDTH`-wide planar L1-resident slabs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `min_pivot` is negative or non-finite, or [`SolveError::DimensionMismatch`] if `ok_lanes`
+    /// or any planar slab slice is shorter than required for `batch_size`.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_slabs_complex_with_executor(
         &self,

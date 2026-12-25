@@ -1,3 +1,5 @@
+//! Integration tests for reusable dense factorization workspaces, error recovery, and empty inputs.
+
 use gemmstone_dense::{Executor::Seq, *};
 
 fn scratch() -> MemBuffer {
@@ -227,7 +229,7 @@ fn spectral_updates_reject_partial_decompositions() {
     let schur = schur.compute(diagonal.view(), (Seq, &mut b)).unwrap();
     assert_eq!(qz.finite_eigenvalues(0.).len(), 2);
     assert_eq!(eig.eigenvalues(), &[1e-200, 1e200]);
-    assert_eq!(schur.complex_eigenvalues()[1].re, 1e-200);
+    assert_eq!(schur.eigenvalues()[1].re, 1e-200);
 }
 
 #[test]

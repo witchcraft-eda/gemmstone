@@ -1,3 +1,6 @@
+//! Integration tests for `SpdSolver` method dispatch and `Coo` Dirichlet/eliminated system
+//! compilation.
+
 use gemmstone_core::{Accum, Complex, ConjTrans, Magnitude, SolveError, VectorView, VectorViewMut};
 use gemmstone_krylov::StoppingNorm;
 use gemmstone_sparse::{CompressedMat, Coo, SpdMethod, SpdSolver, SpdSolverOptions, spmv};

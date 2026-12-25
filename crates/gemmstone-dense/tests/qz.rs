@@ -1,12 +1,12 @@
 //! Comprehensive numerical tests for Generalized Schur (`GeneralizedSchur<T>` / `Qz<T>`)
 //! across `f32`, `f64`, `Complex<f32>`, and `Complex<f64>`, including backward residuals,
-//! `B = I` parity with `RealSchur`, and singular-`C` descriptor MNA circuit pencils.
+//! `B = I` parity with `Schur`, and singular-`C` descriptor MNA circuit pencils.
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::Zero;
 use gemmstone_dense::{
     Complex, Elementary, Executor, Float, GemmScalar, GeneralizedSchur, KernelScalar, Mat,
-    MatrixView, MemBuffer, MemStack, Qz, RealSchur,
+    MatrixView, MemBuffer, MemStack, Qz, Schur,
 };
 
 fn frob_norm<T: KernelScalar>(a: MatrixView<'_, T>) -> T::Real {
@@ -259,11 +259,11 @@ fn qz_matches_real_schur_when_b_is_identity() {
         let id = Mat::<f64>::identity(n);
         let qz = verify_qz_invariants(a.view(), id.view());
 
-        let mut sbuf = MemBuffer::new(RealSchur::<f64>::compute_scratch_req(n, Executor::Seq));
-        let schur = RealSchur::compute(a.view(), Executor::Seq, MemStack::new(&mut sbuf)).unwrap();
+        let mut sbuf = MemBuffer::new(Schur::<f64>::compute_scratch_req(n, Executor::Seq));
+        let schur = Schur::compute(a.view(), Executor::Seq, MemStack::new(&mut sbuf)).unwrap();
 
         let mut qz_eigs = qz.finite_eigenvalues(1e-12);
-        let mut rs_eigs = schur.complex_eigenvalues();
+        let mut rs_eigs = schur.eigenvalues();
         assert_eq!(qz_eigs.len(), n);
         assert_eq!(rs_eigs.len(), n);
 
@@ -281,7 +281,7 @@ fn qz_matches_real_schur_when_b_is_identity() {
             let err = (*e_qz - *e_rs).abs();
             assert!(
                 err < 1e-10,
-                "B=I QZ eigenvalue {e_qz:?} drifted from RealSchur {e_rs:?} (err={err})"
+                "B=I QZ eigenvalue {e_qz:?} drifted from Schur {e_rs:?} (err={err})"
             );
         }
     }

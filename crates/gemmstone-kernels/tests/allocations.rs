@@ -1,10 +1,10 @@
 //! Verify zero heap allocations in the `gemmstone-kernels` hot path (real, complex, and multi-lane).
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{Complex, Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack};
 use gemmstone_kernels::{
     Accum, HerkTrans, Side, SyrkTrans, gemm, gemm_scratch_req, herk, herk_scratch_req, syrk,
     syrk_scratch_req,
 };
-use gemmstone_scheduler::ThreadPool;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 

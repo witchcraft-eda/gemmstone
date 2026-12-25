@@ -1,7 +1,7 @@
 //! Canonical overflow- and subnormal-safe Householder reflectors (`LAPACK dlarfg / zlarfg`),
 //! rank-1 left/right reflector updates, and Compact-WY block transformations (`Q = I - Y T Y^H`).
 //!
-//! Shared across `Qr`, `ColPivQr`, `Svd` (bidiagonalization), `RealSchur` / `GeneralizedSchur`
+//! Shared across `Qr`, `ColPivQr`, `Svd` (bidiagonalization), `Schur` / `GeneralizedSchur`
 //! (Hessenberg reduction), and `HermitianEigen` (unitary tridiagonalization).
 use crate::error::SolveError;
 #[cfg(test)]
@@ -17,6 +17,11 @@ use gemmstone_kernels::{Accum, Conj, gemm, gemm_conj, gemm_scratch_req, panel::a
 ///
 /// Overwrites `x[0]` with `T::from_real(beta)` and `x[1..]` with `v[1..]`.
 /// Note that `Hᴴ = I − conj(τ) v vᴴ`.
+///
+/// # Errors
+/// Returns [`SolveError::NonFinite`] if `x` contains a non-finite entry, or
+/// [`SolveError::OutOfRange`] if computing the norm, `beta`, `tau`, or normalized reflector tail
+/// overflows or underflows out of representable range.
 pub fn householder_vector<T: KernelScalar>(
     mut x: VectorViewMut<'_, T>,
 ) -> Result<(T::Real, T), SolveError> {
@@ -95,6 +100,10 @@ pub fn householder_vector<T: KernelScalar>(
 
 /// Generate a Householder reflector on `mat[row_start..m, col]` in place, writing real `beta`
 /// to `mat[(row_start, col)]` and `v[1..]` to `mat[(row_start + 1)..m, col]`, returning `tau`.
+///
+/// # Errors
+/// Returns [`SolveError`] if `col` or `row_start..m` is out of bounds or if [`householder_vector`]
+/// fails.
 #[inline]
 pub fn householder_column<T: KernelScalar>(
     mat: MatrixViewMut<'_, T>,
@@ -112,6 +121,10 @@ pub fn householder_column<T: KernelScalar>(
 /// before and around [`householder_vector`], writing real `beta` into `mat[(row, col_start)]`
 /// and `v[1..]` into `mat[row, (col_start + 1)..n]` (with implicit `v[0] = 1`) such that
 /// `mat[row, col_start..n] (I − conj(τ) v vᴴ) = [β, 0, …, 0]`.
+///
+/// # Errors
+/// Returns [`SolveError`] if `row` or `col_start..n` is out of bounds or if [`householder_vector`]
+/// fails.
 pub fn householder_row_conj<T: KernelScalar>(
     mat: MatrixViewMut<'_, T>,
     row: usize,
@@ -177,6 +190,10 @@ fn check_reflector_tail(dim: usize, len: usize) -> Result<(), SolveError> {
 ///
 /// When `work.len() >= dst.ncols()`, uses a row-streaming loop that vectorizes across contiguous
 /// row-major slices; otherwise falls back seamlessly to a zero-scratch column-wise update.
+///
+/// # Errors
+/// Returns [`SolveError::DimensionMismatch`] if `v_tail.len() != dst.nrows().saturating_sub(1)`,
+/// or [`SolveError::NonFinite`] if an intermediate product or updated entry is non-finite.
 pub fn apply_householder_left<T: KernelScalar>(
     v_tail: VectorView<'_, T>,
     coeff: T,
@@ -311,6 +328,10 @@ pub fn apply_householder_left<T: KernelScalar>(
 
 /// Apply right rank-1 reflector `dst <- dst * (I - coeff * v * v^H)` in place, where
 /// `v = [1; v_tail]` (`dst.ncols() == 1 + v_tail.len()`).
+///
+/// # Errors
+/// Returns [`SolveError::DimensionMismatch`] if `v_tail.len() != dst.ncols().saturating_sub(1)`,
+/// or [`SolveError::NonFinite`] if an intermediate product or updated entry is non-finite.
 pub fn apply_householder_right<T: KernelScalar>(
     v_tail: VectorView<'_, T>,
     coeff: T,
@@ -377,6 +398,10 @@ pub fn wy_scratch_req<T: KernelScalar>(
 ///
 /// The panel needs at least `kb` rows and columns, `tau` needs `kb` coefficients
 /// and `t_buf` needs `kb * kb` entries. Sizes are checked before writing.
+///
+/// # Errors
+/// Returns [`SolveError::DimensionMismatch`] if `panel`, `tau`, or `t_buf` is smaller than
+/// required for `kb`, or [`SolveError::OutOfRange`] if `kb * kb` overflows `usize`.
 pub fn build_wy_t<T: KernelScalar>(
     panel: MatrixView<'_, T>,
     tau: &[T],
@@ -443,6 +468,10 @@ fn validate_wy_panel<T>(panel: MatrixView<'_, T>, tau: &[T], kb: usize) -> Resul
 /// Apply Compact-WY block reflector `Q_b^H = I - Y * T^H * Y^H` (`conj_trans == true`) or
 /// `Q_b = I - Y * T * Y^H` (`conj_trans == false`) from the left to `dst` (`rem_m × nc`),
 /// dispatching all block products through [`gemmstone_kernels::gemm`] / [`gemmstone_kernels::gemm_conj`] with `exec`.
+///
+/// # Errors
+/// Returns [`SolveError`] if `panel`, `tau`, or `dst` dimensions are incompatible, `stack` is
+/// smaller than [`wy_scratch_req`], execution is cancelled, or an underlying GEMM kernel fails.
 pub fn apply_wy_block_left<T: KernelScalar>(
     panel: MatrixView<'_, T>,
     tau: &[T],

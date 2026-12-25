@@ -1,7 +1,7 @@
 //! Production Scheduler, SME2 Governor, and Hardware Arbiter Benchmark Suite:
 //!   cargo bench -p gemmstone --bench scheduler_sme2_bench
 //!
-//! Benchmarks production `gemmstone::execution` (`WorkScheduler`, `Sme2Governor`,
+//! Benchmarks production `cauldrun-scheduler` (`WorkScheduler`, `Sme2Governor`,
 //! `HardwareArbiter`) together with `gemm_with_options` and `SparseLuWorkspace`:
 //!   1. Independent-matrix SME2 vs NEON vs Auto GEMM throughput across 1..=`fast_lanes`
 //!      concurrent `WorkScheduler` lanes (`f64` and `Complex<f64>`).
@@ -12,7 +12,7 @@
 //!      and `SparseLuWorkspace`.
 #![forbid(unsafe_code)]
 
-use gemmstone::execution::{
+use cauldrun_scheduler::{
     DispatchOptions, HardwareTopology, JobPriority, SchedulerPolicy, WorkScheduler,
 };
 use gemmstone::kernels::{
@@ -437,13 +437,8 @@ fn main() {
         for &lanes in &lane_sweep {
             let sme =
                 bench_concurrent_gemm_f64(&sched, lanes, n, GemmBackendPolicy::ForceSme2, iters);
-            let neon = bench_concurrent_gemm_f64(
-                &sched,
-                lanes,
-                n,
-                GemmBackendPolicy::ForcePortableNeon,
-                iters,
-            );
+            let neon =
+                bench_concurrent_gemm_f64(&sched, lanes, n, GemmBackendPolicy::ForceVector, iters);
             let auto = bench_concurrent_gemm_f64(&sched, lanes, n, GemmBackendPolicy::Auto, iters);
             println!(
                 "    lanes={lanes:2}: SME2={sme:6.1} GF/s | NEON={neon:6.1} GF/s | Auto(governed)={auto:6.1} GF/s"
@@ -457,13 +452,8 @@ fn main() {
         for &lanes in &lane_sweep {
             let sme =
                 bench_concurrent_gemm_c64(&sched, lanes, n, GemmBackendPolicy::ForceSme2, iters);
-            let neon = bench_concurrent_gemm_c64(
-                &sched,
-                lanes,
-                n,
-                GemmBackendPolicy::ForcePortableNeon,
-                iters,
-            );
+            let neon =
+                bench_concurrent_gemm_c64(&sched, lanes, n, GemmBackendPolicy::ForceVector, iters);
             println!("    lanes={lanes:2}: SME2={sme:6.1} GF/s | NEON={neon:6.1} GF/s");
         }
     }

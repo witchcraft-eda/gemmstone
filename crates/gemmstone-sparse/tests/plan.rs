@@ -1,3 +1,6 @@
+//! Integration tests for sparse solver workspaces, scratch preflight, cooperative cancellation,
+//! pattern validation, and option checking.
+
 use gemmstone_core::StructureError;
 use gemmstone_sparse::Factorization;
 use gemmstone_sparse::{Coo, RefactorStatus, SolveError, SparseLuWorkspace};
@@ -86,7 +89,7 @@ fn shared_plan_preflights_workspace_and_solves_transposed_blocks() {
 
 #[test]
 fn cancelled_scheduler_leaves_the_right_hand_side_untouched() {
-    use gemmstone_scheduler::{
+    use cauldrun_scheduler::{
         CancelToken, JobPriority, SchedulerPolicy, WorkScheduler, with_ambient_context,
     };
     use gemmstone_sparse::{ConjTrans, MatrixViewMut, MemBuffer, Scratch, StackReq};
@@ -323,7 +326,7 @@ fn same_nnz_different_coordinates_cannot_change_the_system() {
 
 #[test]
 fn lane_limits_preserve_cancellation_for_factorization() {
-    use gemmstone_scheduler::{
+    use cauldrun_scheduler::{
         CancelToken, JobPriority, SchedulerPolicy, WorkScheduler, with_ambient_context,
         with_lane_cap,
     };

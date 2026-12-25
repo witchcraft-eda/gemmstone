@@ -60,6 +60,11 @@ impl FlexibleCg {
     /// Solve `A * x = b` starting from the initial guess in `x` with an arbitrary variable or
     /// mixed-precision preconditioner callback `apply_precond(r_k, z_k, exec, stack)` and
     /// **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `rhs` or `x` has mismatched length, `options`
+    /// are invalid, tolerance scaling overflows, scratch is insufficient, execution is cancelled,
+    /// or `op.apply` / `apply_precond` fails.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_fn<'s, T, A, F>(
         op: &A,

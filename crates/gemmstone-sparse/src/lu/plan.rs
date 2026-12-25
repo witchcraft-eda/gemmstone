@@ -61,11 +61,21 @@ pub type SparseLuRef<'a, T, I = usize> = &'a SparseLu<T, I>;
 
 impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     /// Analyze a square CSC pattern using the default ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or [`SolveError`] if
+    /// symbolic analysis fails.
     pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         Self::analyze_with_options(pattern, LuOptions::default())
     }
 
     /// Analyze once. Reuse through [`Self::factor`] or share via [`Self::fork`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.numeric` is invalid, or
+    /// [`SolveError::NonSquare`] if `pattern` is not square.
     pub fn analyze_with_options(
         pattern: &CompressedPattern<I>,
         options: LuOptions,
@@ -77,6 +87,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     }
 
     /// Analyze a CSC matrix with value-aware matching before the first factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.numeric` is invalid,
+    /// [`SolveError::NonSquare`] if `view` is not square, or [`SolveError::NonFinite`] if any
+    /// entry is NaN or infinite.
     pub fn analyze_matrix(
         view: CompressedView<'_, T, I>,
         options: LuOptions,
@@ -106,6 +122,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     }
 
     /// Reuse an existing analysis with fresh numeric storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation.
     pub fn from_symbolic(
         symbolic: SymbolicLu<I>,
         options: NumericLuOptions,
@@ -137,6 +157,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     ///
     /// A rejected pattern or short fixed stack fails before changing the factors.
     /// Persistent factor storage can still grow on first use or repivoting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `view` does not match the analyzed
+    /// pattern, fixed scratch is insufficient, any entry is non-finite, or numerical factorization
+    /// encounters a singular pivot or numeric overflow.
     pub fn factor<'a, 'c>(
         &'a mut self,
         view: CompressedView<'_, T, I>,
@@ -153,6 +179,14 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     /// through pre-composed block and refactor-tape indices with **zero intermediate gather copy**
     /// and **zero heap allocations** on warm updates. When duplicate contributors exist, they are
     /// accumulated into a reused internal buffer with zero heap allocations on warm updates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::SymbolicMismatch`] if `map`
+    /// does not match the analyzed pattern, [`SolveError`] wrapping
+    /// [`StructureError::IndexOutOfBounds`] if `slots` is shorter than `map.min_source_len()`,
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or [`SolveError`] on
+    /// non-finite values, singular pivots, or numeric overflow.
     pub fn factor_slots<'a, 'c>(
         &'a mut self,
         slots: &[T],
@@ -312,6 +346,11 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
     ///
     /// Reuses existing internal factor buffer capacities when possible, avoiding heap allocations
     /// on warm resets during parameter or frequency sweeps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::SymbolicMismatch`] if `source` was built from a different
+    /// [`SymbolicLu`] plan, or [`SolveError::InvalidFactorization`] if `source` is invalid.
     pub fn reset_pivots_from(&mut self, source: &SparseLu<T, I>) -> Result<(), SolveError> {
         if !Arc::ptr_eq(&self.analysis.symbolic.plan, &source.analysis.symbolic.plan) {
             return Err(SolveError::SymbolicMismatch);
@@ -364,10 +403,16 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
             Scratch::Fixed(_) => symbolic.scalar_factor_scratch_req::<T>(exec),
             Scratch::Growable(_) => symbolic.factor_scratch_req::<T>(exec),
         };
-        scratch.try_as_stack(req)
+        scratch.try_as_stack(req).map_err(SolveError::from)
     }
 
     /// Analyze and factor a matrix with the default pivot policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view` is not square, [`SolveError::NonFinite`] if
+    /// any entry is NaN or infinite, or [`SolveError`] if factorization encounters a singular
+    /// pivot or numeric overflow.
     pub fn new(view: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         let sym = SymbolicLu::new(&view.to_pattern())?;
         Self::factor(
@@ -380,6 +425,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Factor an analyzed matrix. Clones of the ordering share all immutable arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `options` fails validation, `view` does
+    /// not match `symbolic`, fixed scratch is insufficient, any entry is non-finite, or numerical
+    /// factorization encounters a singular pivot or overflow.
     pub fn factor<'s>(
         view: CompressedView<'_, T, I>,
         symbolic: &SymbolicLu<I>,
@@ -413,6 +464,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
 
     /// Reuse this factor's storage. On failure the partially updated factor is dropped.
     /// Use a workspace to retain the buffers across failed attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `view` does not match the analyzed
+    /// pattern, fixed scratch is insufficient, any entry is non-finite, or refactorization
+    /// encounters a singular pivot or numeric overflow.
     pub fn refactor<'s>(
         mut self,
         view: CompressedView<'_, T, I>,
@@ -463,6 +520,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a block of right-hand sides (`A * X = rhs`), allocating the output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve(
         &self,
         rhs: crate::MatrixView<'_, T>,
@@ -471,6 +535,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a block of right-hand sides (`op(A) * X = rhs`), allocating the output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_trans(
         &self,
         mode: ConjTrans,
@@ -480,6 +551,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a vector (`A * x = rhs`), allocating the output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_vec(
         &self,
         rhs: crate::VectorView<'_, T>,
@@ -488,6 +566,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a vector (`op(A) * x = rhs`), allocating the output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_vec_trans(
         &self,
         mode: ConjTrans,
@@ -497,6 +582,14 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a matrix in place with checked scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.nrows() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -508,6 +601,14 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve a vector in place with checked scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_vec_in_place<'s>(
         &self,
         rhs: VectorViewMut<'_, T>,
@@ -524,6 +625,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Refine one solution against its original matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `original` does not match the analyzed
+    /// pattern, `rhs` or `sol` dimensions do not match, fixed scratch is smaller than
+    /// [`Self::refine_scratch_req`], factors are invalid, or inputs contain non-finite values.
     #[allow(clippy::too_many_arguments)]
     pub fn refine_in_place<'s>(
         &self,
@@ -546,6 +653,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Refine a forward, transpose or adjoint solution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `original` does not match the analyzed
+    /// pattern, `rhs` or `sol` dimensions do not match, fixed scratch is smaller than
+    /// [`Self::refine_scratch_req`], factors are invalid, or inputs contain non-finite values.
     #[allow(clippy::too_many_arguments)]
     pub fn refine_with_trans_in_place<'s>(
         &self,
@@ -593,6 +706,13 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     /// Estimate the reciprocal condition number given the original matrix 1-norm.
     /// For fixed scratch, include `symbolic().rcond_scratch_req::<T>(Executor::Seq)`
     /// when sizing the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InsufficientScratch`] if
+    /// fixed scratch is smaller than [`Self::rcond_scratch_req`],
+    /// [`SolveError::InvalidFactorization`] if factors are invalid, or [`SolveError`] if
+    /// `a_norm_1` is invalid or an internal solve overflows.
     pub fn estimate_rcond_1<'s>(
         &self,
         a_norm_1: T::Real,
@@ -608,11 +728,26 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
     }
 
     /// Solve into a separate output with temporary scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` length does not match
+    /// `self.nrows()`, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_into(&self, rhs: &[T], x: &mut [T]) -> Result<(), SolveError> {
         gemmstone_core::SolveWorkspace::growable(Executor::Seq).solve_into(self, rhs, x)
     }
 
     /// Solve a contiguous right-hand side with checked caller-provided scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_slice_in_place<'s>(
         &self,
         rhs: &mut [T],
@@ -640,6 +775,14 @@ where
 
     /// Solve `op(A) * Z = B` in place for a complex right-hand-side matrix `B` reusing real LU
     /// factors in a single pass over `L` and `U` with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.nrows() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is
+    /// smaller than [`Self::solve_complex_scratch_req`], [`SolveError::InvalidFactorization`] if
+    /// factors are invalid, [`SolveError::NonFinite`] if `rhs` is non-finite, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_complex_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, Complex<R>>,
@@ -657,6 +800,14 @@ where
 
     /// Solve `op(A) * z = b` in place for a complex right-hand-side vector `b` reusing real LU
     /// factors with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_complex_vec_in_place<'s>(
         &self,
         rhs: VectorViewMut<'_, Complex<R>>,
@@ -669,6 +820,14 @@ where
 
     /// Solve `op(A) * z = b` in place for a contiguous complex slice reusing real LU factors
     /// with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_complex_slice_in_place<'s>(
         &self,
         rhs: &mut [Complex<R>],

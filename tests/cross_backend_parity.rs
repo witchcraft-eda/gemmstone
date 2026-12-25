@@ -1,12 +1,11 @@
 //! Cross-backend parity (Scalar vs Vector vs MatrixUnit) and multi-lane determinism tests.
-#![cfg(all(feature = "dense", feature = "sparse", feature = "scheduler"))]
+#![cfg(all(feature = "dense", feature = "sparse"))]
 
+use cauldrun_scheduler::{SchedulerPolicy, WorkScheduler};
 use gemmstone::dense::{
     Cholesky, HermitianEigen, Lu, LuOptions, Mat, Qr, Svd, SvdJob, componentwise_backward_error,
 };
-use gemmstone::execution::{
-    KernelPreference, MatrixUnitGovernor, ParallelBackend, SchedulerPolicy, WorkScheduler,
-};
+use gemmstone::execution::{KernelPreference, MatrixUnitGovernor, ParallelBackend};
 use gemmstone::kernels::{
     GemmBackendPolicy, GemmDispatchOptions, HerkTrans, SyrkTrans, gemm_scratch_req,
     gemm_with_options, herk_scratch_req, herk_with_options, syrk_scratch_req, syrk_with_options,
@@ -160,7 +159,7 @@ fn blas3_cross_backend_parity_and_parallel_determinism() {
 
     let policies = [
         GemmBackendPolicy::ForceScalar,
-        GemmBackendPolicy::ForcePortableNeon,
+        GemmBackendPolicy::ForceVector,
         GemmBackendPolicy::Auto,
     ];
 

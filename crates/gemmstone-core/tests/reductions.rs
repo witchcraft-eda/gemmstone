@@ -1,3 +1,5 @@
+//! Integration tests for strided Hermitian dot products and overflow-safe Euclidean norms.
+
 use gemmstone_core::{
     Accuracy, Complex64, SolveError, VectorView,
     reduction::{dot, norm2},

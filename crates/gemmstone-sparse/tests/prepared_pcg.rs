@@ -1,3 +1,6 @@
+//! Integration tests for `MixedPcg` and `PreparedMixedPcg` preconditioner reuse, diagnostics,
+//! and matrix validation.
+
 use gemmstone_krylov::{IterativeOptions, IterativeOutcome, TerminationReason};
 use gemmstone_sparse::{
     Coo, MixedPcg, MixedPcgPreconditioner::*, SolveError, VectorView, VectorViewMut,

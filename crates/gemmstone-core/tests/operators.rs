@@ -1,3 +1,5 @@
+//! Integration tests for linear operators, preconditioners, combinators, and scratch policies.
+
 use gemmstone_core::{
     Accum, ConjTrans, Executor, LinOp, MatrixView, MatrixViewMut, MemBuffer, MemStack, Scratch,
     SolveError, StackReq, VectorView, VectorViewMut,
@@ -43,9 +45,12 @@ fn transpose_accepts_multiple_right_hand_sides() {
 fn fixed_and_growable_scratch_have_explicit_capacity_behavior() {
     let req = StackReq::new::<f64>(128);
     let mut buf = MemBuffer::new(StackReq::EMPTY);
+    let Err(err) = Scratch::Fixed(MemStack::new(&mut buf)).try_as_stack(req) else {
+        panic!("expected fixed scratch overflow error");
+    };
     assert!(matches!(
-        Scratch::Fixed(MemStack::new(&mut buf)).try_as_stack(req),
-        Err(SolveError::InsufficientScratch { .. })
+        SolveError::from(err),
+        SolveError::InsufficientScratch { .. }
     ));
     assert!(
         Scratch::Growable(&mut buf)

@@ -5,6 +5,12 @@ use gemmstone_core::StructureError;
 
 impl CompressedPattern<usize> {
     /// Square band with the specified number of lower and upper diagonals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if reserving pointer storage for `n` lanes fails
+    /// or dimensions overflow `usize`, or propagates any validation [`StructureError`] from
+    /// [`CompressedPattern::new`].
     pub fn banded(
         major: Major,
         n: usize,
@@ -30,6 +36,11 @@ impl CompressedPattern<usize> {
 impl CompressedMat<f64> {
     /// Assemble a scalar band in column order. Zero coefficients remain
     /// structural nonzeros. Pass the resulting view to sparse LU or QR.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`StructureError`] from [`CompressedPattern::banded`] (such as
+    /// [`StructureError::IndexOverflow`]).
     pub fn banded(
         n: usize,
         lower: usize,
@@ -49,6 +60,11 @@ impl CompressedMat<f64> {
 
 impl<const B: usize> BlockCsr<B> {
     /// A block tridiagonal chain, e.g. coupled cars or axial fluid cells.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`StructureError`] from [`CompressedPattern::banded`] or [`BlockCsr::zeros`]
+    /// (such as [`StructureError::IndexOverflow`] when `B == 0` or `n * B` overflows `usize`).
     pub fn tridiagonal(
         n: usize,
         mut block: impl FnMut(usize, usize) -> [[f64; B]; B],
@@ -65,6 +81,12 @@ impl<const B: usize> BlockCsr<B> {
 
     /// One-shot pivoted solve. Chains use a compact band, other patterns
     /// use sparse LU. For repeated updates use the corresponding workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SolveError::NonSquare`] if the block pattern is not square, or propagates
+    /// [`crate::SolveError`] from band LU or sparse LU factorization (such as non-finite inputs,
+    /// zero pivots, out-of-range values, or CSC expansion overflow).
     pub fn factor(&self) -> Result<crate::BlockFactor, crate::SolveError> {
         crate::BlockFactor::new(self)
     }

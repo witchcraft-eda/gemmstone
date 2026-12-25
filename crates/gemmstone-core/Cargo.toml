@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["linear-algebra", "matrix", "views", "numerical"]
 description = "Matrix views, kernel scalar contracts, operators, solve errors, refinement and execution policies"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 
@@ -18,6 +21,7 @@ default = []
 serde = ["broomstick-complex/serde", "dep:serde"]
 
 [dependencies]
+cauldrun-core.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
 dyn-stack.workspace = true

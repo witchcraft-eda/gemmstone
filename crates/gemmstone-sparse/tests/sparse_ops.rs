@@ -1,15 +1,15 @@
 //! Tests for first-class compressed sparse matrix operations, parallel CSR SpMV,
 //! MC64 weighted analysis without BTF (including retained equilibration scales),
 //! `PatternValues` `LinOp` integration, and flat COLAMD `SparseQr`.
+use cauldrun_scheduler::{
+    CancelToken, HardwareTopology, JobPriority, SchedulerPolicy, WorkScheduler,
+    with_ambient_context,
+};
 use gemmstone_core::{
     Accum, Complex, ConjTrans, Executor, IdentityPreconditioner, Major, MemBuffer, MemStack,
     NumericError, SolveError, StructureError, VectorView, VectorViewMut,
 };
 use gemmstone_krylov::{Cg, IterativeOptions};
-use gemmstone_scheduler::{
-    CancelToken, HardwareTopology, JobPriority, SchedulerPolicy, WorkScheduler,
-    with_ambient_context,
-};
 use gemmstone_sparse::{
     CompressedMat, CompressedPattern, Coo, LuOptions, Mat, Ordering, PatternBuilder, SparseLu,
     SparseQr, SymbolicLu, SymbolicLuOptions, spmv, spmv_with_executor,

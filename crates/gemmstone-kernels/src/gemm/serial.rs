@@ -119,7 +119,7 @@ pub(super) fn execute_real<A: PackInto<S>, B: PackInto<S>, S: NativeScalar>(
     stack: &mut MemStack,
 ) {
     let try_native = match backend {
-        GemmBackendPolicy::ForceScalar | GemmBackendPolicy::ForcePortableNeon => false,
+        GemmBackendPolicy::ForceScalar | GemmBackendPolicy::ForceVector => false,
         GemmBackendPolicy::ForceSme2 => true,
         GemmBackendPolicy::Auto => {
             left.nrows() >= 16

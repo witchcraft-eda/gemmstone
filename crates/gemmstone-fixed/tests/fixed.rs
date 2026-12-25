@@ -1,3 +1,6 @@
+//! Integration tests verifying fixed-size LU rejects mismatched workspace and vector dimensions
+//! before modifying output buffers.
+
 use gemmstone_fixed::{Lu, SolveError};
 #[test]
 fn reject_mismatched_workspace_and_vectors_before_writing() {

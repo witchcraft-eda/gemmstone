@@ -219,7 +219,7 @@ fn check_real_schur_canonical<R: KernelReal>(a: &Mat<R>) {
     let n = a.nrows();
     let schur = Schur::new(a.view()).unwrap();
     let t = schur.t();
-    let eigs = schur.complex_eigenvalues();
+    let eigs = schur.eigenvalues();
     assert_eq!(eigs.len(), n);
 
     let mut i = 0;
@@ -1123,11 +1123,7 @@ fn higham_test_matrix_toolbox_dense_suite() {
             );
             check_real_schur_canonical(&case.mat);
             if case.name == "clement(32)" {
-                let mut eigs: Vec<f64> = schur
-                    .complex_eigenvalues()
-                    .into_iter()
-                    .map(|c| c.re)
-                    .collect();
+                let mut eigs: Vec<f64> = schur.eigenvalues().into_iter().map(|c| c.re).collect();
                 eigs.sort_by(f64::total_cmp);
                 let expected: Vec<f64> =
                     (0..n).map(|k| -((n - 1) as f64) + 2.0 * k as f64).collect();

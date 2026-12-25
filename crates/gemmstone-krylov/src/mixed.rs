@@ -127,6 +127,11 @@ impl<P, D: DiagonalScaling> MixedPrecisionPreconditioner<P, D> {
     /// `inv_sqrt_diag[i] = d_i^{-1/2} > 0`.
     ///
     /// Validates that `inv_sqrt_diag` has length `inner.dim()` and strictly positive finite entries.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::DimensionMismatch`] if `inv_sqrt_diag` length differs from
+    /// `inner.dim()`, [`SolveError::NonFinite`] if any entry is non-finite, or
+    /// [`SolveError::not_positive_definite`] if any entry is non-positive.
     pub fn with_diagonal_scaling<N: KernelScalar>(
         inner: P,
         inv_sqrt_diag: D,

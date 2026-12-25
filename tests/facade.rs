@@ -189,9 +189,8 @@ fn facade_sparse_lu_solve() {
 #[cfg(all(feature = "dense", feature = "sparse"))]
 #[test]
 fn batched_multi_rhs_sparse_and_dense_solves_match_single_vector_bit_identically() {
+    use cauldrun_scheduler::Sme2Governor;
     use gemmstone::dense::{ConjTrans, Lu, Mat};
-    #[cfg(feature = "scheduler")]
-    use gemmstone::execution::Sme2Governor;
     use gemmstone::sparse::{Coo, LuOptions, Ordering, SparseLu, SymbolicLu};
     use gemmstone::{Complex, MatrixViewMut};
 
@@ -245,7 +244,6 @@ fn batched_multi_rhs_sparse_and_dense_solves_match_single_vector_bit_identically
         MemStack::new(&mut rbuf),
     )
     .unwrap();
-    #[cfg(feature = "scheduler")]
     let before = Sme2Governor::global().stats().sme2_batched;
     for trans in [ConjTrans::NoTrans, ConjTrans::Trans] {
         let mut rhs_batch = vec![0.0_f64; n * nrhs];
@@ -280,7 +278,6 @@ fn batched_multi_rhs_sparse_and_dense_solves_match_single_vector_bit_identically
             }
         }
     }
-    #[cfg(feature = "scheduler")]
     assert!(Sme2Governor::global().stats().sme2_batched > before);
 
     // Complex<f64> batched vs single-vector bit-identical parity across NoTrans and ConjTrans
@@ -616,11 +613,6 @@ fn facade_root_core_enums_and_complex_ergonomics() {
 #[cfg(feature = "kernels")]
 #[test]
 fn facade_root_gemm_and_error_reexports() {
-    // Both `gemmstone::kernels::gemm(...)` function and `gemmstone::kernels::*` module namespace work simultaneously.
-    let _ = gemmstone::kernels::Accum::Replace;
-    let _ = gemmstone::kernels::gemm_with_options::<f64>;
-    let _ = gemmstone::kernels::gemm_conj_with_options::<f64>;
-
     use gemmstone::kernels::{
         Conj, GemmShape, MixedInput, gemm, gemm_conj, gemm_field_scratch_req,
         gemm_field_scratch_req_with_shape, gemm_field_slice, gemm_field_slice_with_shape,
@@ -629,6 +621,11 @@ fn facade_root_gemm_and_error_reexports() {
     use gemmstone::{
         Accum, MatrixView, MatrixViewMut, RefinementReport, RefinementStatus, SolveError,
     };
+
+    // Both `gemmstone::kernels::gemm(...)` function and `gemmstone::kernels::*` module namespace work simultaneously.
+    let _ = gemmstone::kernels::Accum::Replace;
+    let _ = gemmstone::kernels::gemm_with_options::<f64>;
+    let _ = gemmstone::kernels::gemm_conj_with_options::<f64>;
 
     let _ = (SolveError::singular(0), RefinementStatus::Converged);
     let _rep = RefinementReport {
@@ -734,36 +731,20 @@ fn facade_complex_zero_copy_views() {
     assert_eq!(mv[(0, 1)], Complex::new(3.0, -4.0));
 }
 
-#[cfg(feature = "scheduler")]
 #[test]
-fn facade_exports_parallel_backend_and_interactive_lease_primitives() {
-    let _ = gemmstone::execution::DEFAULT_INTERACTIVE_LEASE_TTL_MS;
+fn facade_interoperates_with_cauldrun_parallel_backend() {
+    use cauldrun_scheduler::ThreadPool;
     use gemmstone::execution::ParallelBackend;
-    use gemmstone::execution::{
-        DEFAULT_INTERACTIVE_LEASE_TTL_MS, HardwareArbiter, InteractiveLease, InteractiveLeaseGuard,
-        SchedulerPolicy, ThreadPool,
-    };
     use gemmstone::{Executor, MemBuffer, MemStack, StackReq};
-    use std::time::Duration;
-
-    const { assert!(DEFAULT_INTERACTIVE_LEASE_TTL_MS >= 100) };
-    let arbiter = HardwareArbiter::with_policy(SchedulerPolicy::default_for_host().clone());
-    let guard: InteractiveLeaseGuard<'_> = arbiter.acquire_interactive_lease(
-        "facade-client",
-        Duration::from_millis(DEFAULT_INTERACTIVE_LEASE_TTL_MS),
-    );
-    assert!(arbiter.is_interactive_lease_active());
-    let leases: Vec<InteractiveLease> = arbiter.active_interactive_leases();
-    assert_eq!(leases.len(), 1);
-    assert_eq!(leases[0].client_id, "facade-client");
-    drop(guard);
-    assert!(!arbiter.is_interactive_lease_active());
 
     let pool = ThreadPool::new(2);
     let backend: &dyn ParallelBackend = &pool;
     let exec = Executor::from_backend(backend);
+
     assert_eq!(exec.lanes(), 2);
+
     let mut buf = MemBuffer::new(exec.fission_scratch_req(StackReq::new::<u64>(8)));
     let (l, r) = exec.join(MemStack::new(&mut buf), |_, _| 21usize, |_, _| 21usize);
+
     assert_eq!(l + r, 42);
 }

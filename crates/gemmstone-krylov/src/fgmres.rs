@@ -85,6 +85,11 @@ impl Fgmres {
 
     /// Solve `A * x = b` with an arbitrary variable / `FP32` right-preconditioner callback
     /// `apply_precond(v_j, z_j, exec, stack)`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `rhs` or `x` has mismatched length, `options`
+    /// (including `restart`) are invalid, tolerance scaling overflows, scratch is insufficient,
+    /// execution is cancelled, or `op.apply` / `apply_precond` fails.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_fn<'s, T, A, F>(
         op: &A,

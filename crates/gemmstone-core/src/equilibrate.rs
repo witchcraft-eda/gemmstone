@@ -34,24 +34,48 @@ fn range_error(e: RangeError) -> SolveError {
 }
 
 /// Divide a real value without losing a nonzero component.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if an input or quotient is non-finite, or
+/// [`SolveError::OutOfRange`] if `divisor` is zero, the quotient overflows, or a nonzero value
+/// underflows to zero.
 #[inline]
 pub fn checked_div_real<R: KernelReal>(value: R, divisor: R) -> Result<R, SolveError> {
     checked::div(value, divisor, Underflow::RejectZero).map_err(range_error)
 }
 
 /// Divide by a real scale, rejecting lost solution components.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if an input or quotient is non-finite, or
+/// [`SolveError::OutOfRange`] if `divisor` is zero, the quotient overflows, or a nonzero component
+/// underflows or loses subnormal precision.
 #[inline]
 pub fn checked_div_scale<T: KernelScalar>(value: T, divisor: T::Real) -> Result<T, SolveError> {
     checked::div(value, divisor, Underflow::CheckPrecision).map_err(range_error)
 }
 
 /// Multiply by a real scale, preserving exactly representable subnormals.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if an input or product is non-finite, or
+/// [`SolveError::OutOfRange`] if the product overflows or a nonzero component underflows or loses
+/// subnormal precision.
 #[inline]
 pub fn checked_mul_scale<T: KernelScalar>(value: T, factor: T::Real) -> Result<T, SolveError> {
     checked::mul(value, factor, Underflow::CheckPrecision).map_err(range_error)
 }
 
 /// Compute `value * factor / divisor` without overflowing the scale ratio.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if an input or result is non-finite, or
+/// [`SolveError::OutOfRange`] if `divisor` is zero, the result overflows, or a nonzero component
+/// underflows or loses subnormal precision.
 #[inline]
 pub fn rescale_field<T: KernelScalar>(
     value: T,
@@ -62,6 +86,12 @@ pub fn rescale_field<T: KernelScalar>(
 }
 
 /// Divide by a triangular pivot, rejecting lost solution components.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if an input or quotient is non-finite, or
+/// [`SolveError::OutOfRange`] if `divisor` is zero, the quotient overflows, or a nonzero component
+/// underflows or loses precision.
 #[inline]
 pub fn checked_div_field<T: KernelScalar>(value: T, divisor: T) -> Result<T, SolveError> {
     checked::validate_quotient(value, divisor, KernelScalar::div_fast(value, divisor))
@@ -70,6 +100,11 @@ pub fn checked_div_field<T: KernelScalar>(value: T, divisor: T) -> Result<T, Sol
 
 /// Divide a matrix entry or factor by a positive real scale, rejecting overflow/NaN while
 /// allowing harmless underflow of tiny off-diagonal entries to zero.
+///
+/// # Errors
+///
+/// Returns [`SolveError::OutOfRange`] if the quotient is non-finite (for example, due to division
+/// by zero, non-finite inputs, or overflow).
 #[inline]
 pub fn div_entry_scale<T: KernelScalar>(value: T, divisor: T::Real) -> Result<T, SolveError> {
     let result = KernelScalar::div_fast(value, T::from_real(divisor));
@@ -82,6 +117,11 @@ pub fn div_entry_scale<T: KernelScalar>(value: T, divisor: T::Real) -> Result<T,
 
 /// Divide a matrix entry or multiplier by a nonzero pivot, rejecting overflow/NaN while
 /// allowing harmless underflow of negligible entries to zero.
+///
+/// # Errors
+///
+/// Returns [`SolveError::OutOfRange`] if the quotient is non-finite (for example, due to division
+/// by zero, non-finite inputs, or overflow).
 #[inline]
 pub fn div_entry_field<T: KernelScalar>(value: T, divisor: T) -> Result<T, SolveError> {
     let result = KernelScalar::div_fast(value, divisor);
@@ -161,6 +201,11 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Construct a validated caller-supplied [`Equilibration`] (`D_r`, `D_c`), rejecting any
     /// non-finite or non-positive scale entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if any scale is non-finite, or
+    /// [`SolveError::InvalidOption`] if any scale is zero or negative.
     pub fn from_scales(row_scales: Vec<R>, col_scales: Vec<R>) -> Result<Self, SolveError> {
         let eq = Self {
             row_scales,
@@ -172,6 +217,12 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Validate dimensions and verify that every row and column scale is finite and strictly
     /// positive (`> 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `row_scales.len() != nrows` or
+    /// `col_scales.len() != ncols`, [`SolveError::NonFinite`] if any scale is non-finite, or
+    /// [`SolveError::InvalidOption`] if any scale is zero or negative.
     pub fn validate(&self, nrows: usize, ncols: usize) -> Result<(), SolveError> {
         if self.row_scales.len() != nrows {
             return Err(SolveError::DimensionMismatch {
@@ -201,6 +252,12 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Apply this equilibration `A <- D_r^{-1} A D_c^{-1}` in place after validating scales and
     /// matrix finiteness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::InvalidOption`] if scale
+    /// validation fails, [`SolveError::NonFinite`] if any scale or matrix entry is non-finite, or
+    /// [`SolveError::OutOfRange`] if scaling an entry overflows.
     pub fn apply_to_matrix<T: KernelScalar<Real = R>>(
         &self,
         mut mat: MatrixViewMut<'_, T>,
@@ -222,6 +279,14 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Core damped (`sqrt`) multi-pass Ruiz equilibration in place, returning `Ok(had_underflow)`
     /// (`true` iff any nonzero matrix entry underflowed to `0` during scaling).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `row_scales` or `col_scales` does not match
+    /// `mat`'s dimensions, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::Numeric`] (with `NumericError::Singular`) if any row or column is identically
+    /// zero, or [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or
+    /// underflows to zero.
     pub fn compute_and_apply_tracked_into<T: KernelScalar<Real = R>>(
         mut mat: MatrixViewMut<'_, T>,
         row_scales: &mut [R],
@@ -410,6 +475,14 @@ impl<R: KernelReal> Equilibration<R> {
     /// Compute row and column equilibration scales via damped (`sqrt`) multi-pass Ruiz scaling
     /// and apply `D_r^{-1} A D_c^{-1}` in place, writing scales into caller-provided buffers
     /// with **zero heap allocation**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `row_scales` or `col_scales` does not match
+    /// `mat`'s dimensions, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::Numeric`] (with `NumericError::Singular`) if any row or column is identically
+    /// zero, or [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or
+    /// underflows to zero.
     pub fn compute_and_apply_into<T: KernelScalar<Real = R>>(
         mat: MatrixViewMut<'_, T>,
         row_scales: &mut [R],
@@ -421,6 +494,14 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Reuse `self`'s internal `row_scales` and `col_scales` buffers to equilibrate `mat` in place
     /// with **zero heap allocations** whenever capacities are `>= (mat.nrows(), mat.ncols())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if reserving scale storage fails, [`SolveError::NonFinite`]
+    /// if `mat` contains a non-finite entry, [`SolveError::Numeric`] (with
+    /// `NumericError::Singular`) if any row or column is identically zero, or
+    /// [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or underflows to
+    /// zero.
     pub fn compute_and_apply_reuse<T: KernelScalar<Real = R>>(
         &mut self,
         mat: MatrixViewMut<'_, T>,
@@ -444,6 +525,14 @@ impl<R: KernelReal> Equilibration<R> {
     }
 
     /// Reuse `self`'s buffers with explicit `max_sweeps` and return `Ok(had_underflow)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if reserving scale storage fails, [`SolveError::NonFinite`]
+    /// if `mat` contains a non-finite entry, [`SolveError::Numeric`] (with
+    /// `NumericError::Singular`) if any row or column is identically zero, or
+    /// [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or underflows to
+    /// zero.
     pub fn compute_and_apply_tracked_reuse<T: KernelScalar<Real = R>>(
         &mut self,
         mat: MatrixViewMut<'_, T>,
@@ -460,6 +549,14 @@ impl<R: KernelReal> Equilibration<R> {
     }
 
     /// Compute row and column equilibration scales and apply `D_r^{-1} A D_c^{-1}` in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if allocating scale storage fails, [`SolveError::NonFinite`]
+    /// if `mat` contains a non-finite entry, [`SolveError::Numeric`] (with
+    /// `NumericError::Singular`) if any row or column is identically zero, or
+    /// [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or underflows to
+    /// zero.
     pub fn compute_and_apply<T: KernelScalar<Real = R>>(
         mat: MatrixViewMut<'_, T>,
     ) -> Result<Self, SolveError> {
@@ -470,6 +567,14 @@ impl<R: KernelReal> Equilibration<R> {
 
     /// Compute equilibration scales without modifying `mat`, reusing `self`'s buffers with
     /// **zero heap allocations** whenever capacities are `>= (mat.nrows(), mat.ncols())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if reserving scale storage fails, [`SolveError::NonFinite`]
+    /// if `mat` contains a non-finite entry, [`SolveError::Numeric`] (with
+    /// `NumericError::Singular`) if any row or column is identically zero, or
+    /// [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or underflows to
+    /// zero.
     pub fn compute_into<T: KernelScalar<Real = R>>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -611,6 +716,14 @@ impl<R: KernelReal> Equilibration<R> {
     }
 
     /// Compute equilibration scales without modifying `mat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if allocating scale storage fails, [`SolveError::NonFinite`]
+    /// if `mat` contains a non-finite entry, [`SolveError::Numeric`] (with
+    /// `NumericError::Singular`) if any row or column is identically zero, or
+    /// [`SolveError::OutOfRange`] if a scale factor or scaled entry overflows or underflows to
+    /// zero.
     pub fn compute<T: KernelScalar<Real = R>>(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         let mut eq = Self::empty();
         eq.compute_into(mat)?;

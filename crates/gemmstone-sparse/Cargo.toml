@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["sparse", "linear-algebra", "lu", "cholesky", "amg"]
 description = "Standalone sparse matrices, pattern-locked stamping, reusable KLU-style sparse LU, and Krylov solvers"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 
@@ -28,6 +31,6 @@ gemmstone-kernels = { workspace = true, default-features = false }
 serde = { workspace = true, optional = true, features = ["derive"] }
 
 [dev-dependencies]
-gemmstone-scheduler.workspace = true
+cauldrun-scheduler.workspace = true
 gemmstone-dense = { workspace = true, default-features = false }
 serde_json.workspace = true

@@ -15,6 +15,11 @@ use crate::{
 const MAX_HIGHAM_ITERS: usize = 5;
 
 /// Compute the induced matrix 1-norm `‖A‖₁ = max_j Σᵢ |A[i, j]|`.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if any entry of `mat` is non-finite, or
+/// [`SolveError::OutOfRange`] if a column absolute sum overflows `T::Real`.
 pub fn matrix_norm_1<T: KernelScalar>(mat: MatrixView<'_, T>) -> Result<T::Real, SolveError> {
     let (m, n) = mat.shape();
     if m == 0 || n == 0 {
@@ -42,6 +47,12 @@ pub fn matrix_norm_1<T: KernelScalar>(mat: MatrixView<'_, T>) -> Result<T::Real,
 
 /// Compute the induced 1-norm `‖A‖₁` of a symmetric or Hermitian matrix reading **only**
 /// the specified triangle `side` (mirroring off-diagonal magnitudes `|A[i, j]|`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+/// accessed diagonal real part or off-diagonal entry is non-finite, or [`SolveError::OutOfRange`]
+/// if a column absolute sum overflows `T::Real`.
 pub fn matrix_hermitian_norm_1<T: KernelScalar>(
     mat: MatrixView<'_, T>,
     side: Side,
@@ -116,6 +127,14 @@ pub fn rcond_estimate_scratch_req<T: KernelScalar>(n: usize, solve_vec_req: Stac
 /// `A^H * x = v` (`ConjTrans::ConjTrans`) in place inside `v`.
 /// If `a_norm_1 == 0` or any linear solve overflows/encounters a singular pivot,
 /// returns `Ok(0.0)` directly without failing.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if `a_norm_1` is non-finite, [`SolveError::InvalidOption`] if
+/// `a_norm_1 < 0`, [`SolveError::InsufficientScratch`] if `stack` cannot satisfy
+/// [`rcond_estimate_scratch_req`], [`SolveError::OutOfRange`] if `n` cannot be represented in
+/// `T::Real`, or any non-singular, non-overflow [`SolveError`] (such as [`SolveError::Cancelled`])
+/// returned by `solve_op`.
 pub fn estimate_rcond_1_with<T, F>(
     n: usize,
     a_norm_1: T::Real,

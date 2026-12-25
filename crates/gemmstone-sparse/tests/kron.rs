@@ -1,3 +1,6 @@
+//! Integration tests for `KronWorkspace` Schur complement condensation, RHS reduction, and
+//! interior solution recovery.
+
 use gemmstone_dense::{Col, Lu};
 use gemmstone_sparse::{Coo, KronWorkspace, SolveError};
 #[test]

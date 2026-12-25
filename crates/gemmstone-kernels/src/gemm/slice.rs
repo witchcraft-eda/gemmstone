@@ -32,6 +32,12 @@ pub fn gemm_field_scratch_req_with_shape<T: KernelScalar>(
 ///
 /// Dimensions are ordered `(rows = m, depth = k, cols = n)` so `a` is `m × k`, `b` is `k × n`,
 /// and `c` is `m × n`. See [`gemm_field_slice_with_shape`] for the self-describing [`GemmShape`] form.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::DimensionOverflow`] if `m * k`, `k * n`, or `m * n` overflows `usize`,
+/// [`ShapeError::LengthMismatch`] if `a`, `b`, or `c` has fewer than `m * k`, `k * n`, or `m * n`
+/// elements respectively, or [`ShapeError::Layout`] if the row-major strides overflow `isize`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_field_slice<T: KernelScalar>(
     a: &[T],
@@ -78,6 +84,11 @@ pub fn gemm_field_slice<T: KernelScalar>(
 }
 
 /// Like [`gemm_field_slice`], taking an explicit [`GemmShape`] (`C (m × n) <- alpha * A (m × k) * B (k × n)`).
+///
+/// # Errors
+///
+/// Returns [`ShapeError::DimensionOverflow`], [`ShapeError::LengthMismatch`], or
+/// [`ShapeError::Layout`] under the same conditions as [`gemm_field_slice`].
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn gemm_field_slice_with_shape<T: KernelScalar>(

@@ -29,7 +29,7 @@ fn check_real_parity_f64(m: usize, k: usize, n: usize, accum: Accum, alpha: f64)
 
     for (dst, policy) in [
         (&mut c_scalar, GemmBackendPolicy::ForceScalar),
-        (&mut c_neon, GemmBackendPolicy::ForcePortableNeon),
+        (&mut c_neon, GemmBackendPolicy::ForceVector),
         (&mut c_auto, GemmBackendPolicy::Auto),
     ] {
         gemm_with_options(
@@ -85,7 +85,7 @@ fn check_real_parity_f32(m: usize, k: usize, n: usize, accum: Accum, alpha: f32)
 
     for (dst, policy) in [
         (&mut c_scalar, GemmBackendPolicy::ForceScalar),
-        (&mut c_neon, GemmBackendPolicy::ForcePortableNeon),
+        (&mut c_neon, GemmBackendPolicy::ForceVector),
         (&mut c_auto, GemmBackendPolicy::Auto),
     ] {
         gemm_with_options(
@@ -153,7 +153,7 @@ fn check_complex_parity_c64(m: usize, k: usize, n: usize, accum: Accum, alpha: C
 
     for (dst, policy) in [
         (&mut c_scalar, GemmBackendPolicy::ForceScalar),
-        (&mut c_neon, GemmBackendPolicy::ForcePortableNeon),
+        (&mut c_neon, GemmBackendPolicy::ForceVector),
         (&mut c_auto, GemmBackendPolicy::Auto),
     ] {
         gemm_with_options(
@@ -221,7 +221,7 @@ fn check_complex_parity_c32(m: usize, k: usize, n: usize, accum: Accum, alpha: C
 
     for (dst, policy) in [
         (&mut c_scalar, GemmBackendPolicy::ForceScalar),
-        (&mut c_neon, GemmBackendPolicy::ForcePortableNeon),
+        (&mut c_neon, GemmBackendPolicy::ForceVector),
         (&mut c_auto, GemmBackendPolicy::Auto),
     ] {
         gemm_with_options(

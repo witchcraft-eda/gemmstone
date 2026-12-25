@@ -41,7 +41,7 @@ pub enum GemmBackendPolicy {
     ForceSme2,
     /// Force the per-core portable SIMD microkernel (`NEON` on `aarch64`, `AVX2 + FMA` on `x86_64`),
     /// never entering `smstart`.
-    ForcePortableNeon,
+    ForceVector,
     /// Force pure scalar Rust FMA microkernels (`gemmstone_core::Arithmetic::mul_add`), bypassing `SME2`, `NEON`, and `AVX2 + FMA`.
     ForceScalar,
 }
@@ -65,7 +65,7 @@ impl GemmDispatchOptions {
         let backend = match exec.kernel_preference() {
             KernelPreference::Auto => GemmBackendPolicy::Auto,
             KernelPreference::Scalar => GemmBackendPolicy::ForceScalar,
-            KernelPreference::Vector => GemmBackendPolicy::ForcePortableNeon,
+            KernelPreference::Vector => GemmBackendPolicy::ForceVector,
             KernelPreference::MatrixUnit => GemmBackendPolicy::ForceSme2,
         };
 
@@ -76,9 +76,9 @@ impl GemmDispatchOptions {
     }
 
     pub(crate) fn lanes(self, exec: Executor<'_>) -> usize {
-        let cap = self
-            .max_parallel_lanes
-            .unwrap_or_else(|| exec.kernel_thresholds().max_intra_gemm_lanes);
+        let cap = self.max_parallel_lanes.unwrap_or_else(|| {
+            gemmstone_core::KernelThresholds::for_executor(exec).max_intra_gemm_lanes
+        });
 
         exec.lanes().min(cap.max(1))
     }
@@ -189,6 +189,11 @@ pub fn gemm_mixed_scratch_req<S: KernelReal>(
 /// scanning the inputs for extreme values. Kernels may apply `alpha` to an
 /// operand or to partial or complete dot products. The evaluation order can
 /// affect rounding, intermediate overflow or underflow, and non-finite results.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `left.ncols() != right.nrows()` or
+/// `output.shape() != (left.nrows(), right.ncols())`.
 pub fn gemm<T: KernelScalar>(
     left: MatrixView<'_, T>,
     right: MatrixView<'_, T>,
@@ -212,6 +217,11 @@ pub fn gemm<T: KernelScalar>(
 }
 
 /// Like [`gemm`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `left.ncols() != right.nrows()` or
+/// `output.shape() != (left.nrows(), right.ncols())`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_with_options<T: KernelScalar>(
     left: MatrixView<'_, T>,
@@ -239,6 +249,11 @@ pub fn gemm_with_options<T: KernelScalar>(
 
 /// Like [`gemm`], with optional on-the-fly complex conjugation of `left` and/or `right`
 /// (`Conj::Yes`), avoiding intermediate copy-conjugate scratch buffers.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `left.ncols() != right.nrows()` or
+/// `output.shape() != (left.nrows(), right.ncols())`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_conj<T: KernelScalar>(
     left: MatrixView<'_, T>,
@@ -258,6 +273,11 @@ pub fn gemm_conj<T: KernelScalar>(
 }
 
 /// Like [`gemm_conj`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `left.ncols() != right.nrows()` or
+/// `output.shape() != (left.nrows(), right.ncols())`.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_conj_with_options<T: KernelScalar>(
     left: MatrixView<'_, T>,
@@ -287,6 +307,11 @@ pub fn gemm_conj_with_options<T: KernelScalar>(
 
 /// Mixed-precision `f32`/`f64` GEMM converting each input scalar to `S` before arithmetic.
 /// The scaling and range behavior is the same as for [`gemm`] in precision `S`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `left.ncols() != right.nrows()` or
+/// `output.shape() != (left.nrows(), right.ncols())`.
 pub fn gemm_mixed<S: KernelReal>(
     left: MixedInput<'_>,
     right: MixedInput<'_>,

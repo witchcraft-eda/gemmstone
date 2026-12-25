@@ -1,7 +1,7 @@
 use super::*;
 use crate::GemmBackendPolicy;
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{Arithmetic, Complex, Float, Layout, Magnitude, MemBuffer};
-use gemmstone_scheduler::ThreadPool;
 
 fn is_in_side(r: usize, c: usize, side: Side) -> bool {
     match side {
@@ -657,7 +657,7 @@ fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
     let par_exec = pool.executor();
 
     for &(n, k) in &[(33usize, 25usize), (97, 65)] {
-        // 1. Real f64 `syrk` across Auto, ForceSme2, ForcePortableNeon, ForceScalar,
+        // 1. Real f64 `syrk` across Auto, ForceSme2, ForceVector, ForceScalar,
         //    empty stack fallback, and multi-threaded `ThreadPool(4)` with forced parallel fission.
         let a_real: Vec<f64> = (0..k * n).map(f64::make).collect();
         let av_t = MatrixView::from_row_major(&a_real, k, n).unwrap();
@@ -683,7 +683,7 @@ fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
         for backend in [
             GemmBackendPolicy::Auto,
             GemmBackendPolicy::ForceSme2,
-            GemmBackendPolicy::ForcePortableNeon,
+            GemmBackendPolicy::ForceVector,
             GemmBackendPolicy::ForceScalar,
         ] {
             let mut par_buf = MemBuffer::new(syrk_scratch_req::<f64>(n, k, par_exec));
@@ -782,7 +782,7 @@ fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
         for backend in [
             GemmBackendPolicy::Auto,
             GemmBackendPolicy::ForceSme2,
-            GemmBackendPolicy::ForcePortableNeon,
+            GemmBackendPolicy::ForceVector,
         ] {
             let mut c_par_buf = MemBuffer::new(herk_scratch_req::<Complex<f64>>(n, k, par_exec));
             let mut c_got = c_seed.clone();

@@ -57,6 +57,10 @@ impl Ic0Options {
     }
 
     /// Validate option ranges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `diag_shift` is negative or non-finite.
     pub fn validate(&self) -> Result<(), SolveError> {
         if !self.diag_shift.is_finite() || self.diag_shift < 0.0 {
             return Err(SolveError::InvalidOption {
@@ -134,6 +138,12 @@ impl<T: KernelScalar, I: SparseIndex> Ic0Workspace<T, I> {
 
     /// Factor `mat` with [`Ic0Options::default()`], reusing internal buffers when the matrix
     /// pattern is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` contains a non-finite entry, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if diagonal index conversion overflows `I`.
     pub fn factor(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -142,6 +152,14 @@ impl<T: KernelScalar, I: SparseIndex> Ic0Workspace<T, I> {
     }
 
     /// Factor `mat` with explicit [`Ic0Options`], reusing internal buffers across repeated calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` is invalid, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if index conversion
+    /// overflows `I`, or [`SolveError::not_positive_definite`] if a non-positive pivot persists
+    /// after exhausting `max_shift_attempts` with `fallback_to_diagonal == false`.
     pub fn factor_with_options(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -219,12 +237,26 @@ impl<T: KernelScalar, I: SparseIndex> Ic0Workspace<T, I> {
 impl<T: KernelScalar, I: SparseIndex> Ic0Preconditioner<T, I> {
     /// Factor a square symmetric/Hermitian matrix (`CSR` or `CSC`, full or single-triangle)
     /// using [`Ic0Options::default()`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` contains a non-finite entry, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if index conversion overflows `I`.
     pub fn factor(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         Self::factor_with_options(mat, Ic0Options::default())
     }
 
     /// Factor a square symmetric/Hermitian matrix (`CSR` or `CSC`, full or single-triangle)
     /// using explicit [`Ic0Options`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` is invalid, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if index conversion
+    /// overflows `I`, or [`SolveError::not_positive_definite`] if a non-positive pivot persists
+    /// after exhausting `max_shift_attempts` with `fallback_to_diagonal == false`.
     pub fn factor_with_options(
         mat: CompressedView<'_, T, I>,
         options: Ic0Options,
@@ -255,6 +287,11 @@ impl<T: KernelScalar, I: SparseIndex> Ic0Preconditioner<T, I> {
     }
 
     /// Apply `(L Lᴴ)^{-1} r` into `z` with dimension validation and zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `r.len()` or `z.len()` does not match
+    /// [`Self::dim`].
     pub fn try_apply(&self, r: &[T], z: &mut [T]) -> Result<(), SolveError> {
         check_vectors(self.n, r.len(), z.len())?;
         self.solve_into(r, z, Executor::Seq)

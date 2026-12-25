@@ -190,6 +190,10 @@ pub struct TriangularView<'a, T> {
 
 impl<'a, T: KernelScalar> TriangularView<'a, T> {
     /// Validate dimensions once and select the stored triangle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view.nrows() != view.ncols()`.
     pub fn new(view: MatrixView<'a, T>, side: Side, diag: Diag) -> Result<Self, SolveError> {
         if view.nrows() != view.ncols() {
             return Err(SolveError::NonSquare);
@@ -231,6 +235,16 @@ impl<'a, T: KernelScalar> TriangularView<'a, T> {
     }
 
     /// Solve `op(T) * X = B` from the left in place, honoring transpose or adjoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InsufficientScratch`] if `scratch` cannot satisfy the solve requirement,
+    /// [`SolveError::NonFinite`] if `rhs` or the referenced triangle contains a non-finite entry,
+    /// [`SolveError::Numeric`] (with `NumericError::Singular`) if `self.diag() == Diag::NonUnit`
+    /// and a diagonal entry is zero, or [`SolveError::OutOfRange`] if substitution overflows or
+    /// loses precision.
     #[cfg(feature = "kernels")]
     pub fn solve_in_place(
         self,
@@ -260,6 +274,16 @@ impl<'a, T: KernelScalar> TriangularView<'a, T> {
     }
 
     /// Solve `X * op(T) = B` from the right in place, honoring transpose or adjoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs.ncols() != self.nrows()`,
+    /// [`SolveError::InsufficientScratch`] if `scratch` cannot satisfy the solve requirement,
+    /// [`SolveError::NonFinite`] if `rhs` or the referenced triangle contains a non-finite entry,
+    /// [`SolveError::Numeric`] (with `NumericError::Singular`) if `self.diag() == Diag::NonUnit`
+    /// and a diagonal entry is zero, or [`SolveError::OutOfRange`] if substitution overflows or
+    /// loses precision.
     #[cfg(feature = "kernels")]
     pub fn solve_right_in_place(
         self,
@@ -397,6 +421,10 @@ pub struct SelfAdjointView<'a, T> {
 
 impl<'a, T: KernelScalar> SelfAdjointView<'a, T> {
     /// Borrow the selected triangle. Imaginary diagonal components are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view.nrows() != view.ncols()`.
     pub fn new(view: MatrixView<'a, T>, side: Side) -> Result<Self, SolveError> {
         if view.nrows() != view.ncols() {
             return Err(SolveError::NonSquare);
@@ -539,11 +567,19 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Borrow a square triangular operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `self.nrows() != self.ncols()`.
     pub fn triangular(&self, side: Side, diag: Diag) -> Result<TriangularView<'_, T>, SolveError> {
         TriangularView::new(self.view(), side, diag)
     }
 
     /// Borrow a symmetric or Hermitian matrix stored in one triangle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `self.nrows() != self.ncols()`.
     pub fn self_adjoint(&self, side: Side) -> Result<SelfAdjointView<'_, T>, SolveError> {
         SelfAdjointView::new(self.view(), side)
     }

@@ -1,14 +1,14 @@
 //! Comprehensive verification for `HermitianEigen<T: KernelScalar>` (`f32`, `f64`, `Complex<f32>`,
-//! `Complex<f64>`), `SymEigen` backwards compatibility, `Qr::solve_least_squares*`, and
-//! non-allocating `RealSchur` / `GeneralizedSchur` eigenvalue iterators and slice writers.
+//! `Complex<f64>`), `Qr::solve_least_squares*`, and
+//! non-allocating `Schur` / `GeneralizedSchur` eigenvalue iterators and slice writers.
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{One, Zero};
 use gemmstone_dense::{
     Complex, Elementary, Executor, Float, GemmScalar, GeneralizedSchur, HermitianEigen,
-    KernelScalar, Mat, MatrixView, MemBuffer, MemStack, Qr, RealSchur, Side, SolveError, SymEigen,
+    KernelScalar, Mat, MatrixView, MemBuffer, MemStack, Qr, Schur, Side, SolveError,
 };
-use gemmstone_scheduler::ThreadPool;
 
 fn frob_norm<T: KernelScalar>(a: MatrixView<'_, T>) -> T::Real {
     let (m, n) = a.shape();
@@ -343,7 +343,7 @@ fn hermitian_eigen_f32_f64_complex32_complex64_accuracy_and_unitarity() {
 }
 
 #[test]
-fn hermitian_eigen_extreme_scales_1e_minus_150_and_1e_150_and_sym_eigen_compat() {
+fn hermitian_eigen_extreme_scales_1e_minus_150_and_1e_150() {
     let base_c = build_random_hermitian::<Complex<f64>>(12, 0x7777_8888);
     let mut base_buf = MemBuffer::new(HermitianEigen::<Complex<f64>>::compute_scratch_req(
         12,
@@ -378,20 +378,27 @@ fn hermitian_eigen_extreme_scales_1e_minus_150_and_1e_150_and_sym_eigen_compat()
         verify_hermitian_eigen_invariants(&scaled32, Side::Upper, "extreme_c32");
     }
 
-    // Verify `SymEigen` type alias and `gemmstone_dense::sym_eigen::SymEigen` module path.
-    let sym_mat = Mat::from_row_major_vec(2, 2, vec![3.0_f64, -1.0, -1.0, 3.0]).unwrap();
-    let mut sbuf = MemBuffer::new(
-        gemmstone_dense::sym_eigen::SymEigen::<f64>::compute_scratch_req(2, Executor::Seq),
-    );
-    let sym_res = SymEigen::compute(
-        sym_mat.view(),
+    // Verify `CholeskyOptions::hermitian_diag_policy(ProjectReal)` vs `Strict` on complex HPD.
+    let mut non_real_diag = Mat::<Complex<f64>>::zeros(2, 2);
+    non_real_diag[(0, 0)] = Complex::from_cartesian(4.0, 0.25);
+    non_real_diag[(1, 0)] = Complex::from_cartesian(1.0, -0.5);
+    non_real_diag[(0, 1)] = Complex::from_cartesian(1.0, 0.5);
+    non_real_diag[(1, 1)] = Complex::from_cartesian(3.0, -0.125);
+
+    assert!(matches!(
+        gemmstone_dense::Cholesky::new(non_real_diag.view(), Side::Lower),
+        Err(SolveError::NotHermitian)
+    ));
+
+    let chol = gemmstone_dense::Cholesky::new_with(
+        non_real_diag.view(),
         Side::Lower,
-        Executor::Seq,
-        MemStack::new(&mut sbuf),
+        gemmstone_dense::CholeskyOptions::default()
+            .hermitian_diag_policy(gemmstone_dense::HermitianDiagPolicy::ProjectReal),
     )
     .unwrap();
-    assert!((sym_res.eigenvalues()[0] - 2.0).abs() < 1e-14);
-    assert!((sym_res.eigenvalues()[1] - 4.0).abs() < 1e-14);
+    assert!((chol.factors()[(0, 0)].re - 2.0).abs() < 1e-14);
+    assert_eq!(chol.factors()[(0, 0)].im, 0.0);
 }
 
 #[test]
@@ -471,7 +478,7 @@ fn qr_solve_least_squares_and_non_allocating_schur_qz_eigenvalue_accessors() {
     assert_eq!(sentinel_sol[(0, 0)], 42.0);
     assert_eq!(sentinel_sol[(1, 0)], -17.0);
 
-    // 2. RealSchur::eigenvalues_iter & write_eigenvalues parity with complex_eigenvalues.
+    // 2. Schur::eigenvalues_iter & write_eigenvalues parity with eigenvalues.
     let comp = Mat::from_row_major_vec(
         4,
         4,
@@ -483,9 +490,9 @@ fn qr_solve_least_squares_and_non_allocating_schur_qz_eigenvalue_accessors() {
         ],
     )
     .unwrap();
-    let mut sbuf = MemBuffer::new(RealSchur::<f64>::compute_scratch_req(4, Executor::Seq));
-    let schur = RealSchur::compute(comp.view(), Executor::Seq, MemStack::new(&mut sbuf)).unwrap();
-    let vec_eigs = schur.complex_eigenvalues();
+    let mut sbuf = MemBuffer::new(Schur::<f64>::compute_scratch_req(4, Executor::Seq));
+    let schur = Schur::compute(comp.view(), Executor::Seq, MemStack::new(&mut sbuf)).unwrap();
+    let vec_eigs = schur.eigenvalues();
     let iter_eigs: Vec<_> = schur.eigenvalues_iter().collect();
     assert_eq!(vec_eigs, iter_eigs);
 

@@ -60,6 +60,11 @@ pub struct SingularValues<T: KernelScalar> {
 
 impl<T: KernelScalar> SingularValues<T> {
     /// Compute the singular spectrum with temporary scratch.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, normalization loses a nonzero
+    /// component ([`SolveError::OutOfRange`]), allocation fails, or bidiagonal QR iteration fails
+    /// to converge.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::compute(mat, Executor::Seq, &mut crate::owned::scratch())
     }
@@ -70,6 +75,11 @@ impl<T: KernelScalar> SingularValues<T> {
     }
 
     /// Compute the spectrum without accumulating singular vectors.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or bidiagonal QR iteration fails to converge.
     pub fn compute<'s>(
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
@@ -264,6 +274,11 @@ impl<T: KernelScalar> Svd<T> {
     }
 
     /// Compute the Singular Value Decomposition of `mat` (`m × n`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or bidiagonal QR iteration fails to converge.
     pub fn compute<'s>(
         mat: MatrixView<'_, T>,
         job: SvdJob,
@@ -469,6 +484,11 @@ impl<T: KernelScalar> Svd<T> {
     /// effective numerical rank `r` retained at threshold `rtol` (or [`SingularValues::default_rtol`]).
     ///
     /// Requires singular vectors ([`SvdJob::Thin`] or [`SvdJob::Full`]).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rtol` is negative or non-finite, `rhs` or `sol` dimensions
+    /// mismatch, `rhs` contains non-finite entries, scratch is insufficient, back-projection
+    /// overflows ([`SolveError::OutOfRange`]), or execution is cancelled.
     pub fn solve_min_norm_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -550,6 +570,10 @@ impl<T: KernelScalar> Svd<T> {
 
     /// Compute and return the owned Moore–Penrose minimum-norm least-squares solution
     /// `X = V_r Σ_r⁻¹ U_rᴴ B` (`n × nrhs`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rtol` is invalid, `rhs` has mismatched rows or non-finite
+    /// entries, allocation fails, or back-projection overflows.
     pub fn solve_min_norm(
         &self,
         rhs: MatrixView<'_, T>,
@@ -570,6 +594,9 @@ impl<T: KernelScalar> Svd<T> {
     }
 
     /// Single-vector convenience wrapper around [`Self::solve_min_norm_into`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_min_norm_into`].
     pub fn solve_vec_min_norm_into<'s>(
         &self,
         rhs: VectorView<'_, T>,
@@ -583,12 +610,21 @@ impl<T: KernelScalar> Svd<T> {
 
     /// Compute the Singular Value Decomposition of `mat` (`m × n`) with internally managed
     /// scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, normalization loses a nonzero
+    /// component ([`SolveError::OutOfRange`]), allocation fails, or bidiagonal QR iteration fails
+    /// to converge.
     pub fn new(mat: MatrixView<'_, T>, job: SvdJob) -> Result<Self, SolveError> {
         Self::compute(mat, job, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Solve the Moore–Penrose minimum-norm least-squares problem `min_X ‖A X − rhs‖_F`
     /// using [`SingularValues::default_rtol`] and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, allocation
+    /// fails, or back-projection overflows.
     #[inline]
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         self.solve_min_norm(rhs, None)
@@ -596,6 +632,10 @@ impl<T: KernelScalar> Svd<T> {
 
     /// Solve the Moore–Penrose minimum-norm least-squares problem `min_x ‖A x − rhs‖₂`
     /// using [`SingularValues::default_rtol`] and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length or non-finite entries, allocation
+    /// fails, or back-projection overflows.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         crate::owned::check_rhs(self.nrows, (rhs.len(), 1))?;
         let mut sol = Col::try_zeros(self.ncols)?;
@@ -1304,6 +1344,11 @@ impl<T: KernelScalar> SvdWorkspace<T> {
     }
 
     /// Compute only singular values, reusing the workspace on subsequent calls.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or bidiagonal QR iteration fails to converge.
     pub fn compute_values<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -1324,6 +1369,11 @@ impl<T: KernelScalar> SvdWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or bidiagonal QR iteration fails to converge.
     pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,

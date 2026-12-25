@@ -95,6 +95,12 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
 
 impl<I: SparseIndex> SymbolicCholesky<I> {
     /// Analyze a square `CSC` or `CSR` sparsity pattern using [`CholeskyOptions::default()`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, [`SolveError::NotHermitian`]
+    /// if a mixed-triangle pattern is structurally asymmetric, or [`SolveError::Structure`]
+    /// wrapping [`StructureError::IndexOverflow`] if factor index counts overflow `I`.
     pub fn new(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         Self::analyze(
             pattern,
@@ -106,6 +112,13 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
 
     /// Analyze a square `CSC` or `CSR` matrix view using [`CholeskyOptions::default()`],
     /// automatically deferring structurally omitted or numerical `0.0` diagonal constraint rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` contains a non-finite value, [`SolveError::OutOfRange`] if a lane index exceeds `I`,
+    /// [`SolveError::NotHermitian`] if a mixed-triangle pattern is structurally asymmetric, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] on index overflow.
     pub fn from_matrix<T: KernelScalar>(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         Self::analyze_matrix(
             mat,
@@ -131,6 +144,13 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     /// saddle-point constraints and deferred behind primal vertices. When zero-diagonal
     /// constraints pre-allocate a numerical `0.0` `(v, v)` stamp slot, use
     /// [`SymbolicCholesky::analyze_matrix`] or [`SymbolicCholesky::analyze_with_dual_mask`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::NotHermitian`] if a mixed-triangle pattern is
+    /// structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if factor index counts overflow `I`.
     pub fn analyze(
         pattern: &CompressedPattern<I>,
         options: CholeskyOptions,
@@ -143,6 +163,14 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     /// Analyze a square `CSC` or `CSR` sparsity pattern with an optional explicit `dual_mask`
     /// marking zero-diagonal saddle-point / MNA constraint vertices (`dual_mask[v] == true`)
     /// so they are deferred in topological fill-in dependency order behind primal vertices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::DimensionMismatch`] if `dual_mask` is provided with
+    /// length different from `pattern.nrows()`, [`SolveError::NotHermitian`] if a mixed-triangle
+    /// pattern is structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] on index overflow.
     pub fn analyze_with_dual_mask(
         pattern: &CompressedPattern<I>,
         dual_mask: Option<&[bool]>,
@@ -169,6 +197,14 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     /// Analyze a square `CSC` or `CSR` matrix view, automatically treating both structurally
     /// omitted diagonals and pre-allocated numerical `0.0` diagonals (e.g. pattern-locked MNA
     /// voltage-source or inductor branch stamp slots) as deferred saddle-point dual constraints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a lane index exceeds `I`, [`SolveError::NotHermitian`] if a
+    /// mixed-triangle pattern is structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] on index overflow.
     pub fn analyze_matrix<T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: CholeskyOptions,

@@ -201,9 +201,6 @@ mod tests {
         ($name:ident,$ty:ty,$mr:literal,$nr:literal,$kernel:ident,$double:literal) => {
             #[test]
             fn $name() {
-                if !super::available($double) {
-                    return;
-                }
                 fn one<const CAP: usize>() {
                     let k = CAP;
                     let a: Vec<$ty> = (0..k * $mr).map(|i| (i % 29) as $ty / 17.0 - 0.5).collect();
@@ -241,6 +238,11 @@ mod tests {
                         }
                     }
                 }
+
+                if !super::available($double) {
+                    return;
+                }
+
                 one::<0>();
                 one::<1>();
                 one::<31>();

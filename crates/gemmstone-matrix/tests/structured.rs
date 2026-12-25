@@ -1,5 +1,9 @@
+//! Integration tests for storage orders, padded layouts, adjoints, triangular solves, and
+//! structured matrix views.
+
 use gemmstone_core::{
-    Complex64, ConjTrans, Diag, Executor::Seq, MemBuffer, Scratch, Side, StackReq,
+    Accum, Complex64, ConjTrans, Diag, Executor::Seq, LinOp, MemBuffer, MemStack, Scratch, Side,
+    StackReq, VectorView, VectorViewMut,
 };
 use gemmstone_matrix::{Mat, mat};
 
@@ -80,7 +84,6 @@ fn implicit_triangle_and_diagonal_ignore_nan() {
     }
 
     // TriangularView, SelfAdjointView, and OpView implement LinOp.
-    use gemmstone_core::{Accum, LinOp, MemStack, VectorView, VectorViewMut};
     let mut y = [0.0_f64; 2];
     let mut stack_buf = MemBuffer::new(StackReq::EMPTY);
     lower

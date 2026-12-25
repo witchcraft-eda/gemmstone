@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["linear-algebra", "matrix", "vector", "numerical"]
 description = "Owned matrices, columns and structured views with optional accelerated kernels"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 

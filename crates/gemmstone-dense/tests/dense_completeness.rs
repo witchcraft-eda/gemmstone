@@ -1,3 +1,6 @@
+//! Integration tests for pivoted Cholesky, PSD projection, generalized Hermitian eigensolves,
+//! pre-equilibrated LU, and adaptive least squares.
+
 use gemmstone_core::{Complex, Equilibration, Executor, Magnitude, SolveError};
 use gemmstone_dense::{
     Col, GeneralizedHermitianEigen, HermitianEigen, LeastSquares, LeastSquaresMethod,

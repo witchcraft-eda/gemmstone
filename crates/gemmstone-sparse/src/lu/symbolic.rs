@@ -315,6 +315,10 @@ pub struct SymbolicLu<I: SparseIndex = usize> {
 
 impl<I: SparseIndex> SymbolicLu<I> {
     /// Reuse this ordering with fresh numeric storage for a specific scalar and pivot policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation.
     pub fn workspace<T: KernelScalar>(
         &self,
         options: super::NumericLuOptions,
@@ -324,11 +328,21 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
     /// Analyze a square CSC sparsity pattern using [`SymbolicLuOptions::default()`] and an internal
     /// scratch buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or [`SolveError`] if
+    /// internal CSC conversion fails.
     pub fn new(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         Self::with_options(pattern, SymbolicLuOptions::default())
     }
 
     /// Analyze a square CSC pattern sequentially with caller-selected ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or [`SolveError`] if
+    /// internal CSC conversion fails.
     pub fn with_options(
         pattern: &CompressedPattern<I>,
         options: SymbolicLuOptions,
@@ -343,6 +357,12 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
     /// Analyze a square CSC or CSR pattern sequentially with caller-selected ordering and a
     /// pinned prefix of `(row, col)` pivot pairs eliminated first in exact caller order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or
+    /// [`SolveError::InvalidOption`] if `pinned_pivots` exceeds the matrix dimension, contains
+    /// duplicate or out-of-bounds indices, or references coordinates absent from `pattern`.
     pub fn with_pinned_pivots(
         pattern: &CompressedPattern<I>,
         pinned_pivots: &[(usize, usize)],
@@ -362,6 +382,14 @@ impl<I: SparseIndex> SymbolicLu<I> {
     /// `options.ordering` to the remaining unpinned rows and columns.
     ///
     /// When `pinned_pivots` is empty, delegates directly to [`Self::analyze`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::InvalidOption`] if `pinned_pivots` exceeds the
+    /// matrix dimension, contains duplicate or out-of-bounds indices, or references coordinates
+    /// absent from `pattern`, or [`SolveError::InsufficientScratch`] if fixed scratch is smaller
+    /// than [`Self::analyze_scratch_req`].
     pub fn analyze_with_pinned_pivots<'s>(
         pattern: &CompressedPattern<I>,
         pinned_pivots: &[(usize, usize)],
@@ -475,7 +503,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             use_btf: false,
         };
         let mut plan = Self::build_from_btf(
-            exec.kernel_thresholds().supernode_min_cols,
+            gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
             n,
             pattern.nnz(),
             pattern.clone(),
@@ -499,11 +527,21 @@ impl<I: SparseIndex> SymbolicLu<I> {
     }
 
     /// Analyze a square CSC matrix with value-aware MC64 matching and default ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, or [`SolveError::NonFinite`] if
+    /// any matrix entry is NaN or infinite.
     pub fn from_matrix<T: KernelScalar>(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         Self::from_matrix_with_options(mat, SymbolicLuOptions::default())
     }
 
     /// Analyze a matrix sequentially using its entries for matching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, or [`SolveError::NonFinite`] if
+    /// any matrix entry is NaN or infinite.
     pub fn from_matrix_with_options<T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: SymbolicLuOptions,
@@ -574,6 +612,12 @@ impl<I: SparseIndex> SymbolicLu<I> {
     /// runtime transpose or allocation overhead.
     ///
     /// Pass a growable buffer or a fixed stack sized with [`Self::analyze_scratch_req`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::InsufficientScratch`] if fixed scratch is smaller
+    /// than [`Self::analyze_scratch_req`], or [`SolveError`] if internal CSC conversion fails.
     pub fn analyze<'s>(
         pattern: &CompressedPattern<I>,
         options: SymbolicLuOptions,
@@ -633,7 +677,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         };
 
         Self::build_from_btf(
-            exec.kernel_thresholds().supernode_min_cols,
+            gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
             n,
             nnz,
             coordinates,
@@ -658,6 +702,13 @@ impl<I: SparseIndex> SymbolicLu<I> {
     /// `false` so dominant physical entries sit directly on the diagonal instead of tiny leakage
     /// entries, and retains the resulting MC64 dual row/column equilibration scales
     /// ([`Self::row_equilibration`], [`Self::col_equilibration`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::NonFinite`] if any entry is NaN or infinite, or
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::analyze_matrix_scratch_req`].
     pub fn analyze_matrix<'s, T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: SymbolicLuOptions,
@@ -700,7 +751,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             btf_decompose_weighted_with_scratch(csc_view, options.use_btf, stack)?;
 
         Self::build_from_btf(
-            exec.kernel_thresholds().supernode_min_cols,
+            gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
             n,
             nnz,
             coordinates,
@@ -1249,7 +1300,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
     // Use identical policy for sizing and execution, including custom executors.
     pub(super) fn rhs_block_width(nrhs: usize, exec: Executor<'_>) -> usize {
-        let policy = exec.kernel_thresholds();
+        let policy = gemmstone_core::KernelThresholds::for_executor(exec);
         if nrhs >= policy.multi_rhs_batch_min {
             policy.multi_rhs_block_cols.clamp(8, 32).min(nrhs)
         } else {

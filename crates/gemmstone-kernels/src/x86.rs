@@ -195,6 +195,9 @@ mod tests {
 
     #[test]
     fn x86_avx2_tile_geometry_and_panel_indexing_invariants() {
+        const NC: usize = 16;
+        const KC: usize = 16;
+
         const {
             assert!(AVX2_F64_MR.is_multiple_of(4));
             assert!(AVX2_F64_NR.is_multiple_of(4));
@@ -224,8 +227,6 @@ mod tests {
         let mut actual = vec![-777.0_f64; m * (n + 3)];
         let mut out = MatrixViewMut::from_strided(&mut actual, m, n, (n + 3) as isize, 1).unwrap();
 
-        const NC: usize = 16;
-        const KC: usize = 16;
         let req = StackReq::new_aligned::<[f64; AVX2_F64_MR]>(KC, LANE_ALIGN)
             .and(StackReq::new_aligned::<f64>(KC * NC, LANE_ALIGN));
         let mut buf = MemBuffer::new(req);
@@ -380,7 +381,7 @@ mod tests {
                     alpha,
                     Executor::Seq,
                     GemmDispatchOptions {
-                        backend: GemmBackendPolicy::ForcePortableNeon,
+                        backend: GemmBackendPolicy::ForceVector,
                         ..Default::default()
                     },
                     MemStack::new(&mut buf),
@@ -389,7 +390,7 @@ mod tests {
                 for (x, y) in c_scalar.iter().zip(&c_simd) {
                     assert!(
                         (x - y).abs() <= 1e-12 * (1.0 + x.abs()),
-                        "f64 ForceScalar vs ForcePortableNeon mismatch: {x} vs {y}"
+                        "f64 ForceScalar vs ForceVector mismatch: {x} vs {y}"
                     );
                 }
             }
@@ -421,7 +422,7 @@ mod tests {
                 -1.25_f32,
                 Executor::Seq,
                 GemmDispatchOptions {
-                    backend: GemmBackendPolicy::ForcePortableNeon,
+                    backend: GemmBackendPolicy::ForceVector,
                     ..Default::default()
                 },
                 MemStack::new(&mut buf32),
@@ -430,7 +431,7 @@ mod tests {
             for (x, y) in c32_scalar.iter().zip(&c32_simd) {
                 assert!(
                     (x - y).abs() <= 1e-4 * (1.0 + x.abs()),
-                    "f32 ForceScalar vs ForcePortableNeon mismatch: {x} vs {y}"
+                    "f32 ForceScalar vs ForceVector mismatch: {x} vs {y}"
                 );
             }
 

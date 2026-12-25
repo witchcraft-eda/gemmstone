@@ -8,13 +8,24 @@ use gemmstone_core::{
 use gemmstone_kernels::{gemm_conj, gemm_scratch_req, gemv};
 
 impl<T: KernelScalar> Mat<T> {
-    /// Fallible matrix-matrix multiplication `self * rhs` via matrix kernels,
-    /// returning [`ShapeError::ShapeMismatch`] if `self.ncols() != rhs.nrows()`.
+    /// Fallible matrix-matrix multiplication `self * rhs` via matrix kernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.ncols() != rhs.nrows()`,
+    /// [`ShapeError::DimensionOverflow`] or [`ShapeError::Layout`] if the output shape overflows,
+    /// or [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn try_mul(&self, rhs: MatrixView<'_, T>) -> Result<Self, ShapeError> {
         Self::try_mul_views(self.view(), rhs)
     }
 
     /// Fallible matrix-matrix multiplication `lhs * rhs` on two strided views via matrix kernels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `lhs.ncols() != rhs.nrows()`,
+    /// [`ShapeError::DimensionOverflow`] or [`ShapeError::Layout`] if the output shape overflows,
+    /// or [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn try_mul_views(
         lhs: MatrixView<'_, T>,
         rhs: MatrixView<'_, T>,
@@ -45,6 +56,13 @@ impl<T: KernelScalar> Mat<T> {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `self.ncols() != rhs.nrows()` or
+    /// `out.shape() != (self.nrows(), rhs.ncols())`, or [`SolveError::InsufficientScratch`] if
+    /// `scratch` cannot satisfy [`Self::mul_scratch_req`].
     pub fn try_mul_into(
         &self,
         rhs: MatrixView<'_, T>,
@@ -55,13 +73,22 @@ impl<T: KernelScalar> Mat<T> {
         OpView::from(self.view()).try_mul_into(rhs.into(), out, exec, scratch)
     }
 
-    /// Fallible matrix-vector multiplication `self * rhs`, returning [`ShapeError::ShapeMismatch`]
-    /// if `self.ncols() != rhs.len()`.
+    /// Fallible matrix-vector multiplication `self * rhs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.ncols() != rhs.len()`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output vector fails.
     pub fn try_mul_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, ShapeError> {
         Self::try_mul_view_vec(self.view(), rhs)
     }
 
     /// Fallible matrix-vector multiplication `lhs * rhs` on strided views.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `lhs.ncols() != rhs.len()`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output vector fails.
     pub fn try_mul_view_vec(
         lhs: MatrixView<'_, T>,
         rhs: VectorView<'_, T>,
@@ -96,6 +123,11 @@ impl<T: KernelScalar> Mat<T> {
 
 impl<T: KernelScalar> OpView<'_, T> {
     /// Multiply this transformed view by a vector without materializing the matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.shape().1 != rhs.len()`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output vector fails.
     pub fn try_mul_vec(self, rhs: VectorView<'_, T>) -> Result<Col<T>, ShapeError> {
         let (m, k) = self.shape();
         check_shape((k, 1), (rhs.len(), 1))?;
@@ -122,6 +154,12 @@ impl<T: KernelScalar> OpView<'_, T> {
     }
 
     /// Multiply transformed operands without materializing either view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.shape().1 != rhs.shape().0`,
+    /// [`ShapeError::DimensionOverflow`] or [`ShapeError::Layout`] if the output shape overflows,
+    /// or [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn try_mul(self, rhs: OpView<'_, T>) -> Result<Mat<T>, ShapeError> {
         let (m, k) = self.shape();
         let n = rhs.view.ncols();
@@ -162,6 +200,13 @@ impl<T: KernelScalar> OpView<'_, T> {
     ///
     /// Use [`Self::mul_scratch_req`] to size fixed scratch, or pass a growable
     /// buffer. Shape, cancellation and scratch checks run before any writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `self.shape().1 != rhs.shape().0` or
+    /// `out.shape() != (self.shape().0, rhs.shape().1)`, or [`SolveError::InsufficientScratch`] if
+    /// `scratch` cannot satisfy [`Self::mul_scratch_req`].
     pub fn try_mul_into(
         self,
         rhs: OpView<'_, T>,

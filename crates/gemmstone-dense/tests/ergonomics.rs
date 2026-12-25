@@ -3,8 +3,8 @@
 //! `Lu::determinant()` / `Cholesky::log_determinant()` entry points across real and complex scalars.
 use gemmstone_core::Magnitude;
 use gemmstone_dense::{
-    Cholesky, Col, ColPivQr, Complex, GeneralizedSchur, HermitianEigen, Lu, Mat, Qr, Qz, RealSchur,
-    Schur, ShapeError, Side, SolveError, Svd, SvdJob, VectorView, col, mat,
+    Cholesky, Col, ColPivQr, Complex, GeneralizedSchur, HermitianEigen, Lu, Mat, Qr, Qz, Schur,
+    ShapeError, Side, SolveError, Svd, SvdJob, VectorView, col, mat,
 };
 
 #[test]
@@ -317,13 +317,13 @@ fn one_line_decompositions_solves_determinant_and_log_determinant() {
     let svd_vals = gemmstone_dense::SingularValues::new(wide.view()).unwrap();
     assert_eq!(svd_vals.singular_values(), svd.singular_values());
 
-    // 6. HermitianEigen::new, 7. Schur::new / RealSchur::new (real & complex), 8. GeneralizedSchur::new / Qz::new
+    // 6. HermitianEigen::new, 7. Schur::new (real & complex), 8. GeneralizedSchur::new / Qz::new
     let he = HermitianEigen::new(spd.view(), Side::Lower).unwrap();
     let q_he = Mat::from_view(he.eigenvectors());
     let d_he = Mat::from_fn(3, 3, |r, c| if r == c { he.eigenvalues()[r] } else { 0.0 });
     assert!((&(&(&q_he * &d_he) * q_he.adjoint()) - &spd).norm_frobenius() < 1e-13);
 
-    let sch_r = RealSchur::new(a.view()).unwrap();
+    let sch_r = Schur::new(a.view()).unwrap();
     let qr_s = Mat::from_view(sch_r.q());
     let tr_s = Mat::from_view(sch_r.t());
     assert!((&(&(&qr_s * &tr_s) * qr_s.adjoint()) - &a).norm_frobenius() < 1e-13);

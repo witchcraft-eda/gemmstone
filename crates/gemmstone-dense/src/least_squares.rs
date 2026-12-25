@@ -72,6 +72,10 @@ pub struct LeastSquares;
 impl LeastSquares {
     /// Solve `min_X ||A X - B||_F` using [`ColPivQr`] when `A` has well-conditioned full column
     /// rank (`m >= n`) and automatically falling back to minimum-norm [`Svd`] otherwise.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `options` are invalid, `a` and `b` row counts differ, inputs
+    /// contain non-finite entries, or the selected [`ColPivQr`] / [`Svd`] solve fails.
     pub fn solve_auto<T: KernelScalar>(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
@@ -81,6 +85,9 @@ impl LeastSquares {
     }
 
     /// Vector right-hand side convenience wrapper around [`Self::solve_auto`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_auto`].
     pub fn solve_vec_auto<T: KernelScalar>(
         a: MatrixView<'_, T>,
         b: VectorView<'_, T>,
@@ -99,6 +106,11 @@ impl LeastSquares {
     }
 
     /// Executor- and scratch-aware counterpart of [`Self::solve_auto`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `options` (`rcond` or `svd_fallback_rcond`) are invalid, `a` and
+    /// `b` row counts differ, inputs contain non-finite entries, scratch is insufficient,
+    /// execution is cancelled, or the underlying [`ColPivQr`] / [`Svd`] solve fails.
     pub fn solve_auto_with_executor<'s, T: KernelScalar>(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,

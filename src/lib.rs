@@ -3,16 +3,21 @@
 //! The [`prelude`] brings common types and solver traits into scope. Borrowed
 //! [`views`], [`scalar`] arithmetic and [`execution`] policies are always available.
 //!
-//! The default features enable dense and sparse solvers and CPU scheduling.
+//! The default features enable dense and sparse solvers.
 //! Select `matrix` for owned matrices, `fixed` for small systems stored in arrays,
 //! `kernels` for accelerated products or `iterative` for matrix-free solvers.
-//! Enable `metal` for Apple GPU support.
+//! Enable `metal` for Apple GPU linear-algebra solvers.
+//!
+//! For thread pools, work-stealing schedulers, `SME2` permit governance, and raw Metal
+//! runtime APIs, depend directly on `cauldrun`.
 #![forbid(unsafe_code)]
 
 // Exercise the published quickstart as part of the ordinary doctest suite.
 #[cfg(all(doctest, feature = "dense"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+mod accel_policy;
 
 /// Common types, macros and extension traits.
 pub mod prelude {
@@ -35,32 +40,16 @@ pub mod views {
     };
 }
 
-/// Execution policy, checked scratch and optional scheduler capabilities.
+/// Linear-algebra execution context, checked scratch, and [`execution::AccelPolicy`] cutoffs.
+///
+/// Parallel worker pools, `WorkScheduler`, `Sme2Governor`, and `HardwareArbiter` live in
+/// `cauldrun` (not re-exported here).
 pub mod execution {
-    pub use gemmstone_core::accelerator::{
-        DeviceScheduler, device_scheduler, metal_disabled_by_env, register_device_scheduler,
-        register_metal_uma_probe, unified_memory_available,
-    };
+    pub use crate::accel_policy::AccelPolicy;
     pub use gemmstone_core::{
         DirectWorkspace, ExecContext, Executor, Fission, KernelPreference, KernelThresholds,
         LANE_ALIGN, LinearSolver, MatrixUnitGovernor, MatrixUnitLease, MemBuffer, MemStack,
-        ParallelBackend, Scratch, SolveWorkspace, StackReq, default_matrix_governor,
-        fission_scratch_req_for_lanes, register_default_matrix_governor,
-    };
-
-    #[cfg(feature = "scheduler")]
-    pub use gemmstone_scheduler::{
-        AccelPolicy, ArbiterMode, ArbiterStatsSnapshot, CachePadded, CancelPolicy, CancelToken,
-        Cancelled, DEFAULT_INTERACTIVE_LEASE_TTL_MS, DEFAULT_METAL_SLICE_BUDGET_US,
-        DEFAULT_METAL_SLICE_PACE_US, Dispatch, DispatchOptions, GenerationEpoch, HardwareArbiter,
-        HardwareTopology, InteractiveLease, InteractiveLeaseGuard, JobPriority, LaneDispatch,
-        MapCancel, NoCancel, PerfLevel, PerfTierKind, PoolPartition, SchedulerPartition,
-        SchedulerPolicy, SchedulerStatsSnapshot, Sme2Governor, Sme2Permit, Sme2StatsSnapshot,
-        TaskContext, ThreadPool, ThreadQos, WorkScheduler, current_ambient_cancel,
-        current_ambient_priority, current_lane_cap, global_lane_cap, is_ambient_cancelled,
-        is_in_parallel_scope, recommended_performance_lanes, set_current_thread_qos,
-        set_global_lane_cap, try_yield_one_pending_task, with_ambient_context, with_lane_cap,
-        with_serial_scope,
+        ParallelBackend, Scratch, SolveWorkspace, StackReq, fission_scratch_req_for_lanes,
     };
 }
 
@@ -96,9 +85,10 @@ pub mod dense {
 
 #[cfg(feature = "dense")]
 pub use dense::{
-    BatchedLu, Cholesky, CholeskyWorkspace, ColPivQr, DenseSolve, HermitianEigen, Lu, LuOptions,
-    LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur, SingularValues,
-    Svd, SvdJob, solve_lyapunov, solve_sylvester,
+    BatchedLu, Cholesky, CholeskyOptions, CholeskyWorkspace, ColPivQr, DenseSolve,
+    HermitianDiagPolicy, HermitianEigen, Lu, LuOptions, LuWorkspace, PivotedLdlt,
+    PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur, SingularValues, Svd, SvdJob, solve_lyapunov,
+    solve_sylvester,
 };
 
 #[cfg(feature = "fixed")]

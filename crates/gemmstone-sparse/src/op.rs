@@ -173,6 +173,13 @@ pub struct JacobiPreconditioner<T: KernelScalar> {
 
 impl<T: KernelScalar> JacobiPreconditioner<T> {
     /// Extract diagonal entries from a square CSC or CSR matrix and invert them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view` is not square, [`SolveError::NonFinite`] if a
+    /// diagonal entry is non-finite, [`SolveError::singular`] if any diagonal entry is missing or
+    /// zero, or [`SolveError::OutOfRange`] if a lane index overflows `I` or inverting a diagonal
+    /// entry overflows.
     pub fn from_compressed<I: SparseIndex>(
         view: CompressedView<'_, T, I>,
     ) -> Result<Self, SolveError> {
@@ -199,6 +206,13 @@ impl<T: KernelScalar> JacobiPreconditioner<T> {
     /// Extract diagonal entries from a square CSC or CSR matrix and invert them, substituting
     /// `fallback_diag` wherever a diagonal entry is missing or zero (e.g. MNA voltage sources
     /// and inductor branch rows).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view` is not square, [`SolveError::NonFinite`] if
+    /// `fallback_diag` or any diagonal entry is non-finite, [`SolveError::InvalidOption`] if
+    /// `fallback_diag` is zero, or [`SolveError::OutOfRange`] if a lane index overflows `I` or
+    /// inverting `fallback_diag` or a diagonal entry overflows.
     pub fn from_compressed_with_fallback<I: SparseIndex>(
         view: CompressedView<'_, T, I>,
         fallback_diag: T,
@@ -220,6 +234,12 @@ impl<T: KernelScalar> JacobiPreconditioner<T> {
     }
 
     /// Extract diagonal entries from a square dense matrix and invert them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `view` is not square, [`SolveError::NonFinite`] if a
+    /// diagonal entry is non-finite, [`SolveError::singular`] if a diagonal entry is zero, or
+    /// [`SolveError::OutOfRange`] if inverting a diagonal entry overflows.
     pub fn from_dense(view: MatrixView<'_, T>) -> Result<Self, SolveError> {
         if view.nrows() != view.ncols() {
             return Err(SolveError::NonSquare);
@@ -233,6 +253,12 @@ impl<T: KernelScalar> JacobiPreconditioner<T> {
     }
 
     /// Build directly from diagonal entries. Rejects zero or non-finite entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if any entry of `diag` is non-finite,
+    /// [`SolveError::singular`] if any entry is zero, or [`SolveError::OutOfRange`] if inverting
+    /// an entry overflows.
     pub fn from_diagonal(diag: &[T]) -> Result<Self, SolveError> {
         let mut inv_diag = Vec::with_capacity(diag.len());
         for (i, &d) in diag.iter().enumerate() {
@@ -252,6 +278,12 @@ impl<T: KernelScalar> JacobiPreconditioner<T> {
     }
 
     /// Build directly from diagonal entries, substituting `fallback_diag` for zero entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `fallback_diag` or any entry of `diag` is non-finite,
+    /// [`SolveError::InvalidOption`] if `fallback_diag` is zero, or [`SolveError::OutOfRange`] if
+    /// inverting `fallback_diag` or any nonzero diagonal entry overflows.
     pub fn from_diagonal_with_fallback(diag: &[T], fallback_diag: T) -> Result<Self, SolveError> {
         if !fallback_diag.is_finite() {
             return Err(SolveError::NonFinite);
@@ -402,6 +434,12 @@ impl<T: KernelScalar, P: Preconditioner<T>> BlockDiagPreconditioner<T, P> {
 
     /// Construct `num_blocks` diagonal preconditioner blocks in parallel via `Executor::join`
     /// binary fission, giving each worker lane its own disjoint `MemStack` slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::update_scratch_req`], or propagates the first [`SolveError`] returned by `f`.
     pub fn try_from_fn_with_scratch<'s, F>(
         num_blocks: usize,
         per_lane_req: StackReq,
@@ -424,6 +462,12 @@ impl<T: KernelScalar, P: Preconditioner<T>> BlockDiagPreconditioner<T, P> {
 
     /// Update all diagonal blocks in place in parallel via `Executor::join` binary fission,
     /// refreshing cached block offsets upon completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::update_scratch_req`], or propagates the first [`SolveError`] returned by `f`.
     pub fn try_update_blocks_with_scratch<'s, F>(
         &mut self,
         per_lane_req: StackReq,

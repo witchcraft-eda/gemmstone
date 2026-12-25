@@ -10,6 +10,10 @@ use gemmstone_core::{
 /// Contiguous `y += alpha * x`, in working precision.
 ///
 /// A length mismatch returns an error without modifying `y`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `x.len() != y.len()`.
 #[inline]
 pub fn axpy_contiguous<T: KernelScalar>(alpha: T, x: &[T], y: &mut [T]) -> Result<(), ShapeError> {
     check_shape((x.len(), 1), (y.len(), 1))?;
@@ -26,6 +30,10 @@ pub fn axpy_contiguous<T: KernelScalar>(alpha: T, x: &[T], y: &mut [T]) -> Resul
 }
 
 /// Add a scaled strided vector to `y`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `x.len() != y.len()`.
 pub fn axpy<T: KernelScalar>(
     alpha: T,
     x: VectorView<'_, T>,
@@ -62,6 +70,10 @@ pub fn scal<T: KernelScalar>(alpha: T, mut x: VectorViewMut<'_, T>) {
 }
 
 /// Rank-one update `a += alpha * x * yᵀ`. Set `conj_y` to use `yᴴ`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `a.shape() != (x.len(), y.len())`.
 pub fn ger<T: KernelScalar>(
     alpha: T,
     x: VectorView<'_, T>,
@@ -86,6 +98,11 @@ pub fn ger<T: KernelScalar>(
 
 /// Compute `y = alpha * op(a) * x` or add that product to `y`.
 /// A zero scale or empty contraction never reads either input.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `x.len()` does not match the input dimension of
+/// `op(a)` or `y.len()` does not match its output dimension.
 pub fn gemv<T: KernelScalar>(
     a: MatrixView<'_, T>,
     mode: ConjTrans,
@@ -94,6 +111,8 @@ pub fn gemv<T: KernelScalar>(
     accum: Accum,
     alpha: T,
 ) -> Result<(), ShapeError> {
+    const LANES: usize = 8;
+
     let a = if mode == ConjTrans::NoTrans {
         a
     } else {
@@ -120,7 +139,6 @@ pub fn gemv<T: KernelScalar>(
     let mut row = 0;
     // Keep an independent sum for each row and stream unit-stride lanes.
     // The FMA order along k is identical to the strided path.
-    const LANES: usize = 8;
     if let (Some(columns), Some(xs), Some(ys)) =
         (a.as_col_major_slice(), x.as_slice(), y.as_mut_slice())
     {

@@ -29,6 +29,10 @@ impl<T: KernelScalar> BatchedLu<T> {
 
     /// Solve a batch of row-major small matrices with [`LuOptions::default()`].
     /// Storage grows on the first solve and when the order increases, independent of batch size.
+    ///
+    /// # Errors
+    /// Returns [`BatchError`] if `matrices.len() != rhs.len()` or if factorizing or solving any
+    /// system in the batch fails.
     pub fn solve_in_place<const N: usize>(
         &mut self,
         matrices: &[[[T; N]; N]],
@@ -38,6 +42,10 @@ impl<T: KernelScalar> BatchedLu<T> {
     }
 
     /// Solve a batch of row-major small matrices using custom [`LuOptions`].
+    ///
+    /// # Errors
+    /// Returns [`BatchError`] with the first failing system index and underlying [`SolveError`] if
+    /// `matrices.len() != rhs.len()` or if factorizing or solving a system fails.
     pub fn solve_in_place_with_options<const N: usize>(
         &mut self,
         matrices: &[[[T; N]; N]],

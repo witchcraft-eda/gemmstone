@@ -10,8 +10,9 @@ Metal) and Linux ARM64/x86_64.
 gemmstone = "0.2"
 ```
 
-Default features enable `dense`, `sparse`, and `scheduler`. Use `full` to enable every
-module (including `fixed` and `metal`).
+Default features enable `dense` and `sparse`. Use `full` to enable every
+module (including `fixed` and `metal`). Parallel worker pools, `WorkScheduler`,
+`Sme2Governor`, and `HardwareArbiter` live in the standalone [`cauldrun`](https://github.com/witchcraft-eda/cauldrun) runtime.
 
 | Feature     | What it provides |
 |:----------- |:---------------- |
@@ -21,8 +22,7 @@ module (including `fixed` and `metal`).
 | `dense`     | LU, Cholesky, Bunch–Kaufman LDLᵀ, QR, column-pivoted QR, SVD, Hermitian eigen, Schur + reordering + eigenvectors (`TREVC`/`TRSEN`), QZ + eigenvectors (`TGEVC`), Bartels–Stewart Sylvester/Lyapunov, and mixed-precision iterative refinement |
 | `iterative` | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos, and Krylov–Schur implicitly restarted Arnoldi |
 | `sparse`    | CSC/CSR/COO assembly, pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, `sptrsv`, KLU-style `SparseLu` (BTF + MC64 + AMD/COLAMD/RCM/NestedDissection), `SparseCholesky` (parallel elimination-tree), `SparseLdlt` (automatic 2×2 Bunch–Kaufman pivots), generic reusable `SparseQr<T>`, `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, and AMG |
-| `scheduler` | Priority work-stealing `WorkScheduler`, cooperative `CancelToken`, matrix-unit governance, and fluent `Dispatch` execution |
-| `metal`     | Apple Silicon Unified-Memory Metal GPU kernels (`Fp32` and ~48-bit `DoubleSingle` `ds_float2`), `MetalBatchedDenseLu`, `BatchedTapedLu`, and `MetalSpdSolver` (with transparent CPU fallback) |
+| `metal`     | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32` and ~48-bit `DoubleSingle` `ds_float2`), `MetalBatchedDenseLu`, `BatchedTapedLu`, and `MetalSpdSolver` built on `cauldrun-metal` (with transparent CPU fallback) |
 
 Add `serde` separately to enable serialization across supported types in enabled modules.
 
@@ -54,7 +54,7 @@ Add `serde` separately to enable serialization across supported types in enabled
   factors on failed refactors.
 - **Continuous verification**: CI runs unit/integration suites across Linux and macOS, Miri on
   `core`/`fixed`/`matrix`/`krylov`, zero-allocation assertions on hot paths, Apple Silicon
-  Metal validation under `MTL_DEBUG_LAYER=1` and `GEMMSTONE_DISABLE_METAL=1`, and scheduled
+  Metal validation under `MTL_DEBUG_LAYER=1` and `CAULDRUN_DISABLE_METAL=1`, and scheduled
   upstream [Netlib BLAS-3, LAPACK 3.12.1, and SuiteSparse](tools/gemmstone-oss-suites/README.md)
   verification.
 
@@ -71,8 +71,8 @@ cargo run --example svd_qz_and_sparse_cholesky
 
 ## Development
 
-For a local checkout, place [Broomstick](https://github.com/witchcraft-eda/broomstick) beside
-`gemmstone` and run:
+For a local checkout, place [Broomstick](https://github.com/witchcraft-eda/broomstick) and
+[Cauldrun](https://github.com/witchcraft-eda/cauldrun) beside `gemmstone` and run:
 
 ```sh
 cargo test --workspace --all-features

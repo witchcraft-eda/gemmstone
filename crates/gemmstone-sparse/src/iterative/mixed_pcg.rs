@@ -120,6 +120,10 @@ impl Preconditioner<f32> for BuiltPreconditioner {
 impl<I: SparseIndex> PreparedMixedPcg<'_, I> {
     /// Customize [`AmgOptions`] used if `kind == MixedPcgPreconditioner::Amg` (takes effect if
     /// called before the first nontrivial solve builds the AMG hierarchy).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if [`AmgOptions::validate`] rejects `options`.
     pub fn with_amg_options(mut self, options: AmgOptions) -> Result<Self, SolveError> {
         options.validate()?;
         self.amg_options = options;
@@ -127,6 +131,12 @@ impl<I: SparseIndex> PreparedMixedPcg<'_, I> {
     }
 
     /// Solve for this right-hand side, using `x` as the initial guess and reusing prepared storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` does not match the matrix
+    /// dimension, [`SolveError::InvalidOption`] if `options` tolerances are invalid, or propagates
+    /// [`SolveError`] from lazy `FP32` preconditioner construction or [`FlexibleCg`] execution.
     pub fn solve(
         &mut self,
         rhs: VectorView<'_, f64>,
@@ -137,6 +147,13 @@ impl<I: SparseIndex> PreparedMixedPcg<'_, I> {
     }
 
     /// Use the supplied lane budget for large CSR products and cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs` or `x` does not match the matrix dimension,
+    /// [`SolveError::InvalidOption`] if `options` tolerances are invalid, or propagates
+    /// [`SolveError`] from lazy `FP32` preconditioner construction or [`FlexibleCg`] execution.
     pub fn solve_with_executor(
         &mut self,
         rhs: VectorView<'_, f64>,
@@ -214,6 +231,14 @@ impl<I: SparseIndex> PreparedMixedPcg<'_, I> {
 
 impl MixedPcg {
     /// Validate the matrix and reuse its diagonal scaling across solves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::OutOfRange`] if
+    /// dimensions or expanded nonzeros exceed `u32::MAX`, [`SolveError::NonFinite`] if `mat`
+    /// contains a non-finite entry, [`SolveError::NotHermitian`] if full storage is asymmetric, or
+    /// [`SolveError::not_positive_definite`] if any diagonal entry is missing, non-positive, or
+    /// non-finite.
     pub fn prepare<I: SparseIndex>(
         mat: CompressedView<'_, f64, I>,
         kind: MixedPcgPreconditioner,
@@ -232,6 +257,12 @@ impl MixedPcg {
 
     /// Solve symmetric positive-definite `A * x = b` in `FP64` using symmetric diagonal
     /// equilibration + the requested `FP32` preconditioner (`Amg`, `Ic0`, or `Jacobi`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` does not have length
+    /// `mat.nrows()`, [`SolveError::InvalidOption`] if `options` tolerances are invalid, or
+    /// propagates [`SolveError`] from [`Self::prepare`] and [`PreparedMixedPcg::solve`].
     pub fn solve<I: SparseIndex>(
         mat: CompressedView<'_, f64, I>,
         rhs: VectorView<'_, f64>,
@@ -256,6 +287,13 @@ impl MixedPcg {
     /// (`Â = D^{-1/2} A D^{-1/2}`).
     ///
     /// Use [`MixedPcgWorkspace::solve_with_fp32_precond`] to retain scratch storage across calls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SolveError`] from [`MixedPcgWorkspace::solve_with_fp32_precond`] (such as
+    /// [`SolveError::NonSquare`], [`SolveError::DimensionMismatch`], [`SolveError::NonFinite`],
+    /// [`SolveError::not_positive_definite`], [`SolveError::NotHermitian`], or
+    /// [`SolveError::InvalidOption`]).
     pub fn solve_with_fp32_precond<I, F>(
         mat: CompressedView<'_, f64, I>,
         inv_sqrt_diag: &[f64],
@@ -282,6 +320,13 @@ impl MixedPcg {
 impl MixedPcgWorkspace {
     /// Reuse scratch storage while solving with a custom equilibrated `FP32` preconditioner
     /// callback `apply_fp32_precond(r32, z32)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SolveError`] from [`Self::solve_with_fp32_precond_and_executor`] (such as
+    /// [`SolveError::NonSquare`], [`SolveError::DimensionMismatch`], [`SolveError::NonFinite`],
+    /// [`SolveError::not_positive_definite`], [`SolveError::NotHermitian`], or
+    /// [`SolveError::InvalidOption`]).
     pub fn solve_with_fp32_precond<I, F>(
         &mut self,
         mat: CompressedView<'_, f64, I>,
@@ -307,6 +352,15 @@ impl MixedPcgWorkspace {
     }
 
     /// Executor-aware version of [`Self::solve_with_fp32_precond`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::DimensionMismatch`] if `inv_sqrt_diag`, `rhs`, or `x`
+    /// does not have length `mat.nrows()`, [`SolveError::NonFinite`] if `inv_sqrt_diag` or `mat`
+    /// contains a non-finite entry, [`SolveError::not_positive_definite`] if any entry of
+    /// `inv_sqrt_diag` is non-positive, [`SolveError::NotHermitian`] if full storage is
+    /// asymmetric, or [`SolveError::InvalidOption`] if `options` tolerances are invalid.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_with_fp32_precond_and_executor<I, F>(
         &mut self,

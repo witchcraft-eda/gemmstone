@@ -6,6 +6,10 @@ use gemmstone_core::{
 };
 
 /// Check the leading dimension before allocating output or scratch.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `actual.0 != rows`.
 pub fn check_rhs(rows: usize, actual: (usize, usize)) -> Result<(), SolveError> {
     if actual.0 != rows {
         return Err(SolveError::DimensionMismatch {
@@ -17,6 +21,12 @@ pub fn check_rhs(rows: usize, actual: (usize, usize)) -> Result<(), SolveError> 
 }
 
 /// Copy the right-hand sides and solve `A * X = rhs` using a temporary, growable workspace.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != factor.dim()`,
+/// [`SolveError::Shape`] if allocating the output matrix fails, or any [`SolveError`] returned by
+/// [`Factorization::solve_with_scratch`].
 pub fn solve<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
     rhs: MatrixView<'_, T>,
@@ -25,6 +35,13 @@ pub fn solve<T: KernelScalar>(
 }
 
 /// Copy the right-hand sides and solve `op(A) * X = rhs` using a temporary, growable workspace.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != factor.dim()`,
+/// [`SolveError::Shape`] if allocating the output matrix fails, or any [`SolveError`] returned by
+/// [`Factorization::solve_with_scratch`] (including [`SolveError::UnsupportedOperation`] if `mode`
+/// is unsupported).
 pub fn solve_trans<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
     mode: ConjTrans,
@@ -47,6 +64,12 @@ pub fn solve_trans<T: KernelScalar>(
 }
 
 /// Copy a strided right-hand side and solve `A * x = rhs` using a temporary, growable workspace.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != factor.dim()`,
+/// [`SolveError::Shape`] if allocating the output vector fails, or any [`SolveError`] returned by
+/// [`Factorization::solve_vec_with_scratch`].
 pub fn solve_vec<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
     rhs: VectorView<'_, T>,
@@ -55,6 +78,13 @@ pub fn solve_vec<T: KernelScalar>(
 }
 
 /// Copy a strided right-hand side and solve `op(A) * x = rhs` using a temporary, growable workspace.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != factor.dim()`,
+/// [`SolveError::Shape`] if allocating the output vector fails, or any [`SolveError`] returned by
+/// [`Factorization::solve_vec_with_scratch`] (including [`SolveError::UnsupportedOperation`] if
+/// `mode` is unsupported).
 pub fn solve_vec_trans<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
     mode: ConjTrans,

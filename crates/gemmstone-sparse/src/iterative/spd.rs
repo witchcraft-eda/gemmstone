@@ -167,6 +167,15 @@ pub(super) fn diagonal_scaling_and_mode<I: SparseIndex>(
 ///
 /// The resulting `CompressedMat<f32, u32>` can be passed directly to [`crate::AmgPreconditioner::build`],
 /// [`crate::Ic0Preconditioner::factor`], or `gemmstone_metal::MetalAmgPreconditioner::build`.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::OutOfRange`] or
+/// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if dimensions or expanded
+/// nonzeros exceed `u32::MAX`, [`SolveError::NonFinite`] if `mat` or a scaled `f32` entry is
+/// non-finite, [`SolveError::NotHermitian`] if full storage is structurally or numerically
+/// asymmetric, or [`SolveError::not_positive_definite`] if any diagonal entry is missing,
+/// non-positive, or non-finite.
 pub fn equilibrate_spd_fp32<I: SparseIndex>(
     mat: CompressedView<'_, f64, I>,
 ) -> Result<(CompressedMat<f32, u32>, Vec<f64>), SolveError> {

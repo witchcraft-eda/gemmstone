@@ -1073,7 +1073,7 @@ unsafe fn gees_real_impl<R: RealTrsen>(
                     }
                 }
             }
-            let eigs = schur.complex_eigenvalues();
+            let eigs = schur.eigenvalues();
             let wr = unsafe { std::slice::from_raw_parts_mut(wr_ptr, nu) };
             let wi = unsafe { std::slice::from_raw_parts_mut(wi_ptr, nu) };
             for i in 0..nu {
@@ -1260,7 +1260,7 @@ unsafe fn gees_complex_impl<R: ComplexTrsen>(
                     }
                 }
             }
-            let eigs = schur.complex_eigenvalues();
+            let eigs = schur.eigenvalues();
             let w = unsafe { std::slice::from_raw_parts_mut(w_ptr, nu) };
             w.copy_from_slice(&eigs);
             if srt == b'S' {

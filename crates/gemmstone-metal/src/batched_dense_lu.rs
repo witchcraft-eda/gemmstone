@@ -1,14 +1,14 @@
 //! Unified-Memory Metal GPU engine for lockstep SoA batched dense `n × n` partial-pivoted
 //! LU factorization and multi-RHS solves (`P A = L U`) in both `Fp32` and ~`48`-bit
 //! `DoubleSingle` (`ds_float2`) precision, with transparent CPU fallback when Metal is
-//! unavailable or disabled (`GEMMSTONE_DISABLE_METAL=1`).
+//! unavailable or disabled (`CAULDRUN_DISABLE_METAL=1`).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::{Arc, OnceLock};
 
 use gemmstone_core::SolveError;
 
-use crate::{
+use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
     MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer, ds_to_f64,
     f64_to_ds,
@@ -433,7 +433,7 @@ struct UploadedDenseGpu {
 ///
 /// Uses lockstep coalesced SoA kernels (`Fp32` and ~48-bit `DoubleSingle`) when Metal is
 /// available, and falls back transparently to CPU partial-pivoted LU when Metal is unavailable
-/// or disabled via `GEMMSTONE_DISABLE_METAL=1`.
+/// or disabled via `CAULDRUN_DISABLE_METAL=1`.
 pub struct MetalBatchedDenseLu {
     gpu: Option<UploadedDenseGpu>,
 }
@@ -703,6 +703,12 @@ impl MetalBatchedDenseLu {
 
     /// Factor `batch_size` `n × n` SoA `f32` matrices in place directly on Unified-Memory GPU
     /// buffers, storing row pivot indices into `piv` and per-lane status (`1`/`0`) into `status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if
+    /// buffer allocation or GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_buffers_f32(
         &self,
@@ -732,6 +738,12 @@ impl MetalBatchedDenseLu {
 
     /// Solve `batch_size` pre-factored `n × n` SoA `f32` systems with `nrhs` right-hand sides
     /// each directly on caller-owned Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if GPU
+    /// command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_buffers_f32(
         &self,
@@ -761,6 +773,12 @@ impl MetalBatchedDenseLu {
 
     /// Factor `batch_size` `n × n` SoA `DoubleSingle` (`float2(hi, lo)`, ~48-bit) matrices in
     /// place directly on Unified-Memory GPU buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if
+    /// buffer allocation or GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_buffers_ds(
         &self,
@@ -793,6 +811,12 @@ impl MetalBatchedDenseLu {
 
     /// Solve `batch_size` pre-factored `n × n` SoA `DoubleSingle` systems with `nrhs` right-hand
     /// sides each directly on caller-owned Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if GPU
+    /// command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_buffers_ds(
         &self,
@@ -826,6 +850,12 @@ impl MetalBatchedDenseLu {
 
     /// Factor and solve `batch_size` `n × n` SoA `f32` systems with `nrhs` right-hand sides each
     /// directly on caller-owned Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if GPU
+    /// command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_buffers_f32(
         &self,
@@ -855,6 +885,12 @@ impl MetalBatchedDenseLu {
 
     /// Factor and solve `batch_size` `n × n` SoA `DoubleSingle` (`float2(hi, lo)`, ~48-bit)
     /// systems with `nrhs` right-hand sides each directly on caller-owned Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if dimensions, `stride`, `min_pivot`, or buffer sizes are invalid, or [`MetalError`] if GPU
+    /// command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_buffers_ds(
         &self,
@@ -892,6 +928,13 @@ impl MetalBatchedDenseLu {
     /// column-major blocks, overwritten in place with the solutions).
     ///
     /// Executes on Metal GPU when available and falls back transparently to CPU partial-pivoted LU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `matrices_row_major`, `rhs_col_major`, or `ok_lanes`
+    /// length does not match `(n, nrhs, batch_size)`.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_f32(
         &self,
@@ -1034,6 +1077,13 @@ impl MetalBatchedDenseLu {
     /// Factor and solve `batch_size` independent `n × n` dense `f64` linear systems with `nrhs`
     /// right-hand sides each in either `Fp32` or ~`48`-bit `DoubleSingle` (`ds_float2`) GPU
     /// precision, falling back transparently to CPU partial-pivoted LU when Metal is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `matrices_row_major`, `rhs_col_major`, or `ok_lanes`
+    /// length does not match `(n, nrhs, batch_size)`.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_f64(
         &self,

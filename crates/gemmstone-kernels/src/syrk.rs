@@ -159,6 +159,11 @@ pub fn her2k_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>
 ///
 /// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
 /// modified; the opposite strict triangle is left completely untouched.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` does not match
+/// `(c.nrows(), k)` under [`SyrkTrans::NoTrans`] or `(k, c.nrows())` under [`SyrkTrans::Trans`].
 #[allow(clippy::too_many_arguments)]
 pub fn syrk<T: KernelScalar>(
     side: Side,
@@ -175,6 +180,11 @@ pub fn syrk<T: KernelScalar>(
 }
 
 /// Like [`syrk`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` does not match
+/// `(c.nrows(), k)` under [`SyrkTrans::NoTrans`] or `(k, c.nrows())` under [`SyrkTrans::Trans`].
 #[allow(clippy::too_many_arguments)]
 pub fn syrk_with_options<T: KernelScalar>(
     side: Side,
@@ -237,6 +247,12 @@ pub fn syrk_with_options<T: KernelScalar>(
 /// modified; the opposite strict triangle is left completely untouched. When `alpha != 0` and
 /// `k > 0` (or when `accum == Accum::Replace`), diagonal entries of `c` are enforced strictly real
 /// (`Im(C[i, i]) == 0`), matching BLAS `ZHERK`/`CHERK`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` does not match
+/// `(c.nrows(), k)` under [`HerkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`HerkTrans::ConjTrans`].
 #[allow(clippy::too_many_arguments)]
 pub fn herk<T: KernelScalar>(
     side: Side,
@@ -253,6 +269,12 @@ pub fn herk<T: KernelScalar>(
 }
 
 /// Like [`herk`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` does not match
+/// `(c.nrows(), k)` under [`HerkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`HerkTrans::ConjTrans`].
 #[allow(clippy::too_many_arguments)]
 pub fn herk_with_options<T: KernelScalar>(
     side: Side,
@@ -312,6 +334,12 @@ pub fn herk_with_options<T: KernelScalar>(
 ///
 /// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
 /// modified; the opposite strict triangle is left completely untouched.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` and `b` do not share matching
+/// dimensions `(c.nrows(), k)` under [`SyrkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`SyrkTrans::Trans`].
 #[allow(clippy::too_many_arguments)]
 pub fn syr2k<T: KernelScalar>(
     side: Side,
@@ -329,6 +357,12 @@ pub fn syr2k<T: KernelScalar>(
 }
 
 /// Like [`syr2k`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` and `b` do not share matching
+/// dimensions `(c.nrows(), k)` under [`SyrkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`SyrkTrans::Trans`].
 #[allow(clippy::too_many_arguments)]
 pub fn syr2k_with_options<T: KernelScalar>(
     side: Side,
@@ -396,6 +430,12 @@ pub fn syr2k_with_options<T: KernelScalar>(
 /// modified; the opposite strict triangle is left completely untouched. When `alpha != 0` and
 /// `k > 0` (or when `accum == Accum::Replace`), diagonal entries of `c` are enforced strictly
 /// real (`Im(C[i, i]) == 0`), matching BLAS `ZHER2K`/`CHER2K`.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` and `b` do not share matching
+/// dimensions `(c.nrows(), k)` under [`HerkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`HerkTrans::ConjTrans`].
 #[allow(clippy::too_many_arguments)]
 pub fn her2k<T: KernelScalar>(
     side: Side,
@@ -413,6 +453,12 @@ pub fn her2k<T: KernelScalar>(
 }
 
 /// Like [`her2k`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+///
+/// # Errors
+///
+/// Returns [`ShapeError::ShapeMismatch`] if `c` is not square or `a` and `b` do not share matching
+/// dimensions `(c.nrows(), k)` under [`HerkTrans::NoTrans`] or `(k, c.nrows())` under
+/// [`HerkTrans::ConjTrans`].
 #[allow(clippy::too_many_arguments)]
 pub fn her2k_with_options<T: KernelScalar>(
     side: Side,
@@ -799,9 +845,9 @@ fn worth_parallelizing_diag<T: KernelScalar>(
     k: usize,
     opts: GemmDispatchOptions,
 ) -> bool {
-    let min_flops = opts
-        .min_parallel_flops
-        .unwrap_or_else(|| exec.kernel_thresholds().intra_gemm_min_flops / 4);
+    let min_flops = opts.min_parallel_flops.unwrap_or_else(|| {
+        gemmstone_core::KernelThresholds::for_executor(exec).intra_gemm_min_flops / 4
+    });
     let tri_pairs = (mid.saturating_mul(mid + 1) + rest.saturating_mul(rest + 1)) / 2;
     let work = tri_pairs
         .saturating_mul(k)

@@ -16,6 +16,19 @@ use gemmstone_core::{
 
 const CHOL_BLOCK: usize = 64;
 
+/// Policy for handling imaginary parts on the diagonal of Hermitian matrices in Cholesky
+/// factorization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HermitianDiagPolicy {
+    /// Reject complex matrices whose diagonal entries have non-negligible imaginary parts
+    /// (default).
+    #[default]
+    Strict,
+    /// Ignore/project diagonal imaginary parts to zero before factoring, matching LAPACK
+    /// `CPOTRF`/`ZPOTRF` semantics.
+    ProjectReal,
+}
+
 /// Workspace for blocked Cholesky.
 pub fn factor_scratch_req<T: KernelScalar>(n: usize, exec: Executor<'_>) -> StackReq {
     if n <= CHOL_BLOCK {
@@ -36,35 +49,85 @@ pub fn factor_scratch_req<T: KernelScalar>(n: usize, exec: Executor<'_>) -> Stac
 pub fn solve_scratch_req<T: KernelScalar>(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
     trsm_scratch_req::<T>(OpSide::Left, n, nrhs, exec)
 }
-/// Factor a positive definite matrix in the selected triangle in place.
+/// Factor a positive definite matrix in the selected triangle in place using strict Hermitian
+/// diagonal validation.
+///
+/// # Errors
+/// Returns [`SolveError`] if `mat` is non-square, non-finite, non-Hermitian on the diagonal,
+/// not positive definite, or if execution is cancelled.
 pub fn factor_in_place<T: KernelScalar>(
     mat: MatrixViewMut<'_, T>,
     side: Side,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
+    factor_in_place_with_policy(mat, side, HermitianDiagPolicy::Strict, exec, stack)
+}
+
+/// Factor a positive definite matrix in the selected triangle in place under an explicit
+/// [`HermitianDiagPolicy`].
+///
+/// # Errors
+/// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the requested Hermitian
+/// diagonal check, is not positive definite, or if execution is cancelled.
+pub fn factor_in_place_with_policy<T: KernelScalar>(
+    mut mat: MatrixViewMut<'_, T>,
+    side: Side,
+    diag_policy: HermitianDiagPolicy,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
     exec.check_cancelled()?;
+
     if mat.nrows() != mat.ncols() {
         return Err(SolveError::NonSquare);
     }
+
     let n = mat.nrows();
     if n == 0 {
         return Ok(());
     }
+
     // Validate initial diagonal Hermiticity and positivity once upfront before Schur updates
     // force updated diagonal entries to exact real values.
-    for i in 0..n {
-        validate_spd_diag(mat[(i, i)], n, i)?;
+    match diag_policy {
+        HermitianDiagPolicy::Strict => {
+            for i in 0..n {
+                validate_spd_diag(mat[(i, i)], n, i)?;
+            }
+        }
+        HermitianDiagPolicy::ProjectReal => {
+            for i in 0..n {
+                let d = mat[(i, i)];
+                if !d.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                let projected = T::from_real(d.real());
+                validate_spd_diag(projected, n, i)?;
+                mat[(i, i)] = projected;
+            }
+        }
     }
+
     if n <= CHOL_BLOCK || !stack.can_hold(factor_scratch_req::<T>(n, exec)) {
         return cholesky_unblocked(mat, side);
     }
+
     match side {
         Side::Lower => cholesky_blocked_lower(mat, exec, stack),
         Side::Upper => cholesky_blocked_upper(mat, exec, stack),
     }
 }
 /// Solve `A * X = B` directly from caller-owned Cholesky factors (e.g., after [`factor_in_place`]).
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+/// `factors` is not square, [`SolveError::DimensionMismatch`] if `rhs.nrows() != factors.nrows()`,
+/// [`SolveError::NonFinite`] if `rhs` or the referenced factor triangle contains a non-finite
+/// entry, [`SolveError::Numeric`] (with `NumericError::Singular`) if a factor diagonal entry is
+/// zero, or [`SolveError::OutOfRange`] if triangular substitution overflows or underflows.
 pub fn solve_with_cholesky_in_place<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     side: Side,

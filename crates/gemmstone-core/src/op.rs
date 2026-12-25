@@ -54,6 +54,12 @@ pub trait LinOp<T: KernelScalar> {
     }
 
     /// Compute `y = alpha * A * x` (`Accum::Replace`) or `y += alpha * A * x` (`Accum::Add`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled ([`SolveError::Cancelled`]), `x` or `y`
+    /// has incompatible dimensions ([`SolveError::DimensionMismatch`]), `scratch` cannot satisfy
+    /// [`Self::apply_scratch_req`] ([`SolveError::InsufficientScratch`]), or the operator fails.
     fn apply(
         &self,
         x: VectorView<'_, T>,
@@ -66,6 +72,13 @@ pub trait LinOp<T: KernelScalar> {
 
     /// Compute `y = alpha * op(A) * x` (`Accum::Replace`) or `y += alpha * op(A) * x` (`Accum::Add`)
     /// under `trans` (`NoTrans`, `Trans`, or `ConjTrans`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::UnsupportedOperation`] if `trans` is not supported by this operator,
+    /// [`SolveError::Cancelled`] if execution is cancelled, or any [`SolveError`] returned by the
+    /// underlying application (such as [`SolveError::DimensionMismatch`] or
+    /// [`SolveError::InsufficientScratch`]).
     #[allow(clippy::too_many_arguments)]
     fn apply_trans(
         &self,
@@ -86,6 +99,13 @@ pub trait LinOp<T: KernelScalar> {
 
     /// Compute block operator application `Y = alpha * op(A) * X` (`Accum::Replace`) or
     /// `Y += alpha * op(A) * X` (`Accum::Add`) across `X.ncols()` right-hand sides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `x` or `y` does not match `self.shape_for(trans)` and
+    /// `x.ncols()`, [`SolveError::UnsupportedOperation`] if `trans` is unsupported, or any
+    /// [`SolveError`] returned while applying a column.
     #[allow(clippy::too_many_arguments)]
     fn apply_block(
         &self,
@@ -366,6 +386,13 @@ pub trait Preconditioner<T: KernelScalar> {
     }
 
     /// Write the preconditioned residual `M⁻¹ r` into `z`, replacing its previous contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled ([`SolveError::Cancelled`]), `r` or `z`
+    /// does not have length [`Self::dim`] ([`SolveError::DimensionMismatch`]), `scratch` cannot
+    /// satisfy [`Self::apply_scratch_req`] ([`SolveError::InsufficientScratch`]), or the
+    /// preconditioner fails.
     fn apply(
         &self,
         r: VectorView<'_, T>,
@@ -375,6 +402,12 @@ pub trait Preconditioner<T: KernelScalar> {
     ) -> Result<(), SolveError>;
 
     /// Write `op(M)⁻¹ r` into `z` under `trans` (`NoTrans`, `Trans`, or `ConjTrans`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::UnsupportedOperation`] if `trans` is not supported by this
+    /// preconditioner, [`SolveError::Cancelled`] if execution is cancelled, or any [`SolveError`]
+    /// returned by the underlying application.
     fn apply_trans(
         &self,
         trans: ConjTrans,
@@ -391,6 +424,13 @@ pub trait Preconditioner<T: KernelScalar> {
     }
 
     /// Apply `Z = op(M)⁻¹ R` across `R.ncols()` right-hand sides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `r` or `z` does not have shape
+    /// `(self.dim(), r.ncols())`, [`SolveError::UnsupportedOperation`] if `trans` is unsupported,
+    /// or any [`SolveError`] returned while applying a column.
     fn apply_block(
         &self,
         trans: ConjTrans,

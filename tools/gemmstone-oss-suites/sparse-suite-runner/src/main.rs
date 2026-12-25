@@ -1335,7 +1335,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(1)
         .max(1);
-    let pool = (threads > 1).then(|| gemmstone::execution::ThreadPool::new(threads));
+    let pool = (threads > 1).then(|| cauldrun_scheduler::ThreadPool::new(threads));
     let exec = match &pool {
         Some(p) => Executor::from_backend(p),
         None => Executor::Seq,

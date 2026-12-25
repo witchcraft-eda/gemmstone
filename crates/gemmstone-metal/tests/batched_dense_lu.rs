@@ -125,7 +125,7 @@ fn batched_dense_lu_pivoted_multi_rhs_fp32_ds_and_singular_lane_detection() {
         assert!(rep_ds.used_metal);
         assert!(rep_f32.used_metal);
 
-        let ctx = gemmstone_metal::MetalContext::global().expect("metal context");
+        let ctx = cauldrun_metal::MetalContext::global().expect("metal context");
         let stride = batch.next_multiple_of(32);
         let mut a_buf = ctx.alloc_shared_bytes(nn * stride * 4).unwrap();
         let mut piv_buf = ctx.alloc_shared_bytes(n * stride * 4).unwrap();

@@ -1,16 +1,17 @@
 # gemmstone-metal
 
-Run vector operations and sparse products on Apple GPUs using shared
-CPU and GPU buffers. Check availability before choosing a backend.
+Apple Silicon Metal GPU linear-algebra kernels (`MetalCoreKernels`),
+batched dense LU (`MetalBatchedDenseLu`), batched taped sparse LU
+(`BatchedTapedLu`), and algebraic multigrid (`MetalAmgPreconditioner`,
+`MetalSpdSolver`), built on `cauldrun-metal`.
 
 ```rust
-use gemmstone_metal::MetalContext;
+use gemmstone_metal::MetalBatchedDenseLu;
 
-if let Some(device) = MetalContext::global() {
-    println!("Using {}", device.device_name());
-}
+let solver = MetalBatchedDenseLu::new();
+let _using_gpu = solver.is_using_metal();
 ```
 
-`global()` returns `None` if Metal is unavailable or disabled with
-`GEMMSTONE_DISABLE_METAL=1`. Enable `sparse` to use `MetalCsrMatrix` and
-`MetalAmgPreconditioner` with iterative solvers.
+GPU dispatch falls back cleanly to CPU when Metal is unavailable or disabled
+with `CAULDRUN_DISABLE_METAL=1`. Enable `sparse` to use `MetalCsrMatrix`,
+`BatchedTapedLu`, and `MetalAmgPreconditioner`.

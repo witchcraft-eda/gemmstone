@@ -21,7 +21,7 @@ fn serial_backend<'a>(
     let work = m.saturating_mul(n).saturating_mul(k);
     match exec.acquire_matrix_unit_or_spill(work) {
         Some(lease) => (Some(lease), backend),
-        None => (None, GemmBackendPolicy::ForcePortableNeon),
+        None => (None, GemmBackendPolicy::ForceVector),
     }
 }
 
@@ -34,9 +34,9 @@ fn worth_parallelizing(
     real_work_factor: usize,
     opts: GemmDispatchOptions,
 ) -> bool {
-    let min_flops = opts
-        .min_parallel_flops
-        .unwrap_or_else(|| exec.kernel_thresholds().intra_gemm_min_flops);
+    let min_flops = opts.min_parallel_flops.unwrap_or_else(|| {
+        gemmstone_core::KernelThresholds::for_executor(exec).intra_gemm_min_flops
+    });
     let min_edge = if opts.min_parallel_flops.is_some() {
         16
     } else {

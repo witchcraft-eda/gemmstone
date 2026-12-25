@@ -1,4 +1,6 @@
-use gemmstone_dense::{Executor::Seq, Mat, MemBuffer, MemStack, Qz, RealSchur};
+//! Integration tests verifying Schur and QZ eigenvalues stay finite near floating-point overflow.
+
+use gemmstone_dense::{Executor::Seq, Mat, MemBuffer, MemStack, Qz, Schur};
 
 fn large_pair() -> Mat<f64> {
     Mat::from_row_major_vec(2, 2, vec![1e308, -1e307, 1e307, 1e308]).unwrap()
@@ -6,10 +8,10 @@ fn large_pair() -> Mat<f64> {
 
 #[test]
 fn real_schur_eigenvalues_stay_finite() {
-    let mut mem = MemBuffer::new(RealSchur::<f64>::compute_scratch_req(2, Seq));
-    let eig = RealSchur::compute(large_pair().view(), Seq, MemStack::new(&mut mem))
+    let mut mem = MemBuffer::new(Schur::<f64>::compute_scratch_req(2, Seq));
+    let eig = Schur::compute(large_pair().view(), Seq, MemStack::new(&mut mem))
         .unwrap()
-        .complex_eigenvalues();
+        .eigenvalues();
     assert_eq!(eig[0].im, -eig[1].im);
     assert!(
         eig.iter()

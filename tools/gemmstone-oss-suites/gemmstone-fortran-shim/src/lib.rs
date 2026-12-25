@@ -4,7 +4,7 @@ use std::ffi::c_char;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 
-use gemmstone::execution::ThreadPool;
+use cauldrun_scheduler::ThreadPool;
 use gemmstone::kernels::{GemmBackendPolicy, GemmDispatchOptions};
 use gemmstone::{Executor, Layout, MatrixView, MatrixViewMut};
 
@@ -43,7 +43,7 @@ pub fn backend_policy() -> GemmBackendPolicy {
     *POLICY.get_or_init(
         || match std::env::var("GEMMSTONE_TEST_BACKEND").as_deref() {
             Ok("sme2") => GemmBackendPolicy::ForceSme2,
-            Ok("neon") => GemmBackendPolicy::ForcePortableNeon,
+            Ok("vector" | "neon") => GemmBackendPolicy::ForceVector,
             Ok("scalar") => GemmBackendPolicy::ForceScalar,
             _ => GemmBackendPolicy::Auto,
         },
@@ -97,7 +97,7 @@ impl gemmstone::execution::ParallelBackend for TestBackend<'_> {
         match backend_policy() {
             GemmBackendPolicy::Auto => KernelPreference::Auto,
             GemmBackendPolicy::ForceSme2 => KernelPreference::MatrixUnit,
-            GemmBackendPolicy::ForcePortableNeon => KernelPreference::Vector,
+            GemmBackendPolicy::ForceVector => KernelPreference::Vector,
             GemmBackendPolicy::ForceScalar => KernelPreference::Scalar,
         }
     }

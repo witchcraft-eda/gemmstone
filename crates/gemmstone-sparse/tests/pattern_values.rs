@@ -1,5 +1,8 @@
+//! Integration tests for shared `PatternValues`, `PatternSlots` direct-slot sparse LU updates,
+//! and Markowitz/compact-tape refactorization.
+
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{ConjTrans, Executor, MemBuffer, MemStack, SolveError, StructureError};
-use gemmstone_scheduler::ThreadPool;
 use gemmstone_sparse::{
     Complex, Coo, LuOptions, Ordering, PatternBuilder, PatternSlots, RefactorStatus,
     SparseLuWorkspace, VectorViewMut,

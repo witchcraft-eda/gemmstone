@@ -45,6 +45,9 @@ impl<R: KernelReal> IterativeOptions<R> {
     }
 
     /// Validate the stopping criteria before sizing storage or starting an iteration.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::InvalidOption`] if `rtol` or `atol` is negative or non-finite.
     pub fn validate_tolerances(&self) -> Result<(), SolveError> {
         for (name, value) in [("rtol", self.rtol), ("atol", self.atol)] {
             if !value.is_finite() || value < R::ZERO {
@@ -219,6 +222,10 @@ impl<R: KernelReal, const RESTARTED: bool> KrylovConfig<R, RESTARTED> {
     }
 
     /// Validate the solver and borrow the operator and preconditioner for repeated solves.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `precond.dim()` does not match `op.nrows()`,
+    /// or the configured tolerances or restart length are invalid.
     pub fn prepare<
         'a,
         T: KernelScalar<Real = R>,
@@ -246,6 +253,10 @@ pub struct KrylovPlan<'a, T: KernelScalar, A: ?Sized, P: ?Sized> {
 
 impl KrylovMethod {
     /// Prepare a runtime-selected method with explicit options.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `precond.dim()` does not match `op.nrows()`,
+    /// or `options` are invalid (including zero `restart` for [`Self::Gmres`] / [`Self::Fgmres`]).
     pub fn prepare<'a, T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
         self,
         op: &'a A,
@@ -293,6 +304,11 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
     }
 
     /// Start at zero and return only a converged solution.
+    ///
+    /// # Errors
+    /// Returns [`KrylovError::Solve`] if validation, allocation, cancellation, or operator /
+    /// preconditioner application fails, or [`KrylovError::NotConverged`] if the solver terminates
+    /// without converging.
     pub fn solve(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, KrylovError<T::Real>> {
         let (x, outcome) = self.solve_with_outcome(rhs)?;
         outcome.ensure_converged()?;
@@ -300,6 +316,10 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
     }
 
     /// Keep the last iterate even if convergence was not achieved.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length, allocation fails, or
+    /// [`Self::solve_in_place`] fails.
     pub fn solve_with_outcome(
         &self,
         rhs: VectorView<'_, T>,
@@ -312,6 +332,9 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
     }
 
     /// Reuse a prepared or growable solve workspace, retaining the supplied initial guess.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_with_workspace(
         &self,
         rhs: VectorView<'_, T>,
@@ -323,6 +346,9 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
 
     /// Solve in place using a borrowed [`ExecContext`] (e.g., `&mut SolveWorkspace`,
     /// `&mut MemBuffer`, `&mut MemStack`, or `(exec, scratch)`), retaining the initial guess.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_with_context<'c>(
         &self,
         rhs: VectorView<'_, T>,
@@ -334,6 +360,11 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized> Krylo
     }
 
     /// Use the supplied initial guess, returning the final iterate and convergence diagnostics.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` or `x` has mismatched length, scratch is insufficient,
+    /// tolerance scaling overflows, execution is cancelled, or the operator / preconditioner
+    /// fails.
     pub fn solve_in_place<'s>(
         &self,
         rhs: VectorView<'_, T>,
@@ -376,6 +407,11 @@ macro_rules! solver {
             }
 
             /// Solve from the initial guess in `x` with checked fixed or growable scratch.
+            ///
+            /// # Errors
+            /// Returns [`SolveError`] if `op` is non-square, `precond`, `rhs`, or `x` has
+            /// mismatched dimension, `options` are invalid, tolerance scaling overflows, scratch
+            /// is insufficient, execution is cancelled, or the operator / preconditioner fails.
             #[allow(clippy::too_many_arguments)]
             pub fn solve_in_place<
                 's,
@@ -399,6 +435,11 @@ macro_rules! solver {
 
             /// Start at zero and require convergence. Use a plan's
             /// [`KrylovPlan::solve_with_outcome`] to retain an incomplete iterate.
+            ///
+            /// # Errors
+            /// Returns [`KrylovError::Solve`] if validation, allocation, cancellation, or
+            /// operator / preconditioner application fails, or [`KrylovError::NotConverged`] if
+            /// the solver stops without converging.
             pub fn solve<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
                 op: &A,
                 precond: &P,

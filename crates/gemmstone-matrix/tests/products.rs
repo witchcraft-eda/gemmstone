@@ -1,3 +1,6 @@
+//! Integration tests for matrix and column arithmetic operators, products, block assembly, norms,
+//! and scratch handling.
+
 use gemmstone_core::{Complex64, Executor, MemBuffer, MemStack, Scratch, SolveError, StackReq};
 use gemmstone_matrix::{Mat, ShapeError, col, mat};
 
@@ -88,6 +91,8 @@ fn invalid_product_preserves_output_and_does_not_grow_scratch() {
 #[cfg(feature = "kernels")]
 #[test]
 fn short_fixed_scratch_does_not_touch_output_and_growable_scratch_is_reused() {
+    use gemmstone_core::{Accum, ConjTrans, LinOp};
+
     let a = Mat::<f64>::identity(64);
     let mut out = Mat::from_fn(64, 64, |_, _| 3.0);
     let exec = Executor::Seq;
@@ -114,7 +119,6 @@ fn short_fixed_scratch_does_not_touch_output_and_growable_scratch_is_reused() {
     assert_eq!(out, a);
 
     // LinOp::apply_block rejects short fixed stacks instead of silently degrading.
-    use gemmstone_core::{Accum, ConjTrans, LinOp};
     let mut empty = MemBuffer::new(StackReq::EMPTY);
     let err = a
         .apply_block(

@@ -65,14 +65,10 @@ pub mod rcond;
 pub mod refine;
 pub mod spectral;
 
-/// Backwards-compatible module re-exporting [`hermitian_eigen`] (`SymEigen` / `HermitianEigen`).
-pub mod sym_eigen {
-    pub use crate::hermitian_eigen::*;
-}
-
 pub use batch::{BatchError, BatchedLu};
 pub use cholesky::{
-    Cholesky, CholeskyRef, CholeskyWorkspace, PivotedCholesky, solve_with_cholesky_in_place,
+    Cholesky, CholeskyOptions, CholeskyRef, CholeskyWorkspace, HermitianDiagPolicy,
+    PivotedCholesky, solve_with_cholesky_in_place,
 };
 pub use col::Col;
 pub use col_piv_qr::{
@@ -91,7 +87,7 @@ pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
 pub use gemmstone_matrix::{OpView, SelfAdjointView, TriangularView, col, macros, mat, ops};
 pub use givens::Givens;
 pub use hermitian_eigen::{
-    GeneralizedHermitianEigen, HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace, SymEigen,
+    GeneralizedHermitianEigen, HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace,
 };
 pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, SaddleWorkspace};
 pub use least_squares::{
@@ -116,7 +112,7 @@ pub use refine::{
     RefinementReport, RefinementStatus, componentwise_backward_error,
     componentwise_backward_error_trans, validate_backward_error,
 };
-pub use schur::{RealSchur, Schur, SchurRef, SchurWorkspace};
+pub use schur::{Schur, SchurRef, SchurWorkspace};
 pub use spectral::{hermitian_eigen, qz, schur, svd, sylvester};
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};

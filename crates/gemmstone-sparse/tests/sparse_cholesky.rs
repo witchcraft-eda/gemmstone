@@ -593,11 +593,11 @@ fn parallel_etree_cholesky_and_multi_rhs_match_serial_bit_identically() {
         )
         .unwrap();
 
-        let mut policy = gemmstone_scheduler::SchedulerPolicy::from_hardware(
-            gemmstone_scheduler::HardwareTopology::detect(),
+        let mut policy = cauldrun_scheduler::SchedulerPolicy::from_hardware(
+            cauldrun_scheduler::HardwareTopology::detect(),
         );
         policy.fast_lanes = 4;
-        let sched = gemmstone_scheduler::WorkScheduler::with_policy(policy);
+        let sched = cauldrun_scheduler::WorkScheduler::with_policy(policy);
         let par_exec = sched.fast_executor();
 
         let mut seq_fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));

@@ -60,6 +60,10 @@ impl SaddleWorkspace {
     /// Assemble and factor the system. Only the lower triangles of `h` and `c` are read.
     /// For an `m × n` Jacobian `j`, supply an `n × n` matrix `h` and either an
     /// `m × m` compliance matrix `c` or `None` for exact constraints.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if block dimensions do not match, `n + m` overflows, allocation
+    /// fails, the assembled matrix is non-finite or singular, or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         h: MatrixView<'_, f64>,
@@ -113,6 +117,10 @@ impl PivotedLdltWorkspace {
 
     /// Factor the selected triangle, borrowing the result until the next update.
     /// The workspace can be reused after a failed factorization.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, allocation fails, or
+    /// execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         a: MatrixView<'_, f64>,
@@ -166,6 +174,10 @@ impl PivotedLdlt {
     }
 
     /// Factor a symmetric matrix using only the triangle selected by `side`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, or if allocation
+    /// fails.
     pub fn new(a: MatrixView<'_, f64>, side: Side) -> Result<Self, SolveError> {
         let mut f = Self::empty();
         f.update(a, side)?;
@@ -298,11 +310,19 @@ impl PivotedLdlt {
     }
 
     /// Solve for each column of `rhs` and return a new matrix of solutions.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows()` does not match the matrix dimension, allocation
+    /// fails, or solving fails.
     pub fn solve(&self, rhs: MatrixView<'_, f64>) -> Result<Mat<f64>, SolveError> {
         crate::owned::solve(self, rhs)
     }
 
     /// Solve for a single right-hand side vector and return the owned solution column.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.len()` does not match the matrix dimension, allocation
+    /// fails, or solving fails.
     pub fn solve_vec(
         &self,
         rhs: crate::VectorView<'_, f64>,
@@ -311,6 +331,10 @@ impl PivotedLdlt {
     }
 
     /// Overwrite each column of `rhs` with its solution, reusing the factors.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match the matrix
+    /// dimension.
     pub fn solve_in_place(&self, rhs: MatrixViewMut<'_, f64>) -> Result<(), SolveError> {
         self.solve_columns(rhs, Executor::Seq)
     }

@@ -299,6 +299,14 @@ fn read_header_with_line<R: BufRead>(
 
 /// Read only the [`MatrixMarketHeader`] from a buffered reader, leaving the reader positioned
 /// immediately before the first data line.
+///
+/// # Errors
+///
+/// Returns [`MatrixMarketError::Io`] on underlying read errors,
+/// [`MatrixMarketError::InvalidHeader`] if the `%%MatrixMarket` banner or dimension line is
+/// missing, malformed, or uses an invalid format/field/symmetry combination, or
+/// [`MatrixMarketError::UnsupportedType`] if a non-`General` symmetry declares non-square
+/// dimensions.
 pub fn read_matrix_market_header<R: BufRead>(
     reader: &mut R,
 ) -> Result<MatrixMarketHeader, MatrixMarketError> {
@@ -422,6 +430,16 @@ fn push_with_symmetry<T: KernelScalar, I: SparseIndex>(
 /// Read a Matrix Market stream into a [`Coo<T, I>`] builder (expanding `symmetric`,
 /// `skew-symmetric`, and `hermitian` triangles into full explicit entries) alongside its parsed
 /// [`MatrixMarketHeader`].
+///
+/// # Errors
+///
+/// Returns [`MatrixMarketError::Io`] on underlying read errors,
+/// [`MatrixMarketError::InvalidHeader`] if the banner or dimension line is malformed,
+/// [`MatrixMarketError::UnsupportedType`] if a non-`General` matrix is non-square or a `complex`
+/// field is read into a real scalar type, [`MatrixMarketError::ParseLine`] if a data line cannot
+/// be parsed or contains non-finite values, [`MatrixMarketError::IndexOutOfBounds`] if a 1-based
+/// coordinate falls outside matrix dimensions, or [`MatrixMarketError::EntryCountMismatch`] if the
+/// body entry count disagrees with the header.
 pub fn read_matrix_market_coo<T: KernelScalar, I: SparseIndex, R: BufRead>(
     mut reader: R,
 ) -> Result<(Coo<T, I>, MatrixMarketHeader), MatrixMarketError> {
@@ -545,6 +563,12 @@ pub fn read_matrix_market_coo<T: KernelScalar, I: SparseIndex, R: BufRead>(
 }
 
 /// Read a Matrix Market stream directly into a CSC [`CompressedMat<T, I>`].
+///
+/// # Errors
+///
+/// Propagates [`MatrixMarketError`] from [`read_matrix_market_coo`], or returns
+/// [`MatrixMarketError::Solve`] if compiling the parsed triplets into CSC fails (e.g., index
+/// overflow in `I`).
 pub fn read_matrix_market_csc<T: KernelScalar, I: SparseIndex, R: BufRead>(
     reader: R,
 ) -> Result<(CompressedMat<T, I>, MatrixMarketHeader), MatrixMarketError> {
@@ -554,6 +578,12 @@ pub fn read_matrix_market_csc<T: KernelScalar, I: SparseIndex, R: BufRead>(
 }
 
 /// Read a Matrix Market stream directly into a CSR [`CompressedMat<T, I>`].
+///
+/// # Errors
+///
+/// Propagates [`MatrixMarketError`] from [`read_matrix_market_coo`], or returns
+/// [`MatrixMarketError::Solve`] if compiling the parsed triplets into CSR fails (e.g., index
+/// overflow in `I`).
 pub fn read_matrix_market_csr<T: KernelScalar, I: SparseIndex, R: BufRead>(
     reader: R,
 ) -> Result<(CompressedMat<T, I>, MatrixMarketHeader), MatrixMarketError> {
@@ -566,6 +596,12 @@ pub fn read_matrix_market_csr<T: KernelScalar, I: SparseIndex, R: BufRead>(
 ///
 /// For `Symmetric` and `Hermitian` outputs, only lower-triangle entries (`row >= col`) are
 /// written; for `SkewSymmetric`, only strict lower-triangle entries (`row > col`) are written.
+///
+/// # Errors
+///
+/// Returns [`MatrixMarketError::UnsupportedType`] if a non-`General` symmetry is requested for a
+/// non-square matrix or [`MatrixMarketSymmetry::Hermitian`] is requested for a real scalar type,
+/// or [`MatrixMarketError::Io`] if writing to `writer` fails.
 pub fn write_matrix_market<T: KernelScalar, I: SparseIndex, W: Write>(
     writer: &mut W,
     mat: CompressedView<'_, T, I>,

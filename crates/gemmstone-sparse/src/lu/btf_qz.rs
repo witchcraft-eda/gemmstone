@@ -113,6 +113,12 @@ impl<R: KernelReal> BtfQzResult<R> {
 /// diagonal block with balanced dense `QZ`.
 ///
 /// Accepts CSC or CSR inputs (including mixed orientations between `a` and `b`).
+///
+/// # Errors
+///
+/// Returns [`SolveError`] if execution is cancelled, either matrix is non-square, `a` and `b`
+/// have mismatched dimensions, any entry is non-finite, the union pencil is structurally or
+/// numerically singular/indeterminate, or dense `QZ` fails to converge or overflows.
 pub fn btf_qz<T, I>(
     a: CompressedView<'_, T, I>,
     b: CompressedView<'_, T, I>,
@@ -355,6 +361,12 @@ where
 /// Compute generalized eigenvalues of a dense square pencil `A x = λ B x` by extracting the
 /// union sparsity pattern of nonzero entries in `(A, B)`, decomposing into BTF blocks, and
 /// solving each irreducible diagonal block with balanced dense `QZ`.
+///
+/// # Errors
+///
+/// Returns [`SolveError`] if execution is cancelled, either matrix is non-square, `a` and `b`
+/// have mismatched dimensions, any entry is non-finite, the union pencil is structurally or
+/// numerically singular/indeterminate, or dense `QZ` fails to converge or overflows.
 pub fn btf_qz_dense<T: KernelScalar + GemmScalar>(
     a: MatrixView<'_, T>,
     b: MatrixView<'_, T>,

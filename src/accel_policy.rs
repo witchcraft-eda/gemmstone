@@ -1,25 +1,23 @@
 //! Data-driven linear-algebra accelerator dispatch thresholds ([`AccelPolicy`]) calibrated from
 //! empirical `FP32` `SME2`, supernode-width, and Unified-Memory `Metal` crossovers.
 //!
-//! Controls domain-neutral linear-algebra crossover cutoffs for:
+//! Controls linear-algebra crossover cutoffs for:
 //! - Ruiz-equilibrated `FP32 -> FP64` mixed-precision dense LU (`mixed_prec_real_min_dim`,
 //!   `mixed_prec_complex_min_dim`),
 //! - Supernodal `SME2` frontal sparse LU (`supernode_min_cols`),
 //! - Unified-Memory `Metal` GPU sparse CSR `SpMV` / `PCG` / `AMG` (`metal_spmv_min_rows`).
 //!
-//! Thresholds use the first valid setting in `GEMMSTONE_*`, `LINALG_*`,
-//! then `EDA_*` order. Any of the three prefixes can disable Metal.
-//! - `GEMMSTONE_DISABLE_METAL=1` (alias `EDA_DISABLE_METAL=1`): disables all Metal GPU paths
-//! - `GEMMSTONE_MIXED_PREC_MIN_DIM=<usize>` (alias `EDA_MIXED_PREC_MIN_DIM`)
-//! - `GEMMSTONE_SUPERNODE_MIN_COLS=<usize>` (alias `EDA_SUPERNODE_MIN_COLS`)
-//! - `GEMMSTONE_METAL_SPMV_MIN_ROWS=<usize>` (alias `EDA_METAL_RAIL_MIN_NODES`)
+//! Supported environment overrides:
+//! - `CAULDRUN_DISABLE_METAL=1`: disables all Metal GPU paths
+//! - `GEMMSTONE_MIXED_PREC_MIN_DIM=<usize>`
+//! - `GEMMSTONE_SUPERNODE_MIN_COLS=<usize>`
+//! - `GEMMSTONE_METAL_SPMV_MIN_ROWS=<usize>`
 #![forbid(unsafe_code)]
 
-use crate::topology::HardwareTopology;
+use cauldrun_core::{metal_disabled_by_env, unified_memory_available};
+use cauldrun_scheduler::HardwareTopology;
 use std::fmt;
 use std::sync::OnceLock;
-
-pub use gemmstone_core::accelerator::{metal_disabled_by_env, register_metal_uma_probe};
 
 /// Data-driven dispatch thresholds for mixed-precision `SME2`, supernodal sparse LU,
 /// and Unified-Memory `Metal` GPU sparse linear-algebra acceleration.
@@ -46,17 +44,16 @@ pub struct AccelPolicy {
 static HOST_ACCEL_POLICY: OnceLock<AccelPolicy> = OnceLock::new();
 
 #[inline]
-fn parse_env_usize(keys: [&str; 3]) -> Option<usize> {
-    keys.into_iter()
-        .find_map(|key| std::env::var(key).ok()?.trim().parse().ok())
+fn env_usize(key: &str) -> Option<usize> {
+    std::env::var(key).ok()?.trim().parse().ok()
 }
 
 impl AccelPolicy {
     /// Host [`AccelPolicy`] derived from [`HardwareTopology::detect`] without eagerly initializing
     /// `Metal.framework` (avoids ~`15–20 ms` cold GPU driver startup on small CPU-only runs).
     ///
-    /// Actual Metal device availability and `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1`
-    /// are checked lazily inside [`Self::is_metal_uma_ready`] and [`Self::use_metal_for_spmv`].
+    /// Actual Metal device availability and `CAULDRUN_DISABLE_METAL=1` are checked lazily inside
+    /// [`Self::is_metal_uma_ready`] and [`Self::use_metal_for_spmv`].
     #[inline]
     pub fn default_for_host() -> &'static Self {
         HOST_ACCEL_POLICY.get_or_init(|| {
@@ -106,45 +103,37 @@ impl AccelPolicy {
         }
     }
 
-    /// Apply the environment overrides documented in [`crate::accel_policy`].
+    /// Apply supported environment overrides (`CAULDRUN_DISABLE_METAL`,
+    /// `GEMMSTONE_MIXED_PREC_MIN_DIM`, `GEMMSTONE_SUPERNODE_MIN_COLS`,
+    /// `GEMMSTONE_METAL_SPMV_MIN_ROWS`).
     pub fn apply_env_overrides(&mut self) {
         if metal_disabled_by_env() {
             self.metal_available = false;
             self.metal_spmv_min_rows = usize::MAX;
         }
-        if let Some(n) = parse_env_usize([
-            "GEMMSTONE_MIXED_PREC_MIN_DIM",
-            "LINALG_MIXED_PREC_MIN_DIM",
-            "EDA_MIXED_PREC_MIN_DIM",
-        ]) {
+
+        if let Some(n) = env_usize("GEMMSTONE_MIXED_PREC_MIN_DIM") {
             self.mixed_prec_real_min_dim = n.max(1);
             self.mixed_prec_complex_min_dim = n.max(1);
         }
-        if let Some(n) = parse_env_usize([
-            "GEMMSTONE_SUPERNODE_MIN_COLS",
-            "LINALG_SUPERNODE_MIN_COLS",
-            "EDA_SUPERNODE_MIN_COLS",
-        ]) {
+
+        if let Some(n) = env_usize("GEMMSTONE_SUPERNODE_MIN_COLS") {
             self.supernode_min_cols = n.max(2);
         }
-        if let Some(n) = parse_env_usize([
-            "GEMMSTONE_METAL_SPMV_MIN_ROWS",
-            "LINALG_METAL_SPMV_MIN_ROWS",
-            "EDA_METAL_RAIL_MIN_NODES",
-        ]) {
+
+        if let Some(n) = env_usize("GEMMSTONE_METAL_SPMV_MIN_ROWS") {
             self.metal_spmv_min_rows = n.max(1);
         }
     }
 
-    /// True if this policy enables Unified-Memory Metal acceleration, Metal is not disabled
-    /// via `GEMMSTONE_DISABLE_METAL` / `EDA_DISABLE_METAL`, and any registered runtime UMA device
-    /// probe reports readiness.
+    /// True if this policy enables Unified-Memory Metal acceleration, Metal is not disabled via
+    /// `CAULDRUN_DISABLE_METAL`, and any registered runtime UMA device probe reports readiness.
     #[inline]
     pub fn is_metal_uma_ready(&self) -> bool {
         self.metal_available
             && self.metal_unified_memory
             && !metal_disabled_by_env()
-            && gemmstone_core::accelerator::unified_memory_available()
+            && unified_memory_available()
     }
 
     /// True if Unified-Memory Metal GPU should be used for a sparse CSR `SpMV` / `PCG` / `AMG`
@@ -182,6 +171,7 @@ mod tests {
     #[test]
     fn accel_policy_disables_metal_when_unavailable_or_non_uma() {
         let topo = HardwareTopology::detect();
+
         let no_gpu = AccelPolicy::from_hardware_base(topo, false, false);
         assert!(!no_gpu.is_metal_uma_ready());
         assert!(!no_gpu.use_metal_for_spmv(1_000_000));
@@ -202,10 +192,11 @@ mod tests {
     }
 
     #[test]
-    fn accel_policy_gemmstone_env_overrides_subprocess() {
+    fn accel_policy_env_overrides_subprocess() {
         if std::env::var("GEMMSTONE_ACCEL_ENV_CHILD").as_deref() == Ok("1") {
             let topo = HardwareTopology::detect();
             let p = AccelPolicy::from_hardware(topo, true, true);
+
             assert_eq!(p.mixed_prec_real_min_dim, 777);
             assert_eq!(p.mixed_prec_complex_min_dim, 777);
             assert_eq!(p.supernode_min_cols, 24);
@@ -214,24 +205,24 @@ mod tests {
             assert!(!p.is_metal_uma_ready());
             return;
         }
+
         let exe = std::env::current_exe().expect("test binary path");
         let status = std::process::Command::new(exe)
             .env("GEMMSTONE_ACCEL_ENV_CHILD", "1")
             .env("GEMMSTONE_MIXED_PREC_MIN_DIM", "777")
-            .env("LINALG_MIXED_PREC_MIN_DIM", "120")
-            .env_remove("GEMMSTONE_SUPERNODE_MIN_COLS")
-            .env("LINALG_SUPERNODE_MIN_COLS", "24")
+            .env("GEMMSTONE_SUPERNODE_MIN_COLS", "24")
             .env("GEMMSTONE_METAL_SPMV_MIN_ROWS", "4096")
-            .env("GEMMSTONE_DISABLE_METAL", "1")
+            .env("CAULDRUN_DISABLE_METAL", "1")
             .args([
                 "--exact",
-                "accel_policy::tests::accel_policy_gemmstone_env_overrides_subprocess",
+                "accel_policy::tests::accel_policy_env_overrides_subprocess",
             ])
             .status()
             .expect("spawn child test");
+
         assert!(
             status.success(),
-            "GEMMSTONE_* env override subprocess failed"
+            "AccelPolicy env override subprocess failed"
         );
     }
 }

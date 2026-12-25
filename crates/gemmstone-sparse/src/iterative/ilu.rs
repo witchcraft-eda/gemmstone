@@ -213,12 +213,27 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
     }
 
     /// Build an `ILU(0)` preconditioner from a square `CSC` or `CSR` sparse matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` or elimination produces a non-finite entry, [`SolveError::OutOfRange`] if `mat.nnz()`
+    /// exceeds `u32::MAX - 1`, an index overflows `I`, or a multiplier/inverse pivot overflows, or
+    /// [`SolveError::singular`] if a zero diagonal pivot is encountered.
     pub fn factor(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         Self::factor_with_diag_shift(mat, T::Real::ZERO)
     }
 
     /// Build an `ILU(0)` preconditioner with an optional non-negative diagonal shift
     /// `diag_shift` stabilizing zero-diagonal saddle-point or branch-constraint rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `diag_shift` is negative or non-finite,
+    /// [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if `mat` or
+    /// elimination produces a non-finite entry, [`SolveError::OutOfRange`] if `mat.nnz()` exceeds
+    /// `u32::MAX - 1`, an index overflows `I`, or scaling/inversion overflows, or
+    /// [`SolveError::singular`] if a zero pivot is encountered.
     pub fn factor_with_diag_shift(
         mat: CompressedView<'_, T, I>,
         diag_shift: T::Real,
@@ -237,6 +252,15 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
 
     /// Build an `ILU(0)` preconditioner with full [`Ilu0Options`] (including optional MC64
     /// maximum-product diagonal matching).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.diag_shift` is negative or non-finite,
+    /// [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if `mat` or
+    /// elimination produces a non-finite entry, [`SolveError::OutOfRange`] if `mat.nnz()` exceeds
+    /// `u32::MAX - 1`, an index overflows `I`, or scaling/inversion overflows,
+    /// [`SolveError::singular`] if a zero pivot is encountered, or propagates any [`SolveError`]
+    /// from MC64 diagonal matching when enabled.
     pub fn factor_with_options(
         mat: CompressedView<'_, T, I>,
         options: Ilu0Options,
@@ -257,6 +281,14 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
     /// Build an `ILU(0)` preconditioner trying each relative diagonal shift in `shifts` in order
     /// (e.g. `&[0.0, 1e-9, 1e-4]`) whenever numeric factorization encounters a zero or overflowing
     /// pivot. Builds the internal CSR structure and optional diagonal matching only once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `shifts` is empty or contains a negative or
+    /// non-finite entry, [`SolveError::NonSquare`] if `mat` is not square,
+    /// [`SolveError::OutOfRange`] if `mat.nnz()` exceeds `u32::MAX - 1` or index conversion
+    /// overflows `I`, or the final [`SolveError::Numeric`] failure (`Singular`, `OutOfRange`, or
+    /// `NonFinite`) if every shift fails (or any [`SolveError`] from MC64 matching when enabled).
     pub fn factor_with_shift_schedule(
         mat: CompressedView<'_, T, I>,
         options: Ilu0Options,
@@ -819,6 +851,15 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
     }
 
     /// Factorize a square `CSC` or `CSR` sparse matrix using Saad's dual-threshold `ILUT(p, tau)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::InvalidOption`] if
+    /// `options.drop_tol` or `options.diag_shift` is negative or non-finite,
+    /// [`SolveError::NonFinite`] if `mat` or elimination produces a non-finite entry,
+    /// [`SolveError::OutOfRange`] if index conversion or multiplier/pivot inversion overflows,
+    /// [`SolveError::singular`] if a zero pivot is encountered, or propagates any [`SolveError`]
+    /// from MC64 matching when enabled.
     pub fn factor(mat: CompressedView<'_, T, I>, options: IlutOptions) -> Result<Self, SolveError> {
         let mut pre = Self::empty();
         let mut buf = gemmstone_core::MemBuffer::new(StackReq::EMPTY);
@@ -829,6 +870,13 @@ impl<T: KernelScalar, I: SparseIndex> IlutPreconditioner<T, I> {
     /// Factorize a square `CSC` or `CSR` matrix trying each relative diagonal shift in `shifts`
     /// in order (e.g. `&[0.0, 1e-9, 1e-4]`) whenever numeric factorization hits a zero or
     /// overflowing pivot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `shifts` is empty, contains a negative or
+    /// non-finite entry, or `options.drop_tol` is invalid; [`SolveError::NonSquare`] if `mat` is
+    /// not square; or the final [`SolveError::Numeric`] failure (`Singular`, `OutOfRange`, or
+    /// `NonFinite`) if every shift fails.
     pub fn factor_with_shift_schedule(
         mat: CompressedView<'_, T, I>,
         options: IlutOptions,
@@ -1599,6 +1647,15 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Preconditioner<T, I> {
 
 impl<T: KernelScalar, I: SparseIndex> Ilu0Workspace<T, I> {
     /// Update the values without changing the pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if fixed scratch is too small,
+    /// [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::DimensionMismatch`] or
+    /// [`SolveError::SymbolicMismatch`] if `mat` does not match the locked pattern,
+    /// [`SolveError::NonFinite`] if `mat` or elimination produces a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a multiplier, shift, or inverse pivot overflows, or
+    /// [`SolveError::singular`] if a zero pivot is encountered.
     pub fn factor<'s>(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -1613,6 +1670,15 @@ impl<T: KernelScalar, I: SparseIndex> Ilu0Workspace<T, I> {
 
     /// Update the values trying each relative diagonal shift in `shifts` in order without
     /// changing the pattern or reallocating on the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `shifts` is empty or contains a negative or
+    /// non-finite entry, [`SolveError::InsufficientScratch`] if fixed scratch is too small,
+    /// [`SolveError::NonSquare`] / [`SolveError::DimensionMismatch`] /
+    /// [`SolveError::SymbolicMismatch`] if `mat` does not match the locked pattern, or the final
+    /// [`SolveError::Numeric`] failure (`Singular`, `OutOfRange`, or `NonFinite`) if every shift
+    /// fails.
     pub fn factor_with_shift_schedule<'s>(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -1649,6 +1715,15 @@ impl<T: KernelScalar, I: SparseIndex> IlutWorkspace<T, I> {
         Self(IlutPreconditioner::empty())
     }
     /// Compute the incomplete factors, borrowing the result on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::InvalidOption`] if
+    /// `options.drop_tol` or `options.diag_shift` is negative or non-finite,
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is too small,
+    /// [`SolveError::NonFinite`] if `mat` or elimination produces a non-finite entry,
+    /// [`SolveError::OutOfRange`] if index conversion or multiplier/pivot inversion overflows, or
+    /// [`SolveError::singular`] if a zero pivot is encountered.
     pub fn factor<'s>(
         &mut self,
         mat: CompressedView<'_, T, I>,
@@ -1661,6 +1736,14 @@ impl<T: KernelScalar, I: SparseIndex> IlutWorkspace<T, I> {
 
     /// Compute the incomplete factors trying each relative diagonal shift in `shifts` in order
     /// while reusing internal buffer capacities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `shifts` is empty, contains a negative or
+    /// non-finite entry, or `options.drop_tol` is invalid; [`SolveError::NonSquare`] if `mat` is
+    /// not square; [`SolveError::InsufficientScratch`] if fixed scratch is too small; or the final
+    /// [`SolveError::Numeric`] failure (`Singular`, `OutOfRange`, or `NonFinite`) if every shift
+    /// fails.
     pub fn factor_with_shift_schedule<'s>(
         &mut self,
         mat: CompressedView<'_, T, I>,

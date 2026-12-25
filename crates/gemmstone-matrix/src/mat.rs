@@ -56,11 +56,20 @@ impl<T> Mat<T> {
 
     /// Adopt a physical allocation, including any padding, without copying.
     /// The origin is the first element and logical cells must be disjoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::Layout`] if `layout` has negative offsets, overlapping elements, or
+    /// stride overflow, or if `data` is shorter than `layout` requires.
     pub fn from_layout(layout: Layout, data: Box<[T]>) -> Result<Self, ShapeError> {
         Self::from_buffer(layout, data.into_vec())
     }
 
     /// Adopt the complete storage descriptor, preserving offsets and padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::Layout`] if `data` is shorter than required by `layout`.
     pub fn from_parts(layout: MatrixLayout, data: Box<[T]>) -> Result<Self, ShapeError> {
         Ok(Self {
             storage: MatrixStorage::new(layout, data.into_vec())?,
@@ -88,6 +97,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Allocate a packed column-major matrix, checking dimensions, strides and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_zeros(rows: usize, cols: usize) -> Result<Self, ShapeError> {
         let layout = MatrixLayout::from_layout(Layout::try_col_major(rows, cols)?)?;
         Self::zeros_with_layout(layout)
@@ -108,12 +123,24 @@ impl<T: KernelScalar> Mat<T> {
 
     /// Allocate a zero-initialized row-major `rows × cols` matrix with explicit
     /// row leading dimension `row_stride >= cols.max(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if the logical dimensions overflow `usize`,
+    /// [`ShapeError::Layout`] if `row_stride` is too small or overflows `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn zeros_padded(rows: usize, cols: usize, row_stride: usize) -> Result<Self, ShapeError> {
         Self::zeros_with_layout(MatrixLayout::row_major(rows, cols, row_stride)?)
     }
 
     /// Allocate a zero-initialized column-major `rows × cols` matrix with explicit
     /// column leading dimension `col_stride >= rows.max(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if the logical dimensions overflow `usize`,
+    /// [`ShapeError::Layout`] if `col_stride` is too small or overflows `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn zeros_col_major_padded(
         rows: usize,
         cols: usize,
@@ -129,6 +156,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Allocate a packed column-major matrix filled with ones (`1`), checking shape and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_ones(rows: usize, cols: usize) -> Result<Self, ShapeError> {
         Self::try_from_fn(rows, cols, |_, _| T::ONE)
     }
@@ -139,6 +172,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Construct an `n × n` column-major identity matrix, checking shape and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `n * n` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_identity(n: usize) -> Result<Self, ShapeError> {
         let mut mat = Self::try_zeros(n, n)?;
         for i in 0..n {
@@ -154,6 +193,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Construct an `n × n` diagonal matrix from `diag`, checking shape and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `diag.len() * diag.len()` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_from_diag(diag: &[T]) -> Result<Self, ShapeError> {
         let n = diag.len();
         let mut mat = Self::try_zeros(n, n)?;
@@ -180,11 +225,23 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Refill with zeros, preserving the existing matrix if reservation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_resize_zeros(&mut self, rows: usize, cols: usize) -> Result<(), ShapeError> {
         self.try_resize_with(rows, cols, |_, _| T::ZERO)
     }
 
     /// Refill with an identity matrix, checking the layout and allocation first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `n * n` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_resize_identity(&mut self, n: usize) -> Result<(), ShapeError> {
         self.try_resize_zeros(n, n)?;
         for i in 0..n {
@@ -201,6 +258,12 @@ impl<T: KernelScalar> Mat<T> {
 
     /// Matrix trace `tr(A) = Σᵢ A[i, i]` accumulated via
     /// extended-range [`ProductAccumulator`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `self.nrows() != self.ncols()`,
+    /// [`SolveError::NonFinite`] if any diagonal entry is non-finite, or
+    /// [`SolveError::OutOfRange`] if the accumulated trace overflows `T`.
     pub fn trace(&self) -> Result<T, SolveError> {
         if self.nrows() != self.ncols() {
             return Err(SolveError::NonSquare);
@@ -314,6 +377,13 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Horizontally concatenate matrices `[A, B, ...]` with identical row counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if any block has a different row count,
+    /// [`ShapeError::DimensionOverflow`] if the total column count or element count overflows
+    /// `usize`, [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn hstack(blocks: &[MatrixView<'_, T>]) -> Result<Self, ShapeError> {
         let Some(&first) = blocks.first() else {
             return Ok(Self::empty());
@@ -353,6 +423,13 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Vertically concatenate matrices `[A; B; ...]` with identical column counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if any block has a different column count,
+    /// [`ShapeError::DimensionOverflow`] if the total row count or element count overflows
+    /// `usize`, [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn vstack(blocks: &[MatrixView<'_, T>]) -> Result<Self, ShapeError> {
         let Some(&first) = blocks.first() else {
             return Ok(Self::empty());
@@ -395,6 +472,13 @@ impl<T: KernelScalar> Mat<T> {
     ///
     /// Every block in row `i` must share the same row count, and every block in column `j` must
     /// share the same column count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `grid` is ragged or any blocks in the same block
+    /// row or column disagree in height or width, [`ShapeError::DimensionOverflow`] if total
+    /// dimensions or element count overflow `usize`, [`ShapeError::Layout`] if the output strides
+    /// overflow `isize`, or [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn from_blocks(grid: &[&[MatrixView<'_, T>]]) -> Result<Self, ShapeError> {
         if grid.is_empty() {
             return Ok(Self::empty());
@@ -475,6 +559,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Compute the dense Kronecker product `A ⊗ B` of shape `(A.nrows() * B.nrows(), A.ncols() * B.ncols())`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if the output dimensions or element count
+    /// overflow `usize`, [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn kron(a: MatrixView<'_, T>, b: MatrixView<'_, T>) -> Result<Self, ShapeError> {
         let (ma, na) = a.shape();
         let (mb, nb) = b.shape();
@@ -504,6 +594,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Compute the Hermitian rank-1 outer product `u * vᴴ`, where `out[(i, j)] = u[i] * conj(v[j])`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `u.len() * v.len()` overflows `usize`,
+    /// [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn outer(u: VectorView<'_, T>, v: VectorView<'_, T>) -> Result<Self, ShapeError> {
         let m = u.len();
         let n = v.len();
@@ -519,6 +615,12 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Compute the unconjugated rank-1 outer product `u * vᵀ`, where `out[(i, j)] = u[i] * v[j]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `u.len() * v.len()` overflows `usize`,
+    /// [`ShapeError::Layout`] if the output strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if allocating the output matrix fails.
     pub fn outer_unconj(u: VectorView<'_, T>, v: VectorView<'_, T>) -> Result<Self, ShapeError> {
         let m = u.len();
         let n = v.len();
@@ -554,6 +656,12 @@ impl<T> Mat<T> {
     }
 
     /// Check the shape and reserve storage before calling `f` in column-major order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_from_fn(
         rows: usize,
         cols: usize,
@@ -580,6 +688,13 @@ impl<T> Mat<T> {
     }
 
     /// Construct a packed column-major matrix by cloning a flat column-major slice of length `rows * cols`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`,
+    /// [`ShapeError::LengthMismatch`] if `data.len() != rows * cols`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn from_col_major_slice(rows: usize, cols: usize, data: &[T]) -> Result<Self, ShapeError>
     where
         T: Clone,
@@ -601,6 +716,13 @@ impl<T> Mat<T> {
     }
 
     /// Construct a packed row-major matrix by cloning a flat row-major slice of length `rows * cols`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the row-major strides overflow `isize`,
+    /// [`ShapeError::LengthMismatch`] if `data.len() != rows * cols`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn from_row_major_slice(rows: usize, cols: usize, data: &[T]) -> Result<Self, ShapeError>
     where
         T: Clone,
@@ -622,11 +744,23 @@ impl<T> Mat<T> {
     }
 
     /// Adopt exactly `rows * cols` column-major entries without copying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::LengthMismatch`] if `data.len() != rows * cols`.
     pub fn from_col_major_vec(rows: usize, cols: usize, data: Vec<T>) -> Result<Self, ShapeError> {
         Self::from_packed_buffer(Layout::try_col_major(rows, cols)?, data)
     }
 
     /// Construct a packed row-major matrix from a flat `Vec<T>` of length `rows * cols`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the row-major strides overflow `isize`, or
+    /// [`ShapeError::LengthMismatch`] if `data.len() != rows * cols`.
     pub fn from_row_major_vec(rows: usize, cols: usize, data: Vec<T>) -> Result<Self, ShapeError> {
         Self::from_packed_buffer(Layout::try_row_major(rows, cols)?, data)
     }
@@ -654,6 +788,12 @@ impl<T> Mat<T> {
     }
 
     /// Copy a strided view after reserving the full column-major output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `view.nrows() * view.ncols()` overflows
+    /// `usize`, [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_from_view(view: MatrixView<'_, T>) -> Result<Self, ShapeError>
     where
         T: Clone,
@@ -683,6 +823,12 @@ impl<T> Mat<T> {
     }
 
     /// Copy a view into reusable storage after validating the shape and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `view.nrows() * view.ncols()` overflows
+    /// `usize`, [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_resize_and_copy_from(&mut self, view: MatrixView<'_, T>) -> Result<(), ShapeError>
     where
         T: Clone,
@@ -702,6 +848,12 @@ impl<T> Mat<T> {
     ///
     /// A shape or reservation error leaves the previous matrix intact and skips `f`.
     /// If `f` panics, the matrix is left empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::DimensionOverflow`] if `rows * cols` overflows `usize`,
+    /// [`ShapeError::Layout`] if the column-major strides overflow `isize`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage fails.
     pub fn try_resize_with(
         &mut self,
         rows: usize,
@@ -770,30 +922,51 @@ impl<T> Mat<T> {
     }
 
     /// Borrow row `index` as a strided [`VectorView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::IndexOutOfBounds`] if `index >= self.nrows()`.
     #[inline]
     pub fn row(&self, index: usize) -> Result<VectorView<'_, T>, ShapeError> {
         self.view().row(index)
     }
 
     /// Mutably borrow row `index` as a strided [`VectorViewMut`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::IndexOutOfBounds`] if `index >= self.nrows()`.
     #[inline]
     pub fn row_mut(&mut self, index: usize) -> Result<VectorViewMut<'_, T>, ShapeError> {
         self.view_mut().into_row(index)
     }
 
     /// Borrow column `index` as a strided [`VectorView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::IndexOutOfBounds`] if `index >= self.ncols()`.
     #[inline]
     pub fn column(&self, index: usize) -> Result<VectorView<'_, T>, ShapeError> {
         self.view().column(index)
     }
 
     /// Mutably borrow column `index` as a strided [`VectorViewMut`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::IndexOutOfBounds`] if `index >= self.ncols()`.
     #[inline]
     pub fn column_mut(&mut self, index: usize) -> Result<VectorViewMut<'_, T>, ShapeError> {
         self.view_mut().into_column(index)
     }
 
     /// Borrow a logical submatrix `[rows, cols]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::InvalidSlice`] if `rows` or `cols` is reversed or extends beyond the
+    /// matrix dimensions.
     #[inline]
     pub fn slice(
         &self,
@@ -804,6 +977,11 @@ impl<T> Mat<T> {
     }
 
     /// Mutably borrow a logical submatrix `[rows, cols]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::InvalidSlice`] if `rows` or `cols` is reversed or extends beyond the
+    /// matrix dimensions.
     #[inline]
     pub fn slice_mut(
         &mut self,

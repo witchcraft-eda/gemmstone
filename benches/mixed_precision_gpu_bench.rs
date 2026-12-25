@@ -10,11 +10,11 @@
 //!      (Metal GPU `Fp32` & `DoubleSingle` ~48-bit).
 #![forbid(unsafe_code)]
 
+use cauldrun_metal::MetalContext;
+use cauldrun_scheduler::{HardwareTopology, SchedulerPolicy, WorkScheduler};
 use gemmstone::dense::{Lu, LuOptions, Mat, MixedLu, MixedLuOptions, componentwise_backward_error};
-use gemmstone::execution::{AccelPolicy, HardwareTopology, SchedulerPolicy, WorkScheduler};
-use gemmstone::metal::{
-    BatchedTapedLu, BatchedTapedPrecision, MetalContext, MetalCsrMatrix, MetalSpdSolver,
-};
+use gemmstone::execution::AccelPolicy;
+use gemmstone::metal::{BatchedTapedLu, BatchedTapedPrecision, MetalCsrMatrix, MetalSpdSolver};
 use gemmstone::sparse::{
     BatchRefactorTape, CompressedMat, Coo, DEFAULT_TAPE_MIN_PIVOT, SpdMethod, SpdSolver,
     SpdSolverOptions, equilibrate_spd_fp32, spmv,

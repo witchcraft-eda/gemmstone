@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+cauldrun-scheduler = { path = "../../../../cauldrun/crates/cauldrun-scheduler" }
 gemmstone = { path = "../../.." }
 
 [profile.release]

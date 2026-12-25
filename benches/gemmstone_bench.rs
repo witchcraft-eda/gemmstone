@@ -7,8 +7,8 @@
 //! 3. Sparse circuit netlist (`1k` and `10k` nodes): Natural vs BTF+AMD vs BTF+COLAMD
 //!    (`nnz(L+U)`, `analyze`, `factor`, `refactor`, `solve`)
 //! 4. Parallel AC sweep scaling (1 vs 2 vs 4 lanes via `Executor::fission_for_each`)
+use cauldrun_scheduler::ThreadPool;
 use gemmstone::dense::{Cholesky, ConjTrans, Lu, Mat, Qr, Side};
-use gemmstone::execution::ThreadPool;
 use gemmstone::kernels::{Accum, gemm, gemm_scratch_req};
 use gemmstone::sparse::{CompressedMat, Coo, LuOptions, Ordering, SparseLu, SymbolicLu};
 use gemmstone::{Complex, Executor, MemBuffer, MemStack, VectorViewMut};

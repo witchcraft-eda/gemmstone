@@ -12,6 +12,10 @@ pub struct ColumnColoring {
 
 impl ColumnColoring {
     /// Color the columns of a CSC pattern in their original order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::WrongMajor`] if `pattern` is not column-major (`Major::Col`).
     pub fn new<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Self, StructureError> {
         if pattern.major() != Major::Col {
             return Err(StructureError::WrongMajor {
@@ -60,6 +64,12 @@ pub struct BlockCsr<const B: usize> {
 
 impl<const B: usize> BlockCsr<B> {
     /// Allocate a zero-filled `B × B` block for each stored entry in a CSR pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::WrongMajor`] if `pattern` is not row-major (`Major::Row`), or
+    /// [`StructureError::IndexOverflow`] if `B == 0` or `nrows * B` / `ncols * B` overflows
+    /// `usize`.
     pub fn zeros(pattern: CompressedPattern) -> Result<Self, StructureError> {
         if pattern.major() != Major::Row {
             return Err(StructureError::WrongMajor {
@@ -95,6 +105,11 @@ impl<const B: usize> BlockCsr<B> {
     }
 
     /// Overwrite `y` with the product of this matrix and the block vector `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `x.len()` does not match
+    /// `self.pattern().ncols()` or `y.len()` does not match `self.pattern().nrows()`.
     pub fn apply(&self, x: &[[f64; B]], y: &mut [[f64; B]]) -> Result<(), SolveError> {
         if x.len() != self.pattern.ncols() {
             return Err(SolveError::DimensionMismatch {
@@ -123,6 +138,11 @@ impl<const B: usize> BlockCsr<B> {
     }
 
     /// Expand into a scalar CSC for symbolic analysis and direct solves.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`StructureError`] from CSC compilation (such as
+    /// [`StructureError::IndexOverflow`]).
     pub fn to_csc(&self) -> Result<crate::CompressedMat<f64>, StructureError> {
         let mut coo = crate::Coo::new(self.pattern.nrows() * B, self.pattern.ncols() * B);
         for i in 0..self.pattern.nrows() {
@@ -168,6 +188,17 @@ impl ProjectedGaussSeidel {
     /// Minimize `xᵀ A x / 2 + bᵀ x` within the inclusive bounds for each coordinate.
     /// Supply the initial guess in `x`. On return it holds the last iterate,
     /// including when the sweep limit was reached before convergence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Structure`] wrapping [`StructureError::WrongMajor`] if `a` is not
+    /// row-major (`Major::Row`), [`SolveError::NonSquare`] if `a` is not square,
+    /// [`SolveError::DimensionMismatch`] if `b`, `bounds`, or `x` does not have length
+    /// `a.nrows()`, [`SolveError::InvalidOption`] if `self.tolerance` is negative or non-finite or
+    /// any bound interval is invalid, or [`SolveError::Numeric`] ([`NumericError::NonFinite`],
+    /// [`NumericError::OutOfRange`], or [`SolveError::not_positive_definite`]) if inputs/matrix
+    /// entries are non-finite, a diagonal entry is missing or non-positive, or a coordinate update
+    /// overflows.
     pub fn solve<I: SparseIndex>(
         &self,
         a: CompressedView<'_, f64, I>,

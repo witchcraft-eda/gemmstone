@@ -13,7 +13,7 @@
 //!   Unified Memory, and encodes the entire upward V-cycle (`amg_prolong_add_f32` + reversed
 //!   Chebyshev post-smoothing for exact symmetry!) into **ONE `MTLCommandBuffer`**.
 //! * Falls back seamlessly to CPU [`AmgPreconditioner`] on non-Apple targets, headless VMs, small
-//!   matrices below cutoff, or when `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
+//!   matrices below cutoff, or when `CAULDRUN_DISABLE_METAL=1` is set.
 use gemmstone_core::{
     Accum, Executor, LinOp, Major, MemBuffer, MemStack, Preconditioner, Scratch, SolveError,
     StackReq, VectorView, VectorViewMut,
@@ -26,9 +26,9 @@ use gemmstone_sparse::{
 mod hierarchy;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
 
-use crate::{
-    MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, metal_disabled_by_env,
-    validate_csr_u32,
+use crate::{MetalCoreKernels, validate_csr_u32};
+use cauldrun_metal::{
+    MetalContext, MetalError, SharedMetalArena, SharedMetalBuffer, metal_disabled_by_env,
 };
 
 /// Unified-Memory `Metal` GPU `FP32` CSR matrix wrapper for direct GPU SpMV & dot products.
@@ -46,6 +46,12 @@ pub struct MetalCsrMatrix {
 impl MetalCsrMatrix {
     /// Upload a square CSR `FP32` [`CompressedView`] into `16 KiB`-page-aligned
     /// `MTLResourceStorageModeShared` buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `csr` is not row-major (`Major::Row`), not
+    /// square, or fails `u32` CSR validation; [`MetalError::Unavailable`] if Metal is unavailable;
+    /// or [`MetalError`] if kernel compilation or shared buffer allocation fails.
     pub fn from_csr(csr: CompressedView<'_, f32, u32>) -> Result<Self, MetalError> {
         if csr.major() != Major::Row {
             return Err(MetalError::InvalidArgument {
@@ -101,6 +107,12 @@ impl MetalCsrMatrix {
     }
 
     /// Execute `y = alpha * A * x + beta * y` directly on Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `self.n` no longer matches the validated
+    /// uploaded dimension or `x`/`y` is too small, or [`MetalError`] if GPU command execution
+    /// fails.
     pub fn spmv_buffers(
         &self,
         x: &SharedMetalBuffer,
@@ -139,7 +151,7 @@ impl MetalCsrMatrix {
 ///
 /// Uses `Metal` GPU compute passes on large levels (`n >= gpu_min_level_nodes`) when a device is
 /// available and seamless CPU `FP64` Cholesky / `FP32` [`AmgPreconditioner`] below the cutoff,
-/// when `metal` is disabled, or when `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
+/// when `metal` is disabled, or when `CAULDRUN_DISABLE_METAL=1` is set.
 pub struct MetalAmgPreconditioner {
     cpu_amg: AmgPreconditioner,
     cpu_scratch: MemBuffer,
@@ -154,6 +166,11 @@ impl MetalAmgPreconditioner {
 
     /// Build a [`MetalAmgPreconditioner`] with explicit [`AmgOptions`] and GPU level cutoff.
     /// Falls back transparently to CPU [`AmgPreconditioner`] if Metal is unavailable or disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if CPU [`AmgPreconditioner::build_with_options`] fails (e.g. invalid
+    /// options, non-square or malformed matrix, or coarse factorization failure).
     pub fn build_with_options(
         a: CompressedView<'_, f32, u32>,
         options: AmgOptions,
@@ -172,6 +189,10 @@ impl MetalAmgPreconditioner {
 
     /// Build a [`MetalAmgPreconditioner`] with default [`AmgOptions`] and an explicit GPU level
     /// cutoff (`min_level_nodes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if CPU [`AmgPreconditioner`] construction fails.
     pub fn build_with_min_level_nodes(
         a: CompressedView<'_, f32, u32>,
         min_level_nodes: usize,
@@ -181,6 +202,10 @@ impl MetalAmgPreconditioner {
 
     /// Build a [`MetalAmgPreconditioner`] using default [`AmgOptions`] and the calibrated GPU
     /// level threshold (`2048`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if CPU [`AmgPreconditioner`] construction fails.
     pub fn build(a: CompressedView<'_, f32, u32>) -> Result<Self, SolveError> {
         Self::build_with_min_level_nodes(a, Self::DEFAULT_GPU_MIN_LEVEL_NODES)
     }
@@ -229,6 +254,11 @@ impl MetalAmgPreconditioner {
     }
 
     /// Fallible version of [`Self::apply`] validating slice dimensions against [`Self::dim`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `r.len() != self.dim()` or
+    /// `z.len() != self.dim()`, or [`SolveError`] if CPU fallback application fails.
     pub fn try_apply(&mut self, r: &[f32], z: &mut [f32]) -> Result<(), SolveError> {
         self.try_apply_with_executor(r, z, Executor::Seq)
     }
@@ -258,7 +288,7 @@ impl MetalAmgPreconditioner {
                 exec.check_cancelled()?;
                 self.cpu_amg
                     .solve_from_level(level, rhs, x, (exec, &mut self.cpu_scratch))?;
-                exec.check_cancelled()
+                Ok(exec.check_cancelled()?)
             }) {
                 Ok(Ok(())) => {
                     self.gpu_vcycles_executed += 1;
@@ -316,7 +346,7 @@ impl LinOp<f32> for MetalCsrMatrix {
             }
             return Ok(());
         }
-        let arena = crate::SharedMetalArena::global().ok_or(SolveError::UnsupportedOperation)?;
+        let arena = SharedMetalArena::global().ok_or(SolveError::UnsupportedOperation)?;
         let error = |e: MetalError| SolveError::operator(e.to_string());
         let mut input = arena.lease::<f32>(self.n).map_err(error)?;
         let mut output = arena.lease::<f32>(self.n).map_err(error)?;
@@ -429,6 +459,12 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
     pub const DEFAULT_METAL_MIN_ROWS: usize = 32_768;
 
     /// Prepare a solver using [`Self::DEFAULT_METAL_MIN_ROWS`] as the Metal dispatch cutoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation,
+    /// [`SolveError::NonSquare`] if `mat` is not square, or [`SolveError`] if SPD equilibration,
+    /// AMG hierarchy setup, or CPU solver preparation fails.
     pub fn prepare(
         mat: CompressedView<'a, f64, I>,
         options: SpdSolverOptions,
@@ -437,7 +473,13 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
     }
 
     /// Prepare a solver with an explicit `metal_min_rows` threshold (for example,
-    /// `policy.metal_spmv_min_rows` from `gemmstone_scheduler::AccelPolicy`).
+    /// `policy.metal_spmv_min_rows` from `gemmstone::execution::AccelPolicy`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation,
+    /// [`SolveError::NonSquare`] if `mat` is not square, or [`SolveError`] if SPD equilibration,
+    /// AMG hierarchy setup, or CPU solver preparation fails.
     pub fn prepare_with_metal_cutoff(
         mat: CompressedView<'a, f64, I>,
         options: SpdSolverOptions,
@@ -524,6 +566,12 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
 
     /// Solve `A x = rhs` in place using `x` as initial guess (for iterative backends) and `exec`
     /// for CPU parallelism / cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs` or `x` does not match `self.dim()`, or
+    /// [`SolveError`] if the underlying SPD solve or preconditioner fails.
     pub fn solve_with_executor(
         &mut self,
         rhs: VectorView<'_, f64>,
@@ -571,6 +619,11 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
     }
 
     /// Sequential counterpart of [`Self::solve_with_executor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` does not match `self.dim()`, or
+    /// [`SolveError`] if the underlying SPD solve or preconditioner fails.
     #[inline]
     pub fn solve_in_place(
         &mut self,
@@ -581,6 +634,12 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
     }
 
     /// Slice convenience wrapper around [`Self::solve_in_place`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.dim()` or
+    /// `x.len() != self.dim()`, or [`SolveError`] if the underlying SPD solve or preconditioner
+    /// fails.
     #[inline]
     pub fn solve_slices(
         &mut self,
@@ -591,6 +650,11 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
     }
 
     /// Allocate a zero-initialized solution vector `x`, solve `A x = rhs`, and return `(x, report)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.dim()`, or [`SolveError`]
+    /// if the underlying SPD solve or preconditioner fails.
     pub fn solve(&mut self, rhs: &[f64]) -> Result<(Vec<f64>, SpdSolveReport), SolveError> {
         if rhs.len() != self.dim {
             return Err(SolveError::DimensionMismatch {

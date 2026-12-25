@@ -1,527 +1,179 @@
-//! Scoped execution budgets, device fission, hardware capability hooks, and growable/fixed
-//! [`Scratch`] memory over `dyn-stack`.
-//!
-//! Persistent worker threads live in external schedulers or thread pools implementing
-//! [`ParallelBackend`]. An [`Executor<'a>`] borrows either serial execution ([`Executor::Seq`])
-//! or a dynamic parallel backend ([`Executor::Backend`]), while [`Scratch<'a>`] remains a
-//! separate mutable memory argument supporting both dynamic growth (`&mut MemBuffer`) and strict
-//! zero-allocation fixed capacity (`&mut MemStack`).
+//! Execution context and linear-algebra kernel threshold adapters over `cauldrun-core`.
 #![forbid(unsafe_code)]
 
-use crate::error::SolveError;
-use dyn_stack::{MemStack, StackReq};
+use crate::{SolveError, SolveWorkspace};
+use dyn_stack::{MemBuffer, MemStack, StackReq};
 
-mod capabilities;
-mod scratch;
-
-pub use capabilities::{
-    KernelPreference, KernelThresholds, MatrixUnitGovernor, MatrixUnitLease,
-    default_matrix_governor, register_default_matrix_governor,
+pub use cauldrun_core::{
+    Cancelled, CoprocessorThresholds, Executor, Fission, KernelPreference, LANE_ALIGN,
+    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, ScratchError,
+    default_matrix_governor, fission_scratch_req_for_lanes, register_default_matrix_governor,
 };
-pub use scratch::{ExecContext, LANE_ALIGN, Scratch, fission_scratch_req_for_lanes};
 
-/// Object-safe, zero-allocation parallel execution backend backing [`Executor::Backend`].
+/// Linear-algebra kernel crossover thresholds combining hardware coprocessor thresholds from
+/// [`Executor`] with matrix/solver cutoffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelThresholds {
+    /// Maximum worker lanes allowed to parallelize a single GEMM / SYRK / HERK call.
+    pub max_intra_gemm_lanes: usize,
+    /// Minimum `m * n * k` multiply-adds before splitting a single GEMM across lanes.
+    pub intra_gemm_min_flops: usize,
+    /// Maximum `m * n * k` multiply-adds eligible to spill onto per-core SIMD (e.g. NEON) when
+    /// shared matrix units (e.g. Apple `SME2`) are saturated.
+    pub neon_spillover_max_flops: usize,
+    /// Number of right-hand sides at which sparse triangular solves batch columns.
+    pub multi_rhs_batch_min: usize,
+    /// Preferred block width for batched sparse triangular solves.
+    pub multi_rhs_block_cols: usize,
+    /// Minimum panel width for sparse symbolic amalgamation.
+    pub supernode_min_cols: usize,
+    /// Real mixed-precision LU crossover dimension.
+    pub mixed_prec_real_min_dim: usize,
+    /// Complex mixed-precision LU crossover dimension.
+    pub mixed_prec_complex_min_dim: usize,
+}
+
+impl KernelThresholds {
+    /// Conservative portable defaults used when no host governor is registered.
+    pub const DEFAULT: Self = Self {
+        max_intra_gemm_lanes: CoprocessorThresholds::DEFAULT.max_intra_lanes,
+        intra_gemm_min_flops: CoprocessorThresholds::DEFAULT.intra_min_flops,
+        neon_spillover_max_flops: CoprocessorThresholds::DEFAULT.vector_spillover_max_flops,
+        multi_rhs_batch_min: 8,
+        multi_rhs_block_cols: 16,
+        supernode_min_cols: 12,
+        mixed_prec_real_min_dim: 512,
+        mixed_prec_complex_min_dim: 256,
+    };
+
+    /// Derive calibrated linear-algebra thresholds from `exec`'s [`CoprocessorThresholds`] and
+    /// optional `GEMMSTONE_*` overrides.
+    #[inline]
+    pub fn for_executor(exec: Executor<'_>) -> Self {
+        let coproc = exec.coprocessor_thresholds();
+        let has_sme2 = coproc.vector_spillover_max_flops > 0;
+        let (mut mixed_prec_real_min_dim, mut mixed_prec_complex_min_dim) =
+            if has_sme2 { (1024, 512) } else { (512, 256) };
+        let mut supernode_min_cols = if has_sme2 { 16 } else { 12 };
+
+        if let Some(n) = env_usize("GEMMSTONE_MIXED_PREC_MIN_DIM") {
+            mixed_prec_real_min_dim = n.max(1);
+            mixed_prec_complex_min_dim = n.max(1);
+        }
+
+        if let Some(n) = env_usize("GEMMSTONE_SUPERNODE_MIN_COLS") {
+            supernode_min_cols = n.max(2);
+        }
+
+        Self {
+            max_intra_gemm_lanes: coproc.max_intra_lanes.max(1),
+            intra_gemm_min_flops: coproc.intra_min_flops,
+            neon_spillover_max_flops: coproc.vector_spillover_max_flops,
+            multi_rhs_batch_min: Self::DEFAULT.multi_rhs_batch_min,
+            multi_rhs_block_cols: Self::DEFAULT.multi_rhs_block_cols,
+            supernode_min_cols,
+            mixed_prec_real_min_dim,
+            mixed_prec_complex_min_dim,
+        }
+    }
+}
+
+impl Default for KernelThresholds {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[inline]
+fn env_usize(key: &str) -> Option<usize> {
+    std::env::var(key).ok()?.trim().parse().ok()
+}
+
+/// Borrowed execution policy paired with temporary scratch storage.
 ///
-/// Decouples dense and sparse linear algebra kernels from concrete thread-pool or work-stealing
-/// scheduler implementations while preserving 128-byte-aligned `MemStack` fission with
-/// zero heap allocations.
-pub trait ParallelBackend: Sync + std::fmt::Debug {
-    /// Total execution lanes available (`>= 1`, including the calling driver thread).
-    fn lanes(&self) -> usize;
+/// Top-level workspace and solver methods accept `impl Into<ExecContext<'_>>`, allowing
+/// callers to pass:
+/// - `&mut SolveWorkspace<'_>` (carrying both executor and growable/fixed policy),
+/// - `&mut MemBuffer` (sequential execution with growable scratch),
+/// - `&mut MemStack` (sequential execution with strict fixed scratch),
+/// - `Scratch<'_>` (sequential execution with an explicit scratch policy), or
+/// - `(Executor<'_>, S)` where `S: Into<Scratch<'_>>`.
+#[derive(Debug)]
+pub struct ExecContext<'a> {
+    /// Execution policy, lane budget, and cancellation source.
+    pub exec: Executor<'a>,
+    /// Temporary scratch storage policy.
+    pub scratch: Scratch<'a>,
+}
 
-    /// True if the calling thread is already executing inside an active parallel scope
-    /// of this backend.
+impl<'a> ExecContext<'a> {
+    /// Pair an execution policy with a scratch storage policy.
     #[inline]
-    fn is_in_parallel_scope(&self) -> bool {
-        false
+    pub fn new(exec: Executor<'a>, scratch: impl Into<Scratch<'a>>) -> Self {
+        Self {
+            exec,
+            scratch: scratch.into(),
+        }
     }
 
-    /// True if execution under this backend has been cooperatively cancelled.
+    /// Reborrow this context with a shorter lifetime for sequential sub-calls.
     #[inline]
-    fn is_cancelled(&self) -> bool {
-        false
+    pub fn reborrow(&mut self) -> ExecContext<'_> {
+        ExecContext {
+            exec: self.exec,
+            scratch: self.scratch.reborrow(),
+        }
     }
 
-    /// Optional hardware matrix-unit governor and threshold provider bound to this backend.
+    /// Borrow a stack holding `req`, returning the paired executor alongside it.
     ///
-    /// Returning `None` falls back to [`default_matrix_governor`] (and [`KernelThresholds::DEFAULT`]
-    /// if no process-wide governor is registered).
-    #[inline]
-    fn matrix_governor(&self) -> Option<&dyn MatrixUnitGovernor> {
-        None
-    }
-
-    /// Override kernel dispatch for this execution.
-    fn kernel_preference(&self) -> KernelPreference {
-        KernelPreference::Auto
-    }
-
-    /// Compute the [`StackReq`] needed for [`Self::fission_for_each`] or [`Self::join_raw`]
-    /// when each lane requires `per_lane` scratch space.
-    #[inline]
-    fn fission_scratch_req(&self, per_lane: StackReq) -> StackReq {
-        fission_scratch_req_for_lanes(self.lanes(), per_lane)
-    }
-
-    /// Return the `part_index`-th (`0..total_parts`) disjoint sub-backend for
-    /// [`Executor::fission`], or `None` when that partition receives `<= 1` lane
-    /// (degrading to [`Executor::Seq`]).
-    fn fission_part(&self, part_index: usize, total_parts: usize) -> Option<&dyn ParallelBackend>;
-
-    /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n` across this backend's lanes
-    /// using [`LANE_ALIGN`]-byte-aligned disjoint sub-stacks and zero heap allocations.
-    fn fission_for_each(
-        &self,
-        n: usize,
-        stack: &mut MemStack,
-        f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
-    );
-
-    /// Execute `left` and `right` potentially in parallel on disjoint lane budgets and
-    /// [`LANE_ALIGN`]-byte-aligned sub-stacks with zero heap allocations.
-    fn join_raw(
-        &self,
-        stack: &mut MemStack,
-        left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-        right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-    );
-}
-
-/// Compute partition passed into dense/sparse kernels alongside [`Scratch`] (or `&mut MemStack`).
-#[derive(Clone, Copy, Debug)]
-pub enum Executor<'a> {
-    /// Serial execution on the calling thread (`1` lane, zero synchronization overhead).
-    Seq,
-    /// Parallel execution delegated to a zero-allocation [`ParallelBackend`].
-    Backend(&'a dyn ParallelBackend),
-}
-
-/// Disjoint child [`Executor`] budgets produced by [`Executor::fission`].
-#[derive(Clone, Debug)]
-pub struct Fission<'a> {
-    backend: Option<&'a dyn ParallelBackend>,
-    next_index: usize,
-    total_parts: usize,
-}
-
-impl<'a> Iterator for Fission<'a> {
-    type Item = Executor<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.next_index >= self.total_parts {
-            return None;
-        }
-        let idx = self.next_index;
-        self.next_index += 1;
-        match self.backend {
-            None => Some(Executor::Seq),
-            Some(b) => match b.fission_part(idx, self.total_parts) {
-                Some(sub) => Some(Executor::Backend(sub)),
-                None => Some(Executor::Seq),
-            },
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.total_parts.saturating_sub(self.next_index);
-        (rem, Some(rem))
-    }
-}
-
-impl ExactSizeIterator for Fission<'_> {
-    fn len(&self) -> usize {
-        self.total_parts.saturating_sub(self.next_index)
-    }
-}
-
-impl<'a> Executor<'a> {
-    /// Wrap any [`ParallelBackend`] into an [`Executor`], preserving its capability hooks even on
-    /// single-lane partitions while [`Self::is_seq`] reports `true` whenever `lanes() <= 1`.
-    #[inline]
-    pub fn from_backend(backend: &'a dyn ParallelBackend) -> Self {
-        Self::Backend(backend)
-    }
-
-    /// Total execution lanes available (`1` for [`Executor::Seq`]).
-    #[inline]
-    pub fn lanes(self) -> usize {
-        match self {
-            Self::Seq => 1,
-            Self::Backend(b) => b.lanes().max(1),
-        }
-    }
-
-    /// True if this executor runs strictly serially on the calling thread (`lanes() <= 1`).
-    #[inline]
-    pub fn is_seq(self) -> bool {
-        self.lanes() <= 1
-    }
-
-    /// True if the calling thread is currently inside an active parallel scope of this executor's backend.
-    #[inline]
-    pub fn is_in_parallel_scope(self) -> bool {
-        match self {
-            Self::Seq => false,
-            Self::Backend(b) => b.is_in_parallel_scope(),
-        }
-    }
-
-    /// True if execution under this executor has been cooperatively cancelled.
-    #[inline]
-    pub fn is_cancelled(self) -> bool {
-        match self {
-            Self::Seq => false,
-            Self::Backend(b) => b.is_cancelled(),
-        }
-    }
-
-    /// Return a cancellation error at an algorithm boundary.
-    #[inline]
-    pub fn check_cancelled(self) -> Result<(), SolveError> {
-        if self.is_cancelled() {
-            Err(SolveError::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Return the hardware matrix-unit governor bound to this executor, falling back to the
-    /// process-wide [`default_matrix_governor`].
-    #[inline]
-    pub fn matrix_governor(self) -> Option<&'a (dyn MatrixUnitGovernor + 'a)> {
-        match self {
-            Self::Seq => default_matrix_governor().map(|g| g as &'a (dyn MatrixUnitGovernor + 'a)),
-            Self::Backend(b) => b.matrix_governor().or_else(|| {
-                default_matrix_governor().map(|g| g as &'a (dyn MatrixUnitGovernor + 'a))
-            }),
-        }
-    }
-
-    /// Notify the backend's governor of a batched triangular operation.
-    pub fn record_batch(self) {
-        if let Some(g) = self.matrix_governor() {
-            g.record_batch();
-        }
-    }
-
-    /// Return the backend's dispatch override, or automatic selection for serial work.
-    #[inline]
-    pub fn kernel_preference(self) -> KernelPreference {
-        match self {
-            Self::Seq => KernelPreference::Auto,
-            Self::Backend(backend) => backend.kernel_preference(),
-        }
-    }
-
-    /// Return calibrated kernel crossover thresholds for this executor.
-    #[inline]
-    pub fn kernel_thresholds(self) -> KernelThresholds {
-        self.matrix_governor()
-            .map_or(KernelThresholds::DEFAULT, MatrixUnitGovernor::thresholds)
-    }
-
-    /// Non-blocking attempt to acquire a shared hardware matrix-unit lease.
-    #[inline]
-    pub fn try_acquire_matrix_unit(self) -> Option<MatrixUnitLease<'a>> {
-        match self.matrix_governor() {
-            Some(gov) => gov.try_acquire(),
-            None => Some(MatrixUnitLease::unthrottled()),
-        }
-    }
-
-    /// Acquire a shared hardware matrix-unit lease, or return `None` when saturated and
-    /// `work_flops` should spill onto per-core vector SIMD.
-    #[inline]
-    pub fn acquire_matrix_unit_or_spill(self, work_flops: usize) -> Option<MatrixUnitLease<'a>> {
-        match self.matrix_governor() {
-            Some(gov) => gov.acquire_or_spill(work_flops),
-            None => Some(MatrixUnitLease::unthrottled()),
-        }
-    }
-
-    /// Divide the total lane budget, including the driver, among `parts` children.
+    /// # Errors
     ///
-    /// The iterator always yields `parts` executors. If there are more parts than
-    /// lanes, all children are serial and the caller must limit concurrency.
+    /// Returns [`SolveError::InsufficientScratch`] if `req` overflows or the scratch buffer cannot
+    /// satisfy `req`.
     #[inline]
-    pub fn fission(self, parts: usize) -> Fission<'a> {
-        let backend = match self {
-            Self::Seq => None,
-            Self::Backend(b) => Some(b),
-        };
-        Fission {
-            backend,
-            next_index: 0,
-            total_parts: parts,
-        }
-    }
-
-    /// Compute the [`StackReq`] needed for [`Self::fission_for_each`] (or [`Self::join`])
-    /// when each lane requires `per_lane` scratch space.
-    #[inline]
-    pub fn fission_scratch_req(self, per_lane: StackReq) -> StackReq {
-        match self {
-            Self::Seq => per_lane,
-            Self::Backend(b) if b.lanes() <= 1 => per_lane,
-            Self::Backend(b) => b.fission_scratch_req(per_lane),
-        }
-    }
-
-    /// Execute `f(index, sub_exec, sub_stack)` for `index in 0..n`.
-    ///
-    /// - A single item or a single lane runs inline with the original stack and zero
-    ///   synchronization while preserving any backend capabilities on `self`.
-    /// - Otherwise, slices `stack` into [`LANE_ALIGN`]-byte-aligned disjoint sub-stacks
-    ///   and partitions the total lane budget without allocating.
-    pub fn fission_for_each<F>(self, n: usize, stack: &mut MemStack, f: F)
-    where
-        F: Fn(usize, Executor<'_>, &mut MemStack) + Sync,
-    {
-        if n == 0 {
-            return;
-        }
-        if n == 1 {
-            f(0, self, stack);
-            return;
-        }
-        match self {
-            Self::Seq => {
-                for i in 0..n {
-                    f(i, Executor::Seq, stack);
-                }
-            }
-            Self::Backend(b) if b.lanes() <= 1 => {
-                for i in 0..n {
-                    f(i, self, stack);
-                }
-            }
-            Self::Backend(b) => b.fission_for_each(n, stack, &f),
-        }
-    }
-
-    /// Run two closures potentially in parallel on disjoint lane partitions and
-    /// [`LANE_ALIGN`]-aligned sub-stacks, with zero heap allocation.
-    pub fn join<A, B, RA, RB>(self, stack: &mut MemStack, fa: A, fb: B) -> (RA, RB)
-    where
-        A: FnOnce(Executor<'_>, &mut MemStack) -> RA + Send,
-        B: FnOnce(Executor<'_>, &mut MemStack) -> RB + Send,
-        RA: Send,
-        RB: Send,
-    {
-        match self {
-            Self::Seq => {
-                let ra = fa(Executor::Seq, stack);
-                let rb = fb(Executor::Seq, stack);
-                (ra, rb)
-            }
-            Self::Backend(b) if b.lanes() <= 1 => {
-                let ra = fa(self, stack);
-                let rb = fb(self, stack);
-                (ra, rb)
-            }
-            Self::Backend(b) => {
-                let mut fa_opt = Some(fa);
-                let mut fb_opt = Some(fb);
-                let mut ra_opt: Option<RA> = None;
-                let mut rb_opt: Option<RB> = None;
-                let mut left_fn = |sub_exec: Executor<'_>, sub_stack: &mut MemStack| {
-                    let func = fa_opt.take().expect("join left closure invoked once");
-                    ra_opt = Some(func(sub_exec, sub_stack));
-                };
-                let mut right_fn = |sub_exec: Executor<'_>, sub_stack: &mut MemStack| {
-                    let func = fb_opt.take().expect("join right closure invoked once");
-                    rb_opt = Some(func(sub_exec, sub_stack));
-                };
-                b.join_raw(stack, &mut left_fn, &mut right_fn);
-                (
-                    ra_opt.expect("join left result"),
-                    rb_opt.expect("join right result"),
-                )
-            }
-        }
+    pub fn try_as_stack(
+        &mut self,
+        req: StackReq,
+    ) -> Result<(Executor<'a>, &mut MemStack), SolveError> {
+        let exec = self.exec;
+        let stack = self.scratch.try_as_stack(req)?;
+        Ok((exec, stack))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dyn_stack::MemBuffer;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Debug)]
-    struct MockSerialBackend {
-        lanes: usize,
-        sub: Option<Box<MockSerialBackend>>,
+impl<'a> From<&'a mut MemBuffer> for ExecContext<'a> {
+    #[inline]
+    fn from(buf: &'a mut MemBuffer) -> Self {
+        Self::new(Executor::Seq, Scratch::Growable(buf))
     }
+}
 
-    impl ParallelBackend for MockSerialBackend {
-        fn lanes(&self) -> usize {
-            self.lanes
-        }
-
-        fn fission_part(
-            &self,
-            part_index: usize,
-            total_parts: usize,
-        ) -> Option<&dyn ParallelBackend> {
-            if total_parts == 0 || part_index >= total_parts {
-                return None;
-            }
-            if total_parts == 1 {
-                return Some(self);
-            }
-            if part_index == 0 {
-                self.sub.as_deref().map(|s| s as &dyn ParallelBackend)
-            } else {
-                None
-            }
-        }
-
-        fn fission_for_each(
-            &self,
-            n: usize,
-            stack: &mut MemStack,
-            f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
-        ) {
-            for i in 0..n {
-                f(i, Executor::Seq, stack);
-            }
-        }
-
-        fn join_raw(
-            &self,
-            stack: &mut MemStack,
-            left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-            right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-        ) {
-            left(Executor::Seq, stack);
-            right(Executor::Seq, stack);
-        }
+impl<'a> From<&'a mut MemStack> for ExecContext<'a> {
+    #[inline]
+    fn from(stack: &'a mut MemStack) -> Self {
+        Self::new(Executor::Seq, Scratch::Fixed(stack))
     }
+}
 
-    #[test]
-    fn seq_executor_runs_serially_with_zero_sync() {
-        let mut buf = MemBuffer::new(StackReq::new::<u64>(64));
-        let stack = MemStack::new(&mut buf);
-        let exec = Executor::Seq;
-        assert_eq!(exec.lanes(), 1);
-        assert!(exec.is_seq());
-        assert!(!exec.is_in_parallel_scope());
-
-        let count = AtomicUsize::new(0);
-        exec.fission_for_each(5, stack, |i, sub_exec, sub_stack| {
-            assert!(sub_exec.is_seq());
-            let (slice, _) = sub_stack.make_aligned_uninit::<u64>(16, 8);
-            slice[0].write(i as u64);
-            count.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(count.load(Ordering::Relaxed), 5);
+impl<'a> From<Scratch<'a>> for ExecContext<'a> {
+    #[inline]
+    fn from(scratch: Scratch<'a>) -> Self {
+        Self::new(Executor::Seq, scratch)
     }
+}
 
-    #[test]
-    fn mock_backend_delegates_join_and_fission_without_threads() {
-        let single = MockSerialBackend {
-            lanes: 1,
-            sub: None,
-        };
-        assert!(Executor::from_backend(&single).is_seq());
-
-        let backend = MockSerialBackend {
-            lanes: 4,
-            sub: Some(Box::new(MockSerialBackend {
-                lanes: 2,
-                sub: None,
-            })),
-        };
-        let exec = Executor::from_backend(&backend);
-        assert_eq!(exec.lanes(), 4);
-        assert!(!exec.is_seq());
-
-        let parts: Vec<_> = exec.fission(3).map(Executor::lanes).collect();
-        assert_eq!(parts, vec![2, 1, 1]);
-
-        let per_lane = StackReq::new_aligned::<f64>(16, LANE_ALIGN);
-        let mut buf = MemBuffer::new(exec.fission_scratch_req(per_lane));
-        let (a, b) = exec.join(MemStack::new(&mut buf), |_, _| 19usize, |_, _| 23usize);
-        assert_eq!(a + b, 42);
+impl<'a> From<&'a mut SolveWorkspace<'_>> for ExecContext<'a> {
+    #[inline]
+    fn from(ws: &'a mut SolveWorkspace<'_>) -> Self {
+        ws.context()
     }
+}
 
-    #[test]
-    fn backend_matrix_governor_capability_routes_thresholds_and_leases() {
-        #[derive(Debug)]
-        struct LocalGov {
-            batches: AtomicUsize,
-            releases: AtomicUsize,
-            thresholds: KernelThresholds,
-        }
-        impl MatrixUnitGovernor for LocalGov {
-            fn record_batch(&self) {
-                self.batches.fetch_add(1, Ordering::Relaxed);
-            }
-            fn release(&self, _reentrant: bool) {
-                self.releases.fetch_add(1, Ordering::Relaxed);
-            }
-            fn thresholds(&self) -> KernelThresholds {
-                self.thresholds
-            }
-            fn try_acquire(&self) -> Option<MatrixUnitLease<'_>> {
-                Some(MatrixUnitLease::new(self, false))
-            }
-            fn acquire_or_spill(&self, work_flops: usize) -> Option<MatrixUnitLease<'_>> {
-                (work_flops > self.thresholds.neon_spillover_max_flops)
-                    .then(|| MatrixUnitLease::new(self, false))
-            }
-        }
-        #[derive(Debug)]
-        struct GovernedBackend(LocalGov);
-        impl ParallelBackend for GovernedBackend {
-            fn lanes(&self) -> usize {
-                1
-            }
-            fn matrix_governor(&self) -> Option<&dyn MatrixUnitGovernor> {
-                Some(&self.0)
-            }
-            fn fission_part(&self, _: usize, _: usize) -> Option<&dyn ParallelBackend> {
-                None
-            }
-            fn fission_for_each(
-                &self,
-                n: usize,
-                stack: &mut MemStack,
-                f: &(dyn Fn(usize, Executor<'_>, &mut MemStack) + Sync),
-            ) {
-                for i in 0..n {
-                    f(i, Executor::from_backend(self), stack);
-                }
-            }
-            fn join_raw(
-                &self,
-                stack: &mut MemStack,
-                left: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-                right: &mut (dyn FnMut(Executor<'_>, &mut MemStack) + Send),
-            ) {
-                left(Executor::from_backend(self), stack);
-                right(Executor::from_backend(self), stack);
-            }
-        }
-
-        let mut custom = KernelThresholds::DEFAULT;
-        custom.intra_gemm_min_flops = 123_456;
-        custom.neon_spillover_max_flops = 1000;
-        let backend = GovernedBackend(LocalGov {
-            batches: AtomicUsize::new(0),
-            releases: AtomicUsize::new(0),
-            thresholds: custom,
-        });
-        let exec = Executor::from_backend(&backend);
-        assert_eq!(exec.kernel_thresholds().intra_gemm_min_flops, 123_456);
-        exec.record_batch();
-        assert_eq!(backend.0.batches.load(Ordering::Relaxed), 1);
-        assert!(exec.acquire_matrix_unit_or_spill(500).is_none());
-        {
-            let _lease = exec.acquire_matrix_unit_or_spill(2000).expect("lease");
-            let _lease2 = exec.try_acquire_matrix_unit().expect("lease2");
-        }
-        assert_eq!(backend.0.releases.load(Ordering::Relaxed), 2);
+impl<'a, S: Into<Scratch<'a>>> From<(Executor<'a>, S)> for ExecContext<'a> {
+    #[inline]
+    fn from((exec, scratch): (Executor<'a>, S)) -> Self {
+        Self::new(exec, scratch)
     }
 }

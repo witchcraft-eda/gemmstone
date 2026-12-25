@@ -1,3 +1,5 @@
+//! Integration tests for checked real and complex scaling and rescaling operations.
+
 use gemmstone_core::{Complex, SolveError, checked_div_scale, checked_mul_scale, rescale_field};
 
 #[test]

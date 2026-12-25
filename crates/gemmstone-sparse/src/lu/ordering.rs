@@ -263,6 +263,10 @@ impl FlatArena {
 ///
 /// Returns a permutation `perm` of `0..n` such that `perm[k]` is the original node placed at
 /// elimination step `k`. Accepts square CSR and CSC patterns.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn amd_order<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Vec<usize>, SolveError> {
     if pattern.nrows() != pattern.ncols() {
         return Err(SolveError::NonSquare);
@@ -632,6 +636,10 @@ pub(crate) fn amd_order_raw<I: SparseIndex>(n: usize, ptrs: &[I], indices: &[I])
 /// Minimizes fill-in for unsymmetric LU directly on the bipartite column-row incidence graph
 /// without ever forming `A^T * A`, using a flat contiguous incidence arena (`O(1)` heap buffers)
 /// and supercolumn amalgamation.
+///
+/// # Errors
+///
+/// Returns [`SolveError`] wrapping `StructureError::WrongMajor` if `pattern` is not column-major.
 pub fn colamd_order<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
 ) -> Result<Vec<usize>, SolveError> {
@@ -983,6 +991,10 @@ fn colamd_graph<P: SparseIndex, I: SparseIndex>(
 /// Returns `perm` (`len == n`) where `perm[new_idx] = orig_idx`. Uses George–Liu pseudo-peripheral
 /// starting vertices per connected component and sorts neighbors by ascending degree for
 /// deterministic bandwidth and profile reduction.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn rcm_order<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Vec<usize>, SolveError> {
     if pattern.nrows() != pattern.ncols() {
         return Err(SolveError::NonSquare);
@@ -1114,6 +1126,10 @@ pub(crate) fn rcm_order_raw<I: SparseIndex>(n: usize, ptrs: &[I], indices: &[I])
 /// separators with greedy vertex-separator refinement, ordering left and right subdomains
 /// recursively ahead of their separator and switching to local AMD on small leaf subgraphs.
 /// Returns `perm` (`len == n`) where `perm[new_idx] = orig_idx`.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn nested_dissection_order<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
 ) -> Result<Vec<usize>, SolveError> {
@@ -1540,6 +1556,10 @@ fn nd_recurse(nodes: &[usize], adj: &[Vec<usize>], work: &mut NdWork, out: &mut 
 /// Compute a Markowitz minimum-degree fill-reducing symmetric permutation `perm` of a square
 /// sparse pattern (`n × n`), minimizing `(row_deg - 1) * (col_deg - 1)` on the directed incidence
 /// graph while deferring dense power/ground hub nodes to the end.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `pattern` is not square.
 pub fn markowitz_order<I: SparseIndex>(
     pattern: &CompressedPattern<I>,
 ) -> Result<Vec<usize>, SolveError> {

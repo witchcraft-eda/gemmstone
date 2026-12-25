@@ -21,10 +21,13 @@ fn apply_conj<T: KernelScalar>(x: T, conj: bool) -> T {
 /// in the opposite triangle are ignored. Under [`ConjTrans::Trans`] or [`ConjTrans::ConjTrans`],
 /// the triangular solve transposes `A` without copying or allocating.
 ///
-/// Returns [`SolveError::NonSquare`] if `A` is not square, [`SolveError::DimensionMismatch`] if
-/// `rhs.len() != A.nrows()`, [`SolveError::NonFinite`] if `rhs` or any read matrix entry is
-/// non-finite, or [`SolveError::singular`] if a [`Diag::NonUnit`] diagonal entry is missing or
-/// zero.
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `a` is not square, [`SolveError::DimensionMismatch`] if
+/// `rhs.len() != a.nrows()`, [`SolveError::NonFinite`] if `rhs` or any read matrix entry is
+/// non-finite, [`SolveError::singular`] if a [`Diag::NonUnit`] diagonal entry is missing or zero,
+/// or [`SolveError::OutOfRange`] if triangular substitution overflows or underflows out of
+/// representable range.
 pub fn sptrsv<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     side: Side,
@@ -37,6 +40,15 @@ pub fn sptrsv<T: KernelScalar, I: SparseIndex>(
 
 /// Solve `op(A) x = b` in place with cooperative cancellation checks via `exec` and **zero heap
 /// allocations**. See [`sptrsv`] for full semantics.
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`,
+/// [`SolveError::NonSquare`] if `a` is not square, [`SolveError::DimensionMismatch`] if
+/// `rhs.len() != a.nrows()`, [`SolveError::NonFinite`] if `rhs` or any read matrix entry is
+/// non-finite, [`SolveError::singular`] if a [`Diag::NonUnit`] diagonal entry is missing or zero,
+/// or [`SolveError::OutOfRange`] if triangular substitution overflows or underflows out of
+/// representable range.
 pub fn sptrsv_with_executor<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     side: Side,

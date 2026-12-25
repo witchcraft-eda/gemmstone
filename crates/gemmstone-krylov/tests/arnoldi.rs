@@ -1,3 +1,5 @@
+//! Integration tests for Arnoldi decomposition and shift-invert eigenpair solvers.
+
 use gemmstone_core::{
     Accum, Complex, Executor, IdentityPreconditioner, LinOp, Magnitude, MemBuffer, MemStack,
     Preconditioner, SolveError, StackReq, VectorView, VectorViewMut,
@@ -83,6 +85,62 @@ fn arnoldi_decomposition_satisfies_exact_krylov_relation_and_orthonormality() {
 
 #[test]
 fn shift_invert_eigenpair_converges_matrix_free_and_with_explicit_inverse() {
+    struct UpperTriInv<'a> {
+        a: &'a Mat<f64>,
+        shift: f64,
+    }
+    impl Preconditioner<f64> for UpperTriInv<'_> {
+        fn dim(&self) -> usize {
+            self.a.nrows()
+        }
+        fn apply(
+            &self,
+            r: VectorView<'_, f64>,
+            mut z: VectorViewMut<'_, f64>,
+            _exec: Executor<'_>,
+            _stack: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            let n = self.a.nrows();
+            for i in (0..n).rev() {
+                let mut sum = r[i];
+                for j in (i + 1)..n {
+                    sum -= self.a[(i, j)] * z[j];
+                }
+                z[i] = sum / (self.a[(i, i)] - self.shift);
+            }
+            Ok(())
+        }
+    }
+
+    struct DiagComplexOp([Complex<f64>; 3]);
+    impl LinOp<Complex<f64>> for DiagComplexOp {
+        fn nrows(&self) -> usize {
+            3
+        }
+        fn ncols(&self) -> usize {
+            3
+        }
+        fn apply(
+            &self,
+            x: VectorView<'_, Complex<f64>>,
+            mut y: VectorViewMut<'_, Complex<f64>>,
+            accum: Accum,
+            alpha: Complex<f64>,
+            _exec: Executor<'_>,
+            _stack: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            for i in 0..3 {
+                let v = alpha * self.0[i] * x[i];
+                if accum == Accum::Replace {
+                    y[i] = v;
+                } else {
+                    y[i] += v;
+                }
+            }
+            Ok(())
+        }
+    }
+
     // Upper-triangular matrix with well-separated real eigenvalues {0.2, 1.0, 2.5, 5.0, 9.0}.
     // Target shift near `1.0` (e.g. Floquet multiplier `1 - 1e-4`) must isolate `λ = 1.0`.
     let n = 5usize;
@@ -121,32 +179,6 @@ fn shift_invert_eigenpair_converges_matrix_free_and_with_explicit_inverse() {
     assert!(out.residual < 1e-11);
 
     // 2. Explicit shifted inverse preconditioner `(A - shift I)^{-1}` (exact upper-triangular solve).
-    struct UpperTriInv<'a> {
-        a: &'a Mat<f64>,
-        shift: f64,
-    }
-    impl Preconditioner<f64> for UpperTriInv<'_> {
-        fn dim(&self) -> usize {
-            self.a.nrows()
-        }
-        fn apply(
-            &self,
-            r: VectorView<'_, f64>,
-            mut z: VectorViewMut<'_, f64>,
-            _exec: Executor<'_>,
-            _stack: &mut MemStack,
-        ) -> Result<(), SolveError> {
-            let n = self.a.nrows();
-            for i in (0..n).rev() {
-                let mut sum = r[i];
-                for j in (i + 1)..n {
-                    sum -= self.a[(i, j)] * z[j];
-                }
-                z[i] = sum / (self.a[(i, i)] - self.shift);
-            }
-            Ok(())
-        }
-    }
     let inv = UpperTriInv { a: &a, shift };
     let out2 = shift_invert_eigenpair_with_inverse(
         &a,
@@ -163,34 +195,6 @@ fn shift_invert_eigenpair_converges_matrix_free_and_with_explicit_inverse() {
 
     // 3. Complex64 shift-invert check targeting a complex eigenvalue `2.0 + 3.0i`.
     let c = Complex::from_cartesian;
-    struct DiagComplexOp([Complex<f64>; 3]);
-    impl LinOp<Complex<f64>> for DiagComplexOp {
-        fn nrows(&self) -> usize {
-            3
-        }
-        fn ncols(&self) -> usize {
-            3
-        }
-        fn apply(
-            &self,
-            x: VectorView<'_, Complex<f64>>,
-            mut y: VectorViewMut<'_, Complex<f64>>,
-            accum: Accum,
-            alpha: Complex<f64>,
-            _exec: Executor<'_>,
-            _stack: &mut MemStack,
-        ) -> Result<(), SolveError> {
-            for i in 0..3 {
-                let v = alpha * self.0[i] * x[i];
-                if accum == Accum::Replace {
-                    y[i] = v;
-                } else {
-                    y[i] += v;
-                }
-            }
-            Ok(())
-        }
-    }
     let cop = DiagComplexOp([c(-1.0, 0.5), c(2.0, 3.0), c(5.0, -2.0)]);
     let cseed = [c(1.0, 0.0), c(0.5, 0.5), c(1.0, -0.5)];
     let cout = shift_invert_eigenpair(

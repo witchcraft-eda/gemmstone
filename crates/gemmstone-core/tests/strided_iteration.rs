@@ -1,3 +1,5 @@
+//! Integration tests for strided matrix view iteration, cursor jumps, and disjoint mutable views.
+
 use gemmstone_core::{Layout, MatrixView, MatrixViewMut};
 
 #[test]

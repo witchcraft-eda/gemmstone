@@ -11,6 +11,10 @@ impl<T: KernelScalar> Lu<T> {
     /// Estimate the 1-norm reciprocal condition number `0 ≤ rcond₁(A) ≤ 1`
     /// given `a_norm_1 = ||A||_1` (computed via [`matrix_norm_1`] before factorization)
     /// in `<= 5` triangular solve pairs with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a_norm_1` is negative or non-finite, scratch is insufficient,
+    /// execution is cancelled, or an internal triangular solve fails.
     pub fn estimate_rcond_1<'s>(
         &self,
         a_norm_1: T::Real,
@@ -37,6 +41,10 @@ impl<T: KernelScalar> Cholesky<T> {
     /// of a symmetric/Hermitian positive-definite matrix given `a_norm_1 = ||A||_1`
     /// (computed via [`matrix_norm_1`] or [`matrix_hermitian_norm_1`])
     /// with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a_norm_1` is negative or non-finite, scratch is insufficient,
+    /// execution is cancelled, or an internal triangular solve fails.
     pub fn estimate_rcond_1<'s>(
         &self,
         a_norm_1: T::Real,

@@ -42,6 +42,12 @@ impl BandLuWorkspace {
 
     /// Factor a band without constructing a sparse pattern. The callback is
     /// called once per entry in the original band, including structural zeros.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::OutOfRange`] if band storage sizing overflows, allocation fails, or
+    /// elimination produces a non-finite value; [`SolveError::NonFinite`] if `entry` returns a
+    /// non-finite value; or [`SolveError::singular`] if a zero pivot is encountered.
     pub fn factor(
         &mut self,
         n: usize,
@@ -114,6 +120,10 @@ impl BandLuWorkspace {
 
     /// Compute the exact `(lower_bandwidth, upper_bandwidth)` of a square compressed pattern
     /// (`lower = max_{r > c} (r - c)`, `upper = max_{c > r} (c - r)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square.
     pub fn pattern_bandwidth<I: SparseIndex>(
         pattern: &CompressedPattern<I>,
     ) -> Result<(usize, usize), SolveError> {
@@ -158,6 +168,13 @@ impl BandLuWorkspace {
     /// Automatically detects `(lower_bw, upper_bw)` from `mat`. For general sparse matrices with
     /// unknown bandwidth, prefer [`Self::factor_sparse_with_max_bandwidth`] to guard against
     /// unexpectedly wide bands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` contains a non-finite value, [`SolveError::OutOfRange`] if band storage sizing
+    /// overflows, allocation fails, or elimination produces a non-finite value, or
+    /// [`SolveError::singular`] if a zero pivot is encountered.
     pub fn factor_sparse<I: SparseIndex>(
         &mut self,
         mat: CompressedView<'_, f64, I>,
@@ -168,6 +185,15 @@ impl BandLuWorkspace {
     /// Factor a square CSC or CSR sparse matrix into compact band storage if
     /// `max(lower_bw, upper_bw) <= max_bandwidth`, returning [`StructureError::PatternMismatch`]
     /// before allocating band storage if the matrix exceeds `max_bandwidth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if
+    /// `mat` contains a non-finite value, [`SolveError::Structure`] wrapping
+    /// [`StructureError::PatternMismatch`] if the detected bandwidth exceeds `max_bandwidth`,
+    /// [`SolveError::OutOfRange`] if band storage sizing overflows, allocation fails, or
+    /// elimination produces a non-finite value, or [`SolveError::singular`] if a zero pivot is
+    /// encountered.
     pub fn factor_sparse_with_max_bandwidth<I: SparseIndex>(
         &mut self,
         mat: CompressedView<'_, f64, I>,
@@ -298,6 +324,12 @@ impl BandLuWorkspace {
     }
 
     /// The lower and upper slices both have length n-1.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `lower.len()` or `upper.len()` is not
+    /// `diagonal.len().saturating_sub(1)`, or propagates [`SolveError::NonFinite`],
+    /// [`SolveError::OutOfRange`], or [`SolveError::singular`] from [`Self::factor`].
     pub fn tridiagonal(
         &mut self,
         lower: &[f64],
@@ -326,6 +358,14 @@ impl BandLuWorkspace {
     }
 
     /// Read block rows directly. Use BlockLuWorkspace for non-banded patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `a`'s block pattern is not square,
+    /// [`SolveError::Structure`] wrapping [`StructureError::PatternMismatch`] if any block entry
+    /// lies outside the tridiagonal block band (`|j - i| > 1`), or propagates
+    /// [`SolveError::NonFinite`], [`SolveError::OutOfRange`], or [`SolveError::singular`] from
+    /// [`Self::factor`].
     pub fn block_chain<const B: usize>(
         &mut self,
         a: &BlockCsr<B>,
@@ -352,6 +392,13 @@ impl BandLuWorkspace {
 
 impl BandLu<'_> {
     /// Allocation-free single-column solve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `x.len()` does not match the factored
+    /// dimension, [`SolveError::NonFinite`] if `x` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if substitution overflows or underflows out of range, or
+    /// [`SolveError::singular`] if a diagonal pivot is zero.
     pub fn solve_in_place(&self, x: &mut [f64]) -> Result<(), SolveError> {
         let n = x.len();
         self.solve_with_scratch(
@@ -447,6 +494,12 @@ pub struct BlockLuWorkspace<const B: usize> {
 
 impl<const B: usize> BlockLuWorkspace<B> {
     /// Expand the block pattern into scalar CSC coordinates and analyze it once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Structure`] if expanding `a` to scalar CSC fails (e.g., index
+    /// overflow) or the scatter pattern does not match, or propagates [`SolveError`] from
+    /// [`SparseLuWorkspace::analyze`] (such as [`SolveError::NonSquare`]).
     pub fn analyze(a: &BlockCsr<B>) -> Result<Self, SolveError> {
         let matrix = a.to_csc()?;
         let lu = SparseLuWorkspace::analyze(matrix.pattern())?;
@@ -487,6 +540,14 @@ impl<const B: usize> BlockLuWorkspace<B> {
 
     /// Refactor the current block values using `ctx` (`&mut SolveWorkspace`, `&mut MemBuffer`,
     /// `&mut MemStack`, or `(Executor, scratch)`). The pattern must match [`Self::analyze`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Structure`] wrapping [`StructureError::PatternMismatch`] if
+    /// `a.pattern()` differs from the analyzed pattern, or propagates [`SolveError`] from
+    /// [`SparseLuWorkspace::factor`] (such as [`SolveError::NonFinite`], [`SolveError::singular`],
+    /// [`SolveError::OutOfRange`], [`SolveError::InsufficientScratch`], or
+    /// [`SolveError::Cancelled`]).
     pub fn factor<'a, 'c>(
         &'a mut self,
         a: &BlockCsr<B>,
@@ -612,6 +673,13 @@ impl BlockFactor {
     }
 
     /// Solve for a single right-hand side in flattened block order, writing into `x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `x.len()` does not match
+    /// `self.dim()`, or propagates [`SolveError`] from the underlying band or sparse LU solve
+    /// (such as [`SolveError::NonFinite`], [`SolveError::OutOfRange`], or
+    /// [`SolveError::singular`]).
     pub fn solve_into(&self, rhs: &[f64], x: &mut [f64]) -> Result<(), SolveError> {
         let dim = self.dim();
         if rhs.len() != dim {

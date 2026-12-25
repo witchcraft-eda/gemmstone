@@ -1,3 +1,5 @@
+//! Integration tests validating raw LU and pivoted QR factor metadata before mutating outputs.
+
 use gemmstone_core::{Executor::Seq, MatrixViewMut, MemBuffer, MemStack};
 use gemmstone_dense::{ConjTrans, Equilibration, Lu, Mat, SolveError, solve_with_factors_in_place};
 

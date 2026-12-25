@@ -8,157 +8,11 @@
 //!   `ds_sqrt`, `ds_exp`, `ds_log`) for GPU refinement.
 //!
 //! All embedded MSL uses explicit `metal::` prefixes and zero C++ headers so `rust_only` stays `2/2` green.
-use crate::metal::{
-    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec, MetalError,
-    MetalPipeline, MtlSize, SharedMetalArena, SharedMetalBuffer,
+use cauldrun_metal::{
+    DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
+    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer,
 };
 use std::sync::{Arc, OnceLock};
-
-/// Reusable MSL device helper header implementing ~`48`-bit double-single (`float2(hi, lo)`)
-/// extended-precision arithmetic (`Knuth TwoSum`, `Dekker/metal::fma TwoProd`, `ds_div`,
-/// `ds_sqrt`, `ds_exp`, `ds_log`).
-///
-/// Compile without fast math to preserve rounding in the error terms. The
-/// pair extends precision within the FP32 exponent range. Underflow of a
-/// low word, including devices flushing subnormals, can reduce precision.
-pub const DS_FLOAT2_MSL_HEADER: &str = r#"
-// ---- Double-Single (float2(hi, lo), ~48-bit mantissa) extended-precision MSL helpers ----
-// Uses exact IEEE-754 float32 rounding (`#pragma clang fp contract(off)` prevents FMA fusion
-// from collapsing Knuth/Dekker error-free transformations).
-#pragma clang fp contract(off)
-
-inline float2 ds_from_f32(float a) {
-    return float2(a, 0.0f);
-}
-
-inline float2 ds_quick_two_sum(float a, float b) {
-    float s = a + b;
-    float e = b - (s - a);
-    return float2(s, e);
-}
-
-inline float2 ds_two_sum(float a, float b) {
-    float s = a + b;
-    float bb = s - a;
-    float e = (a - (s - bb)) + (b - bb);
-    return float2(s, e);
-}
-
-inline float2 ds_two_prod(float a, float b) {
-    float p = a * b;
-    if (!metal::isfinite(p)) {
-        return float2(p, 0.0f);
-    }
-    float e = metal::fma(a, b, -p);
-    return float2(p, e);
-}
-
-inline float2 ds_add(float2 a, float2 b) {
-    float2 s = ds_two_sum(a.x, b.x);
-    float2 t = ds_two_sum(a.y, b.y);
-    float c = s.y + t.x;
-    float2 v = ds_quick_two_sum(s.x, c);
-    float w = t.y + v.y;
-    return ds_quick_two_sum(v.x, w);
-}
-
-inline float2 ds_sub(float2 a, float2 b) {
-    return ds_add(a, float2(-b.x, -b.y));
-}
-
-inline float2 ds_mul(float2 a, float2 b) {
-    float2 p = ds_two_prod(a.x, b.x);
-    if (!metal::isfinite(p.x)) {
-        return float2(p.x, 0.0f);
-    }
-    float c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p.y));
-    float2 r = ds_quick_two_sum(p.x, c);
-    if (!metal::isfinite(r.x)) {
-        return float2(r.x, 0.0f);
-    }
-    return r;
-}
-
-inline float2 ds_div(float2 a, float2 b) {
-    float q1 = a.x / b.x;
-    float2 r = ds_sub(a, ds_mul(ds_from_f32(q1), b));
-    float q2 = r.x / b.x;
-    float2 r2 = ds_sub(r, ds_mul(ds_from_f32(q2), b));
-    float q3 = r2.x / b.x;
-    return ds_add(ds_quick_two_sum(q1, q2), ds_from_f32(q3));
-}
-
-inline float2 ds_sqrt(float2 a) {
-    if (a.x <= 0.0f || !metal::isfinite(a.x)) {
-        return ds_from_f32(metal::sqrt(a.x));
-    }
-    float x0 = metal::sqrt(a.x);
-    float2 y = ds_from_f32(x0);
-    // One Heron step refines the single-precision estimate.
-    y = ds_mul(float2(0.5f, 0.0f), ds_add(y, ds_div(a, y)));
-    return y;
-}
-
-inline float2 ds_ldexp(float2 a, int k) {
-    return float2(metal::ldexp(a.x, k), metal::ldexp(a.y, k));
-}
-
-// High-precision ~48-bit exp(x) over [-80, +80] via range reduction x = k*ln(2) + r, |r| <= ln(2)/2
-inline float2 ds_exp(float2 x) {
-    if (metal::isnan(x.x)) {
-        return ds_from_f32(x.x);
-    }
-    if (x.x > 89.0f) {
-        return float2(INFINITY, 0.0f);
-    }
-    if (x.x < -104.0f) {
-        return float2(0.0f, 0.0f);
-    }
-    // Exact 48-bit split of ln(2) = 0.69314718055994530941723...
-    const float2 DS_LN2 = float2(6.931471825e-01f, -1.904654212e-09f);
-    float kf = metal::rint(x.x * 1.4426950408889634f);
-    int k = int(kf);
-    float2 r = ds_sub(x, ds_mul(ds_from_f32(kf), DS_LN2));
-
-    // Degree-11 Horner polynomial in ds_mul/ds_add with exact 48-bit (hi, lo) factorial terms
-    float2 q = float2(2.505210794e-08f, 4.417623045e-16f);
-    q = ds_add(ds_mul(q, r), float2(2.755731998e-07f, -7.575112209e-15f));
-    q = ds_add(ds_mul(q, r), float2(2.755731884e-06f, 3.793571224e-14f));
-    q = ds_add(ds_mul(q, r), float2(2.480158764e-05f, -3.406996094e-13f));
-    q = ds_add(ds_mul(q, r), float2(1.984127011e-04f, -2.725596875e-12f));
-    q = ds_add(ds_mul(q, r), float2(1.388888923e-03f, -3.363109444e-11f));
-    q = ds_add(ds_mul(q, r), float2(8.333333768e-03f, -4.346172033e-10f));
-    q = ds_add(ds_mul(q, r), float2(4.166666791e-02f, -1.241763470e-09f));
-    q = ds_add(ds_mul(q, r), float2(1.666666716e-01f, -4.967053879e-09f));
-    q = ds_add(ds_mul(q, r), float2(0.5f, 0.0f));
-    float2 r2 = ds_mul(r, r);
-    float2 poly = ds_add(float2(1.0f, 0.0f), ds_add(r, ds_mul(r2, q)));
-    float2 result = ds_ldexp(poly, k);
-    return metal::isinf(result.x) ? ds_from_f32(result.x) : result;
-}
-
-// High-precision ~48-bit ln(x) for x > 0 via 1 double-single Halley/Newton polish on metal::log
-inline float2 ds_log(float2 x) {
-    if (x.x <= 0.0f || !metal::isfinite(x.x)) {
-        return ds_from_f32(metal::log(x.x));
-    }
-    // Refine log(m) for 0.75 <= m < 1.5. This keeps exp(y) and the
-    // denominator in range, and makes k zero near one to avoid cancellation.
-    int k;
-    float m_hi = metal::frexp(x.x, k);
-    float2 m = float2(m_hi, metal::ldexp(x.y, -k));
-    if (m_hi < 0.75f) {
-        m = ds_ldexp(m, 1);
-        k -= 1;
-    }
-    float2 y = ds_from_f32(metal::log(m.x));
-    float2 ey = ds_exp(y);
-    float2 ratio = ds_div(ds_sub(m, ey), ds_add(m, ey));
-    float2 log_m = ds_add(y, ds_ldexp(ratio, 1));
-    const float2 DS_LN2 = float2(6.931471825e-01f, -1.904654212e-09f);
-    return ds_add(log_m, ds_mul(ds_from_f32(float(k)), DS_LN2));
-}
-"#;
 
 const CORE_KERNELS_MSL_BODY: &str = r#"
 struct CsrSpmvParams {
@@ -428,42 +282,9 @@ const _: () = {
     assert!(size_of::<AxpbyParams>() == 16);
     assert!(size_of::<SmoothParams>() == 16);
 };
-unsafe impl crate::MetalPod for CsrSpmvParams {}
-unsafe impl crate::MetalPod for AxpbyParams {}
-unsafe impl crate::MetalPod for SmoothParams {}
-
-/// Approximate `x` with a Metal `float2` containing a leading `f32` and
-/// the rounded residual. The pair typically retains about 48 significant
-/// bits, with less precision near underflow.
-///
-/// Overflow produces signed infinity. Underflow to zero preserves the sign.
-/// Infinity and NaN pass through the leading word with a zero residual.
-/// See [`checked_f64_to_ds`] to reject non-finite or out-of-range values.
-#[inline]
-pub fn f64_to_ds(x: f64) -> [f32; 2] {
-    let hi = x as f32;
-    if !hi.is_finite() {
-        return [hi, 0.0];
-    }
-    if hi == 0.0 {
-        return [hi, hi];
-    }
-    let lo = (x - f64::from(hi)) as f32;
-    [hi, lo]
-}
-
-/// Return [`f64_to_ds`] if the leading word is finite and a nonzero
-/// input does not round to zero. This allows subnormals and inexact splits.
-pub fn checked_f64_to_ds(x: f64) -> Option<[f32; 2]> {
-    let ds = f64_to_ds(x);
-    (ds[0].is_finite() && (x == 0.0 || ds[0] != 0.0)).then_some(ds)
-}
-
-/// Recombine a double-single pair `[hi, lo]` back to `f64`.
-#[inline]
-pub fn ds_to_f64(ds: [f32; 2]) -> f64 {
-    f64::from(ds[0]) + f64::from(ds[1])
-}
+unsafe impl MetalPod for CsrSpmvParams {}
+unsafe impl MetalPod for AxpbyParams {}
+unsafe impl MetalPod for SmoothParams {}
 
 /// `OnceLock`-cached compiled pipelines for the core MSL kernel library.
 pub struct MetalCoreKernels {
@@ -511,6 +332,12 @@ fn dot_reduce_threadgroup_size(max_threads: usize) -> usize {
 }
 
 /// Validate a square `n x n` `u32`-indexed CSR matrix pattern before uploading or dispatching on GPU.
+///
+/// # Errors
+///
+/// Returns [`MetalError::InvalidArgument`] if `n >= u32::MAX as usize`, `rows.len() != n + 1`,
+/// `rows[0] != 0`, `rows[n] as usize != cols.len()`, `cols.len() != values`, `rows` is not sorted,
+/// or any column index is `>= n`.
 pub fn validate_csr_u32(
     n: usize,
     rows: &[u32],
@@ -554,6 +381,12 @@ pub struct ValidatedMetalAmgLevel {
 
 impl ValidatedMetalAmgLevel {
     /// Validate all CSR and aggregate indices and upload into `16 KiB`-page-aligned Unified Memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if the CSR pattern, level dimensions, `inv_diag`,
+    /// or aggregate index arrays are invalid or out of bounds, or [`MetalError`] if shared buffer
+    /// allocation fails.
     #[allow(clippy::too_many_arguments)]
     pub fn upload(
         ctx: &MetalContext,
@@ -652,6 +485,10 @@ impl ValidatedMetalAmgLevel {
     }
 
     /// Write `src` (`n_fine` elements) into this level's Unified-Memory RHS buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `src.len() != self.n_fine()`.
     pub fn write_rhs(&mut self, src: &[f32]) -> Result<(), MetalError> {
         if src.len() != self.n_fine {
             return Err(invalid_buffer());
@@ -663,6 +500,10 @@ impl ValidatedMetalAmgLevel {
     }
 
     /// Copy this level's Unified-Memory solution buffer (`n_fine` elements) into `dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `dst.len() != self.n_fine()`.
     pub fn read_x(&self, dst: &mut [f32]) -> Result<(), MetalError> {
         if dst.len() != self.n_fine {
             return Err(invalid_buffer());
@@ -674,6 +515,11 @@ impl ValidatedMetalAmgLevel {
 
 impl MetalCoreKernels {
     /// Return the globally compiled `OnceLock`-cached core Metal compute library.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, or [`MetalError`] if
+    /// compiling the core Metal shader pipelines fails.
     pub fn global() -> Result<&'static Self, MetalError> {
         static CORE: OnceLock<Result<MetalCoreKernels, MetalError>> = OnceLock::new();
         let Some(ctx) = MetalContext::global() else {
@@ -729,6 +575,11 @@ impl MetalCoreKernels {
     }
 
     /// Execute `y = alpha * A * x + beta * y` in `FP32` directly on Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if any buffer is too small or the CSR structure
+    /// fails validation, or [`MetalError`] if GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn run_csr_spmv_f32(
         &self,
@@ -811,8 +662,14 @@ impl MetalCoreKernels {
 
     /// Execute `y = alpha * x + beta * y` in `FP32` directly on Unified-Memory buffers.
     ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `x` or `y` holds fewer than `n` elements, or
+    /// [`MetalError`] if GPU command execution fails.
+    ///
     /// ```compile_fail
-    /// use gemmstone_metal::{MetalCoreKernels, MetalContext, SharedMetalBuffer};
+    /// use cauldrun_metal::{MetalContext, SharedMetalBuffer};
+    /// use gemmstone_metal::MetalCoreKernels;
     /// fn alias(k: &MetalCoreKernels, ctx: &MetalContext, x: &SharedMetalBuffer, y: &mut SharedMetalBuffer) {
     ///     let live = y.as_slice::<f32>(1);
     ///     k.run_vec_axpby_f32(ctx, x, y, 1, 1., 0.).unwrap();
@@ -853,6 +710,12 @@ impl MetalCoreKernels {
 
     /// Execute a tree-reduced GPU `FP32` dot product accumulating partial sums in `FP64` on CPU
     /// (zero atomics, zero races), using a pooled [`SharedMetalArena`] buffer for partials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `a` or `b` holds fewer than `n` elements or
+    /// threadgroup sizing is zero, or [`MetalError`] if arena lease allocation or GPU command
+    /// execution fails.
     pub fn run_dot_f32(
         &self,
         arena: &SharedMetalArena,
@@ -901,6 +764,12 @@ impl MetalCoreKernels {
     /// Encode and execute the entire downward AMG V-cycle across `levels` into one
     /// `MTLCommandBuffer` (pre-smoothing with `(omega_0, omega_1)`, fused residual, and
     /// zero-atomic restriction into the next level's `rhs_buf` or `coarse_rhs_buf`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, consecutive level dimensions
+    /// do not match, or `coarse_rhs_buf` is too small, or [`MetalError`] if GPU command execution
+    /// fails.
     pub fn run_amg_downward_vcycle_f32(
         &self,
         ctx: &MetalContext,
@@ -1052,6 +921,12 @@ impl MetalCoreKernels {
     /// Encode and execute the entire upward AMG V-cycle across `levels` into one
     /// `MTLCommandBuffer` (prolongation from `coarse_x_buf` and reversed Chebyshev post-smoothing
     /// `(omega_1, omega_0)` for exact symmetric `B^{-1}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, consecutive level dimensions
+    /// do not match, or `coarse_x_buf` is too small, or [`MetalError`] if GPU command execution
+    /// fails.
     pub fn run_amg_upward_vcycle_f32(
         &self,
         ctx: &MetalContext,
@@ -1188,6 +1063,7 @@ impl MetalCoreKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cauldrun_metal::{checked_f64_to_ds, ds_to_f64, f64_to_ds};
 
     #[test]
     fn double_single_split_handles_range_and_special_values() {

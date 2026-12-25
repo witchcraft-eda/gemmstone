@@ -1,3 +1,5 @@
+//! Integration tests for Schur and QZ eigenvectors, Schur reordering, and Sylvester/Lyapunov solvers.
+
 use gemmstone_core::{Complex, Complex64, Magnitude};
 use gemmstone_dense::{
     GeneralizedSchur, Mat, QzOptions, Schur, SolveError, solve_lyapunov, solve_sylvester,

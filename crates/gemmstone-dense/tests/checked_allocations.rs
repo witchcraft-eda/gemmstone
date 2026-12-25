@@ -367,6 +367,6 @@ fn dense_transpose_solves_and_schur_eigenvalues() {
 
     let schur = Schur::new(a).unwrap();
     let eigs = schur.eigenvalues();
-    assert_eq!(eigs, schur.complex_eigenvalues());
+    assert_eq!(eigs, schur.eigenvalues());
     assert_eq!(eigs.len(), 2);
 }

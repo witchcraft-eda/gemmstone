@@ -552,7 +552,7 @@ fn ilut_factor_into_state_and_symbolic_lu_memstack_scratch() {
 
 #[test]
 fn ilu_diagonal_matching_shift_schedule_and_block_diag_preconditioner() {
-    use gemmstone_scheduler::{HardwareTopology, SchedulerPolicy, WorkScheduler};
+    use cauldrun_scheduler::{HardwareTopology, SchedulerPolicy, WorkScheduler};
     use gemmstone_sparse::{BlockDiagPreconditioner, Ilu0Options, IlutWorkspace};
 
     // 1. Zero-diagonal 4x4 complex saddle-point matrix where every diagonal is structurally 0,

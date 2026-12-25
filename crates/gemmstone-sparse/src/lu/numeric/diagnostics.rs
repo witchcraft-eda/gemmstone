@@ -205,6 +205,14 @@ pub fn sparse_componentwise_backward_error_scratch_req<T: KernelScalar>(nrows: u
 }
 
 /// Componentwise backward error with checked scratch for `op(A) * x = b` (`CSC` or `CSR`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `op(A)`,
+/// [`SolveError::NonFinite`] if any input contains NaN or infinity,
+/// [`SolveError::InsufficientScratch`] if fixed scratch is too small for a column-major effective
+/// view, [`SolveError::Inaccurate`] if a nonzero residual has zero scaling denominator, or
+/// [`SolveError::OutOfRange`] if the computed ratio overflows.
 pub fn sparse_componentwise_backward_error_trans_with_scratch<
     's,
     T: KernelScalar,
@@ -222,6 +230,15 @@ pub fn sparse_componentwise_backward_error_trans_with_scratch<
 /// Compute the componentwise backward error and visit each absolute residual
 /// `|(op(A)x - b)[i]|` in row order before rounding it to the scalar range.
 /// Uses the workspace from [`sparse_componentwise_backward_error_scratch_req`].
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `op(A)`,
+/// [`SolveError::NonFinite`] if any input contains NaN or infinity,
+/// [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+/// [`sparse_componentwise_backward_error_scratch_req`] for a column-major effective view,
+/// [`SolveError::Inaccurate`] if a nonzero residual has zero scaling denominator, or
+/// [`SolveError::OutOfRange`] if the computed ratio overflows.
 pub fn sparse_backward_error_with_residuals<'s, T: KernelScalar, I: SparseIndex>(
     original: CompressedView<'_, T, I>,
     trans: ConjTrans,
@@ -325,6 +342,14 @@ pub fn sparse_backward_error_with_residuals<'s, T: KernelScalar, I: SparseIndex>
 }
 
 /// Componentwise backward error with checked scratch for a sparse matrix (`CSC` or `CSR`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `original`,
+/// [`SolveError::NonFinite`] if any input contains NaN or infinity,
+/// [`SolveError::InsufficientScratch`] if fixed scratch is too small for a `CSC` view,
+/// [`SolveError::Inaccurate`] if a nonzero residual has zero scaling denominator, or
+/// [`SolveError::OutOfRange`] if the computed ratio overflows.
 pub fn sparse_componentwise_backward_error_with_scratch<'s, T: KernelScalar, I: SparseIndex>(
     original: CompressedView<'_, T, I>,
     rhs: VectorView<'_, T>,
@@ -341,6 +366,13 @@ pub fn sparse_componentwise_backward_error_with_scratch<'s, T: KernelScalar, I: 
 }
 
 /// Componentwise backward error for `op(A) * x = b` (`CSC` or `CSR`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `op(A)`,
+/// [`SolveError::NonFinite`] if any input contains NaN or infinity,
+/// [`SolveError::Inaccurate`] if a nonzero residual has zero scaling denominator, or
+/// [`SolveError::OutOfRange`] if the computed ratio overflows.
 pub fn sparse_componentwise_backward_error_trans<T: KernelScalar, I: SparseIndex>(
     original: CompressedView<'_, T, I>,
     trans: ConjTrans,
@@ -364,6 +396,13 @@ pub fn sparse_componentwise_backward_error_trans<T: KernelScalar, I: SparseIndex
 }
 
 /// Componentwise backward error for a sparse matrix (`CSC` or `CSR`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `original`,
+/// [`SolveError::NonFinite`] if any input contains NaN or infinity,
+/// [`SolveError::Inaccurate`] if a nonzero residual has zero scaling denominator, or
+/// [`SolveError::OutOfRange`] if the computed ratio overflows.
 pub fn sparse_componentwise_backward_error<T: KernelScalar, I: SparseIndex>(
     original: CompressedView<'_, T, I>,
     rhs: VectorView<'_, T>,
@@ -383,6 +422,12 @@ pub fn compressed_norm_1_scratch_req<T: KernelScalar>(major: Major, ncols: usize
 
 /// Compute the induced matrix 1-norm `‖A‖₁ = maxⱼ Σᵢ |Aᵢⱼ|` of a `CSC` or `CSR`
 /// sparse matrix view with checked scratch.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if any entry is NaN or infinite,
+/// [`SolveError::InsufficientScratch`] if `mat` is `CSR` and fixed scratch is smaller than
+/// [`compressed_norm_1_scratch_req`], or [`SolveError::OutOfRange`] if a column sum overflows.
 pub fn compressed_norm_1_with_scratch<'s, T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     scratch: impl Into<gemmstone_core::Scratch<'s>>,
@@ -442,6 +487,11 @@ pub fn compressed_norm_1_with_scratch<'s, T: KernelScalar, I: SparseIndex>(
 
 /// Compute the induced matrix 1-norm `‖A‖₁ = maxⱼ Σᵢ |Aᵢⱼ|` of a `CSC` or `CSR`
 /// sparse matrix view (`CSC` executes with **zero heap allocations**).
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonFinite`] if any entry is NaN or infinite, or
+/// [`SolveError::OutOfRange`] if a column sum overflows.
 pub fn compressed_norm_1<T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
 ) -> Result<T::Real, SolveError> {
@@ -471,6 +521,13 @@ pub fn compressed_hermitian_norm_1_scratch_req<T: KernelScalar>(n: usize) -> Sta
 /// Compute the induced 1-norm `‖A‖₁ = maxⱼ Σᵢ |Aᵢⱼ|` of a square symmetric or
 /// Hermitian sparse matrix (`CSC` or `CSR`) with checked scratch,
 /// accounting for single-triangle (lower-only or upper-only) Hermitian storage.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+/// entry is NaN or infinite, [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+/// [`compressed_hermitian_norm_1_scratch_req`], or [`SolveError::OutOfRange`] if a column sum
+/// overflows.
 pub fn compressed_hermitian_norm_1_with_scratch<'s, T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     scratch: impl Into<gemmstone_core::Scratch<'s>>,
@@ -542,6 +599,11 @@ pub fn compressed_hermitian_norm_1_with_scratch<'s, T: KernelScalar, I: SparseIn
 
 /// Compute the induced 1-norm `‖A‖₁ = maxⱼ Σᵢ |Aᵢⱼ|` of a square symmetric or
 /// Hermitian sparse matrix (`CSC` or `CSR`), supporting both full and single-triangle storage.
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `mat` is not square, [`SolveError::NonFinite`] if any
+/// entry is NaN or infinite, or [`SolveError::OutOfRange`] if a column sum overflows.
 pub fn compressed_hermitian_norm_1<T: KernelScalar, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
 ) -> Result<T::Real, SolveError> {

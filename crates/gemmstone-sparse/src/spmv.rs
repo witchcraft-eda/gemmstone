@@ -124,6 +124,11 @@ fn extended_spmv<A: KernelScalar, T: KernelScalar, I: SparseIndex>(
 /// alpha could exceed the normal range, the product uses extended-range
 /// accumulation. The CSC fallback scans columns once per block of 128 rows
 /// to bound stack usage. CSR can accumulate each row independently.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `x.len()` does not match the column count of
+/// `op(A)` or `y.len()` does not match the row count of `op(A)`.
 pub fn spmv<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,
@@ -138,6 +143,12 @@ pub fn spmv<T: KernelScalar, I: SparseIndex>(
 /// Compute `y = alpha * op(A) * x` (`Accum::Replace`) or `y += alpha * op(A) * x` (`Accum::Add`)
 /// using the supplied [`Executor`] for cooperative cancellation and deterministic multi-lane
 /// row-major (`CSR`, or transposed `CSC`) parallel SpMV.
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`, or
+/// [`SolveError::DimensionMismatch`] if `x.len()` or `y.len()` does not match `op(A)`'s
+/// dimensions.
 pub fn spmv_with_executor<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,
@@ -164,6 +175,11 @@ pub fn spmv_with_executor<T: KernelScalar, I: SparseIndex>(
 /// Compute `y = alpha * op(A) * x` (`Accum::Replace`) or `y += alpha * op(A) * x` (`Accum::Add`)
 /// for a **real** sparse matrix `A` and **complex** vectors `x`, `y` without converting `A` to complex.
 /// Uses the zero and non-finite alpha rules of [`spmv`].
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `x.len()` or `y.len()` does not match `op(A)`'s
+/// dimensions.
 pub fn spmv_real_complex<R: KernelReal + gemmstone_core::Coordinate, I: SparseIndex>(
     a: CompressedView<'_, R, I>,
     trans: ConjTrans,
@@ -177,6 +193,12 @@ pub fn spmv_real_complex<R: KernelReal + gemmstone_core::Coordinate, I: SparseIn
 
 /// Executor-aware version of [`spmv_real_complex`] supporting cooperative cancellation and
 /// parallel row-major execution.
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`, or
+/// [`SolveError::DimensionMismatch`] if `x.len()` or `y.len()` does not match `op(A)`'s
+/// dimensions.
 pub fn spmv_real_complex_with_executor<
     R: KernelReal + gemmstone_core::Coordinate,
     I: SparseIndex,
@@ -853,6 +875,11 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
 
 /// Compute `Y = alpha * op(A) * X` (`Accum::Replace`) or `Y += alpha * op(A) * X` (`Accum::Add`).
 /// Each right-hand side uses the scaling and non-finite policy of [`spmv`].
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `x.nrows()` does not match the column count of
+/// `op(A)` or `y.shape()` does not match `(op(A).nrows(), x.ncols())`.
 pub fn spmm<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,
@@ -866,6 +893,12 @@ pub fn spmm<T: KernelScalar, I: SparseIndex>(
 
 /// Compute `Y = alpha * op(A) * X` (`Accum::Replace`) or `Y += alpha * op(A) * X` (`Accum::Add`)
 /// using the supplied [`Executor`].
+///
+/// # Errors
+///
+/// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`, or
+/// [`SolveError::DimensionMismatch`] if `x.nrows()` does not match the column count of `op(A)` or
+/// `y.shape()` does not match `(op(A).nrows(), x.ncols())`.
 pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     trans: ConjTrans,

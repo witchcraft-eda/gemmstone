@@ -136,6 +136,13 @@ impl<I: SparseIndex> PatternSlots<I> {
     ///
     /// Rejects foreign stamp maps, mismatched `src_slots.len() != map.len()`, or patterns
     /// containing entries with no mapped source slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `map` does not match `pattern` or leaves any
+    /// compressed entry unmapped, [`StructureError::PointerValueMismatch`] if
+    /// `src_slots.len() != map.len()`, or [`StructureError::IndexOverflow`] if a source slot index
+    /// equals `usize::MAX`.
     pub fn from_stamp_map(
         pattern: &CompressedPattern<I>,
         map: &StampMap,
@@ -181,6 +188,11 @@ impl<I: SparseIndex> PatternSlots<I> {
 
     /// Build a unique 1-to-1 gather/stamp plan where compressed nonzero `pos` reads directly
     /// from `src[primary_slots[pos]]` (zero duplicate contributors).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `primary_slots.len() != pattern.nnz()`,
+    /// or [`StructureError::IndexOverflow`] if any source slot index equals `usize::MAX`.
     pub fn from_primary_slots(
         pattern: &CompressedPattern<I>,
         primary_slots: Vec<usize>,
@@ -214,6 +226,12 @@ impl<I: SparseIndex> PatternSlots<I> {
     }
 
     /// Build a gather/stamp plan where triplet `k` in `map` reads directly from `src[k]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `map` does not match `pattern` or leaves any
+    /// compressed entry unmapped, or [`StructureError::IndexOverflow`] if a triplet index
+    /// overflows `usize`.
     pub fn from_map(
         pattern: &CompressedPattern<I>,
         map: &StampMap,
@@ -268,6 +286,11 @@ impl<I: SparseIndex> PatternSlots<I> {
 
     /// Overwrite `dst` (length `self.nnz()`) by gathering and summing mapped source slots from
     /// `src` with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `dst.len() != self.nnz()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `src.len() < self.min_source_len()`.
     #[inline]
     pub fn gather_into_slice<T: Copy + AddAssign>(
         &self,
@@ -297,6 +320,11 @@ impl<I: SparseIndex> PatternSlots<I> {
 
     /// Overwrite `dst.values_mut()` by gathering mapped source slots from `src` after verifying
     /// pattern equality (O(1) when sharing an `Arc` pattern).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `dst.pattern() != self.pattern()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `src.len() < self.min_source_len()`.
     #[inline]
     pub fn gather_into_mat<T: Copy + AddAssign>(
         &self,
@@ -310,6 +338,11 @@ impl<I: SparseIndex> PatternSlots<I> {
     }
 
     /// Overwrite `dst.values_mut()` on a [`PatternValues`] buffer after verifying pattern equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `dst.pattern() != self.pattern()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `src.len() < self.min_source_len()`.
     #[inline]
     pub fn gather_into_values<T: Copy + AddAssign>(
         &self,
@@ -324,6 +357,11 @@ impl<I: SparseIndex> PatternSlots<I> {
 
     /// Additively accumulate mapped `deltas` into `dst` (without clearing `dst` first) with
     /// **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PointerValueMismatch`] if `dst.len() != self.nnz()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `deltas.len() < self.min_source_len()`.
     #[inline]
     pub fn stamp_into_slice<T: Copy + AddAssign>(
         &self,
@@ -352,6 +390,11 @@ impl<I: SparseIndex> PatternSlots<I> {
     }
 
     /// Additively accumulate mapped `deltas` into a [`CompressedMat`] after verifying pattern equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `dst.pattern() != self.pattern()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `deltas.len() < self.min_source_len()`.
     #[inline]
     pub fn stamp_into_mat<T: Copy + AddAssign>(
         &self,
@@ -366,6 +409,11 @@ impl<I: SparseIndex> PatternSlots<I> {
 
     /// Additively accumulate mapped `deltas` into a [`PatternValues`] buffer after verifying
     /// pattern equality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::PatternMismatch`] if `dst.pattern() != self.pattern()`, or
+    /// [`StructureError::IndexOutOfBounds`] if `deltas.len() < self.min_source_len()`.
     #[inline]
     pub fn stamp_into_values<T: Copy + AddAssign>(
         &self,
@@ -394,6 +442,12 @@ pub struct DirichletSystem<T, I: SparseIndex = usize> {
 impl<T: Copy, I: SparseIndex> DirichletSystem<T, I> {
     /// Reconstruct the full solution vector by starting from `known_values` and scattering
     /// `x_free[u]` into `result[free_to_orig[u]]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `x_free.len() != self.free_to_orig.len()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOutOfBounds`] if any index in
+    /// `self.free_to_orig` is out of bounds for `known_values`.
     pub fn scatter_solution(&self, x_free: &[T], known_values: &[T]) -> Result<Vec<T>, SolveError> {
         let n_free = self.free_to_orig.len();
         if x_free.len() != n_free {
@@ -504,6 +558,12 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// Fallible version of [`Self::push`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOutOfBounds`] if `row >= self.nrows()` or
+    /// `col >= self.ncols()`, or [`StructureError::IndexOverflow`] if `row` or `col` cannot be
+    /// represented in `I`.
     #[inline]
     pub fn try_push(&mut self, row: usize, col: usize, value: T) -> Result<usize, StructureError> {
         if row >= self.nrows {
@@ -528,6 +588,11 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// Compile into a sorted, duplicate-summed CSC [`CompressedMat`] and its [`StampMap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if dimensions or deduplicated nonzero counts
+    /// overflow `I` (or `usize` for pointer length).
     pub fn compile_csc(self) -> Result<(CompressedMat<T, I>, StampMap), StructureError>
     where
         T: KernelScalar,
@@ -536,6 +601,11 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// Compile into a sorted, duplicate-summed CSR [`CompressedMat`] and its [`StampMap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if dimensions or deduplicated nonzero counts
+    /// overflow `I` (or `usize` for pointer length).
     pub fn compile_csr(self) -> Result<(CompressedMat<T, I>, StampMap), StructureError>
     where
         T: KernelScalar,
@@ -548,6 +618,13 @@ impl<T, I: SparseIndex> Coo<T, I> {
     ///
     /// Returns `(reduced_mat, free_to_orig)` where `free_to_orig[u]` gives the original row/column
     /// index corresponding to reduced index `u`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if the matrix is not square,
+    /// [`SolveError::DimensionMismatch`] if `eliminated.len() != self.nrows()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if reduced dimensions
+    /// or nonzero counts overflow `I`.
     pub fn compile_eliminated_csr(
         self,
         eliminated: &[bool],
@@ -563,6 +640,13 @@ impl<T, I: SparseIndex> Coo<T, I> {
     ///
     /// Returns `(reduced_mat, free_to_orig)` where `free_to_orig[u]` gives the original row/column
     /// index corresponding to reduced index `u`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if the matrix is not square,
+    /// [`SolveError::DimensionMismatch`] if `eliminated.len() != self.nrows()`, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if reduced dimensions
+    /// or nonzero counts overflow `I`.
     pub fn compile_eliminated_csc(
         self,
         eliminated: &[bool],
@@ -581,6 +665,13 @@ impl<T, I: SparseIndex> Coo<T, I> {
     /// accumulated with extended-range compensation as:
     ///
     /// `reduced_rhs[u] = rhs[orig] - sum_{j eliminated} A[orig, j] * known_values[j]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if the matrix is not square,
+    /// [`SolveError::DimensionMismatch`] if `eliminated`, `known_values`, or `rhs` does not have
+    /// length `self.nrows()`, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if reduced dimensions or nonzero counts overflow `I`.
     pub fn compile_dirichlet_csr(
         self,
         eliminated: &[bool],
@@ -594,6 +685,13 @@ impl<T, I: SparseIndex> Coo<T, I> {
     }
 
     /// CSC-ordered counterpart of [`Self::compile_dirichlet_csr`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if the matrix is not square,
+    /// [`SolveError::DimensionMismatch`] if `eliminated`, `known_values`, or `rhs` does not have
+    /// length `self.nrows()`, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if reduced dimensions or nonzero counts overflow `I`.
     pub fn compile_dirichlet_csc(
         self,
         eliminated: &[bool],
@@ -816,6 +914,11 @@ impl<I: SparseIndex> PatternBuilder<I> {
         Self(Coo::with_capacity(rows, cols, capacity))
     }
     /// Record a location, returning its index in the eventual stamp map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOutOfBounds`] if `row` or `col` is out of bounds, or
+    /// [`StructureError::IndexOverflow`] if either index cannot be represented in `I`.
     pub fn try_push(&mut self, row: usize, col: usize) -> Result<usize, StructureError> {
         self.0.try_push(row, col, ())
     }
@@ -824,10 +927,20 @@ impl<I: SparseIndex> PatternBuilder<I> {
         self.0.push(row, col, ())
     }
     /// Compile sorted, duplicate-free columns and a map of every input location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if dimensions or deduplicated nonzero counts
+    /// overflow `I` (or `usize` for pointer length).
     pub fn compile_csc(self) -> Result<(CompressedPattern<I>, StampMap), StructureError> {
         self.0.compile_structure(Major::Col, |_| {})
     }
     /// Compile sorted, duplicate-free rows and a map of every input location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError::IndexOverflow`] if dimensions or deduplicated nonzero counts
+    /// overflow `I` (or `usize` for pointer length).
     pub fn compile_csr(self) -> Result<(CompressedPattern<I>, StampMap), StructureError> {
         self.0.compile_structure(Major::Row, |_| {})
     }

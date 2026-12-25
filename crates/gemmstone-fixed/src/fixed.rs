@@ -106,6 +106,12 @@ pub struct Lu<Rows, Values, Indices, Mode = Validated<Rows>> {
 impl<F: Arithmetic, const N: usize> Lu<[[F; N]; N], [F::Real; N], [usize; N]> {
     /// Factor a square array using fixed-size storage inferred from the input, retaining the
     /// original matrix for post-solve componentwise backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if any entry is non-finite, [`SolveError::Singular`] if
+    /// any row, column, or pivot is zero or numerically singular, or [`SolveError::OutOfRange`] if
+    /// equilibration scaling overflows or the pivot tolerance cannot be represented.
     pub fn new(matrix: [[F; N]; N]) -> Result<Self, SolveError> {
         Self::factorize(matrix, [F::Real::ZERO; N], [0; N])
     }
@@ -114,6 +120,12 @@ impl<F: Arithmetic, const N: usize> Lu<[[F; N]; N], [F::Real; N], [usize; N]> {
 impl<F: Arithmetic, const N: usize> Lu<[[F; N]; N], [F::Real; N], [usize; N], Unchecked> {
     /// Factor a square array without retaining the original matrix copy or running post-solve
     /// backward-error validation, halving the matrix stack footprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if any entry is non-finite, [`SolveError::Singular`] if
+    /// any row, column, or pivot is zero or numerically singular, or [`SolveError::OutOfRange`] if
+    /// equilibration scaling overflows or the pivot tolerance cannot be represented.
     pub fn new_unchecked(matrix: [[F; N]; N]) -> Result<Self, SolveError> {
         Self::factorize_unchecked(matrix, [F::Real::ZERO; N], [0; N])
     }
@@ -122,6 +134,14 @@ impl<F: Arithmetic, const N: usize> Lu<[[F; N]; N], [F::Real; N], [usize; N], Un
 impl<Rows: Copy, Values: Copy, Indices> Lu<Rows, Values, Indices, Validated<Rows>> {
     /// Factor a square matrix using caller-provided arrays for scales and pivots, retaining
     /// the original matrix for post-solve validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `scales` or `permutation` does not match the
+    /// row count, [`SolveError::NonSquare`] if any row length differs from the row count,
+    /// [`SolveError::NonFinite`] if any entry is non-finite, [`SolveError::Singular`] if any row,
+    /// column, or pivot is zero or numerically singular, or [`SolveError::OutOfRange`] if scaling
+    /// overflows or the pivot tolerance cannot be represented.
     pub fn factorize<F: Arithmetic, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         original: Rows,
         scales: Values,
@@ -153,6 +173,14 @@ impl<Rows: Copy, Values: Copy, Indices> Lu<Rows, Values, Indices, Validated<Rows
 impl<Rows: Copy, Values: Copy, Indices> Lu<Rows, Values, Indices, Unchecked> {
     /// Factor a square matrix using caller-provided arrays for scales and pivots without
     /// retaining the original matrix or validating solves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `scales` or `permutation` does not match the
+    /// row count, [`SolveError::NonSquare`] if any row length differs from the row count,
+    /// [`SolveError::NonFinite`] if any entry is non-finite, [`SolveError::Singular`] if any row,
+    /// column, or pivot is zero or numerically singular, or [`SolveError::OutOfRange`] if scaling
+    /// overflows or the pivot tolerance cannot be represented.
     pub fn factorize_unchecked<F: Arithmetic, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         matrix: Rows,
         scales: Values,
@@ -197,6 +225,13 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     /// error unless constructed unchecked.
     ///
     /// Uses stack-allocated extended-exponent arithmetic for any `N` whenever subnormals occur.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component, or [`SolveError::Inaccurate`] if post-solve backward-error validation
+    /// fails in [`Validated`] mode.
     pub fn solve_array(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -205,6 +240,13 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     }
 
     /// Solve `Aᵀ * x = rhs` and return the fixed-size solution array.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component, or [`SolveError::Inaccurate`] if post-solve backward-error validation
+    /// fails in [`Validated`] mode.
     pub fn solve_trans_array(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -213,6 +255,13 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     }
 
     /// Solve `Aᴴ * x = rhs` and return the fixed-size solution array.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component, or [`SolveError::Inaccurate`] if post-solve backward-error validation
+    /// fails in [`Validated`] mode.
     pub fn solve_conj_trans_array(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -221,6 +270,12 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     }
 
     /// Solve `A * x = rhs` into a fixed-size array without running backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component.
     pub fn solve_array_unchecked(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -229,6 +284,12 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     }
 
     /// Solve `Aᵀ * x = rhs` into a fixed-size array without running backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component.
     pub fn solve_trans_array_unchecked(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -237,6 +298,12 @@ impl<F: Arithmetic, const N: usize, Mode> Lu<[[F; N]; N], [F::Real; N], [usize; 
     }
 
     /// Solve `Aᴴ * x = rhs` into a fixed-size array without running backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if intermediate substitution or unscaling overflows or loses a
+    /// nonzero component.
     pub fn solve_conj_trans_array_unchecked(&self, rhs: &[F; N]) -> Result<[F; N], SolveError>
     where
         Mode: sealed::Validation<[F; N]>,
@@ -341,6 +408,14 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
 
     /// Solve `A * x = rhs` into an equally sized output and check the backward error
     /// (unless constructed unchecked).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component, or [`SolveError::Inaccurate`] if post-solve backward-error validation fails in
+    /// [`Validated`] mode.
     pub fn solve<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -357,6 +432,14 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
 
     /// Solve `Aᵀ * x = rhs` into an equally sized output and check the backward error
     /// (unless constructed unchecked).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component, or [`SolveError::Inaccurate`] if post-solve backward-error validation fails in
+    /// [`Validated`] mode.
     pub fn solve_trans<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -373,6 +456,14 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
 
     /// Solve `Aᴴ * x = rhs` into an equally sized output and check the backward error
     /// (unless constructed unchecked).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component, or [`SolveError::Inaccurate`] if post-solve backward-error validation fails in
+    /// [`Validated`] mode.
     pub fn solve_conj_trans<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -388,6 +479,13 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
     }
 
     /// Solve `A * x = rhs` into `result` without running post-solve backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component.
     pub fn solve_unchecked<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -403,6 +501,13 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
     }
 
     /// Solve `Aᵀ * x = rhs` into `result` without running post-solve backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component.
     pub fn solve_trans_unchecked<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -418,6 +523,13 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
     }
 
     /// Solve `Aᴴ * x = rhs` into `result` without running post-solve backward-error validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `result.len()` differs from the
+    /// system dimension, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if substitution or unscaling overflows or loses a nonzero
+    /// component.
     pub fn solve_conj_trans_unchecked<F: Arithmetic, Row: AsRef<[F]>>(
         &self,
         rhs: &[F],
@@ -445,6 +557,8 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
         Indices: AsRef<[usize]>,
         Mode: sealed::Validation<Row>,
     {
+        const STACK_CAP: usize = 64;
+
         let n = self.factors.as_ref().len();
         if rhs.len() != n || result.len() != n {
             return Err(SolveError::DimensionMismatch);
@@ -453,7 +567,6 @@ impl<Rows, Values, Indices, Mode> Lu<Rows, Values, Indices, Mode> {
             return Err(SolveError::NonFinite);
         }
 
-        const STACK_CAP: usize = 64;
         let run_solve = |target: &mut [F]| -> Result<(), SolveError> {
             let has_subnormal_rhs =
                 n <= STACK_CAP && rhs.iter().any(|&v| has_subnormal_component(v));

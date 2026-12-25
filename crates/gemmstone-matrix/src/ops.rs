@@ -245,6 +245,11 @@ impl<T: KernelScalar> Mul<Col<T>> for MatrixView<'_, T> {
 
 impl<T: KernelScalar> Mat<T> {
     /// Add two matrices of the same shape, checking dimensions before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.shape() != rhs.shape()`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage for the result fails.
     pub fn try_add(&self, rhs: &Self) -> Result<Self, ShapeError> {
         check_shape(self.shape(), rhs.shape())?;
 
@@ -254,6 +259,11 @@ impl<T: KernelScalar> Mat<T> {
     }
 
     /// Subtract two matrices of the same shape, checking dimensions before allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.shape() != rhs.shape()`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage for the result fails.
     pub fn try_sub(&self, rhs: &Self) -> Result<Self, ShapeError> {
         check_shape(self.shape(), rhs.shape())?;
 
@@ -265,11 +275,21 @@ impl<T: KernelScalar> Mat<T> {
 
 impl<T: KernelScalar> Col<T> {
     /// Add two columns of equal length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.len() != rhs.len()`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage for the result fails.
     pub fn try_add(&self, rhs: &Self) -> Result<Self, ShapeError> {
         self.zip_map(rhs, |a, b| a + b)
     }
 
     /// Subtract two columns of equal length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::ShapeMismatch`] if `self.len() != rhs.len()`, or
+    /// [`ShapeError::AllocationFailed`] if reserving storage for the result fails.
     pub fn try_sub(&self, rhs: &Self) -> Result<Self, ShapeError> {
         self.zip_map(rhs, |a, b| a - b)
     }

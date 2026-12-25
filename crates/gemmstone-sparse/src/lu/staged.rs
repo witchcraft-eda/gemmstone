@@ -60,6 +60,12 @@ pub struct StagedLuPlan<I: SparseIndex = usize> {
 impl<I: SparseIndex> StagedLuPlan<I> {
     /// Analyze a square CSC or CSR pattern partitioned by `mutable_mask` (`false` = static prefix
     /// factored once, `true` = mutable suffix refactored on every update).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square,
+    /// [`SolveError::DimensionMismatch`] if `mutable_mask.len() != pattern.nrows()`, or
+    /// [`SolveError`] if submatrix conversion or symbolic analysis fails.
     pub fn analyze(
         pattern: &CompressedPattern<I>,
         mutable_mask: &[bool],
@@ -71,6 +77,14 @@ impl<I: SparseIndex> StagedLuPlan<I> {
     /// Analyze a square CSC or CSR pattern with a static/mutable partition and optional
     /// `pinned_pivots` (`(orig_row, orig_col)` pairs belonging to the static subset `S`,
     /// eliminated first in caller order inside `A_SS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square,
+    /// [`SolveError::DimensionMismatch`] if `mutable_mask.len() != pattern.nrows()`,
+    /// [`SolveError::InvalidOption`] if any `(row, col)` in `pinned_pivots` is out of bounds,
+    /// belongs to the mutable subset, duplicates an index, or is structurally absent from `A_SS`,
+    /// or [`SolveError`] if submatrix conversion or index representation fails.
     pub fn analyze_with_pinned(
         pattern: &CompressedPattern<I>,
         mutable_mask: &[bool],
@@ -245,6 +259,10 @@ impl<I: SparseIndex> StagedLuPlan<I> {
     }
 
     /// Construct a fresh [`StagedLuWorkspace`] sharing this immutable plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation.
     pub fn workspace<T: KernelScalar>(
         &self,
         options: NumericLuOptions,
@@ -338,6 +356,14 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
     }
 
     /// Solve `op(A) * X = B` in place with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.nrows() != self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors
+    /// are invalid, [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_scratch_req`], [`SolveError::NonFinite`] if `rhs` is non-finite, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -349,6 +375,14 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
     }
 
     /// Solve `op(A) * x = b` in place with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors are
+    /// invalid, [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_scratch_req`], [`SolveError::NonFinite`] if `rhs` is non-finite, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_vec_in_place<'s>(
         &self,
         rhs: VectorViewMut<'_, T>,
@@ -360,6 +394,14 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
     }
 
     /// Solve `A * x = b` on a contiguous slice with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors are
+    /// invalid, [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_scratch_req`], [`SolveError::NonFinite`] if `rhs` is non-finite, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
     pub fn solve_slice_in_place<'s>(
         &self,
         rhs: &mut [T],
@@ -375,6 +417,13 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
     }
 
     /// Solve `A * x = rhs` into `x` using a temporary growable buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` length does not match
+    /// `self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
     pub fn solve_into(&self, rhs: &[T], x: &mut [T]) -> Result<(), SolveError> {
         gemmstone_core::SolveWorkspace::growable(Executor::Seq).solve_into(self, rhs, x)
     }
@@ -613,6 +662,12 @@ impl<T: KernelScalar, I: SparseIndex> std::fmt::Debug for StagedLuWorkspace<T, I
 impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
     /// Analyze a square CSC or CSR pattern partitioned by `mutable_mask` into a reusable staged
     /// workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.numeric` is invalid,
+    /// [`SolveError::NonSquare`] if `pattern` is not square, [`SolveError::DimensionMismatch`] if
+    /// `mutable_mask.len() != pattern.nrows()`, or [`SolveError`] if symbolic analysis fails.
     pub fn analyze(
         pattern: &CompressedPattern<I>,
         mutable_mask: &[bool],
@@ -625,6 +680,12 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
 
     /// Analyze a square CSC or CSR pattern with a static/mutable partition and optional static
     /// `pinned_pivots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options.numeric` or `pinned_pivots` is invalid,
+    /// [`SolveError::NonSquare`] if `pattern` is not square, [`SolveError::DimensionMismatch`] if
+    /// `mutable_mask.len() != pattern.nrows()`, or [`SolveError`] if symbolic analysis fails.
     pub fn analyze_with_pinned(
         pattern: &CompressedPattern<I>,
         mutable_mask: &[bool],
@@ -642,6 +703,10 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
     }
 
     /// Construct a fresh workspace from an existing [`StagedLuPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` fails validation.
     pub fn from_plan(plan: StagedLuPlan<I>, options: NumericLuOptions) -> Result<Self, SolveError> {
         options.validate()?;
         let ss_ws = SparseLuWorkspace::from_symbolic(plan.ss_symbolic.clone(), options)?;
@@ -707,6 +772,13 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
     /// contribution `-ΔS = -A_MS * A_SS^{-1} * A_SM`.
     ///
     /// Call whenever static entries (`A_SS`, `A_SM`, or `A_MS`) change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `view` does not match the analyzed
+    /// pattern, any static or coupling entry is non-finite, fixed scratch is insufficient, `A_SS`
+    /// is singular or overflows during Schur complement assembly, or Schur pattern construction
+    /// fails.
     pub fn factor_static<'c>(
         &mut self,
         view: CompressedView<'_, T, I>,
@@ -868,8 +940,13 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
     /// Stage 2: Update only the mutable submatrix `A_MM` onto the cached static Schur complement
     /// `-ΔS` and refactor the reduced `|M| × |M|` system with **zero heap allocations** once warm.
     ///
-    /// Returns [`SolveError::InvalidFactorization`] if [`Self::factor_static`] has not been run
-    /// (or was invalidated via [`Self::invalidate_static`]).
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if [`Self::factor_static`] has not succeeded
+    /// (or was invalidated via [`Self::invalidate_static`]), [`SolveError::Cancelled`] if
+    /// cancelled, [`SolveError`] if `view` does not match the analyzed pattern, any mutable entry
+    /// is non-finite or overflows when added to `-ΔS`, fixed scratch is insufficient, or the
+    /// reduced Schur complement is singular.
     pub fn factor_mutable<'a, 'c>(
         &'a mut self,
         view: CompressedView<'_, T, I>,
@@ -921,6 +998,11 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
     }
 
     /// Run both Stage 1 ([`Self::factor_static`]) and Stage 2 ([`Self::factor_mutable`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] under any failure condition of [`Self::factor_static`] or
+    /// [`Self::factor_mutable`].
     pub fn factor_full<'a, 'c>(
         &'a mut self,
         view: CompressedView<'_, T, I>,
@@ -933,6 +1015,11 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
 
     /// Factor `view`, reusing the cached Stage 1 static factor & Schur complement when valid,
     /// or computing both Stage 1 and Stage 2 on the first call / after [`Self::invalidate_static`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] under any failure condition of [`Self::factor_static`] (when static
+    /// factors are not yet valid) or [`Self::factor_mutable`].
     pub fn factor<'a, 'c>(
         &'a mut self,
         view: CompressedView<'_, T, I>,

@@ -103,6 +103,12 @@ impl AmgOptions {
     }
 
     /// Validate all AMG configuration parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `strength_threshold` is not finite or outside
+    /// `[0, 1]`, any of `max_coarse_size`, `pre_post_sweeps`, or `coarse_smoother_sweeps` is zero,
+    /// or `coarse_scale` is not finite and strictly positive.
     pub fn validate(&self) -> Result<(), SolveError> {
         if !self.strength_threshold.is_finite()
             || self.strength_threshold < 0.0
@@ -173,11 +179,26 @@ pub struct AmgPreconditioner {
 impl AmgPreconditioner {
     /// Build a multi-level `FP32` aggregation AMG hierarchy from a square `CSR` or `CSC` matrix
     /// using [`AmgOptions::default()`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `fine` is not square, [`SolveError::NonFinite`] if
+    /// `fine` contains a non-finite entry, [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if dimensions or nonzeros exceed `u32::MAX`, or
+    /// [`SolveError::OutOfRange`] if a fine-level reciprocal diagonal overflows `f32`.
     pub fn build<I: SparseIndex>(fine: CompressedView<'_, f32, I>) -> Result<Self, SolveError> {
         Self::build_with_options(fine, AmgOptions::default())
     }
 
     /// Build a multi-level `FP32` aggregation AMG hierarchy with explicit [`AmgOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` is invalid, [`SolveError::NonSquare`] if
+    /// `fine` is not square, [`SolveError::NonFinite`] if `fine` contains a non-finite entry,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if dimensions or
+    /// nonzeros exceed `u32::MAX`, or [`SolveError::OutOfRange`] if a fine-level reciprocal
+    /// diagonal overflows `f32`.
     pub fn build_with_options<I: SparseIndex>(
         fine: CompressedView<'_, f32, I>,
         options: AmgOptions,
@@ -315,6 +336,13 @@ impl AmgPreconditioner {
     /// Solve from hierarchy level `start_level` (including the coarsest level) using any borrowed
     /// [`ExecContext`] (e.g., `&mut MemBuffer`, `&mut MemStack`, `&mut SolveWorkspace`, or
     /// `(exec, scratch)`). Invalid levels and mismatched lengths leave `x` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::Structure`]
+    /// wrapping [`StructureError::IndexOutOfBounds`] if `start_level >= self.num_levels()`,
+    /// [`SolveError::DimensionMismatch`] if `rhs` or `x` does not match the level dimension, or
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is too small.
     pub fn solve_from_level<'s>(
         &self,
         start_level: usize,
@@ -344,6 +372,12 @@ impl AmgPreconditioner {
 
     /// Apply one fine-level V-cycle (`z = B^{-1} r`) to contiguous slices using any borrowed
     /// [`ExecContext`] (`&mut MemBuffer`, `&mut MemStack`, `(exec, scratch)`, etc.).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `r` or `z` does not have length `self.dim()`, or
+    /// [`SolveError::InsufficientScratch`] if fixed scratch is too small.
     #[inline]
     pub fn apply_slices<'s>(
         &self,

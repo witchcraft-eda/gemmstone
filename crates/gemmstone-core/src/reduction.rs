@@ -3,6 +3,12 @@ use crate::{KernelScalar, SolveError, VectorView};
 pub use broomstick_sum::{Accuracy, norm2 as norm2_iter};
 
 /// Hermitian dot product. Reject non-finite inputs and unrepresentable outputs.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `x.len() != y.len()`, [`SolveError::NonFinite`] if
+/// any element of `x` or `y` is non-finite, or [`SolveError::OutOfRange`] if the accumulated sum
+/// overflows `T`.
 pub fn dot<T: KernelScalar>(
     x: VectorView<'_, T>,
     y: VectorView<'_, T>,

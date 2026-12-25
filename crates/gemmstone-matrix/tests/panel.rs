@@ -1,3 +1,5 @@
+//! Integration tests for strided panel BLAS-1 and BLAS-2 kernels (`axpy`, `scal`, `ger`, `gemv`).
+
 use gemmstone_core::{Accum, Complex64, ConjTrans, VectorView, VectorViewMut};
 use gemmstone_kernels::{Conj, axpy, gemv, ger, scal};
 use gemmstone_matrix::{Mat, mat};

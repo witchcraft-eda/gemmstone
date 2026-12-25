@@ -1,3 +1,6 @@
+//! Integration tests for `BandLuWorkspace`, `BlockLuWorkspace`, `BlockCsr` factorization,
+//! and `rcm_order` bandwidth reduction.
+
 use gemmstone_sparse::*;
 #[test]
 fn pivoting_and_transpose() {

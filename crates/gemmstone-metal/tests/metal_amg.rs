@@ -2,13 +2,13 @@
 //! Unified-Memory Metal GPU AMG integration verification:
 //! 1. `MetalAmgPreconditioner` inside `FP64`-outer `MixedPcg` on a `16,384`-node skewed
 //!    `1e-12..1e2` 2D power-grid mesh reaches `< 1e-12` `FP64` KCL residual.
-//! 2. `Metal` GPU vs. CPU `Fp32AmgPreconditioner` (`EDA_DISABLE_METAL=1` parity) agrees to
+//! 2. `Metal` GPU vs. CPU `Fp32AmgPreconditioner` (`CAULDRUN_DISABLE_METAL=1` parity) agrees to
 //!    `<= 1e-10` (`<< 1e-9` release contract).
 //! 3. `MetalCsrMatrix` zero-copy Unified-Memory SpMV matches CPU `Fp32Csr::spmv`.
+use cauldrun_metal::{MetalContext, SharedMetalArena};
 use gemmstone_core::{Accum, ConjTrans, MemBuffer};
 use gemmstone_krylov::{IterativeOptions, IterativeOutcome};
 use gemmstone_metal::{MetalAmgPreconditioner, MetalCsrMatrix};
-use gemmstone_metal::{MetalContext, SharedMetalArena};
 use gemmstone_sparse::{
     AmgPreconditioner, CompressedMat, Coo, Major, MixedPcg, VectorView, VectorViewMut,
     equilibrate_spd_fp32, spmv,
@@ -472,7 +472,7 @@ fn metal_csr_matrix_spmv_prevalidated_fast_path_and_mutated_dim_guard() {
         .unwrap_err();
     assert!(matches!(
         err,
-        gemmstone_metal::MetalError::InvalidArgument { .. }
+        cauldrun_metal::MetalError::InvalidArgument { .. }
     ));
 }
 

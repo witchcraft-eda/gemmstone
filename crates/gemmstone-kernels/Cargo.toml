@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["gemm", "blas", "linear-algebra", "simd", "sme2"]
 description = "Allocation-free scalar and complex GEMM engine with Apple SME2/NEON microkernels for strided matrices"
 
+[lints]
+workspace = true
+
 [package.metadata.docs.rs]
 all-features = true
 
@@ -25,4 +28,4 @@ name = "gemm"
 harness = false
 
 [dev-dependencies]
-gemmstone-scheduler.workspace = true
+cauldrun-scheduler.workspace = true

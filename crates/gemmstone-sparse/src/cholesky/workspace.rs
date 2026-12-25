@@ -30,11 +30,23 @@ macro_rules! symmetric_workspace {
         impl<T: KernelScalar, I: SparseIndex> $workspace<T, I> {
             /// Analyze a square symmetric/Hermitian CSC or CSR pattern using
             /// [`CholeskyOptions::default()`].
+            ///
+            /// # Errors
+            ///
+            /// Propagates [`SolveError`] from [`SymbolicCholesky::analyze`] (such as
+            /// [`SolveError::NonSquare`], [`SolveError::NotHermitian`], or
+            /// [`SolveError::Structure`] on index overflow).
             pub fn analyze(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
                 Self::analyze_with_options(pattern, CholeskyOptions::default())
             }
 
             /// Analyze a square symmetric/Hermitian pattern with custom [`CholeskyOptions`].
+            ///
+            /// # Errors
+            ///
+            /// Propagates [`SolveError`] from [`SymbolicCholesky::analyze`] (such as
+            /// [`SolveError::NonSquare`], [`SolveError::NotHermitian`], or
+            /// [`SolveError::Structure`] on index overflow).
             pub fn analyze_with_options(
                 pattern: &CompressedPattern<I>,
                 options: CholeskyOptions,
@@ -51,6 +63,12 @@ macro_rules! symmetric_workspace {
             /// Analyze a matrix view, deferring both structurally missing and numerically zero
             /// diagonal rows behind primal variables (useful for quasi-definite / saddle-point
             /// systems).
+            ///
+            /// # Errors
+            ///
+            /// Propagates [`SolveError`] from [`SymbolicCholesky::analyze_matrix`] (such as
+            /// [`SolveError::NonSquare`], [`SolveError::NonFinite`], [`SolveError::NotHermitian`],
+            /// [`SolveError::OutOfRange`], or [`SolveError::Structure`] on index overflow).
             pub fn analyze_matrix(
                 mat: CompressedView<'_, T, I>,
                 options: CholeskyOptions,
@@ -105,6 +123,14 @@ macro_rules! symmetric_workspace {
 
             /// Return the completed factor only after a successful update using `ctx`
             /// (`&mut SolveWorkspace`, `&mut MemBuffer`, `&mut MemStack`, or `(Executor, scratch)`).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] or [`SolveError::Structure`] if `mat` does not
+            /// match the analyzed pattern, [`SolveError::InsufficientScratch`] if fixed scratch is
+            /// too small, or [`SolveError::Numeric`] if numeric factorization fails (e.g.,
+            /// non-finite, non-Hermitian, out-of-range, singular, or non-positive-definite input).
             pub fn factor<'a, 'c>(
                 &'a mut self,
                 mat: CompressedView<'_, T, I>,
@@ -146,6 +172,14 @@ macro_rules! symmetric_workspace {
 
         impl<T: KernelScalar, I: SparseIndex> $factor<T, I> {
             /// Factor a matrix against an existing ordering.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] or [`SolveError::Structure`] if `mat` does not
+            /// match `symbolic`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+            /// small, or [`SolveError::Numeric`] if numeric factorization fails (e.g., non-finite,
+            /// non-Hermitian, out-of-range, singular, or non-positive-definite input).
             pub fn factor<'s>(
                 mat: CompressedView<'_, T, I>,
                 symbolic: &SymbolicCholesky<I>,
@@ -171,6 +205,13 @@ macro_rules! symmetric_workspace {
             }
 
             /// Reuse storage for an updated matrix with the same pattern.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] or [`SolveError::Structure`] if `mat` does not
+            /// match the symbolic pattern, [`SolveError::InsufficientScratch`] if fixed scratch is
+            /// too small, or [`SolveError::Numeric`] if numeric refactorization fails.
             pub fn refactor<'s>(
                 mut self,
                 mat: CompressedView<'_, T, I>,
@@ -196,6 +237,12 @@ macro_rules! symmetric_workspace {
             }
 
             /// Solve a block, allocating output and scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output matrix fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
             pub fn solve(
                 &self,
                 rhs: crate::MatrixView<'_, T>,
@@ -204,6 +251,12 @@ macro_rules! symmetric_workspace {
             }
 
             /// Solve a vector, allocating output and scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output vector fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
             pub fn solve_vec(
                 &self,
                 rhs: crate::VectorView<'_, T>,
@@ -212,6 +265,13 @@ macro_rules! symmetric_workspace {
             }
 
             /// Solve a block with checked scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match [`Self::nrows`],
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
             pub fn solve_in_place<'s>(
                 &self,
                 rhs: MatrixViewMut<'_, T>,
@@ -222,6 +282,13 @@ macro_rules! symmetric_workspace {
             }
 
             /// Solve a vector with checked scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] if `rhs.len()` does not match [`Self::nrows`],
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
             pub fn solve_vec_in_place<'s>(
                 &self,
                 rhs: crate::VectorViewMut<'_, T>,
@@ -237,6 +304,13 @@ macro_rules! symmetric_workspace {
             }
 
             /// Estimate the reciprocal condition number using the original matrix 1-norm.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::InvalidOption`] / [`SolveError::Numeric`] if `a_norm_1` is invalid or
+            /// condition estimation fails numerically.
             pub fn estimate_rcond_1<'s>(
                 &self,
                 a_norm_1: T::Real,
@@ -279,6 +353,12 @@ symmetric_workspace!(SparseLdltWorkspace, SparseLdltRef, SparseLdlt);
 
 impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
     /// Analyze and factor a symmetric/Hermitian positive-definite matrix with default ordering.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SolveError`] from [`SymbolicCholesky::new`] and [`Self::factor`] (such as
+    /// [`SolveError::NonSquare`], [`SolveError::NotHermitian`], [`SolveError::NonFinite`],
+    /// [`SolveError::OutOfRange`], or [`SolveError::not_positive_definite`]).
     pub fn new(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         let sym = SymbolicCholesky::new(&mat.to_pattern())?;
         Self::factor(
@@ -298,6 +378,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
 impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
     /// Analyze and factor with default ordering, automatically deferring structurally missing
     /// or numerically zero diagonal rows behind primal variables.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SolveError`] from [`SymbolicCholesky::from_matrix`] and [`Self::factor`] (such
+    /// as [`SolveError::NonSquare`], [`SolveError::NotHermitian`], [`SolveError::NonFinite`],
+    /// [`SolveError::OutOfRange`], or [`SolveError::singular`]).
     pub fn new(mat: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         let sym = SymbolicCholesky::from_matrix(mat)?;
         Self::factor(

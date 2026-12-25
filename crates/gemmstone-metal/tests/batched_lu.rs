@@ -1,8 +1,11 @@
+//! Integration tests for `MetalContext::upload_shared` and GPU-accelerated
+//! batched taped LU factorization and solve (`BatchedTapedLu`) in FP32 and
+//! Double-Single precision against CPU FP64 references.
+
 #![cfg(feature = "sparse")]
+use cauldrun_metal::{MetalContext, SharedMetalArena, ds_to_f64, f64_to_ds};
 use gemmstone_core::{Accum, ConjTrans, VectorView, VectorViewMut};
-use gemmstone_metal::{
-    BatchedTapedLu, BatchedTapedPrecision, MetalContext, SharedMetalArena, ds_to_f64, f64_to_ds,
-};
+use gemmstone_metal::{BatchedTapedLu, BatchedTapedPrecision};
 use gemmstone_sparse::{BatchRefactorTape, CompressedMat, Coo, DEFAULT_TAPE_MIN_PIVOT, spmv};
 
 fn build_batch_matrix(n: usize, pert: f64, singular: bool) -> CompressedMat<f64, u32> {
@@ -73,7 +76,7 @@ fn metal_context_upload_shared_roundtrips_nonempty_and_empty_slices() {
     assert_eq!(buf.as_slice::<u32>(data.len()), &data);
 
     let empty = ctx.upload_shared::<u32>(&[]).expect("upload_shared empty");
-    assert!(empty.byte_len() >= gemmstone_metal::METAL_PAGE_ALIGN);
+    assert!(empty.byte_len() >= cauldrun_metal::METAL_PAGE_ALIGN);
     assert_eq!(empty.as_slice::<u32>(1), &[0u32]);
 }
 

@@ -1,11 +1,11 @@
 //! Deterministic randomized algebraic, structural, scratch-boundary, and scheduler invariant tests.
-#![cfg(all(feature = "dense", feature = "sparse", feature = "scheduler"))]
+#![cfg(all(feature = "dense", feature = "sparse"))]
 
+use cauldrun_scheduler::{DispatchOptions, SchedulerPolicy, WorkScheduler};
 use gemmstone::dense::{
     Cholesky, HermitianEigen, LeastSquares, LeastSquaresOptions, Lu, LuOptions, Mat,
     PivotedCholesky, Qr, Schur, Svd, SvdJob,
 };
-use gemmstone::execution::{DispatchOptions, SchedulerPolicy, WorkScheduler};
 use gemmstone::iterative::{Cg, Gmres, IterativeOptions};
 use gemmstone::sparse::{
     CompressedPattern, Coo, LuOptions as SparseLuOptions, Major, Ordering, SparseLu, SymbolicLu,
@@ -389,25 +389,6 @@ fn sparse_structure_fuzz_and_coo_accumulation_invariants() {
 
 #[test]
 fn scratch_fixed_exact_boundary_req_minus_one_fails_and_req_succeeds() {
-    let exec = Executor::Seq;
-    let n = 12usize;
-    let mut a = Mat::from_fn(n, n, |i, j| {
-        if i == j {
-            10.0 + i as f64
-        } else if i.abs_diff(j) == 1 {
-            -1.0
-        } else {
-            0.0
-        }
-    });
-    for i in 0..n {
-        for j in 0..n {
-            if i != j && i.abs_diff(j) == 2 {
-                a[(i, j)] = 0.25;
-            }
-        }
-    }
-
     fn check_boundary(
         name: &str,
         req: StackReq,
@@ -425,6 +406,25 @@ fn scratch_fixed_exact_boundary_req_minus_one_fails_and_req_succeeds() {
         let mut exact_buf = MemBuffer::new(req);
         op(MemStack::new(&mut exact_buf))
             .unwrap_or_else(|e| panic!("{name}: failed with exact scratch req: {e:?}"));
+    }
+
+    let exec = Executor::Seq;
+    let n = 12usize;
+    let mut a = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            10.0 + i as f64
+        } else if i.abs_diff(j) == 1 {
+            -1.0
+        } else {
+            0.0
+        }
+    });
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && i.abs_diff(j) == 2 {
+                a[(i, j)] = 0.25;
+            }
+        }
     }
 
     check_boundary(

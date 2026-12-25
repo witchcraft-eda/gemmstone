@@ -1,3 +1,5 @@
+//! Integration tests for dense matrix storage ownership, layout transfer, and strided validation.
+
 use gemmstone_core::LayoutError;
 use gemmstone_core::{Layout, ShapeError};
 use gemmstone_dense::Mat;

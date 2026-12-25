@@ -549,6 +549,11 @@ fn symmetric_eigen_small<R: KernelReal>(a: &[R], m: usize) -> Result<(Vec<R>, Ve
 
 /// Compute `options.nev` eigenpairs of a real symmetric or complex Hermitian matrix-free linear
 /// operator `op` using Wu–Simon Thick-Restart Lanczos with full two-pass DGKS reorthogonalization.
+///
+/// # Errors
+/// Returns [`SolveError`] if `op` is non-square or empty, `options` (`nev`, `ncv`, or `tol`) are
+/// invalid, `v0` has mismatched length, is zero, or is non-finite, execution is cancelled, a
+/// non-finite projection is encountered, or `op.apply` / the projected eigensolve fails.
 pub fn thick_restart_lanczos<T, A>(
     op: &A,
     v0: Option<VectorView<'_, T>>,
@@ -1921,6 +1926,11 @@ where
 /// Compute `options.nev` eigenpairs of a general real or complex non-symmetric matrix-free linear
 /// operator `op` using Krylov–Schur implicitly restarted Arnoldi with full two-pass DGKS
 /// reorthogonalization.
+///
+/// # Errors
+/// Returns [`SolveError`] if `op` is non-square or empty, `options` (`nev`, `ncv`, or `tol`) are
+/// invalid, `v0` has mismatched length, is zero, or is non-finite, execution is cancelled, a
+/// non-finite projection is encountered, or `op.apply` / the projected Schur solve fails.
 pub fn implicitly_restarted_arnoldi<T, A>(
     op: &A,
     v0: Option<VectorView<'_, T>>,

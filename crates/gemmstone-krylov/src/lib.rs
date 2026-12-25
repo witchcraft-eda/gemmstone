@@ -183,6 +183,10 @@ pub struct NonConvergence<R: KernelReal> {
 
 impl<R: KernelReal> IterativeOutcome<R> {
     /// Require convergence while retaining the details of an incomplete solve.
+    ///
+    /// # Errors
+    /// Returns [`NonConvergence`] with the termination reason, iteration count, and last residual
+    /// norm if `self` is [`Self::NotConverged`].
     #[inline]
     pub fn ensure_converged(self) -> Result<(), NonConvergence<R>> {
         match self {
@@ -303,6 +307,10 @@ pub(crate) use broomstick_sum::{
 pub use gemmstone_core::ScaledDot;
 
 /// Keep the exponent separate until a Krylov recurrence has taken its ratio.
+///
+/// # Errors
+/// Returns [`gemmstone_core::SolveError::DimensionMismatch`] if `a` and `b` have different
+/// lengths.
 #[inline]
 pub fn inner_product_scaled<T: KernelScalar>(
     a: &[T],

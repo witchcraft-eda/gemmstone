@@ -152,6 +152,10 @@ impl<T: KernelScalar> Lu<T> {
     }
 
     /// Compute an owned factor with a named scaling and pivot policy.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, `options.pivot_tol`
+    /// is invalid, or allocation fails.
     pub fn factor_with(
         mat: MatrixView<'_, T>,
         options: LuOptions<T::Real>,
@@ -160,6 +164,10 @@ impl<T: KernelScalar> Lu<T> {
     }
 
     /// Factor with an explicit executor and fixed or growable scratch.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, `options.pivot_tol`
+    /// is invalid, scratch is insufficient, allocation fails, or execution is cancelled.
     pub fn factor_with_scratch<'s>(
         mat: MatrixView<'_, T>,
         options: LuOptions<T::Real>,
@@ -174,6 +182,11 @@ impl<T: KernelScalar> Lu<T> {
     /// Factor `mat` after applying a caller-supplied pre-[`Equilibration`] `(D_r, D_c)`
     /// (`P D_r^{-1} A D_c^{-1} = L U`), skipping Ruiz equilibration scans when domain/unit scales
     /// are already known.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, `pivot_tol` or
+    /// `equilibration` is invalid, scratch is insufficient, allocation fails, or execution is
+    /// cancelled.
     pub fn factor_with_equilibration<'s>(
         mat: MatrixView<'_, T>,
         equilibration: &Equilibration<T::Real>,
@@ -311,6 +324,10 @@ impl<T: KernelScalar> Lu<T> {
     /// Writes `L` (unit diagonal, implicit) below the diagonal and `U` on/above the diagonal,
     /// and writes the row permutation into `row_perm` (`row_perm.len() == n`).
     /// Fixed scratch can be empty. In that case the unblocked algorithm runs.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, `row_perm.len() != n`, `mat` is non-finite
+    /// or singular, growable scratch allocation fails, or execution is cancelled.
     pub fn factor_in_place<'s>(
         mat: MatrixViewMut<'_, T>,
         row_perm: &mut [usize],
@@ -365,6 +382,10 @@ impl<T: KernelScalar> Lu<T> {
     ///
     /// Automatically retries per-column with a normalized RHS if unscaled equilibration or
     /// triangular substitution overflows/underflows (`OutOfRange`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows() != self.nrows()`, scratch is insufficient, `rhs` or
+    /// the solution is non-finite or out of range, or execution is cancelled.
     pub fn solve_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -389,6 +410,9 @@ impl<T: KernelScalar> Lu<T> {
     }
 
     /// Convenience single-vector solve `op(A) * x = b` in place with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_vec_in_place<'s>(
         &self,
         rhs: VectorViewMut<'_, T>,
@@ -401,16 +425,28 @@ impl<T: KernelScalar> Lu<T> {
 
     /// Factorize `mat` with damped Ruiz equilibration (`equilibrate = true`) and internally
     /// managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, or if allocation
+    /// fails.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::factor_with(mat, LuOptions::default())
     }
 
     /// Solve `A * X = rhs` and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows, allocation fails, or the solve
+    /// encounters non-finite or out-of-range values.
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         crate::owned::solve(self, rhs)
     }
 
     /// Solve `op(A) * X = rhs` and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows, allocation fails, or the solve
+    /// encounters non-finite or out-of-range values.
     pub fn solve_trans(
         &self,
         mode: ConjTrans,
@@ -420,11 +456,19 @@ impl<T: KernelScalar> Lu<T> {
     }
 
     /// Solve `A * x = rhs` and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length, allocation fails, or the solve
+    /// encounters non-finite or out-of-range values.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         crate::owned::solve_vec(self, rhs)
     }
 
     /// Solve `op(A) * x = rhs` and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length, allocation fails, or the solve
+    /// encounters non-finite or out-of-range values.
     pub fn solve_vec_trans(
         &self,
         mode: ConjTrans,
@@ -485,6 +529,10 @@ impl<T: KernelScalar> Lu<T> {
 
     /// Compute the explicit matrix inverse `A^{-1}` by solving `A X = I`, allocating the result
     /// and transient scratch internally on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if allocation fails or solving `A X = I` fails (for example, on
+    /// overflow or non-finite values).
     pub fn inverse(&self) -> Result<Mat<T>, SolveError> {
         let n = self.nrows();
         let mut inv = Mat::<T>::try_identity(n)?;
@@ -494,6 +542,10 @@ impl<T: KernelScalar> Lu<T> {
 
     /// Write the explicit matrix inverse `A^{-1}` into `out` (`n × n`) with checked scratch and
     /// **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `out.shape() != (n, n)`, scratch is insufficient, execution is
+    /// cancelled, or solving `A X = I` fails.
     pub fn inverse_into<'s>(
         &self,
         mut out: MatrixViewMut<'_, T>,
@@ -556,6 +608,11 @@ fn permutation_is_odd(perm: &[usize]) -> bool {
 /// Solve `op(A) * X = B` from caller-owned factors. The row permutation must be
 /// a bijection of `0..n` and both scale vectors must contain n positive finite entries.
 /// Uses the same workspace as [`Lu::solve_scratch_req_for`].
+///
+/// # Errors
+/// Returns [`SolveError`] if `factors` is non-square, `row_perm`, `equilibration`, or `rhs`
+/// dimensions are mismatched, `row_perm` or `equilibration` is invalid, `stack` is insufficient,
+/// execution is cancelled, or the triangular solve fails.
 pub fn solve_with_factors_in_place<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     row_perm: &[usize],
@@ -811,7 +868,10 @@ fn solve_batch_attempt<T: KernelScalar>(
     }
 
     let mut work = MatrixViewMut::from_row_major(work_buf, n, nrhs)?;
-    let _batch_permit = if nrhs >= exec.kernel_thresholds().multi_rhs_batch_min && n > 64 {
+    let _batch_permit = if nrhs
+        >= gemmstone_core::KernelThresholds::for_executor(exec).multi_rhs_batch_min
+        && n > 64
+    {
         exec.record_batch();
         exec.try_acquire_matrix_unit()
     } else {
@@ -1643,6 +1703,10 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
 /// One-shot square solves for owned matrices. Import this trait to use `a.solve(&b)`.
 pub trait DenseSolve<T: KernelScalar> {
     /// Solve with partial-pivoting LU.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if the matrix is non-square, non-finite, or singular, `rhs` length
+    /// mismatches, allocation fails, or solving overflows.
     fn solve(&self, rhs: &Col<T>) -> Result<Col<T>, SolveError>;
 }
 
@@ -1689,6 +1753,10 @@ impl<T: KernelScalar> LuWorkspace<T> {
 
     /// Factor `mat` with [`LuOptions::default()`] using `ctx` (`&mut SolveWorkspace`,
     /// `&mut MemBuffer`, `&mut MemStack`, or `(Executor, scratch)`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, scratch is
+    /// insufficient, allocation fails, or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -1698,6 +1766,10 @@ impl<T: KernelScalar> LuWorkspace<T> {
     }
 
     /// Factor `mat` with custom [`LuOptions`] using `ctx`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, `options.pivot_tol`
+    /// is invalid, scratch is insufficient, allocation fails, or execution is cancelled.
     pub fn factor_with<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -1713,6 +1785,11 @@ impl<T: KernelScalar> LuWorkspace<T> {
 
     /// Factor `mat` after applying a caller-supplied pre-[`Equilibration`] `(D_r, D_c)` using
     /// `ctx`, retaining workspace storage across repeated factorizations.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, or singular, `pivot_tol` or
+    /// `equilibration` is invalid, scratch is insufficient, allocation fails, or execution is
+    /// cancelled.
     pub fn factor_with_equilibration<'c>(
         &mut self,
         mat: MatrixView<'_, T>,

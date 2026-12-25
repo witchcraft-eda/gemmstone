@@ -8,7 +8,10 @@ license.workspace = true
 categories.workspace = true
 readme = "README.md"
 keywords = ["metal", "gpu", "apple-silicon", "linear-algebra", "sparse"]
-description = "Zero-copy Apple Silicon Unified-Memory Metal compute runtime, shared page-aligned buffer arena, and core FP32 / double-single MSL kernels"
+description = "Apple Silicon Metal GPU linear-algebra kernels, AMG preconditioner, and batched LU solvers built on cauldrun-metal"
+
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
@@ -18,7 +21,7 @@ default = []
 sparse = ["dep:gemmstone-sparse"]
 
 [dependencies]
-thiserror.workspace = true
+cauldrun-metal.workspace = true
 gemmstone-core.workspace = true
 gemmstone-sparse = { workspace = true, optional = true, default-features = false }
 

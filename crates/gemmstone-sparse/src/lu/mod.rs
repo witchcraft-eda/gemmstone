@@ -123,6 +123,12 @@ impl Default for NumericLuOptions {
 
 impl NumericLuOptions {
     /// Check all pivot settings before allocating storage or updating a factor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `pivot_tolerance` is not in `(0, 1]`,
+    /// `refactor_pivot_tolerance` is not in `[0, 1]`, or `min_pivot_abs` is negative or
+    /// non-finite.
     pub fn validate(&self) -> Result<(), gemmstone_core::SolveError> {
         use gemmstone_core::SolveError;
         if !(self.pivot_tolerance > 0.0 && self.pivot_tolerance <= 1.0) {

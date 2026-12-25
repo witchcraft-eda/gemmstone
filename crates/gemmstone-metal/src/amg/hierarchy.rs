@@ -1,8 +1,6 @@
 //! Validated, zero-`unsafe` Unified-Memory GPU buffers and batched AMG V-cycle hierarchy.
-use crate::{
-    MetalContext, MetalCoreKernels, MetalError, SharedMetalBuffer, ValidatedMetalAmgLevel,
-    validate_csr_u32,
-};
+use crate::{MetalCoreKernels, ValidatedMetalAmgLevel, validate_csr_u32};
+use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use gemmstone_core::SolveError;
 
 /// Host data for one square fine grid and its coarse aggregates.
@@ -170,6 +168,13 @@ impl MetalAmgHierarchy {
     }
 
     /// Check all indirect accesses once at upload, before running any shaders.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, any level has malformed CSR
+    /// structure, out-of-range aggregate indices, or mismatched inter-level dimensions;
+    /// [`MetalError::Unavailable`] if Metal or unified memory is unavailable; or [`MetalError`]
+    /// if shader compilation or shared buffer allocation fails.
     pub fn upload<'a>(
         levels: impl IntoIterator<Item = MetalAmgLevel<'a>>,
     ) -> Result<Self, MetalError> {
@@ -258,6 +263,12 @@ impl MetalAmgHierarchy {
     }
 
     /// Execute a V-cycle, lending only the disjoint coarse vectors to the CPU solver.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `r` or `z` does not match the finest level
+    /// dimension, or [`MetalError`] if GPU buffer transfer or Metal command-buffer execution
+    /// fails.
     pub fn apply(
         &mut self,
         r: &[f32],

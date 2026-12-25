@@ -26,6 +26,11 @@ impl<T: KernelScalar> Lu<T> {
     ///
     /// Never worsens `sol`: a step is accepted only if it strictly reduces the componentwise
     /// backward error.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `original`, `rhs`, or `sol` dimensions mismatch, inputs contain
+    /// non-finite values, scratch is insufficient, execution is cancelled, or an internal solve
+    /// fails.
     pub fn refine_in_place<'s>(
         &self,
         original: MatrixView<'_, T>,
@@ -51,6 +56,11 @@ impl<T: KernelScalar> Lu<T> {
 
     /// Perform iterative refinement on `sol` in place for `op(A) * x = b` (`NoTrans`, `Trans`,
     /// or `ConjTrans`) using extended-range [`gemmstone_core::ProductAccumulator`] residuals.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `original`, `rhs`, or `sol` dimensions mismatch, inputs contain
+    /// non-finite values, scratch is insufficient, execution is cancelled, or an internal solve
+    /// fails.
     #[allow(clippy::too_many_arguments)]
     pub fn refine_with_trans_in_place<'s>(
         &self,

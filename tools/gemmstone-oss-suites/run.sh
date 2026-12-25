@@ -296,13 +296,7 @@ run_lapack_suite() {
   for p in s d c z; do
     local out="$lap_out/lin_$p.out"
     local err="$lap_out/lin_$p.err"
-    local zdi=0
-    if [[ "$p" == "c" || "$p" == "z" ]]; then
-      # LAPACK cchkpo/zchkpo intentionally inject nonzero Im(diag) via claipd/zlaipd;
-      # gemmstone Cholesky enforces real diagonals by design.
-      zdi=1
-    fi
-    GEMMSTONE_SHIM_STATS=1 GEMMSTONE_ZERO_DIAG_IMAG="$zdi" \
+    GEMMSTONE_SHIM_STATS=1 \
       "$LAPACK_DIR/TESTING/LIN/xlintst$p" <"$SCRIPT_DIR/inputs/lapack/lin_$p.in" >"$out" 2>"$err"
     check_lapack_output "LAPACK LIN ($p)" "$out" "$err"
     echo "  PASS: LAPACK LIN ($p) — $(grep '\[gemmstone-shim calls\]' "$err" | tail -n 1)"

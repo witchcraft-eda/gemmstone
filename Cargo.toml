@@ -10,14 +10,25 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/witchcraft-eda/gemmstone"
 categories = ["mathematics", "science"]
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+missing_errors_doc = "deny"
+items_after_statements = "warn"
+needless_bool = "warn"
+
 [workspace.dependencies]
+cauldrun-core = { path = "../cauldrun/crates/cauldrun-core", version = "0.1.0" }
+cauldrun-scheduler = { path = "../cauldrun/crates/cauldrun-scheduler", version = "0.1.0" }
+cauldrun-metal = { path = "../cauldrun/crates/cauldrun-metal", version = "0.1.0" }
 broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.2.0" }
 broomstick-sum = { path = "../broomstick/crates/broomstick-sum", version = "0.2.0" }
 broomstick-complex = { path = "../broomstick/crates/broomstick-complex", version = "0.2.0" }
 broomstick-views = { path = "../broomstick/crates/broomstick-views", version = "0.2.0" }
 gemmstone-core = { path = "crates/gemmstone-core", version = "0.2.0" }
 gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.2.0" }
-gemmstone-scheduler = { path = "crates/gemmstone-scheduler", version = "0.2.0" }
 gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.2.0" }
 gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.2.0", default-features = false }
 gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.2.0", default-features = false }
@@ -38,23 +49,26 @@ rust-version.workspace = true
 license.workspace = true
 categories.workspace = true
 readme = "README.md"
+exclude = ["tools/", "scripts/", ".github/"]
 keywords = ["linear-algebra", "matrix", "sparse", "lapack", "solver"]
 description = "Dense, sparse and matrix-free linear algebra"
+
+[lints]
+workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
 
 [features]
-default = ["dense", "sparse", "scheduler"]
+default = ["dense", "sparse"]
 fixed = ["dep:gemmstone-fixed", "gemmstone-fixed/core"]
 matrix = ["dep:gemmstone-matrix"]
 kernels = ["dep:gemmstone-kernels", "gemmstone-matrix?/kernels"]
 dense = ["matrix", "kernels", "dep:gemmstone-dense", "gemmstone-dense/mixed-lu", "gemmstone-sparse?/dense"]
 iterative = ["dep:gemmstone-krylov"]
 sparse = ["matrix", "kernels", "iterative", "dep:gemmstone-sparse", "gemmstone-metal?/sparse"]
-scheduler = ["dep:gemmstone-scheduler"]
 metal = ["dep:gemmstone-metal"]
-full = ["fixed", "dense", "sparse", "scheduler", "metal"]
+full = ["fixed", "dense", "sparse", "metal"]
 serde = [
     "gemmstone-core/serde",
     "gemmstone-matrix?/serde",
@@ -65,6 +79,8 @@ serde = [
 ]
 
 [dependencies]
+cauldrun-core.workspace = true
+cauldrun-scheduler.workspace = true
 gemmstone-core.workspace = true
 gemmstone-fixed = { workspace = true, optional = true }
 gemmstone-matrix = { workspace = true, optional = true }
@@ -72,10 +88,10 @@ gemmstone-kernels = { workspace = true, optional = true }
 gemmstone-dense = { workspace = true, optional = true }
 gemmstone-krylov = { workspace = true, optional = true }
 gemmstone-sparse = { workspace = true, optional = true }
-gemmstone-scheduler = { workspace = true, optional = true }
 gemmstone-metal = { workspace = true, optional = true }
 
 [dev-dependencies]
+cauldrun-metal.workspace = true
 serde_json.workspace = true
 
 [[example]]
@@ -84,7 +100,7 @@ required-features = ["sparse"]
 
 [[example]]
 name = "mixed_precision_pcg"
-required-features = ["sparse", "scheduler"]
+required-features = ["sparse"]
 
 [[example]]
 name = "svd_qz_and_sparse_cholesky"
@@ -105,19 +121,19 @@ required-features = ["sparse"]
 [[bench]]
 name = "gemmstone_bench"
 harness = false
-required-features = ["dense", "sparse", "scheduler"]
+required-features = ["dense", "sparse"]
 
 [[bench]]
 name = "scheduler_sme2_bench"
 harness = false
-required-features = ["sparse", "scheduler"]
+required-features = ["sparse"]
 
 [[bench]]
 name = "mixed_precision_gpu_bench"
 harness = false
-required-features = ["dense", "sparse", "scheduler", "metal"]
+required-features = ["dense", "sparse", "metal"]
 
 [[bench]]
 name = "spice_workloads_bench"
 harness = false
-required-features = ["dense", "sparse", "scheduler"]
+required-features = ["dense", "sparse"]

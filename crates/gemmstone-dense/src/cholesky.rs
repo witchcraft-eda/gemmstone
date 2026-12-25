@@ -8,6 +8,24 @@ use gemmstone_core::{
     Scaled, ScaledSum, StackReq, VectorView, VectorViewMut, Zero,
 };
 
+pub use gemmstone_kernels::potrf::HermitianDiagPolicy;
+
+/// Configuration options for [`Cholesky`] factorizations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CholeskyOptions {
+    /// Policy for handling imaginary parts on the diagonal of Hermitian input matrices.
+    pub hermitian_diag_policy: HermitianDiagPolicy,
+}
+
+impl CholeskyOptions {
+    /// Set the policy for handling imaginary parts on the diagonal of Hermitian input matrices.
+    #[inline]
+    pub const fn hermitian_diag_policy(mut self, policy: HermitianDiagPolicy) -> Self {
+        self.hermitian_diag_policy = policy;
+        self
+    }
+}
+
 /// Cholesky factorization (`L * L^H = A` for [`Side::Lower`], or `U^H * U = A` for [`Side::Upper`]).
 ///
 /// Reuse storage through [`CholeskyWorkspace`].
@@ -48,38 +66,62 @@ impl<T: KernelScalar> Cholesky<T> {
     }
 
     /// Factorize the selected triangle (`side`) of `mat` into an owned [`Cholesky<T>`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, non-Hermitian on the diagonal,
+    /// not positive definite, scratch is insufficient, or execution is cancelled.
     pub fn factor<'s>(
         mat: MatrixView<'_, T>,
         side: Side,
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
+        Self::factor_with(mat, side, CholeskyOptions::default(), exec, scratch)
+    }
+
+    /// Factorize the selected triangle (`side`) of `mat` into an owned [`Cholesky<T>`] using
+    /// explicit [`CholeskyOptions`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the configured Hermitian
+    /// diagonal policy, is not positive definite, scratch is insufficient, or execution is
+    /// cancelled.
+    pub fn factor_with<'s>(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        options: CholeskyOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
+
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Self::factor_scratch_req(mat.nrows(), exec))?;
         let mut chol = Self::empty();
-        chol.factor_into(mat, side, exec, stack)?;
+        chol.factor_into_with(mat, side, options, exec, stack)?;
         Ok(chol)
     }
 
     /// Factorize the selected triangle (`side`) of `mat` into `self`, reusing the internal
     /// matrix buffer with **zero heap allocations** whenever physical capacity `>= n * n`.
-    ///
-    pub(crate) fn factor_into(
+    pub(crate) fn factor_into_with(
         &mut self,
         mat: MatrixView<'_, T>,
         side: Side,
+        options: CholeskyOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         self.factors.try_resize_and_copy_from(mat)?;
-        Self::factor_in_place(self.factors.view_mut(), side, exec, stack)?;
+        Self::factor_in_place_with(self.factors.view_mut(), side, options, exec, stack)?;
         self.side = side;
         Ok(())
     }
@@ -88,23 +130,52 @@ impl<T: KernelScalar> Cholesky<T> {
     ///
     /// Only the triangle specified by `side` is read and modified; the opposite triangle is untouched.
     /// Fixed scratch can be empty. In that case the unblocked algorithm runs.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, non-Hermitian on the diagonal,
+    /// not positive definite, or execution is cancelled.
     pub fn factor_in_place<'s>(
         mat: MatrixViewMut<'_, T>,
         side: Side,
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<(), SolveError> {
+        Self::factor_in_place_with(mat, side, CholeskyOptions::default(), exec, scratch)
+    }
+
+    /// Factorize the selected triangle (`side`) of `mat` in place under explicit
+    /// [`CholeskyOptions`] with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the configured Hermitian
+    /// diagonal policy, is not positive definite, or execution is cancelled.
+    pub fn factor_in_place_with<'s>(
+        mat: MatrixViewMut<'_, T>,
+        side: Side,
+        options: CholeskyOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
+
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         let mut scratch = scratch.into();
         let req = match scratch {
             gemmstone_core::Scratch::Fixed(_) => StackReq::EMPTY,
             gemmstone_core::Scratch::Growable(_) => Self::factor_scratch_req(mat.nrows(), exec),
         };
         let stack = scratch.try_as_stack(req)?;
-        gemmstone_kernels::potrf::factor_in_place::<T>(mat, side, exec, stack)
+
+        gemmstone_kernels::potrf::factor_in_place_with_policy::<T>(
+            mat,
+            side,
+            options.hermitian_diag_policy,
+            exec,
+            stack,
+        )
     }
 
     /// Triangle containing the Cholesky factor.
@@ -126,6 +197,11 @@ impl<T: KernelScalar> Cholesky<T> {
     }
 
     /// Solve `A * X = B` in place inside `rhs` with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` row count does not match `self.nrows()`, scratch is
+    /// insufficient, `rhs` or an intermediate value is non-finite or overflows, or execution is
+    /// cancelled.
     pub fn solve_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -140,6 +216,9 @@ impl<T: KernelScalar> Cholesky<T> {
     }
 
     /// Convenience single-vector solve `A * x = b` in place with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_vec_in_place<'s>(
         &self,
         rhs: VectorViewMut<'_, T>,
@@ -151,19 +230,52 @@ impl<T: KernelScalar> Cholesky<T> {
 
     /// Factorize the selected triangle (`side`) of `mat` with internally managed scratch memory
     /// on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, non-Hermitian on the diagonal,
+    /// or not positive definite.
     pub fn new(mat: MatrixView<'_, T>, side: Side) -> Result<Self, SolveError> {
+        Self::new_with(mat, side, CholeskyOptions::default())
+    }
+
+    /// Factorize the selected triangle (`side`) of `mat` under explicit [`CholeskyOptions`] with
+    /// internally managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the configured Hermitian
+    /// diagonal policy, or is not positive definite.
+    pub fn new_with(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        options: CholeskyOptions,
+    ) -> Result<Self, SolveError> {
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        Self::factor(mat, side, Executor::Seq, &mut crate::owned::scratch())
+
+        Self::factor_with(
+            mat,
+            side,
+            options,
+            Executor::Seq,
+            &mut crate::owned::scratch(),
+        )
     }
 
     /// Solve `A * X = rhs` and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows, allocation fails, or the triangular
+    /// solve encounters non-finite or out-of-range values.
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         crate::owned::solve(self, rhs)
     }
 
     /// Solve `A * x = rhs` and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length, allocation fails, or the triangular
+    /// solve encounters non-finite or out-of-range values.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         crate::owned::solve_vec(self, rhs)
     }
@@ -216,20 +328,44 @@ impl<T: KernelScalar> CholeskyWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, non-Hermitian on the diagonal,
+    /// not positive definite, scratch is insufficient, or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
         side: Side,
         ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<CholeskyRef<'_, T>, SolveError> {
+        self.factor_with(mat, side, CholeskyOptions::default(), ctx)
+    }
+
+    /// Reuse storage with explicit [`CholeskyOptions`], checking scratch before any buffers are
+    /// overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the configured Hermitian
+    /// diagonal policy, is not positive definite, scratch is insufficient, or execution is
+    /// cancelled.
+    pub fn factor_with<'c>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        side: Side,
+        options: CholeskyOptions,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
+    ) -> Result<CholeskyRef<'_, T>, SolveError> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
+
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         let stack = scratch.try_as_stack(Cholesky::<T>::factor_scratch_req(mat.nrows(), exec))?;
         self.valid = false;
-        self.factor.factor_into(mat, side, exec, stack)?;
+        self.factor
+            .factor_into_with(mat, side, options, exec, stack)?;
         self.valid = true;
         Ok(&self.factor)
     }
@@ -312,6 +448,10 @@ pub struct PivotedCholesky<T: KernelScalar> {
 impl<T: KernelScalar> PivotedCholesky<T> {
     /// Compute the rank-revealing pivoted Cholesky factorization reading only `side`, using the
     /// standard LAPACK stopping tolerance `n * EPSILON * max_i A_{ii}`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, non-finite, has a non-real diagonal entry,
+    /// or is strongly indefinite.
     pub fn new(mat: MatrixView<'_, T>, side: Side) -> Result<Self, SolveError> {
         Self::factor_with_tolerance(mat, side, None, Executor::Seq)
     }
@@ -322,6 +462,11 @@ impl<T: KernelScalar> PivotedCholesky<T> {
     /// Rejects non-square matrices, non-finite entries, non-real diagonal entries, and strongly
     /// indefinite matrices (where remaining diagonal Schur pivots fall strictly below
     /// `-max(tol, 64 * n * EPSILON * max_|A|)`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, `tol` is negative or non-finite, `mat`
+    /// contains non-finite values or non-real diagonal entries, the matrix is strongly indefinite,
+    /// or execution is cancelled.
     pub fn factor_with_tolerance(
         mat: MatrixView<'_, T>,
         side: Side,

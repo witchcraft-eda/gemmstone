@@ -663,15 +663,10 @@ unsafe fn potrf_impl<T: KernelScalar>(
     let nu = n as usize;
     let ldau = lda as usize;
 
-    // Optionally zero diagonal imaginary parts (matching LAPACK CPOTRF/ZPOTRF contract
-    // where Im(A[i,i]) is ignored, whereas gemmstone::Cholesky strictly rejects non-real diagonals).
-    let zero_diag_imag = std::env::var("GEMMSTONE_ZERO_DIAG_IMAG").as_deref() == Ok("1");
-    if zero_diag_imag {
-        let mut av = unsafe { col_major_view_mut(a_ptr, nu, nu, ldau) };
-        for i in 0..nu {
-            av[(i, i)] = T::from_real(av[(i, i)].real());
-        }
-    }
+    // Match LAPACK CPOTRF/ZPOTRF contract where Im(A[i,i]) is ignored, via explicit CholeskyOptions.
+    let chol_opts = gemmstone::CholeskyOptions::default()
+        .hermitian_diag_policy(gemmstone::HermitianDiagPolicy::ProjectReal);
+
     // Save a copy of the active triangle in case Cholesky fails and we need the exact 1-based minor index.
     let mut orig = vec![T::ZERO; nu * nu];
     {
@@ -686,18 +681,20 @@ unsafe fn potrf_impl<T: KernelScalar>(
     let a_mut = unsafe { col_major_view_mut(a_ptr, nu, nu, ldau) };
     let res = with_executor(|exec| {
         let mut buf = MemBuffer::new(Cholesky::<T>::factor_scratch_req(nu, exec));
-        Cholesky::factor_in_place(a_mut, side, exec, MemStack::new(&mut buf))
+        Cholesky::factor_in_place_with(a_mut, side, chol_opts, exec, MemStack::new(&mut buf))
     });
     match res {
         Ok(()) => unsafe { *info_ptr = 0 },
         Err(SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite { .. })) => {
-            // Locate exact 1-based leading minor index using our own Cholesky::factor on submatrices.
+            // Locate exact 1-based leading minor index using our own Cholesky::factor_with on submatrices.
             let mut fail_k = 1usize;
             with_executor(|exec| {
                 let mut buf = MemBuffer::new(Cholesky::<T>::factor_scratch_req(nu, exec));
                 for k in 1..=nu {
                     let sub = unsafe { col_major_view(orig.as_ptr(), k, k, nu) };
-                    if Cholesky::factor(sub, side, exec, MemStack::new(&mut buf)).is_err() {
+                    if Cholesky::factor_with(sub, side, chol_opts, exec, MemStack::new(&mut buf))
+                        .is_err()
+                    {
                         fail_k = k;
                         break;
                     }

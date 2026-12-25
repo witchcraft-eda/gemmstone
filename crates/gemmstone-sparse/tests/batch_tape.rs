@@ -1,7 +1,10 @@
+//! Integration tests for `BatchRefactorTape` real and planar-complex `SoA`/slabbed batched LU
+//! factorization and solves.
+
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{
     Accum, Complex, ConjTrans, MemBuffer, MemStack, SolveError, VectorView, VectorViewMut,
 };
-use gemmstone_scheduler::ThreadPool;
 use gemmstone_sparse::{
     BatchRefactorTape, CompressedMat, Coo, DEFAULT_TAPE_MIN_PIVOT, LuOptions, Mat, Ordering,
     SOA_SLAB_WIDTH, SparseLu, spmv,

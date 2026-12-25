@@ -1,3 +1,6 @@
+//! Integration tests for Krylov plans, workspace reuse, flexible CG, mixed-precision
+//! preconditioning, and stopping norms.
+
 use gemmstone_core::{
     Complex, Executor, IdentityPreconditioner, MatrixView, MemBuffer, MemStack, Preconditioner,
     SolveError, SolveWorkspace, StackReq, VectorView, VectorViewMut,
@@ -252,6 +255,25 @@ fn restarted_methods_size_and_use_only_the_available_steps() {
 
 #[test]
 fn flexible_cg_converges_with_variable_preconditioner_for_real_spd_and_complex_hpd() {
+    struct DiagF32(Vec<f32>);
+    impl Preconditioner<Complex<f32>> for DiagF32 {
+        fn dim(&self) -> usize {
+            self.0.len()
+        }
+        fn apply(
+            &self,
+            r: VectorView<'_, Complex<f32>>,
+            mut z: VectorViewMut<'_, Complex<f32>>,
+            _: Executor<'_>,
+            _: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            for i in 0..self.0.len() {
+                z[i] = Complex::from_cartesian(r[i].re / self.0[i], r[i].im / self.0[i]);
+            }
+            Ok(())
+        }
+    }
+
     // 1. Real SPD 6x6 tridiagonal system with oscillating variable preconditioner (0.8 / 1.25).
     let n = 6usize;
     let mut a_data = vec![0.0_f64; n * n];
@@ -326,25 +348,6 @@ fn flexible_cg_converges_with_variable_preconditioner_for_real_spd_and_complex_h
     for i in 0..cn {
         for j in 0..cn {
             b_c[i] += h_data[i * cn + j] * x_true_c[j];
-        }
-    }
-
-    struct DiagF32(Vec<f32>);
-    impl Preconditioner<Complex<f32>> for DiagF32 {
-        fn dim(&self) -> usize {
-            self.0.len()
-        }
-        fn apply(
-            &self,
-            r: VectorView<'_, Complex<f32>>,
-            mut z: VectorViewMut<'_, Complex<f32>>,
-            _: Executor<'_>,
-            _: &mut MemStack,
-        ) -> Result<(), SolveError> {
-            for i in 0..self.0.len() {
-                z[i] = Complex::from_cartesian(r[i].re / self.0[i], r[i].im / self.0[i]);
-            }
-            Ok(())
         }
     }
 

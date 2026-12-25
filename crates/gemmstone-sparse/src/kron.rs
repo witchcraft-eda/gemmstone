@@ -50,6 +50,16 @@ pub struct KronRef<'a, T: KernelScalar, I: SparseIndex = usize> {
 impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
     /// Analyze a square CSC pattern. Port order determines the order of the
     /// reduced system. Ports must be distinct and in bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Structure`] wrapping [`StructureError::WrongMajor`] if `pattern` is
+    /// not CSC (`Major::Col`), [`SolveError::NonSquare`] if `pattern` is not square,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOutOfBounds`] or
+    /// [`StructureError::DuplicateIndex`] if any port index is out of bounds or repeated,
+    /// [`SolveError::Shape`] if `ports.len() * ports.len()` overflows layout bounds,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOverflow`] if interior indices
+    /// overflow `I`, or propagates [`SolveError`] from [`SparseLuWorkspace::analyze`].
     pub fn analyze(pattern: &CompressedPattern<I>, ports: &[usize]) -> Result<Self, SolveError> {
         if pattern.major() != Major::Col {
             return Err(StructureError::WrongMajor {
@@ -136,6 +146,14 @@ impl<T: KernelScalar, I: SparseIndex> KronWorkspace<T, I> {
     /// Factor the interior and form `A_pp - A_pi A_ii⁻¹ A_ip` one column
     /// at a time. The view must match the analyzed CSC pattern. A singular
     /// interior is an error even if the full system is nonsingular.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::Structure`] if `view` does not
+    /// match the analyzed CSC pattern, [`SolveError::NonFinite`] if `view` contains a non-finite
+    /// entry, [`SolveError::OutOfRange`] if accumulating a Schur complement entry overflows, or
+    /// propagates [`SolveError`] from factoring or solving the interior block (such as
+    /// [`SolveError::singular`]).
     pub fn condense<'a>(
         &'a mut self,
         view: CompressedView<'a, T, I>,
@@ -227,6 +245,13 @@ impl<T: KernelScalar, I: SparseIndex> KronRef<'_, T, I> {
     }
 
     /// Reduce a full load to `b_p - A_pi A_ii⁻¹ b_i`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` does not match the full dimension or
+    /// `out` does not match the number of ports, [`SolveError::NonFinite`] if `rhs` contains a
+    /// non-finite entry, [`SolveError::OutOfRange`] if accumulation overflows, or propagates
+    /// [`SolveError`] from solving with the interior factor.
     pub fn reduce_rhs(&mut self, rhs: &[T], out: &mut [T]) -> Result<(), SolveError> {
         let p = self.part;
         length(p.ports.len() + p.interior.len(), rhs.len())?;
@@ -247,6 +272,13 @@ impl<T: KernelScalar, I: SparseIndex> KronRef<'_, T, I> {
 
     /// Reconstruct the full solution in original node order using the full
     /// load and the solved port voltages. Reuses the same interior factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `out` does not match the full
+    /// dimension or `ports` does not match the number of ports, [`SolveError::NonFinite`] if `rhs`
+    /// or `ports` contains a non-finite entry, [`SolveError::OutOfRange`] if subtracting port
+    /// couplings overflows, or propagates [`SolveError`] from solving with the interior factor.
     pub fn recover(&mut self, rhs: &[T], ports: &[T], out: &mut [T]) -> Result<(), SolveError> {
         let p = self.part;
         length(p.ports.len() + p.interior.len(), rhs.len())?;

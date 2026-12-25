@@ -175,9 +175,11 @@ pub(crate) fn solve_small_complex_2x2_safeguarded<R: KernelReal>(
 /// Solve the continuous-time Sylvester equation `A X + X B = C` using the Bartels–Stewart
 /// algorithm over [`Schur`] decompositions of `A` (`m × m`) and `B` (`n × n`).
 ///
+/// # Errors
 /// Returns [`SolveError::NonSquare`] if `A` or `B` is not square,
-/// [`SolveError::DimensionMismatch`] if `C` is not `m × n`, or
-/// [`SolveError::Numeric`] (`Singular`) if `A` and `-B` share an eigenvalue.
+/// [`SolveError::DimensionMismatch`] if `C` is not `m × n`,
+/// [`SolveError::Numeric`] (`Singular`) if `A` and `-B` share an eigenvalue, or propagates
+/// [`SolveError`] if either [`Schur`] decomposition or small-block solve fails.
 pub fn solve_sylvester<T: KernelScalar>(
     a: MatrixView<'_, T>,
     b: MatrixView<'_, T>,
@@ -270,9 +272,11 @@ pub fn solve_sylvester<T: KernelScalar>(
 /// Solve the continuous-time Lyapunov equation `A X + X Aᴴ = Q` using a single [`Schur`]
 /// decomposition `A = U R Uᴴ` (Bartels–Stewart).
 ///
+/// # Errors
 /// Returns [`SolveError::NonSquare`] if `A` is not square,
-/// [`SolveError::DimensionMismatch`] if `Q` does not match `A.shape()`, or
-/// [`SolveError::Numeric`] (`Singular`) if `λᵢ + conj(λⱼ) == 0` for any eigenvalues of `A`.
+/// [`SolveError::DimensionMismatch`] if `Q` does not match `A.shape()`,
+/// [`SolveError::Numeric`] (`Singular`) if `λᵢ + conj(λⱼ) == 0` for any eigenvalues of `A`, or
+/// propagates [`SolveError`] if the [`Schur`] decomposition or small-block solve fails.
 pub fn solve_lyapunov<T: KernelScalar>(
     a: MatrixView<'_, T>,
     q: MatrixView<'_, T>,

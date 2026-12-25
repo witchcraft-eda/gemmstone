@@ -54,6 +54,10 @@ impl SymbolicSparseQr {
     /// Analyze a tall (`nrows >= ncols`) CSR or CSC sparsity pattern, computing the COLAMD
     /// column permutation and George–Heath row insertion order once for reuse across repeated
     /// numeric factorizations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `pattern.nrows() < pattern.ncols()`.
     pub fn analyze<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Self, SolveError> {
         let (m, n) = (pattern.nrows(), pattern.ncols());
         if m < n {
@@ -204,6 +208,10 @@ impl SymbolicSparseQr {
     }
 
     /// Convenience wrapper analyzing the structural pattern of `mat`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `mat.nrows() < mat.ncols()`.
     pub fn from_matrix<T: KernelScalar, I: SparseIndex>(
         mat: CompressedView<'_, T, I>,
     ) -> Result<Self, SolveError> {
@@ -306,6 +314,14 @@ impl<T: KernelScalar> SparseQrWorkspace<T> {
     }
 
     /// Factor `a` against a precomputed [`SymbolicSparseQr`], reusing internal scratch buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `a`'s shape differs from `symbolic`,
+    /// [`SolveError::SymbolicMismatch`] if `a`'s orientation, nonzero count, or pattern hash
+    /// differs from `symbolic`, [`SolveError::NonFinite`] if `a` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a Givens rotation overflows, or [`SolveError::Numeric`]
+    /// wrapping [`NumericError::RankDeficient`] if `a` lacks full column rank.
     pub fn factor_with_symbolic<I: SparseIndex>(
         &mut self,
         a: CompressedView<'_, T, I>,
@@ -327,6 +343,13 @@ impl<T: KernelScalar> SparseQrWorkspace<T> {
     }
 
     /// Analyze and factor `a` into this workspace in one call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `a.nrows() < a.ncols()`,
+    /// [`SolveError::NonFinite`] if `a` contains a non-finite entry, [`SolveError::OutOfRange`] if
+    /// a Givens rotation overflows, or [`SolveError::Numeric`] wrapping
+    /// [`NumericError::RankDeficient`] if `a` lacks full column rank.
     pub fn factor<I: SparseIndex>(
         &mut self,
         a: CompressedView<'_, T, I>,
@@ -573,9 +596,14 @@ impl<T: KernelScalar> SparseQr<T> {
         }
     }
 
-    /// Factor a real or complex CSR or CSC matrix. Returns [`NumericError::RankDeficient`]
-    /// if the matrix lacks full column rank. Wide matrices are rejected with
-    /// [`SolveError::DimensionMismatch`].
+    /// Factor a real or complex CSR or CSC matrix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `a.nrows() < a.ncols()`,
+    /// [`SolveError::NonFinite`] if `a` contains a non-finite entry, [`SolveError::OutOfRange`] if
+    /// a Givens rotation overflows, or [`SolveError::Numeric`] wrapping
+    /// [`NumericError::RankDeficient`] if `a` lacks full column rank.
     pub fn new<I: SparseIndex>(a: CompressedView<'_, T, I>) -> Result<Self, SolveError> {
         let sym = SymbolicSparseQr::from_matrix(a)?;
         Self::factor_with_symbolic(a, &sym)
@@ -583,6 +611,13 @@ impl<T: KernelScalar> SparseQr<T> {
 
     /// Factor `a` using a precomputed [`SymbolicSparseQr`] analysis (skipping COLAMD and row
     /// sorting).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::SymbolicMismatch`] if `a` does
+    /// not match `symbolic`, [`SolveError::NonFinite`] if `a` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a Givens rotation overflows, or [`SolveError::Numeric`]
+    /// wrapping [`NumericError::RankDeficient`] if `a` lacks full column rank.
     pub fn factor_with_symbolic<I: SparseIndex>(
         a: CompressedView<'_, T, I>,
         symbolic: &SymbolicSparseQr,
@@ -593,6 +628,13 @@ impl<T: KernelScalar> SparseQr<T> {
     }
 
     /// Recompute numeric `Q` rotations and flat CSR `R` in place for a matrix matching `symbolic`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::SymbolicMismatch`] if `a` does
+    /// not match `symbolic`, [`SolveError::NonFinite`] if `a` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a Givens rotation overflows, or [`SolveError::Numeric`]
+    /// wrapping [`NumericError::RankDeficient`] if `a` lacks full column rank.
     pub fn refactor<I: SparseIndex>(
         &mut self,
         a: CompressedView<'_, T, I>,
@@ -648,6 +690,14 @@ impl<T: KernelScalar> SparseQr<T> {
 
     /// Solve `min_x ||A x - rhs||_2` into caller storage with **zero heap allocations**,
     /// returning the optimal residual 2-norm `||A x - rhs||_2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()` or
+    /// `x.len() != self.ncols()`, [`SolveError::NonFinite`] if `rhs` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if back-substitution or residual norm computation overflows or
+    /// underflows out of representable range, or [`SolveError::singular`] if a zero diagonal entry
+    /// is encountered in `R`.
     pub fn solve_into(&self, rhs: &[T], x: &mut [T]) -> Result<T::Real, SolveError> {
         if rhs.len() != self.rows {
             return Err(SolveError::DimensionMismatch {

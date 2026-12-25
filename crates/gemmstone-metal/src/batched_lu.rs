@@ -8,20 +8,52 @@ use std::sync::{Arc, OnceLock};
 use gemmstone_core::SolveError;
 use gemmstone_sparse::{BatchRefactorTape, TapeDivOp, TapeFmaOp, TapeTriOp};
 
-use crate::{
+use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
     MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer, ds_to_f64,
     f64_to_ds,
 };
 
+// Local transparent newtypes satisfy the orphan rule for `cauldrun_metal::MetalPod` while
+// preserving the exact `#[repr(C)]` MSL ABI layout of `gemmstone_sparse` tape ops.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodTapeDivOp(#[allow(dead_code)] TapeDivOp);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodTapeFmaOp(#[allow(dead_code)] TapeFmaOp);
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodTapeTriOp(#[allow(dead_code)] TapeTriOp);
+
 // SAFETY: `TapeDivOp`, `TapeFmaOp`, and `TapeTriOp` are `#[repr(C)]` structs containing only `u32`
 // fields with no padding and all bit patterns valid. Verify exact sizes against the MSL ABI.
-const _: () = assert!(std::mem::size_of::<TapeDivOp>() == 2 * std::mem::size_of::<u32>());
-const _: () = assert!(std::mem::size_of::<TapeFmaOp>() == 3 * std::mem::size_of::<u32>());
-const _: () = assert!(std::mem::size_of::<TapeTriOp>() == 3 * std::mem::size_of::<u32>());
-unsafe impl MetalPod for TapeDivOp {}
-unsafe impl MetalPod for TapeFmaOp {}
-unsafe impl MetalPod for TapeTriOp {}
+const _: () = assert!(std::mem::size_of::<PodTapeDivOp>() == 2 * std::mem::size_of::<u32>());
+const _: () = assert!(std::mem::size_of::<PodTapeFmaOp>() == 3 * std::mem::size_of::<u32>());
+const _: () = assert!(std::mem::size_of::<PodTapeTriOp>() == 3 * std::mem::size_of::<u32>());
+unsafe impl MetalPod for PodTapeDivOp {}
+unsafe impl MetalPod for PodTapeFmaOp {}
+unsafe impl MetalPod for PodTapeTriOp {}
+
+#[inline]
+fn pod_div_ops(ops: &[TapeDivOp]) -> &[PodTapeDivOp] {
+    // SAFETY: `PodTapeDivOp` is `#[repr(transparent)]` over `TapeDivOp`.
+    unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<PodTapeDivOp>(), ops.len()) }
+}
+
+#[inline]
+fn pod_fma_ops(ops: &[TapeFmaOp]) -> &[PodTapeFmaOp] {
+    // SAFETY: `PodTapeFmaOp` is `#[repr(transparent)]` over `TapeFmaOp`.
+    unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<PodTapeFmaOp>(), ops.len()) }
+}
+
+#[inline]
+fn pod_tri_ops(ops: &[TapeTriOp]) -> &[PodTapeTriOp] {
+    // SAFETY: `PodTapeTriOp` is `#[repr(transparent)]` over `TapeTriOp`.
+    unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<PodTapeTriOp>(), ops.len()) }
+}
 
 /// Uniform dispatch descriptor bound at `[[buffer(11)]]` (`fp32`) or `[[buffer(13)]]` (`ds`).
 #[repr(C)]
@@ -378,7 +410,7 @@ struct UploadedMetalTape {
 ///
 /// Uploads the compiled elimination and triangular-solve bytecode once into `SharedMetalBuffer`s
 /// when Metal is available, and falls back transparently to CPU 8-wide SoA SIMD execution on
-/// non-Apple platforms, headless VMs, or when `GEMMSTONE_DISABLE_METAL=1` is set.
+/// non-Apple platforms, headless VMs, or when `CAULDRUN_DISABLE_METAL=1` is set.
 pub struct BatchedTapedLu {
     tape: BatchRefactorTape,
     gpu: Option<UploadedMetalTape>,
@@ -408,12 +440,12 @@ impl BatchedTapedLu {
         let pipes = batched_lu_pipelines(ctx)?;
         let diag_slots = ctx.upload_shared(tape.diag_slots())?;
         let div_ptr = ctx.upload_shared(tape.div_ptr())?;
-        let div_ops = ctx.upload_shared(tape.div_ops())?;
+        let div_ops = ctx.upload_shared(pod_div_ops(tape.div_ops()))?;
         let fma_ptr = ctx.upload_shared(tape.fma_ptr())?;
-        let fma_ops = ctx.upload_shared(tape.fma_ops())?;
-        let fwd_ops = ctx.upload_shared(tape.fwd_ops())?;
+        let fma_ops = ctx.upload_shared(pod_fma_ops(tape.fma_ops()))?;
+        let fwd_ops = ctx.upload_shared(pod_tri_ops(tape.fwd_ops()))?;
         let back_ptr = ctx.upload_shared(tape.back_ptr())?;
-        let back_ops = ctx.upload_shared(tape.back_ops())?;
+        let back_ops = ctx.upload_shared(pod_tri_ops(tape.back_ops()))?;
         Ok(UploadedMetalTape {
             ctx,
             pipes,
@@ -632,6 +664,12 @@ impl BatchedTapedLu {
     /// Factor and solve `batch_size` systems directly in caller-owned `FP32` Unified-Memory SoA
     /// buffers (`slots_hi[slot * stride + lane]`, `rhs_hi[piv_row * stride + lane]`,
     /// `status_out[lane] ∈ {0, 1}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     pub fn factor_and_solve_buffers_f32(
         &self,
         slots_hi: &mut SharedMetalBuffer,
@@ -653,6 +691,12 @@ impl BatchedTapedLu {
     }
 
     /// Factor `batch_size` systems in place inside caller-owned `FP32` Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     pub fn factor_buffers_f32(
         &self,
         slots_hi: &mut SharedMetalBuffer,
@@ -674,6 +718,12 @@ impl BatchedTapedLu {
     }
 
     /// Solve `batch_size` systems using already-factored `FP32` Unified-Memory `slots_hi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     pub fn solve_buffers_f32(
         &self,
         slots_hi: &mut SharedMetalBuffer,
@@ -696,6 +746,12 @@ impl BatchedTapedLu {
 
     /// Factor and solve `batch_size` systems directly in caller-owned double-single (`ds_float2`)
     /// Unified-Memory SoA buffers (`(slots_hi, slots_lo)` and `(rhs_hi, rhs_lo)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_buffers_ds(
         &self,
@@ -723,6 +779,12 @@ impl BatchedTapedLu {
 
     /// Factor `batch_size` systems in place inside caller-owned double-single Unified-Memory
     /// buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_buffers_ds(
         &self,
@@ -749,6 +811,12 @@ impl BatchedTapedLu {
     }
 
     /// Solve `batch_size` systems using already-factored double-single Unified-Memory buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::Unavailable`] if Metal is unavailable, [`MetalError::InvalidArgument`]
+    /// if `batch_size`, `stride`, `min_pivot`, or buffer capacities are invalid, or [`MetalError`]
+    /// if GPU command execution fails.
     #[allow(clippy::too_many_arguments)]
     pub fn solve_buffers_ds(
         &self,
@@ -778,6 +846,13 @@ impl BatchedTapedLu {
     /// (`slots[slot * stride + lane]`, `rhs_piv[piv_row * stride + lane]`), running on Metal GPU
     /// in the requested `precision` (`Fp32` or `DoubleSingle`) when available, and falling back
     /// seamlessly to CPU `BatchRefactorTape::factor_and_solve_pivoted_soa` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::OutOfRange`] on size overflow, or [`SolveError::DimensionMismatch`] if
+    /// `stride < batch_size`, `ok_lanes.len() < batch_size`, `slots` is shorter than
+    /// `tape.num_slots() * stride`, or `rhs_piv` is shorter than `tape.nrows() * stride`.
     #[allow(clippy::too_many_arguments)]
     pub fn factor_and_solve_pivoted_f64(
         &self,

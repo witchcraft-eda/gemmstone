@@ -4,7 +4,7 @@
 //! - Nested parallel AC frequency sweep via `Executor::fission_for_each` with zero oversubscription
 use gemmstone_core::Magnitude;
 
-use gemmstone_scheduler::ThreadPool;
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_sparse::{
     Accum, Complex, CompressedMat, ConjTrans, Coo, Executor, LuOptions, MemBuffer, MemStack,
     Ordering, RefactorStatus, SparseLu, SymbolicLu, VectorView, VectorViewMut,

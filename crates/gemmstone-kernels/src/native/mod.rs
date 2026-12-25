@@ -217,9 +217,6 @@ macro_rules! scalar {
                 }
                 #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
                 {
-                    if rows < $mr / 2 || cols < $nr / 2 || depth < 16 || !sme::available($double) {
-                        return port;
-                    }
                     fn for_orient(m: usize, k: usize, n: usize) -> StackReq {
                         let wide_req = <$ty as NativeScalar>::wide_scratch_req(m, k, n);
                         let direct_req = {
@@ -257,6 +254,11 @@ macro_rules! scalar {
                             ));
                         wide_req.or(direct_req).or(run_req)
                     }
+
+                    if rows < $mr / 2 || cols < $nr / 2 || depth < 16 || !sme::available($double) {
+                        return port;
+                    }
+
                     port.or(for_orient(rows, depth, cols))
                         .or(for_orient(cols, depth, rows))
                 }
@@ -280,18 +282,6 @@ macro_rules! scalar {
                 }
                 #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
                 {
-                    if !left.layout().is_non_negative_strides()
-                        || !right.layout().is_non_negative_strides()
-                        || !output.layout().is_non_negative_strides()
-                        || !alpha.is_finite()
-                        || left.nrows() < $mr / 2
-                        || right.ncols() < $nr / 2
-                        || left.ncols() < 16
-                        || !sme::available($double)
-                    {
-                        return false;
-                    }
-
                     fn run_req(kc: usize, nb: usize, mb: usize) -> StackReq {
                         StackReq::new_aligned::<[$ty; $mr]>(kc * mb, LANE_ALIGN)
                             .and(StackReq::new_aligned::<[$ty; $nr]>(kc * nb, LANE_ALIGN))
@@ -780,6 +770,18 @@ macro_rules! scalar {
                             (128, 256 / $nr, 8)
                         };
                         run(left, right, output, a, b, accum, alpha, kc, nb, mb, stack)
+                    }
+
+                    if !left.layout().is_non_negative_strides()
+                        || !right.layout().is_non_negative_strides()
+                        || !output.layout().is_non_negative_strides()
+                        || !alpha.is_finite()
+                        || left.nrows() < $mr / 2
+                        || right.ncols() < $nr / 2
+                        || left.ncols() < 16
+                        || !sme::available($double)
+                    {
+                        return false;
                     }
 
                     if output.strides().0 == 1 {

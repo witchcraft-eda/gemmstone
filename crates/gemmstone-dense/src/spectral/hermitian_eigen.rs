@@ -27,9 +27,6 @@ use gemmstone_kernels::{Accum, HerkTrans, her2k, her2k_scratch_req};
 const HERM_BLOCK: usize = 32;
 const HERM_BLOCK_THRESHOLD: usize = 64;
 
-/// Backwards-compatible alias for [`HermitianEigen`].
-pub type SymEigen<T> = HermitianEigen<T>;
-
 /// Real symmetric / complex Hermitian eigendecomposition `A = V Λ Vᴴ`
 /// (`T: KernelScalar`, supporting `f32`, `f64`, `Complex<f32>`, and `Complex<f64>`).
 ///
@@ -78,6 +75,11 @@ impl<T: KernelScalar> HermitianEigen<T> {
 
     /// Compute the symmetric / Hermitian eigendecomposition of `mat`, reading only `side`,
     /// with internally managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, contains non-finite entries or non-real
+    /// diagonal entries, allocation fails, scaling overflows, or the eigensolver fails to
+    /// converge.
     pub fn new(mat: MatrixView<'_, T>, side: Side) -> Result<Self, SolveError> {
         Self::compute(mat, side, Executor::Seq, &mut crate::owned::scratch())
     }
@@ -86,6 +88,11 @@ impl<T: KernelScalar> HermitianEigen<T> {
     ///
     /// Eigenvalues are returned in ascending order; column `j` of [`Self::eigenvectors`]
     /// is the unit eigenvector corresponding to `self.eigenvalues()[j]`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, contains non-finite entries or non-real
+    /// diagonal entries, scratch is insufficient, allocation fails, execution is cancelled, or
+    /// the tridiagonal QR iteration fails to converge.
     pub fn compute<'s>(
         mat: MatrixView<'_, T>,
         side: Side,
@@ -806,6 +813,10 @@ impl<T: KernelScalar> HermitianEigen<T> {
 
     /// Reconstruct the nearest symmetric/Hermitian matrix `V diag(max(λ_k, min_eig)) Vᴴ`
     /// with eigenvalues clamped below at `min_eig`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::InvalidOption`] if `min_eig` is non-finite, or
+    /// [`SolveError::OutOfRange`] if any reconstructed entry overflows.
     pub fn reconstruct_clamped(&self, min_eig: T::Real) -> Result<Mat<T>, SolveError> {
         if !min_eig.is_finite() {
             return Err(SolveError::InvalidOption {
@@ -840,6 +851,10 @@ impl<T: KernelScalar> HermitianEigen<T> {
 
     /// Project a symmetric/Hermitian matrix `mat` (reading only `side`) onto the positive
     /// semi-definite cone `{ X = Xᴴ : λ_min(X) >= min_eig }` in Frobenius and spectral norm.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `min_eig` is negative or non-finite, eigendecomposition fails,
+    /// or reconstruction overflows.
     pub fn project_psd(
         mat: MatrixView<'_, T>,
         side: Side,
@@ -855,6 +870,10 @@ impl<T: KernelScalar> HermitianEigen<T> {
     }
 
     /// Executor- and scratch-aware counterpart of [`Self::project_psd`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `min_eig` is negative or non-finite, [`Self::compute`] fails, or
+    /// [`Self::reconstruct_clamped`] overflows.
     pub fn project_psd_with_scratch<'s>(
         mat: MatrixView<'_, T>,
         side: Side,
@@ -955,6 +974,11 @@ impl<T: KernelScalar> HermitianEigenWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, contains non-finite entries or non-real
+    /// diagonal entries, scratch is insufficient, allocation fails, execution is cancelled, or
+    /// the eigensolver fails to converge.
     pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
@@ -999,12 +1023,22 @@ impl<T: KernelScalar> GeneralizedHermitianEigen<T> {
 
     /// Solve `A x = λ B x` for Hermitian `A` and positive-definite `B` (reading only `side` of
     /// both matrices) with internally managed scratch on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite or have non-real diagonals, `b` is not positive definite, or the reduced
+    /// eigensolve fails.
     pub fn new(a: MatrixView<'_, T>, b: MatrixView<'_, T>, side: Side) -> Result<Self, SolveError> {
         Self::compute(a, b, side, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Solve `A x = λ B x` for Hermitian `A` and positive-definite `B` (reading only `side` of
     /// both matrices), returning ascending real eigenvalues and `B`-orthonormal eigenvectors `V`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` or `b` is non-square, dimensions differ, inputs are
+    /// non-finite or have non-real diagonals, `b` is not positive definite, scratch is
+    /// insufficient, execution is cancelled, or the reduced eigensolve or triangular solve fails.
     pub fn compute<'s>(
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,

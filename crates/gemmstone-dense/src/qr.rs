@@ -104,6 +104,11 @@ impl<T: KernelScalar> Qr<T> {
     }
 
     /// Factorize `mat` (`m ≥ n`) into an owned [`Qr<T>`] without retaining a clone of `mat`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
+    /// scratch is insufficient, allocation fails, a Householder reflection fails, or execution is
+    /// cancelled.
     pub fn factor<'s>(
         mat: MatrixView<'_, T>,
         exec: Executor<'_>,
@@ -134,6 +139,11 @@ impl<T: KernelScalar> Qr<T> {
 
     /// Factorize `mat` (`m ≥ n`) in place with **zero heap allocations**.
     /// Fixed scratch can be empty. In that case the unblocked algorithm runs.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` has fewer rows than columns, `tau.len() != mat.ncols()`,
+    /// `mat` contains non-finite entries, a Householder reflection fails, or execution is
+    /// cancelled.
     pub fn factor_in_place<'s>(
         mat: MatrixViewMut<'_, T>,
         tau: &mut [T],
@@ -208,6 +218,10 @@ impl<T: KernelScalar> Qr<T> {
     }
 
     /// Apply `Q^H` from the left in place (`rhs <- Q^H * rhs`) with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows() != self.nrows()`, scratch is insufficient, applying
+    /// the reflectors fails, or execution is cancelled.
     pub fn apply_q_conj_trans_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -227,6 +241,10 @@ impl<T: KernelScalar> Qr<T> {
     }
 
     /// Apply `Q` from the left in place (`rhs <- Q * rhs`) with **zero heap allocations**.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs.nrows() != self.nrows()`, scratch is insufficient, applying
+    /// the reflectors fails, or execution is cancelled.
     pub fn apply_q_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -252,6 +270,11 @@ impl<T: KernelScalar> Qr<T> {
     /// On success, the top `n × nrhs` rows of `rhs` contain the least-squares solution `X`,
     /// and the remaining `(m - n) × nrhs` rows contain the orthogonal residual components
     /// (whose Frobenius norm equals `‖A X − B‖_F`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
+    /// numerically rank-deficient, scratch is insufficient, the triangular solve fails, or
+    /// execution is cancelled.
     pub fn solve_least_squares_in_place<'s>(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -275,6 +298,11 @@ impl<T: KernelScalar> Qr<T> {
     /// Solve the full-rank linear least-squares problem `min_X ‖A X − B‖_F` (`m >= n`)
     /// from `rhs` (`m × nrhs`) into caller-supplied `sol` (`n × nrhs`).
     /// See [`Qr::rank_scratch_req`] for singular inputs.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` or `sol` dimensions mismatch, `rhs` contains non-finite
+    /// entries, the factor is numerically rank-deficient, scratch is insufficient, the triangular
+    /// solve fails, or execution is cancelled.
     pub fn solve_least_squares_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -307,6 +335,11 @@ impl<T: KernelScalar> Qr<T> {
 
     /// Solve the full-rank linear least-squares problem `min_X ‖A X − B‖_F` (`m >= n`)
     /// and return the owned `n × nrhs` solution matrix `X`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
+    /// rank-deficient, allocation fails, scratch is insufficient, execution is cancelled, or the
+    /// solve fails.
     pub fn solve_least_squares<'s>(
         &self,
         rhs: MatrixView<'_, T>,
@@ -323,18 +356,30 @@ impl<T: KernelScalar> Qr<T> {
     }
 
     /// Factorize `mat` (`m ≥ n`) with internally managed scratch memory on [`Executor::Seq`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
+    /// allocation fails, or a Householder reflection fails.
     pub fn new(mat: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::factor(mat, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Solve the full-rank linear least-squares problem `min_X ‖A X − rhs‖_F`
     /// and return the owned `n × nrhs` solution matrix.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched rows or non-finite entries, the factor is
+    /// rank-deficient, allocation fails, or the triangular solve fails.
     pub fn solve(&self, rhs: MatrixView<'_, T>) -> Result<Mat<T>, SolveError> {
         self.solve_least_squares(rhs, Executor::Seq, &mut crate::owned::scratch())
     }
 
     /// Solve the full-rank linear least-squares problem `min_x ‖A x − rhs‖₂`
     /// and return the owned length-`n` solution column vector.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` has mismatched length or non-finite entries, the factor is
+    /// rank-deficient, allocation fails, or the triangular solve fails.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         let (m, n) = self.shape();
         crate::owned::check_rhs(m, (rhs.len(), 1))?;
@@ -391,6 +436,11 @@ fn deficient_rank<T: KernelScalar>(
 
 /// Solve `min_X ‖A X − B‖_F` directly from caller-owned QR factors (`factors`, `tau`).
 /// See [`Qr::rank_scratch_req`] for singular inputs.
+///
+/// # Errors
+/// Returns [`SolveError`] if `factors` has fewer rows than columns, `tau` or `rhs` dimensions
+/// mismatch, any input contains non-finite entries, the factor is rank-deficient, `stack` is
+/// insufficient, the triangular solve fails, or execution is cancelled.
 pub fn solve_least_squares_raw<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     tau: &[T],
@@ -679,6 +729,11 @@ impl<T: KernelScalar> QrWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` has fewer rows than columns, contains non-finite entries,
+    /// scratch is insufficient, allocation fails, a Householder reflection fails, or execution is
+    /// cancelled.
     pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,

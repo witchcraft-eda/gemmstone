@@ -104,6 +104,10 @@ impl<R: KernelReal> LsqrOptions<R> {
     }
 
     /// Validate all option fields before allocating scratch or starting iteration.
+    ///
+    /// # Errors
+    /// Returns [`SolveError::InvalidOption`] if `atol`, `btol`, `conlim`, or `damp` is negative
+    /// or non-finite.
     pub fn validate(&self) -> Result<(), SolveError> {
         for (name, value) in [
             ("atol", self.atol),
@@ -170,6 +174,10 @@ impl<R: KernelReal> LsqrOutcome<R> {
     }
 
     /// Require convergence, converting an unconverged outcome into [`NonConvergence`].
+    ///
+    /// # Errors
+    /// Returns [`NonConvergence`] with the termination reason, iteration count, and final residual
+    /// norm if the solve did not converge.
     #[inline]
     pub fn ensure_converged(self) -> Result<(), NonConvergence<R>> {
         if self.converged {
@@ -352,6 +360,10 @@ impl Lsqr {
     ///
     /// Overwrites `x` starting from zero so underdetermined systems produce the minimum-norm
     /// solution and damped systems minimize `||A x - b||_2^2 + damp^2 ||x||_2^2`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` or `x` has mismatched length, `options` are invalid,
+    /// scratch is insufficient, execution is cancelled, or `op.apply` / `op.apply_trans` fails.
     pub fn solve_in_place<'s, T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -602,6 +614,9 @@ impl Lsqr {
 
     /// Solve in place using a borrowed [`ExecContext`] (e.g. `&mut SolveWorkspace`,
     /// `&mut MemBuffer`, `&mut MemStack`, or `(exec, scratch)`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_with_context<'c, T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -614,6 +629,10 @@ impl Lsqr {
     }
 
     /// Allocate the solution vector and return both the final iterate and [`LsqrOutcome`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if allocating the solution vector fails or under the same conditions
+    /// as [`Self::solve_in_place`].
     pub fn solve_with_outcome<T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -627,6 +646,10 @@ impl Lsqr {
     }
 
     /// Allocate the solution vector and require convergence, returning [`KrylovError`] otherwise.
+    ///
+    /// # Errors
+    /// Returns [`KrylovError::Solve`] if allocation, validation, cancellation, or operator
+    /// application fails, or [`KrylovError::NotConverged`] if the iteration does not converge.
     pub fn solve<T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -664,6 +687,10 @@ impl Lsmr {
     ///
     /// Overwrites `x` starting from zero so underdetermined systems produce the minimum-norm
     /// solution and damped systems minimize `||A x - b||_2^2 + damp^2 ||x||_2^2`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `rhs` or `x` has mismatched length, `options` are invalid,
+    /// scratch is insufficient, execution is cancelled, or `op.apply` / `op.apply_trans` fails.
     pub fn solve_in_place<'s, T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -978,6 +1005,9 @@ impl Lsmr {
 
     /// Solve in place using a borrowed [`ExecContext`] (e.g. `&mut SolveWorkspace`,
     /// `&mut MemBuffer`, `&mut MemStack`, or `(exec, scratch)`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] under the same conditions as [`Self::solve_in_place`].
     pub fn solve_with_context<'c, T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -990,6 +1020,10 @@ impl Lsmr {
     }
 
     /// Allocate the solution vector and return both the final iterate and [`LsqrOutcome`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if allocating the solution vector fails or under the same conditions
+    /// as [`Self::solve_in_place`].
     pub fn solve_with_outcome<T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,
@@ -1003,6 +1037,10 @@ impl Lsmr {
     }
 
     /// Allocate the solution vector and require convergence, returning [`KrylovError`] otherwise.
+    ///
+    /// # Errors
+    /// Returns [`KrylovError::Solve`] if allocation, validation, cancellation, or operator
+    /// application fails, or [`KrylovError::NotConverged`] if the iteration does not converge.
     pub fn solve<T: KernelScalar, A: LinOp<T> + ?Sized>(
         op: &A,
         rhs: VectorView<'_, T>,

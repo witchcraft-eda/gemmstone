@@ -1039,7 +1039,7 @@ mod tests {
                     alpha,
                     Executor::Seq,
                     GemmDispatchOptions {
-                        backend: GemmBackendPolicy::ForcePortableNeon,
+                        backend: GemmBackendPolicy::ForceVector,
                         ..Default::default()
                     },
                     MemStack::new(&mut buf),
@@ -1080,7 +1080,7 @@ mod tests {
                 1.25_f32,
                 Executor::Seq,
                 GemmDispatchOptions {
-                    backend: GemmBackendPolicy::ForcePortableNeon,
+                    backend: GemmBackendPolicy::ForceVector,
                     ..Default::default()
                 },
                 MemStack::new(&mut fbuf),
@@ -1124,7 +1124,7 @@ mod tests {
                 Complex::from_cartesian(1.0, -0.5),
                 Executor::Seq,
                 GemmDispatchOptions {
-                    backend: GemmBackendPolicy::ForcePortableNeon,
+                    backend: GemmBackendPolicy::ForceVector,
                     ..Default::default()
                 },
                 MemStack::new(&mut cbuf),

@@ -1,14 +1,14 @@
 //! Verification for uniform `Schur<T: KernelScalar>` (`f32`, `f64`, `Complex<f32>`, `Complex<f64>`)
 //! and Level-3 blocked `GEMM` (`SME2` + `Executor`) panel reductions (`n >= 64`) across
 //! `HermitianEigen`, `Svd`, `Schur`, and `ColPivQr`.
+use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::Zero;
 use gemmstone_dense::{
     ColPivQr, Complex, Elementary, Executor, Float, GemmScalar, GeneralizedSchur, HermitianEigen,
-    KernelScalar, Mat, MatrixView, MemBuffer, MemStack, RealSchur, Schur, Side, Svd, SvdJob,
+    KernelScalar, Mat, MatrixView, MemBuffer, MemStack, Schur, Side, Svd, SvdJob,
 };
-use gemmstone_scheduler::ThreadPool;
 
 fn frob_norm<T: KernelScalar>(a: MatrixView<'_, T>) -> T::Real {
     let (m, n) = a.shape();
@@ -120,7 +120,7 @@ fn verify_schur_invariants<T: SchurTestScalar>(
     let schur = Schur::compute(a, exec, MemStack::new(&mut buf)).unwrap();
     assert_eq!(schur.nrows(), n);
 
-    let vec_eigs = schur.complex_eigenvalues();
+    let vec_eigs = schur.eigenvalues();
     assert_eq!(vec_eigs.len(), n);
     assert_eq!(schur.eigenvalues_iter().len(), n);
     let iter_eigs: Vec<_> = schur.eigenvalues_iter().collect();
@@ -209,7 +209,7 @@ fn run_schur_all_types<T: SchurTestScalar>(exec: Executor<'_>) {
         cyc[(i, (i + 1) % n_cyc)] = T::ONE;
     }
     let sch_cyc = verify_schur_invariants(cyc.view(), exec);
-    for ev in sch_cyc.complex_eigenvalues() {
+    for ev in sch_cyc.eigenvalues() {
         assert!(
             (ev.re.hypot(ev.im) - T::Real::from_f64(1.0)).abs() < T::tol(),
             "root of unity magnitude drift: {ev:?}"
@@ -227,8 +227,7 @@ fn uniform_schur_real_and_complex_small_and_blocked() {
     run_schur_all_types::<Complex<f32>>(exec);
     run_schur_all_types::<Complex<f64>>(exec);
 
-    // Verify `RealSchur<Complex<f64>>` alias works identically to `Schur<Complex<f64>>`,
-    // and complex Schur eigenvalues match `GeneralizedSchur` with `B = I` + extreme scales!
+    // Verify complex `Schur<Complex<f64>>` eigenvalues match `GeneralizedSchur` with `B = I` + extreme scales!
     let n = 10usize;
     let target_eigs = [
         Complex::from_cartesian(-3.5_f64, 1.25),
@@ -268,8 +267,8 @@ fn uniform_schur_real_and_complex_small_and_blocked() {
         uh_mat.view(),
     );
 
-    let sch_known: RealSchur<Complex<f64>> = verify_schur_invariants(a_known.view(), exec);
-    let mut got_eigs = sch_known.complex_eigenvalues();
+    let sch_known: Schur<Complex<f64>> = verify_schur_invariants(a_known.view(), exec);
+    let mut got_eigs = sch_known.eigenvalues();
     let mut exp_eigs = target_eigs.to_vec();
     let cmp = |a: &Complex<f64>, b: &Complex<f64>| {
         if (a.re - b.re).abs() > 1e-6 {

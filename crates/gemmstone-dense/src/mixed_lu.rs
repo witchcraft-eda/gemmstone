@@ -125,7 +125,7 @@ impl MixedPrecisionScalar for f64 {
 
     #[inline]
     fn default_min_dim(exec: Executor<'_>) -> usize {
-        exec.kernel_thresholds().mixed_prec_real_min_dim
+        gemmstone_core::KernelThresholds::for_executor(exec).mixed_prec_real_min_dim
     }
 
     #[inline]
@@ -144,7 +144,7 @@ impl MixedPrecisionScalar for Complex<f64> {
 
     #[inline]
     fn default_min_dim(exec: Executor<'_>) -> usize {
-        exec.kernel_thresholds().mixed_prec_complex_min_dim
+        gemmstone_core::KernelThresholds::for_executor(exec).mixed_prec_complex_min_dim
     }
 
     #[inline]
@@ -489,6 +489,10 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     }
 
     /// One-shot mixed-precision factorization with the default Ruiz sweep budget (`5`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, demotion underflows
+    /// into singularity ([`SolveError::OutOfRange`]), or allocation fails.
     pub fn new(a: MatrixView<'_, T>) -> Result<Self, SolveError> {
         Self::factor(
             a,
@@ -499,6 +503,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     }
 
     /// Equilibrate `a` in `FP64` via multi-pass Ruiz scaling and factor `A_hat` in `FP32` (`SME2`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, demotion underflows
+    /// into singularity ([`SolveError::OutOfRange`]), scratch is insufficient, allocation fails,
+    /// or execution is cancelled.
     pub fn factor<'s>(
         a: MatrixView<'_, T>,
         ruiz_sweeps: usize,
@@ -573,6 +582,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     /// Solve `A * x = b` using this equilibrated `FP32` factorization + `FP64` iterative refinement
     /// and automatic `GMRES-IR` escalation (`FP64` right-preconditioned FGMRES via [`FlexibleArnoldiCycle`]).
     /// Supply [`Self::solve_scratch_req`] to avoid a temporary allocation.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `original`, `rhs`, or `sol` dimensions mismatch, `options` are
+    /// invalid, inputs are non-finite, scratch is insufficient, execution is cancelled, or the
+    /// final backward error fails to meet the target tolerance ([`SolveError::Inaccurate`]).
     pub fn solve_with_original<'s>(
         &self,
         original: MatrixView<'_, T>,
@@ -823,6 +837,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
 
     /// One-shot Ruiz-equilibrated `FP32 -> FP64` dense solve with automatic `GMRES-IR` escalation
     /// and guaranteed `FP64` fallback (`componentwise_backward_error <= 64 * n * f64::EPSILON`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, `rhs` or `sol` length
+    /// mismatches, scratch is insufficient, execution is cancelled, or even the `FP64` fallback
+    /// fails to meet the target backward error ([`SolveError::Inaccurate`]).
     pub fn solve_equilibrated<'s>(
         a: MatrixView<'_, T>,
         rhs: VectorView<'_, T>,
@@ -834,6 +853,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     }
 
     /// Configurable one-shot Ruiz-equilibrated mixed-precision solve.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, `rhs` or `sol` length
+    /// mismatches, `options` are invalid, scratch is insufficient, execution is cancelled, or the
+    /// final backward error exceeds the target tolerance ([`SolveError::Inaccurate`]).
     pub fn solve_equilibrated_with_options<'s>(
         a: MatrixView<'_, T>,
         rhs: VectorView<'_, T>,
@@ -936,6 +960,11 @@ impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, demotion underflows
+    /// into singularity ([`SolveError::OutOfRange`]), scratch is insufficient, allocation fails,
+    /// or execution is cancelled.
     pub fn factor<'c>(
         &mut self,
         a: MatrixView<'_, T>,

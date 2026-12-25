@@ -165,6 +165,11 @@ impl SpdSolverOptions {
     }
 
     /// Validate all nested option blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if any setting in `iterative`, `amg`, or `ic0` is
+    /// invalid.
     pub fn validate(&self) -> Result<(), SolveError> {
         self.iterative.validate_tolerances()?;
         self.amg.validate()?;
@@ -203,6 +208,11 @@ impl SpdSolveReport {
     }
 
     /// Return `Err(NonConvergence)` if an iterative backend failed to reach tolerance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NonConvergence`] with the termination reason, iteration count, and final residual
+    /// if an iterative backend did not converge.
     #[inline]
     pub fn ensure_converged(self) -> Result<(), NonConvergence<f64>> {
         match self.outcome {
@@ -248,6 +258,14 @@ impl<I: SparseIndex> std::fmt::Debug for SpdSolver<'_, I> {
 impl<'a, I: SparseIndex> SpdSolver<'a, I> {
     /// Validate `mat`, select the concrete backend according to `options`, and prepare reusable
     /// factorization / preconditioner storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `options` is invalid, [`SolveError::NonSquare`] if
+    /// `mat` is not square, or propagates [`SolveError`] from the chosen backend's validation,
+    /// symbolic analysis, factorization, or preconditioner setup (such as [`SolveError::NonFinite`],
+    /// [`SolveError::NotHermitian`], [`SolveError::not_positive_definite`],
+    /// [`SolveError::OutOfRange`], or [`SolveError::Structure`]).
     pub fn prepare(
         mat: CompressedView<'a, f64, I>,
         options: SpdSolverOptions,
@@ -325,6 +343,13 @@ impl<'a, I: SparseIndex> SpdSolver<'a, I> {
 
     /// Solve `A x = rhs` in place using `x` as the initial guess for iterative backends (and
     /// overwriting `x` for direct Cholesky), using `exec` for parallelism and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs` or `x` does not have length [`Self::dim`], or
+    /// propagates [`SolveError`] from the active backend (such as numeric failure in Cholesky
+    /// substitution or lazy preconditioner construction).
     pub fn solve_with_executor(
         &mut self,
         rhs: VectorView<'_, f64>,
@@ -381,6 +406,11 @@ impl<'a, I: SparseIndex> SpdSolver<'a, I> {
     }
 
     /// Sequential counterpart of [`Self::solve_with_executor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` does not have length
+    /// [`Self::dim`], or propagates [`SolveError`] from the active backend.
     #[inline]
     pub fn solve_in_place(
         &mut self,
@@ -391,6 +421,11 @@ impl<'a, I: SparseIndex> SpdSolver<'a, I> {
     }
 
     /// Slice convenience wrapper around [`Self::solve_in_place`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` or `x.len()` does not match
+    /// [`Self::dim`], or propagates [`SolveError`] from the active backend.
     #[inline]
     pub fn solve_slices(
         &mut self,
@@ -401,6 +436,11 @@ impl<'a, I: SparseIndex> SpdSolver<'a, I> {
     }
 
     /// Allocate a zero-initialized solution vector `x`, solve `A x = rhs`, and return `(x, report)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` does not match [`Self::dim`], or
+    /// propagates [`SolveError`] from the active backend.
     pub fn solve(&mut self, rhs: &[f64]) -> Result<(Vec<f64>, SpdSolveReport), SolveError> {
         if rhs.len() != self.dim {
             return Err(SolveError::DimensionMismatch {

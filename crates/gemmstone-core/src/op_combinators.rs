@@ -558,7 +558,11 @@ pub struct ShiftedOp<T: KernelScalar, A> {
 }
 
 impl<T: KernelScalar, A: LinOp<T>> ShiftedOp<T, A> {
-    /// Construct `op + shift * I`, returning [`SolveError::NonSquare`] if `op` is rectangular.
+    /// Construct `op + shift * I`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `op.nrows() != op.ncols()`.
     #[inline]
     pub fn try_new(op: A, shift: T) -> Result<Self, SolveError> {
         if op.nrows() != op.ncols() {
@@ -568,8 +572,11 @@ impl<T: KernelScalar, A: LinOp<T>> ShiftedOp<T, A> {
         Ok(Self { op, shift })
     }
 
-    /// Construct `op - sigma * I` (shift-invert convention), returning [`SolveError::NonSquare`]
-    /// if `op` is rectangular.
+    /// Construct `op - sigma * I` (shift-invert convention).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `op.nrows() != op.ncols()`.
     #[inline]
     pub fn try_sub_shift(op: A, sigma: T) -> Result<Self, SolveError> {
         Self::try_new(op, -sigma)
@@ -668,18 +675,30 @@ pub struct SumOp<T: KernelScalar, A, B> {
 
 impl<T: KernelScalar, A: LinOp<T>, B: LinOp<T>> SumOp<T, A, B> {
     /// Construct `left + right`, validating identical dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `left` and `right` have different shapes.
     #[inline]
     pub fn try_new(left: A, right: B) -> Result<Self, SolveError> {
         Self::try_weighted(left, T::ONE, right)
     }
 
     /// Construct `left - right`, validating identical dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `left` and `right` have different shapes.
     #[inline]
     pub fn try_sub(left: A, right: B) -> Result<Self, SolveError> {
         Self::try_weighted(left, -T::ONE, right)
     }
 
     /// Construct `left + beta * right`, validating identical dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `left` and `right` have different shapes.
     #[inline]
     pub fn try_weighted(left: A, beta: T, right: B) -> Result<Self, SolveError> {
         if left.nrows() != right.nrows() || left.ncols() != right.ncols() {
@@ -773,6 +792,10 @@ pub struct ComposedOp<T: KernelScalar, A, B> {
 
 impl<T: KernelScalar, A: LinOp<T>, B: LinOp<T>> ComposedOp<T, A, B> {
     /// Construct `outer * inner`, validating `outer.ncols() == inner.nrows()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `outer.ncols() != inner.nrows()`.
     #[inline]
     pub fn try_new(outer: A, inner: B) -> Result<Self, SolveError> {
         if outer.ncols() != inner.nrows() {
@@ -1033,6 +1056,12 @@ impl<T: KernelScalar, A: LinOp<T>, B: LinOp<T>, C: LinOp<T>, D: LinOp<T>>
     Block2x2Op<T, A, B, C, D>
 {
     /// Construct `[[a, b], [c, d]]`, validating matching row and column partition sizes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if block row counts (`a.nrows() != b.nrows()` or
+    /// `c.nrows() != d.nrows()`) or column counts (`a.ncols() != c.ncols()` or
+    /// `b.ncols() != d.ncols()`) disagree.
     pub fn try_new(a: A, b: B, c: C, d: D) -> Result<Self, SolveError> {
         if a.nrows() != b.nrows() {
             return Err(SolveError::DimensionMismatch {
@@ -1243,6 +1272,10 @@ impl<T: KernelScalar, P1: Preconditioner<T>, P2: Preconditioner<T>>
     AdditivePreconditioner<T, P1, P2>
 {
     /// Construct `first + second`, validating equal dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `first.dim() != second.dim()`.
     #[inline]
     pub fn try_new(first: P1, second: P2) -> Result<Self, SolveError> {
         if first.dim() != second.dim() {
@@ -1335,6 +1368,10 @@ impl<T: KernelScalar, P1: Preconditioner<T>, P2: Preconditioner<T>>
     CompositePreconditioner<T, P1, P2>
 {
     /// Construct `second ∘ first`, validating equal dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `first.dim() != second.dim()`.
     #[inline]
     pub fn try_new(first: P1, second: P2) -> Result<Self, SolveError> {
         if first.dim() != second.dim() {

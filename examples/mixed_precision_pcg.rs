@@ -7,7 +7,7 @@
 //! cargo run --example mixed_precision_pcg
 //! ```
 
-use gemmstone::execution::{HardwareTopology, SchedulerPolicy};
+use cauldrun_scheduler::{HardwareTopology, SchedulerPolicy};
 use gemmstone::iterative::IterativeOptions;
 use gemmstone::sparse::{Coo, MixedPcg, MixedPcgPreconditioner};
 use gemmstone::{VectorView, VectorViewMut};

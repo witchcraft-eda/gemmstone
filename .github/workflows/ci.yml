@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '0 4 * * 0'
   workflow_dispatch:
 
 jobs:
@@ -17,35 +19,27 @@ jobs:
       - uses: ./.github/actions/checkout-broomstick
         with:
           broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: ./.github/actions/checkout-cauldrun
+        with:
+          cauldrun-ref: ${{ vars.CAULDRUN_REF }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: python3 -m unittest discover -s scripts
       - name: Check formatting of all gemmstone workspace crates
-        run: >
-          cargo fmt --check
-          -p gemmstone
-          -p gemmstone-core
-          -p gemmstone-fixed
-          -p gemmstone-matrix
-          -p gemmstone-kernels
-          -p gemmstone-dense
-          -p gemmstone-krylov
-          -p gemmstone-sparse
-          -p gemmstone-scheduler
-          -p gemmstone-metal
+        run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Run workspace tests (default CPU features including the scheduler)
+      - name: Run workspace tests (default CPU features)
         run: cargo test --workspace
       - name: Run workspace tests (all features including serde and Metal)
         run: cargo test --workspace --all-features
-      - name: Test pure-CPU multi-threaded mode (zero Metal)
-        run: cargo test -p gemmstone --no-default-features --features "dense,sparse,scheduler"
-      - name: Test minimal single-threaded dense mode (without the scheduler or Metal)
+      - name: Test pure-CPU dense + sparse mode (zero Metal)
+        run: cargo test -p gemmstone --no-default-features --features "dense,sparse"
+      - name: Test minimal single-threaded dense mode (without Metal)
         run: cargo test -p gemmstone --no-default-features --features "dense"
-      - name: Test Metal disable fallback via GEMMSTONE_DISABLE_METAL=1
+      - name: Test Metal disable fallback via CAULDRUN_DISABLE_METAL=1
         env:
-          GEMMSTONE_DISABLE_METAL: "1"
+          CAULDRUN_DISABLE_METAL: "1"
         run: cargo test -p gemmstone-metal --all-features
       - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
         if: runner.os == 'macOS'
@@ -55,7 +49,7 @@ jobs:
       - name: Test individual facade features and combinations
         run: |
           cargo check -p gemmstone --all-targets --no-default-features
-          for features in fixed matrix matrix,serde kernels matrix,kernels iterative sparse scheduler metal metal,sparse serde dense,sparse,iterative,serde full full,serde; do
+          for features in fixed matrix matrix,serde kernels matrix,kernels iterative sparse metal metal,sparse serde dense,sparse,iterative,serde full full,serde; do
             cargo test -p gemmstone --no-default-features --features "$features"
           done
       - name: Verify OSS test suite shims and runner compile cleanly
@@ -74,8 +68,27 @@ jobs:
           cargo run --example batched_taped_and_spd
       - name: Verify zero-warning rustdoc
         env:
-          RUSTDOCFLAGS: "-D warnings -D missing-docs"
+          RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --no-deps --workspace --all-features
+      - name: Verify workspace crates package cleanly
+        run: cargo package --workspace --no-verify --exclude-lockfile --allow-dirty
+
+  oss-suites:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: ./.github/actions/checkout-cauldrun
+        with:
+          cauldrun-ref: ${{ vars.CAULDRUN_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Fortran compiler for Reference Netlib BLAS-3 & LAPACK 3.12.1
+        run: sudo apt-get update && sudo apt-get install -y gfortran cmake
+      - name: Run Netlib BLAS-3, Reference LAPACK 3.12.1, and SuiteSparse suites
+        run: ./tools/gemmstone-oss-suites/run.sh all
 
   miri:
     runs-on: ubuntu-latest
@@ -84,6 +97,9 @@ jobs:
       - uses: ./.github/actions/checkout-broomstick
         with:
           broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: ./.github/actions/checkout-cauldrun
+        with:
+          cauldrun-ref: ${{ vars.CAULDRUN_REF }}
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
@@ -105,6 +121,9 @@ jobs:
       - uses: ./.github/actions/checkout-broomstick
         with:
           broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: ./.github/actions/checkout-cauldrun
+        with:
+          cauldrun-ref: ${{ vars.CAULDRUN_REF }}
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo +1.100.1 check --workspace --all-targets --all-features
       - run: cargo +1.100.1 test --workspace --all-features

@@ -34,6 +34,13 @@ pub struct RefinementReport<R: KernelReal> {
 /// `ω = max_i |(op(A) x − b)ᵢ| / (|op(A)| |x| + |b|)ᵢ`
 /// using extended-range [`ProductAccumulator`] accumulation so independent row scales
 /// and extreme intermediate products never overflow or silently underflow.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `op(original)`,
+/// [`SolveError::NonFinite`] if any entry of `original`, `rhs`, or `sol` is non-finite,
+/// [`SolveError::Inaccurate`] if a nonzero residual has a zero denominator, or
+/// [`SolveError::OutOfRange`] if a componentwise ratio overflows `T::Real`.
 pub fn componentwise_backward_error_trans<T: KernelScalar>(
     original: MatrixView<'_, T>,
     trans: ConjTrans,
@@ -45,6 +52,13 @@ pub fn componentwise_backward_error_trans<T: KernelScalar>(
 
 /// Compute the componentwise backward error and visit each absolute residual
 /// `|(op(A)x - b)[i]|` in row order before rounding it to the scalar range.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `op(original)`,
+/// [`SolveError::NonFinite`] if any entry of `original`, `rhs`, or `sol` is non-finite,
+/// [`SolveError::Inaccurate`] if a nonzero residual has a zero denominator, or
+/// [`SolveError::OutOfRange`] if a componentwise ratio overflows `T::Real`.
 pub fn backward_error_with_residuals<T: KernelScalar>(
     original: MatrixView<'_, T>,
     trans: ConjTrans,
@@ -133,6 +147,13 @@ pub fn backward_error_with_residuals<T: KernelScalar>(
 /// `ω = max_i |(A x − b)ᵢ| / (|A| |x| + |b|)ᵢ`
 /// using extended-range [`ProductAccumulator`] accumulation so independent row scales
 /// and extreme intermediate products never overflow or silently underflow.
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs` or `sol` does not match `original`,
+/// [`SolveError::NonFinite`] if any entry of `original`, `rhs`, or `sol` is non-finite,
+/// [`SolveError::Inaccurate`] if a nonzero residual has a zero denominator, or
+/// [`SolveError::OutOfRange`] if a componentwise ratio overflows `T::Real`.
 pub fn componentwise_backward_error<T: KernelScalar>(
     original: MatrixView<'_, T>,
     rhs: VectorView<'_, T>,
@@ -143,6 +164,13 @@ pub fn componentwise_backward_error<T: KernelScalar>(
 
 /// Validate `sol` against the standard componentwise backward-error threshold `64 * n * eps`,
 /// matching `units/src/solver.rs`.
+///
+/// # Errors
+///
+/// Returns [`SolveError::Inaccurate`] if the backward error exceeds `64 * n * eps`,
+/// [`SolveError::OutOfRange`] if the tolerance factor or a backward-error ratio overflows
+/// `T::Real`, or any [`SolveError`] from [`componentwise_backward_error`]
+/// ([`SolveError::DimensionMismatch`] or [`SolveError::NonFinite`]).
 pub fn validate_backward_error<T: KernelScalar>(
     original: MatrixView<'_, T>,
     rhs: VectorView<'_, T>,
@@ -160,6 +188,12 @@ pub fn validate_backward_error<T: KernelScalar>(
 }
 
 /// Compute extended-precision residual `r = b - op(A) * x` into `out` using [`ProductAccumulator`].
+///
+/// # Errors
+///
+/// Returns [`SolveError::DimensionMismatch`] if `rhs`, `sol`, or `out` does not match
+/// `op(original)`, [`SolveError::NonFinite`] if any entry of `original`, `rhs`, or `sol` is
+/// non-finite, or [`SolveError::OutOfRange`] if a rounded residual overflows `T`.
 pub fn compute_residual_scaled_trans<T: KernelScalar>(
     original: MatrixView<'_, T>,
     trans: ConjTrans,

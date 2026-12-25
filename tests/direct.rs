@@ -1,3 +1,7 @@
+//! Integration tests verifying dense and sparse direct factorizations,
+//! shared checked solves and preconditioning, scratch-overflow preservation,
+//! prepared `SolveWorkspace` validation, and sparse transpose solves.
+
 #![cfg(all(feature = "dense", feature = "sparse"))]
 use gemmstone::sparse::{SparseCholeskyWorkspace, SparseLdltWorkspace, SymbolicCholesky};
 use gemmstone::{

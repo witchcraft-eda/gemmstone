@@ -615,6 +615,11 @@ impl Arnoldi {
 
     /// Build up to `max_steps` Arnoldi steps starting from nonzero seed vector `v0`, producing
     /// `A V_k = V_{k+1} H_bar` with two-pass (DGKS) orthonormal basis columns.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `v0` has mismatched length, is zero, or is
+    /// non-finite, scratch is insufficient, execution is cancelled, orthogonalization produces a
+    /// non-finite value, or `op.apply` fails.
     pub fn decompose<'s, T, A>(
         op: &A,
         v0: VectorView<'_, T>,
@@ -858,6 +863,11 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for ShiftedLinOp<'_, T, A> 
 
 /// Compute the eigenpair `(λ, v)` of `op` closest to a shift using a pre-factored or custom
 /// shifted inverse operator `shifted_inv ≈ (A - σ I)^{-1}` (for example, `Inverse::new(&lu)`).
+///
+/// # Errors
+/// Returns [`SolveError`] if `options` are invalid, `op` is non-square or empty, `shifted_inv` or
+/// `v0` has mismatched dimension, `v0` is zero or non-finite, scratch is insufficient, execution
+/// is cancelled, any intermediate quantity is non-finite, or `op` / `shifted_inv` fails.
 pub fn shift_invert_eigenpair_with_inverse<'s, T, A, P>(
     op: &A,
     shifted_inv: &P,
@@ -921,6 +931,12 @@ where
 /// Compute the eigenpair `(λ, v)` of a matrix-free linear operator `op` closest to `shift`
 /// (`(A - shift * I) w = v`) using restarted [`Gmres`] with preconditioner `precond` for each
 /// outer inverse iteration.
+///
+/// # Errors
+/// Returns [`SolveError`] if `shift` is non-finite, `options` are invalid, `op` is non-square or
+/// empty, `precond` or `v0` has mismatched dimension, `v0` is zero or non-finite, scratch is
+/// insufficient, execution is cancelled, any inner solve or intermediate quantity is non-finite,
+/// or `op` / `precond` fails.
 #[allow(clippy::too_many_arguments)]
 pub fn shift_invert_eigenpair<'s, T, A, P>(
     op: &A,

@@ -11,6 +11,12 @@ pub trait Factorization<T: KernelScalar> {
     /// Scratch for a block with `nrhs` columns, including transposed solves.
     fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq;
     /// Solve in place using growable or pre-sized storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if execution is cancelled, `rhs` has incompatible dimensions,
+    /// `scratch` cannot satisfy [`Self::solve_scratch_req`], `mode` is unsupported, or the solve
+    /// fails numerically.
     fn solve_with_scratch(
         &self,
         rhs: MatrixViewMut<'_, T>,
@@ -20,6 +26,10 @@ pub trait Factorization<T: KernelScalar> {
     ) -> Result<(), SolveError>;
 
     /// Solve a single strided right-hand side using the same scratch policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] for the same failure conditions as [`Self::solve_with_scratch`].
     fn solve_vec_with_scratch(
         &self,
         rhs: VectorViewMut<'_, T>,
@@ -31,6 +41,13 @@ pub trait Factorization<T: KernelScalar> {
     }
 
     /// Solve from one contiguous slice into another, with caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs.len()` or `output.len()` differs from
+    /// [`Self::dim`], [`SolveError::InsufficientScratch`] if `scratch` cannot satisfy the solve
+    /// requirement, or any numerical [`SolveError`] from the underlying solve.
     fn solve_slice_into(
         &self,
         rhs: &[T],
@@ -42,6 +59,14 @@ pub trait Factorization<T: KernelScalar> {
     }
 
     /// Solve `op(A) x = b` from one contiguous slice into another, with caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs.len()` or `output.len()` differs from
+    /// [`Self::dim`], [`SolveError::InsufficientScratch`] if `scratch` cannot satisfy the solve
+    /// requirement, [`SolveError::UnsupportedOperation`] if `mode` is not supported, or any
+    /// numerical [`SolveError`] from the underlying solve.
     fn solve_slice_trans_into(
         &self,
         mode: ConjTrans,
@@ -255,6 +280,11 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Allocate once. Combine requirements for sequential operations with `StackReq::or`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if `req` overflows or allocating the requested
+    /// scratch buffer fails.
     pub fn prepared(exec: Executor<'a>, req: StackReq) -> Result<Self, SolveError> {
         let mut ws = Self::growable(exec);
         ws.scratch().try_as_stack(req)?;
@@ -293,6 +323,11 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Solve a block in place using the workspace's execution policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] from [`Factorization::solve_with_scratch`], including dimension
+    /// mismatch, insufficient scratch on a fixed workspace, cancellation, or numerical failure.
     pub fn solve_in_place<T: KernelScalar>(
         &mut self,
         factor: &(impl Factorization<T> + ?Sized),
@@ -303,6 +338,12 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Solve a single strided right-hand side in place using the workspace's execution policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] from [`Factorization::solve_vec_with_scratch`], including
+    /// dimension mismatch, insufficient scratch on a fixed workspace, cancellation, or numerical
+    /// failure.
     pub fn solve_vec_in_place<T: KernelScalar>(
         &mut self,
         factor: &(impl Factorization<T> + ?Sized),
@@ -313,6 +354,12 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Check sizes, cancellation and scratch before copying the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] from [`Factorization::solve_slice_into`], including
+    /// [`SolveError::DimensionMismatch`], [`SolveError::InsufficientScratch`],
+    /// [`SolveError::Cancelled`], or numerical failure.
     pub fn solve_into<T: KernelScalar>(
         &mut self,
         factor: &(impl Factorization<T> + ?Sized),
@@ -323,6 +370,12 @@ impl<'a> SolveWorkspace<'a> {
     }
 
     /// Solve `op(A) x = b` from `rhs` into `output`, checking sizes, cancellation, and scratch first.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] from [`Factorization::solve_slice_trans_into`], including
+    /// [`SolveError::DimensionMismatch`], [`SolveError::InsufficientScratch`],
+    /// [`SolveError::Cancelled`], [`SolveError::UnsupportedOperation`], or numerical failure.
     pub fn solve_trans_into<T: KernelScalar>(
         &mut self,
         factor: &(impl Factorization<T> + ?Sized),
@@ -345,6 +398,11 @@ pub trait DirectWorkspace {
     type Factor: Factorization<Self::Scalar>;
 
     /// Factor `input` using the supplied execution and scratch context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if `input` is malformed or has incompatible dimensions, `ctx` has
+    /// insufficient scratch or is cancelled, or the factorization fails numerically.
     fn factor_with_context(
         &mut self,
         input: Self::Input<'_>,
@@ -401,6 +459,11 @@ impl<'a, W> LinearSolver<'a, W> {
     }
 
     /// Pair `workspace` with a fixed-budget prepared [`SolveWorkspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if `req` overflows or allocating the prepared
+    /// scratch buffer fails.
     pub fn prepared(workspace: W, exec: Executor<'a>, req: StackReq) -> Result<Self, SolveError> {
         Ok(Self {
             workspace,
@@ -441,6 +504,10 @@ impl<'a, W> LinearSolver<'a, W> {
 
 impl<W: DirectWorkspace> LinearSolver<'_, W> {
     /// Update the factorization using the bundled execution policy and scratch storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] produced by [`DirectWorkspace::factor_with_context`].
     pub fn factor(&mut self, input: W::Input<'_>) -> Result<&W::Factor, SolveError> {
         self.workspace
             .factor_with_context(input, self.ctx.context())
@@ -453,6 +520,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 
     /// Solve a block right-hand side in place using the last completed factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if no valid factorization is currently stored,
+    /// or any [`SolveError`] returned by [`SolveWorkspace::solve_in_place`].
     pub fn solve_in_place(
         &mut self,
         rhs: MatrixViewMut<'_, W::Scalar>,
@@ -466,6 +538,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 
     /// Solve a single strided right-hand side in place using the last completed factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if no valid factorization is currently stored,
+    /// or any [`SolveError`] returned by [`SolveWorkspace::solve_vec_in_place`].
     pub fn solve_vec_in_place(
         &mut self,
         rhs: VectorViewMut<'_, W::Scalar>,
@@ -479,6 +556,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 
     /// Solve from `rhs` into `output` using the last completed factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if no valid factorization is currently stored,
+    /// or any [`SolveError`] returned by [`SolveWorkspace::solve_into`].
     pub fn solve_into(
         &mut self,
         rhs: &[W::Scalar],
@@ -492,6 +574,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 
     /// Solve `op(A) x = b` from `rhs` into `output` using the last completed factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if no valid factorization is currently stored,
+    /// or any [`SolveError`] returned by [`SolveWorkspace::solve_trans_into`].
     pub fn solve_trans_into(
         &mut self,
         mode: ConjTrans,
@@ -506,6 +593,11 @@ impl<W: DirectWorkspace> LinearSolver<'_, W> {
     }
 
     /// Factor `input` and immediately solve `rhs` into `output`, reusing one scratch buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`SolveError`] produced by factorization or the subsequent
+    /// [`SolveWorkspace::solve_into`] call.
     pub fn factor_and_solve_into(
         &mut self,
         input: W::Input<'_>,

@@ -1,16 +1,15 @@
 //! Strict zero-heap-allocation verification under a counting `GlobalAlloc` across:
 //! - Warm `*_into` buffer-reusing factorizations/decompositions (for both same-size and smaller-size
 //!   matrices, and back to the larger size) across ALL 8 dense decompositions (`Lu`, `Cholesky`,
-//!   `Qr`, `ColPivQr`, `Svd`, `GeneralizedSchur`, `RealSchur`, `HermitianEigen`), plus
+//!   `Qr`, `ColPivQr`, `Svd`, `GeneralizedSchur`, `Schur`, `HermitianEigen`), plus
 //!   `Equilibration`, `MixedLu`, and `Mat` resize helpers;
 //! - In-place solves (`Lu`, `Cholesky`, `Qr::solve_least_squares_into`, `ColPivQr`, `Svd`, `MixedLu`),
 //!   iterative refinement, Hager–Higham `rcond_1`, and non-allocating eigenvalue iterators/writers.
 use gemmstone_dense::{
     Cholesky, Col, ColPivQr, Complex, ConjTrans, Equilibration, Executor, GeneralizedSchur,
-    HermitianEigen, Lu, Mat, MemBuffer, MemStack, MixedLu, MixedLuOptions, Qr, RealSchur, Schur,
-    Side, Svd, SvdJob, VectorView, VectorViewMut, matrix_norm_1,
-    solve_col_piv_qr_least_squares_raw, solve_least_squares_raw, solve_with_cholesky_in_place,
-    solve_with_factors_in_place,
+    HermitianEigen, Lu, Mat, MemBuffer, MemStack, MixedLu, MixedLuOptions, Qr, Schur, Side, Svd,
+    SvdJob, VectorView, VectorViewMut, matrix_norm_1, solve_col_piv_qr_least_squares_raw,
+    solve_least_squares_raw, solve_with_cholesky_in_place, solve_with_factors_in_place,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -581,10 +580,7 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
             n_qz_big,
             Executor::Seq,
         ))
-        .or(RealSchur::<f64>::compute_scratch_req(
-            n_eig_big,
-            Executor::Seq,
-        ))
+        .or(Schur::<f64>::compute_scratch_req(n_eig_big, Executor::Seq))
         .or(HermitianEigen::<f64>::compute_scratch_req(
             n_eig_big,
             Executor::Seq,
@@ -849,7 +845,7 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
             let n_fin_b = factor.finite_eigenvalues_iter(1e-12).count();
             assert_eq!(n_fin_b, n_qz_big);
 
-            // 7. RealSchur + non-allocating eigenvalues_iter / write_eigenvalues
+            // 7. Schur + non-allocating eigenvalues_iter / write_eigenvalues
             let factor = schur_ws
                 .compute(schur_small.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();

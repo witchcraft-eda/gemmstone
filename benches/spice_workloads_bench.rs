@@ -9,8 +9,8 @@
 //! 5. `spmv`, `spmm` (`PSS` monodromy), `Ilu0<Complex64>` (`HB`), `Gmres<Complex64>` (`HB`/`PSS`)
 //! 6. `btf_qz` multi-stage pole-zero (`Seq` vs `WorkScheduler`)
 
+use cauldrun_scheduler::WorkScheduler;
 use gemmstone::dense::{ConjTrans, Lu, LuOptions as DenseLuOptions, LuWorkspace, Mat};
-use gemmstone::execution::WorkScheduler;
 use gemmstone::iterative::{Cg, Gmres, IterativeOptions};
 use gemmstone::kernels::Accum;
 use gemmstone::sparse::{
@@ -722,6 +722,52 @@ fn bench_batch_tape() {
 }
 
 fn bench_iterative_and_rf() {
+    struct DiagTridiagOp(Vec<Complex64>);
+
+    impl LinOp<Complex64> for DiagTridiagOp {
+        fn nrows(&self) -> usize {
+            self.0.len()
+        }
+
+        fn ncols(&self) -> usize {
+            self.0.len()
+        }
+
+        fn apply(
+            &self,
+            x: VectorView<'_, Complex64>,
+            mut y: VectorViewMut<'_, Complex64>,
+            accum: Accum,
+            alpha: Complex64,
+            _exec: Executor<'_>,
+            _stack: &mut MemStack,
+        ) -> Result<(), gemmstone::SolveError> {
+            let n = self.0.len();
+
+            for i in 0..n {
+                let mut v = self.0[i] * x[i];
+
+                if i > 0 {
+                    v += Complex64::new(-0.3, 0.05) * x[i - 1];
+                }
+
+                if i + 1 < n {
+                    v += Complex64::new(-0.25, -0.04) * x[i + 1];
+                }
+
+                let scaled = alpha * v;
+
+                if accum == Accum::Replace {
+                    y[i] = scaled;
+                } else {
+                    y[i] += scaled;
+                }
+            }
+
+            Ok(())
+        }
+    }
+
     println!("\n=== 5. RF Iterative (spmv, spmm, Ilu0<Complex64>, Gmres<Complex64>) ===");
 
     let csc_real = build_multistage_btf_circuit(24, 14, 14);
@@ -937,52 +983,6 @@ fn bench_iterative_and_rf() {
     let op_diag: Vec<Complex64> = (0..m_gmres)
         .map(|i| Complex64::new(2.0 + (i as f64) * 0.01, 0.5 + ((i * 7) % 19) as f64 * 0.02))
         .collect();
-
-    struct DiagTridiagOp(Vec<Complex64>);
-
-    impl LinOp<Complex64> for DiagTridiagOp {
-        fn nrows(&self) -> usize {
-            self.0.len()
-        }
-
-        fn ncols(&self) -> usize {
-            self.0.len()
-        }
-
-        fn apply(
-            &self,
-            x: VectorView<'_, Complex64>,
-            mut y: VectorViewMut<'_, Complex64>,
-            accum: Accum,
-            alpha: Complex64,
-            _exec: Executor<'_>,
-            _stack: &mut MemStack,
-        ) -> Result<(), gemmstone::SolveError> {
-            let n = self.0.len();
-
-            for i in 0..n {
-                let mut v = self.0[i] * x[i];
-
-                if i > 0 {
-                    v += Complex64::new(-0.3, 0.05) * x[i - 1];
-                }
-
-                if i + 1 < n {
-                    v += Complex64::new(-0.25, -0.04) * x[i + 1];
-                }
-
-                let scaled = alpha * v;
-
-                if accum == Accum::Replace {
-                    y[i] = scaled;
-                } else {
-                    y[i] += scaled;
-                }
-            }
-
-            Ok(())
-        }
-    }
 
     let op = DiagTridiagOp(op_diag);
     let pre = IdentityPreconditioner::new(m_gmres);
