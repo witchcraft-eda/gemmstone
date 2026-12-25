@@ -8,6 +8,8 @@ use crate::error::{ConjTrans, Diag, OpSide, Side, SolveError};
 use crate::mat::Mat;
 use crate::trsm::{trsm, trsm_scratch_req};
 use gemmstone_core::Arithmetic;
+use gemmstone_core::Elementary;
+use gemmstone_core::Magnitude;
 use gemmstone_core::{
     DirectWorkspace, ExecContext, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView,
     MatrixViewMut, MemStack, One, Scaled, StackReq, VectorView, VectorViewMut, Zero,
@@ -709,8 +711,10 @@ fn solve_batch_attempt<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let (n, nrhs) = work.shape();
-    if nrhs == 1 && n <= LU_BLOCK && factors.layout().row_stride() == 1 {
+
+    if nrhs == 1 && factors.layout().row_stride() == 1 {
         let mut work_col = work.column_mut(0)?;
+
         if let Some(work_slice) = work_col.as_mut_slice() {
             return solve_small_col_major_vec(
                 factors,
@@ -870,27 +874,30 @@ fn solve_small_col_major_vec<T: KernelScalar>(
                 }
             }
 
-            // Forward unit-lower solve L * y = P * b (contiguous AXPY down column j).
+            // Forward unit-lower solve L * y = P * b (contiguous NEON-vectorizable AXPY).
             for j in 0..n {
                 let yj = work[j];
+
+                if !yj.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
                 if yj == T::ZERO {
                     continue;
                 }
+
                 let neg_yj = -yj;
                 let col_j = factors
                     .column(j)?
                     .as_slice()
                     .expect("unit row stride column");
+
                 for (dst, &l_ij) in work[j + 1..n].iter_mut().zip(&col_j[j + 1..n]) {
-                    let updated = Arithmetic::mul_add(neg_yj, l_ij, *dst);
-                    if !updated.is_finite() {
-                        return Err(SolveError::OutOfRange);
-                    }
-                    *dst = updated;
+                    *dst = Arithmetic::mul_add(neg_yj, l_ij, *dst);
                 }
             }
 
-            // Backward upper solve U * x = y (contiguous AXPY up column j).
+            // Backward upper solve U * x = y (contiguous NEON-vectorizable AXPY).
             for j in (0..n).rev() {
                 let col_j = factors
                     .column(j)?
@@ -898,23 +905,37 @@ fn solve_small_col_major_vec<T: KernelScalar>(
                     .expect("unit row stride column");
                 let xj = gemmstone_core::equilibrate::checked_div_field(work[j], col_j[j])?;
                 work[j] = xj;
+
                 if xj == T::ZERO {
                     continue;
                 }
+
                 let neg_xj = -xj;
+
                 for (dst, &u_ij) in work[..j].iter_mut().zip(&col_j[..j]) {
-                    let updated = Arithmetic::mul_add(neg_xj, u_ij, *dst);
-                    if !updated.is_finite() {
-                        return Err(SolveError::OutOfRange);
-                    }
-                    *dst = updated;
+                    *dst = Arithmetic::mul_add(neg_xj, u_ij, *dst);
                 }
             }
 
             if let Some(eq) = equilibration {
-                for i in 0..n {
-                    rhs[(i, 0)] = checked_div_scale(work[i], eq.col_scales[i])?;
+                if rhs.layout().row_stride() == 1 {
+                    let mut rhs_col = rhs.column_mut(0)?;
+                    let rhs_slice = rhs_col.as_mut_slice().expect("unit row stride");
+
+                    for i in 0..n {
+                        rhs_slice[i] = checked_div_scale(work[i], eq.col_scales[i])?;
+                    }
+                } else {
+                    for i in 0..n {
+                        rhs[(i, 0)] = checked_div_scale(work[i], eq.col_scales[i])?;
+                    }
                 }
+            } else if rhs.layout().row_stride() == 1 {
+                let mut rhs_col = rhs.column_mut(0)?;
+                rhs_col
+                    .as_mut_slice()
+                    .expect("unit row stride")
+                    .copy_from_slice(&work[..n]);
             } else {
                 for (i, &val) in work[..n].iter().enumerate() {
                     rhs[(i, 0)] = val;
@@ -1104,19 +1125,68 @@ fn factor_in_place_inner<T: KernelScalar>(
     }
 
     // Validate finiteness and determine scale-appropriate singularity threshold
-    // in the matrix's contiguous layout order.
+    // in the matrix's contiguous layout order (using `abs_sq` for complex to avoid `n²` `hypot`s).
     let mut max_norm = T::Real::ZERO;
+
     if mat.layout().row_stride() == 1 {
         let view = mat.as_view();
-        for j in 0..n {
-            let col = view.column(j)?.as_slice().expect("unit row stride column");
-            for &v in col {
-                if !v.is_finite() {
-                    return Err(SolveError::NonFinite);
+
+        if T::IS_REAL {
+            for j in 0..n {
+                let col = view.column(j)?.as_slice().expect("unit row stride column");
+
+                for &v in col {
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+
+                    let a = v.real().abs();
+
+                    if a > max_norm {
+                        max_norm = a;
+                    }
                 }
-                let a = v.abs();
-                if a > max_norm {
-                    max_norm = a;
+            }
+        } else {
+            let mut max_sq = T::Real::ZERO;
+            let mut any_nonzero = false;
+
+            for j in 0..n {
+                let col = view.column(j)?.as_slice().expect("unit row stride column");
+
+                for &v in col {
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+
+                    if v != T::ZERO {
+                        any_nonzero = true;
+                        let sq = v.abs_sq();
+
+                        if sq > max_sq || !sq.is_finite() {
+                            max_sq = sq;
+                        }
+                    }
+                }
+            }
+
+            let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
+
+            if !any_nonzero {
+                max_norm = T::Real::ZERO;
+            } else if max_sq.is_finite() && max_sq >= min_sq {
+                max_norm = max_sq.sqrt();
+            } else {
+                for j in 0..n {
+                    let col = view.column(j)?.as_slice().expect("unit row stride column");
+
+                    for &v in col {
+                        let a = v.abs();
+
+                        if a > max_norm {
+                            max_norm = a;
+                        }
+                    }
                 }
             }
         }
@@ -1124,10 +1194,13 @@ fn factor_in_place_inner<T: KernelScalar>(
         for i in 0..n {
             for j in 0..n {
                 let v = mat[(i, j)];
+
                 if !v.is_finite() {
                     return Err(SolveError::NonFinite);
                 }
+
                 let a = v.abs();
+
                 if a > max_norm {
                     max_norm = a;
                 }
@@ -1173,20 +1246,36 @@ fn factor_in_place_inner<T: KernelScalar>(
             .map_err(|e| e.map_pivot(|j| k + j))?;
         }
 
-        // 2. Apply panel row swaps to left columns 0..k and trailing columns k+kb..n.
-        for (j, &piv_rel) in panel_pivs[..kb].iter().enumerate() {
-            if piv_rel != j {
-                let r1 = k + j;
-                let r2 = k + piv_rel;
-                for c in 0..k {
-                    let tmp = mat[(r1, c)];
-                    mat[(r1, c)] = mat[(r2, c)];
-                    mat[(r2, c)] = tmp;
+        // 2. Apply panel row swaps to left columns 0..k and trailing columns k+kb..n
+        //    column-by-column when column-major so each column stays cache-resident.
+        if mat.layout().row_stride() == 1 {
+            for c in (0..k).chain((k + kb)..n) {
+                let mut col_view = mat.column_mut(c)?;
+                let col_slice = col_view.as_mut_slice().expect("unit row stride column");
+
+                for (j, &piv_rel) in panel_pivs[..kb].iter().enumerate() {
+                    if piv_rel != j {
+                        col_slice.swap(k + j, k + piv_rel);
+                    }
                 }
-                for c in (k + kb)..n {
-                    let tmp = mat[(r1, c)];
-                    mat[(r1, c)] = mat[(r2, c)];
-                    mat[(r2, c)] = tmp;
+            }
+        } else {
+            for (j, &piv_rel) in panel_pivs[..kb].iter().enumerate() {
+                if piv_rel != j {
+                    let r1 = k + j;
+                    let r2 = k + piv_rel;
+
+                    for c in 0..k {
+                        let tmp = mat[(r1, c)];
+                        mat[(r1, c)] = mat[(r2, c)];
+                        mat[(r2, c)] = tmp;
+                    }
+
+                    for c in (k + kb)..n {
+                        let tmp = mat[(r1, c)];
+                        mat[(r1, c)] = mat[(r2, c)];
+                        mat[(r2, c)] = tmp;
+                    }
                 }
             }
         }
@@ -1238,37 +1327,91 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
     debug_assert!(m >= width);
 
     // Fast stride-1 column-major path: pivot search, multiplier scaling, and trailing rank-1
-    // updates all stream contiguously down each column.
+    // updates all stream contiguously down each column with zero inner-loop finiteness branches
+    // so LLVM vectorizes the O(n³) rank-1 AXPY updates to NEON.
     if panel.layout().row_stride() == 1 {
+        let min_norm = T::Real::MIN_POSITIVE * T::Real::from_f64(1024.0);
+        let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
+        let tol_sq = tolerance * tolerance;
+        let tol_sq_ok = tolerance == T::Real::ZERO || (tol_sq.is_finite() && tol_sq >= min_sq);
+
         for j in 0..width {
             let mut pivot_row = j;
             let mut pivot_abs = T::Real::ZERO;
+
             {
                 let col_j = panel
                     .as_view()
                     .column(j)?
                     .as_slice()
                     .expect("unit row stride column");
-                for (offset, &v) in col_j[j..m].iter().enumerate() {
-                    if !v.is_finite() {
-                        return Err(SolveError::NonFinite);
+
+                if T::IS_REAL {
+                    for (offset, &v) in col_j[j..m].iter().enumerate() {
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+
+                        let a = v.real().abs();
+
+                        if a > pivot_abs {
+                            pivot_abs = a;
+                            pivot_row = j + offset;
+                        }
                     }
-                    let a = v.abs();
-                    if a > pivot_abs {
-                        pivot_abs = a;
-                        pivot_row = j + offset;
+
+                    if pivot_abs <= tolerance {
+                        return Err(SolveError::singular(j));
+                    }
+                } else {
+                    let mut pivot_sq = T::Real::ZERO;
+                    let mut need_exact = !tol_sq_ok;
+
+                    for (offset, &v) in col_j[j..m].iter().enumerate() {
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+
+                        let sq = v.abs_sq();
+
+                        if !sq.is_finite() {
+                            need_exact = true;
+                        } else if sq > pivot_sq {
+                            pivot_sq = sq;
+                            pivot_row = j + offset;
+                        }
+                    }
+
+                    if !need_exact && pivot_sq >= min_sq {
+                        if pivot_sq <= tol_sq {
+                            return Err(SolveError::singular(j));
+                        }
+                    } else {
+                        pivot_row = j;
+
+                        for (offset, &v) in col_j[j..m].iter().enumerate() {
+                            let a = v.abs();
+
+                            if a > pivot_abs {
+                                pivot_abs = a;
+                                pivot_row = j + offset;
+                            }
+                        }
+
+                        if pivot_abs <= tolerance {
+                            return Err(SolveError::singular(j));
+                        }
                     }
                 }
-            }
-            if pivot_abs <= tolerance {
-                return Err(SolveError::singular(j));
             }
 
             if let Some(swaps) = local_swaps.as_deref_mut() {
                 swaps[j] = pivot_row;
             }
+
             if pivot_row != j {
                 row_perm.swap(j, pivot_row);
+
                 for c in 0..cols {
                     let mut col_c = panel.column_mut(c)?;
                     col_c
@@ -1282,8 +1425,18 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
                 let mut col_j_view = panel.column_mut(j)?;
                 let col_j = col_j_view.as_mut_slice().expect("unit row stride column");
                 let pivot = col_j[j];
-                for v in &mut col_j[j + 1..m] {
-                    *v = div_entry_field(*v, pivot)?;
+                let inv_piv = KernelScalar::div_fast(T::ONE, pivot);
+                let piv_max = pivot.real().abs().max(pivot.imag().abs());
+                let inv_max = inv_piv.real().abs().max(inv_piv.imag().abs());
+
+                if inv_piv.is_finite() && piv_max >= min_norm && inv_max >= min_norm {
+                    for v in &mut col_j[j + 1..m] {
+                        *v = KernelScalar::mul_fast(*v, inv_piv);
+                    }
+                } else {
+                    for v in &mut col_j[j + 1..m] {
+                        *v = div_entry_field(*v, pivot)?;
+                    }
                 }
             }
 
@@ -1294,24 +1447,25 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
                     .column(j)?
                     .as_slice()
                     .expect("unit row stride column")[j + 1..m];
+
                 for c_rel in 0..right_part.ncols() {
                     let mut col_c_view = right_part.column_mut(c_rel)?;
                     let col_c = col_c_view.as_mut_slice().expect("unit row stride column");
                     let u_jc = col_c[j];
+
                     if u_jc == T::ZERO {
                         continue;
                     }
+
                     let neg_u = -u_jc;
+
                     for (dst, &l_rj) in col_c[j + 1..m].iter_mut().zip(l_col.iter()) {
-                        let updated = gemmstone_core::Arithmetic::mul_add(neg_u, l_rj, *dst);
-                        if !updated.is_finite() {
-                            return Err(SolveError::NonFinite);
-                        }
-                        *dst = updated;
+                        *dst = gemmstone_core::Arithmetic::mul_add(neg_u, l_rj, *dst);
                     }
                 }
             }
         }
+
         return Ok(());
     }
 

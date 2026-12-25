@@ -5,7 +5,7 @@
 use gemmstone_core::div_entry_scale;
 use gemmstone_core::{ConjTrans, Diag, OpSide, Side, SolveError};
 
-use crate::trsm::{trsm, trsm_scratch_req};
+use crate::trsm::{trsm, trsm_scratch_req, trsm_validated};
 use crate::{Accum, HerkTrans, herk, herk_scratch_req};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
@@ -266,8 +266,8 @@ fn cholesky_blocked_lower<T: KernelScalar>(
             let (_, mut bot_cols) = bot_strip.reborrow().split_at_columns(k)?;
             let (mut l21, mut a22) = bot_cols.reborrow().split_at_columns(kb)?;
 
-            // 2. Solve L21 * L11^H = A21
-            trsm(
+            // 2. Solve L21 * L11^H = A21 (L11 already validated by cholesky_unblocked; check A21 finiteness)
+            trsm_validated(
                 OpSide::Right,
                 Side::Lower,
                 Diag::NonUnit,
@@ -321,7 +321,7 @@ fn cholesky_blocked_upper<T: KernelScalar>(
             let (_, mut a22) = bot_cols.reborrow().split_at_columns(kb)?;
 
             // 2. Solve U11^H * U12 = A12
-            trsm(
+            trsm_validated(
                 OpSide::Left,
                 Side::Upper,
                 Diag::NonUnit,
