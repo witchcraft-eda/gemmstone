@@ -5,9 +5,11 @@
 
 use crate::{CompressedPattern, Major, SolveError, SparseIndex, StructureError};
 
+pub mod batch_tape;
 pub mod btf;
 mod numeric;
 mod plan;
+pub use batch_tape::{BatchRefactorTape, DEFAULT_TAPE_MIN_PIVOT, TapeDivOp, TapeFmaOp, TapeTriOp};
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};
 pub mod ordering;
 mod staged;

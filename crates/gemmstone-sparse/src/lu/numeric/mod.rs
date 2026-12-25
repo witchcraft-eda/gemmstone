@@ -528,6 +528,31 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
     pub fn off_diag_nnz(&self) -> usize {
         self.off_values.len()
     }
+
+    /// Global pivoted row permutation (`perm[piv_r] = orig_r`) combining BTF/AMD symbolic row
+    /// ordering with block-local partial pivoting.
+    pub(crate) fn global_row_perm(
+        &self,
+        symbolic: &SymbolicLu<I>,
+    ) -> Result<Vec<usize>, SolveError> {
+        self.check_factors(symbolic)?;
+        let sym_row_perm = symbolic.row_perm();
+        let mut perm = vec![0usize; self.n];
+        for (sb, nb) in symbolic.blocks.iter().zip(&self.blocks) {
+            match (sb, nb) {
+                (BlockSymbolic::Singleton { offset, .. }, BlockNumeric::Singleton(_)) => {
+                    perm[*offset] = sym_row_perm[*offset];
+                }
+                (BlockSymbolic::Block { offset, size, .. }, BlockNumeric::Factor(bf)) => {
+                    for i in 0..*size {
+                        perm[*offset + i] = sym_row_perm[*offset + bf.row_perm[i]];
+                    }
+                }
+                _ => return Err(SolveError::InvalidFactorization),
+            }
+        }
+        Ok(perm)
+    }
 }
 
 fn validate_square_pattern<T, I: SparseIndex>(

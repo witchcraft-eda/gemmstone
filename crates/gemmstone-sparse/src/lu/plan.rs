@@ -319,6 +319,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         self.lu.off_diag_nnz()
     }
 
+    pub(crate) fn global_row_perm(&self) -> Result<Vec<usize>, SolveError> {
+        self.lu.global_row_perm(&self.analysis.symbolic)
+    }
+
     /// Solve a block of right-hand sides (`A * X = rhs`), allocating the output and scratch.
     pub fn solve(
         &self,
