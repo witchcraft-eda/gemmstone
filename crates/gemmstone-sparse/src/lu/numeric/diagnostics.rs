@@ -492,6 +492,9 @@ pub fn compressed_hermitian_norm_1_with_scratch<'s, T: KernelScalar, I: SparseIn
             if !v.is_finite() {
                 return Err(SolveError::NonFinite);
             }
+            if v == T::ZERO {
+                continue;
+            }
             let (row, col) = if is_col {
                 (inner_i.to_usize(), outer)
             } else {
@@ -620,4 +623,22 @@ fn finish_row_ratio<R: KernelReal>(r_abs: Scaled<R>, m_tot: Scaled<R>) -> Result
         return Err(SolveError::OutOfRange);
     }
     Ok(ratio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CompressedPattern;
+
+    #[test]
+    fn compressed_hermitian_norm_1_ignores_explicit_zero_in_opposite_triangle() {
+        // Lower-triangular 2x2 Hermitian matrix [[2, _], [5, 3]] with an explicit 0.0
+        // stored at (0, 1) in the upper triangle. True 1-norm of [[2, 5], [5, 3]] is max(7, 8) = 8.
+        let pat =
+            CompressedPattern::new(Major::Col, 2, 2, vec![0usize, 2, 4], vec![0, 1, 0, 1]).unwrap();
+        let mat = crate::CompressedMat::from_pattern_and_values(pat, vec![2.0_f64, 5.0, 0.0, 3.0])
+            .unwrap();
+        let norm = compressed_hermitian_norm_1(mat.as_view()).unwrap();
+        assert_eq!(norm, 8.0);
+    }
 }
