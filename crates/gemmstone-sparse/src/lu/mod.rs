@@ -33,7 +33,7 @@ pub use numeric::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
-pub use ordering::{amd_order, colamd_order, nested_dissection_order, rcm_order};
+pub use ordering::{amd_order, colamd_order, markowitz_order, nested_dissection_order, rcm_order};
 pub use staged::{StagedLuPlan, StagedLuWorkspace, StagedSparseLu};
 pub use symbolic::SymbolicLu;
 
@@ -72,6 +72,9 @@ pub enum Ordering {
     /// Recursive Nested Dissection ordering on the symmetrized graph `A + A^T`
     /// (minimizes fill-in and maximizes elimination-tree parallelism on 2D/3D PDE meshes).
     NestedDissection,
+    /// Unsymmetric Markowitz minimum-degree ordering (`(row_deg - 1)(col_deg - 1)`) with
+    /// dense-hub deferral (well-suited for asymmetric analog/mixed-signal MNA blocks).
+    Markowitz,
 }
 
 /// Ordering choices fixed for the lifetime of a symbolic analysis.

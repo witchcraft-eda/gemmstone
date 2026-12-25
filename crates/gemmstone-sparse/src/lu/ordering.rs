@@ -4,7 +4,11 @@
 //!   elimination.
 //! - [`colamd_order`]: Column Approximate Minimum Degree on the unsymmetric bipartite incidence
 //!   graph with flat contiguous arenas and supercolumn amalgamation.
+//! - [`markowitz_order`]: Unsymmetric Markowitz minimum-degree (`(r - 1)(c - 1)`) ordering on
+//!   square graphs with dense-hub deferral (well-suited for analog/mixed-signal MNA matrices).
 use crate::{CompressedPattern, SolveError, SparseIndex};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 const NONE: usize = usize::MAX;
 
@@ -1533,6 +1537,211 @@ fn nd_recurse(nodes: &[usize], adj: &[Vec<usize>], work: &mut NdWork, out: &mut 
     order_subgraph_amd(&final_sep, adj, work, out);
 }
 
+/// Compute a Markowitz minimum-degree fill-reducing symmetric permutation `perm` of a square
+/// sparse pattern (`n × n`), minimizing `(row_deg - 1) * (col_deg - 1)` on the directed incidence
+/// graph while deferring dense power/ground hub nodes to the end.
+pub fn markowitz_order<I: SparseIndex>(
+    pattern: &CompressedPattern<I>,
+) -> Result<Vec<usize>, SolveError> {
+    if pattern.nrows() != pattern.ncols() {
+        return Err(SolveError::NonSquare);
+    }
+
+    let n = pattern.nrows();
+
+    if n <= 1 {
+        return Ok((0..n).collect());
+    }
+
+    Ok(markowitz_order_raw(n, pattern.ptrs(), pattern.indices()))
+}
+
+/// Directed Markowitz minimum-degree ordering on a square `n × n` CSC/CSR pattern.
+pub(crate) fn markowitz_order_raw<I: SparseIndex>(
+    n: usize,
+    ptrs: &[I],
+    indices: &[I],
+) -> Vec<usize> {
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for c in 0..n {
+        let p0 = ptrs[c].to_usize();
+        let p1 = ptrs[c + 1].to_usize();
+
+        for &r_i in &indices[p0..p1] {
+            let r = r_i.to_usize();
+
+            if r < n && r != c {
+                cols[c].push(r);
+                rows[r].push(c);
+            }
+        }
+    }
+
+    for v in 0..n {
+        rows[v].sort_unstable();
+        rows[v].dedup();
+        cols[v].sort_unstable();
+        cols[v].dedup();
+    }
+
+    let dense_thresh = dense_threshold(n);
+    let mut deferred = vec![false; n];
+    let mut deferred_nodes: Vec<usize> = Vec::new();
+
+    for v in 0..n {
+        if rows[v].len() > dense_thresh || cols[v].len() > dense_thresh {
+            deferred[v] = true;
+            deferred_nodes.push(v);
+        }
+    }
+
+    // Strip deferred hubs from active adjacency lists so active degrees reflect non-hub fill.
+    if !deferred_nodes.is_empty() {
+        for v in 0..n {
+            if deferred[v] {
+                rows[v].clear();
+                cols[v].clear();
+            } else {
+                rows[v].retain(|&u| !deferred[u]);
+                cols[v].retain(|&u| !deferred[u]);
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<(usize, usize, usize)>> = BinaryHeap::with_capacity(n);
+
+    for v in 0..n {
+        if !deferred[v] {
+            let r_deg = rows[v].len();
+            let c_deg = cols[v].len();
+            heap.push(Reverse((r_deg.saturating_mul(c_deg), r_deg + c_deg, v)));
+        }
+    }
+
+    let mut perm = Vec::with_capacity(n);
+    let mut eliminated = vec![false; n];
+    let mut marker = vec![0usize; n];
+    let mut mark_tag = 0usize;
+    let mut fill_budget = n.saturating_mul(dense_thresh).max(4096);
+
+    while let Some(Reverse((score, deg_sum, v))) = heap.pop() {
+        if eliminated[v] || deferred[v] {
+            continue;
+        }
+
+        let r_deg = rows[v].len();
+        let c_deg = cols[v].len();
+
+        if r_deg.saturating_mul(c_deg) != score || r_deg + c_deg != deg_sum {
+            continue;
+        }
+
+        eliminated[v] = true;
+        perm.push(v);
+
+        let v_row = std::mem::take(&mut rows[v]);
+        let v_col = std::mem::take(&mut cols[v]);
+
+        // Remove `v` from all active row/column neighbor lists.
+        for &r in &v_col {
+            if let Some(pos) = rows[r].iter().position(|&x| x == v) {
+                rows[r].swap_remove(pos);
+            }
+        }
+
+        for &c in &v_row {
+            if let Some(pos) = cols[c].iter().position(|&x| x == v) {
+                cols[c].swap_remove(pos);
+            }
+        }
+
+        // Insert directed fill-in edges `(r, c)` for `r in v_col`, `c in v_row`.
+        if !v_col.is_empty() && !v_row.is_empty() && fill_budget > 0 {
+            for &r in &v_col {
+                if eliminated[r] || deferred[r] {
+                    continue;
+                }
+
+                mark_tag += 1;
+
+                for &c_existing in &rows[r] {
+                    marker[c_existing] = mark_tag;
+                }
+
+                for &c in &v_row {
+                    if c == r || eliminated[c] || deferred[c] || marker[c] == mark_tag {
+                        continue;
+                    }
+
+                    marker[c] = mark_tag;
+                    rows[r].push(c);
+                    cols[c].push(r);
+                    fill_budget = fill_budget.saturating_sub(1);
+
+                    if fill_budget == 0 {
+                        break;
+                    }
+                }
+
+                if fill_budget == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Defer newly dense vertices and push updated Markowitz scores onto the heap.
+        mark_tag += 1;
+
+        for &u in v_col.iter().chain(v_row.iter()) {
+            if eliminated[u] || deferred[u] || marker[u] == mark_tag {
+                continue;
+            }
+
+            marker[u] = mark_tag;
+            let ur = rows[u].len();
+            let uc = cols[u].len();
+
+            if ur > dense_thresh || uc > dense_thresh {
+                deferred[u] = true;
+                deferred_nodes.push(u);
+                let u_row = std::mem::take(&mut rows[u]);
+                let u_col = std::mem::take(&mut cols[u]);
+
+                for &r in &u_col {
+                    if let Some(pos) = rows[r].iter().position(|&x| x == u) {
+                        rows[r].swap_remove(pos);
+                    }
+                }
+
+                for &c in &u_row {
+                    if let Some(pos) = cols[c].iter().position(|&x| x == u) {
+                        cols[c].swap_remove(pos);
+                    }
+                }
+            } else {
+                heap.push(Reverse((ur.saturating_mul(uc), ur + uc, u)));
+            }
+        }
+    }
+
+    // Append any remaining non-eliminated vertices and deferred dense hubs.
+    for v in 0..n {
+        if !eliminated[v] && !deferred[v] {
+            perm.push(v);
+        }
+    }
+
+    perm.extend(deferred_nodes);
+    debug_assert_eq!(perm.len(), n);
+    perm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,8 +1774,9 @@ mod tests {
 
         let p_amd = amd_order(mat.pattern()).unwrap();
         let p_colamd = colamd_order(mat.pattern()).unwrap();
+        let p_markowitz = markowitz_order(mat.pattern()).unwrap();
 
-        for perm in [&p_amd, &p_colamd] {
+        for perm in [&p_amd, &p_colamd, &p_markowitz] {
             assert_valid_permutation(perm, n);
             // Hub node 0 must be deferred to the final 2 vertices (eliminating either of the
             // last 2 vertices produces zero fill-in!).
@@ -1612,11 +1822,14 @@ mod tests {
         let (mat_disc, _) = coo_disc.compile_csc().unwrap();
         let p_amd_disc = amd_order(mat_disc.pattern()).unwrap();
         let p_col_disc = colamd_order(mat_disc.pattern()).unwrap();
+        let p_mk_disc = markowitz_order(mat_disc.pattern()).unwrap();
         assert_valid_permutation(&p_amd_disc, n_disc);
         assert_valid_permutation(&p_col_disc, n_disc);
+        assert_valid_permutation(&p_mk_disc, n_disc);
         // Dense rail node 3 (> dense_thresh) must be deferred to the very end!
         assert_eq!(*p_amd_disc.last().unwrap(), 3);
         assert_eq!(*p_col_disc.last().unwrap(), 3);
+        assert_eq!(*p_mk_disc.last().unwrap(), 3);
 
         // 3. 64x64 5-point and 9-point 2D meshes (4,096 vertices)
         let side = 64usize;

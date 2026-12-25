@@ -754,7 +754,8 @@ impl BatchRefactorTape {
     }
 
     /// Solve `A x = rhs_orig` in original coordinates for a single lane using factored `slots`,
-    /// writing the unpermuted solution to `sol_orig`.
+    /// writing the unpermuted solution to `sol_orig` with zero heap allocations for `n <= 256`
+    /// (or any `n` via [`Self::solve_single_with_scratch`]).
     pub fn solve_single(
         &self,
         slots: &[f64],
@@ -762,35 +763,67 @@ impl BatchRefactorTape {
         sol_orig: &mut [f64],
         min_pivot: f64,
     ) -> Result<bool, SolveError> {
+        if self.n <= 256 {
+            let mut work = [0.0_f64; 256];
+            self.solve_single_with_work(slots, rhs_orig, sol_orig, &mut work[..self.n], min_pivot)
+        } else {
+            let mut work = vec![0.0_f64; self.n];
+            self.solve_single_with_work(slots, rhs_orig, sol_orig, &mut work, min_pivot)
+        }
+    }
+
+    /// Zero-allocation version of [`Self::solve_single`] using a caller-supplied `work` buffer
+    /// of length `>= self.nrows()`.
+    pub fn solve_single_with_work(
+        &self,
+        slots: &[f64],
+        rhs_orig: &[f64],
+        sol_orig: &mut [f64],
+        work: &mut [f64],
+        min_pivot: f64,
+    ) -> Result<bool, SolveError> {
         validate_min_pivot(min_pivot)?;
+
         if slots.len() < self.num_slots {
             return Err(SolveError::DimensionMismatch {
                 expected: (self.num_slots, 1),
                 actual: (slots.len(), 1),
             });
         }
+
         if rhs_orig.len() != self.n {
             return Err(SolveError::DimensionMismatch {
                 expected: (self.n, 1),
                 actual: (rhs_orig.len(), 1),
             });
         }
+
         if sol_orig.len() != self.n {
             return Err(SolveError::DimensionMismatch {
                 expected: (self.n, 1),
                 actual: (sol_orig.len(), 1),
             });
         }
-        let mut work = vec![0.0_f64; self.n];
+
+        if work.len() < self.n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.n, 1),
+                actual: (work.len(), 1),
+            });
+        }
+
         for (piv_r, &orig_r) in self.row_perm.iter().enumerate() {
             work[piv_r] = rhs_orig[orig_r as usize];
         }
-        if !self.solve_pivoted_single_unchecked(slots, &mut work, min_pivot) {
+
+        if !self.solve_pivoted_single_unchecked(slots, &mut work[..self.n], min_pivot) {
             return Ok(false);
         }
+
         for (piv_c, &orig_c) in self.col_perm.iter().enumerate() {
             sol_orig[orig_c as usize] = work[piv_c];
         }
+
         Ok(true)
     }
 

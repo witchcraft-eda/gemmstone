@@ -294,11 +294,26 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             }
         }
 
-        // Fast Path B: Pre-resolved branchless scalar RefactorTape (zero DFS, zero inv_row_perm lookup).
+        // Fast Path B: Pre-resolved branchless scalar RefactorTape with stack-resident
+        // power-of-two bounds-check-free workspaces for `n <= 1024`.
         let needs_repivot = if self.tape.valid {
-            self.refactor_tape_scalar_inner(
-                col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
-            )?
+            if n <= 128 {
+                self.refactor_tape_fixed::<128>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                )?
+            } else if n <= 256 {
+                self.refactor_tape_fixed::<256>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                )?
+            } else if n <= 1024 {
+                self.refactor_tape_fixed::<1024>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                )?
+            } else {
+                self.refactor_tape_scalar_inner(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
+                )?
+            }
         } else {
             self.refactor_untaped_scalar(
                 col_ptrs,
@@ -553,48 +568,275 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             let inv_diag = KernelScalar::div_fast(T::ONE, diag);
             let safe_inv = safe_inv_diag_from(diag, inv_diag);
             u_inv_diag[k] = safe_inv;
-            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
 
             // Single fused pass over L[:, k]: track max below-diagonal magnitude, scale by
-            // `inv_diag`, write `l_values`, and clear `x[i]`.
+            // `safe_inv`, write `l_values`, and clear `x[i]`.
             let l_start = l_ptrs[k];
             let l_end = l_ptrs[k + 1];
             let mut max_below_m = T::Real::ZERO;
             let mut need_exact_below = !T::IS_REAL && !col_fast_ok;
+            let mut l_nonfinite = false;
 
-            for (&r_idx, l_slot) in l_indices[l_start..l_end]
-                .iter()
-                .zip(&mut l_values[l_start..l_end])
-            {
-                let i = r_idx.to_usize();
-                let xi = x[i];
-                x[i] = T::ZERO;
+            if safe_inv != T::ZERO {
+                for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                    .iter()
+                    .zip(&mut l_values[l_start..l_end])
+                {
+                    let i = r_idx.to_usize();
+                    let xi = x[i];
+                    x[i] = T::ZERO;
 
-                if !xi.is_finite() {
-                    return Ok(true);
+                    let a = fast_mag(xi);
+
+                    if !a.is_finite() {
+                        need_exact_below = true;
+                    } else if a > max_below_m {
+                        max_below_m = a;
+                    }
+
+                    let val = KernelScalar::mul_fast(xi, safe_inv);
+                    l_nonfinite |= !xi.is_finite() || !val.is_finite();
+                    *l_slot = val;
                 }
+            } else {
+                let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
 
-                let a = fast_mag(xi);
+                for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                    .iter()
+                    .zip(&mut l_values[l_start..l_end])
+                {
+                    let i = r_idx.to_usize();
+                    let xi = x[i];
+                    x[i] = T::ZERO;
 
-                if !a.is_finite() {
-                    need_exact_below = true;
-                } else if a > max_below_m {
-                    max_below_m = a;
+                    let a = fast_mag(xi);
+
+                    if !a.is_finite() {
+                        need_exact_below = true;
+                    } else if a > max_below_m {
+                        max_below_m = a;
+                    }
+
+                    let val = div_with_inv(xi, diag, inv_diag, use_mul);
+                    l_nonfinite |= !xi.is_finite() || !val.is_finite();
+                    *l_slot = val;
                 }
+            }
 
-                let val = div_with_inv(xi, diag, inv_diag, use_mul);
-
-                if !val.is_finite() {
-                    return Ok(true);
-                }
-
-                *l_slot = val;
+            if l_nonfinite {
+                return Ok(true);
             }
 
             if need_exact_below || !fast_mag_in_range::<T>(diag_m, col_max_m, max_below_m, min_piv)
             {
                 // Extreme-range complex column: check `|l_ik| = |x_i / diag| > 1 / piv_tol`
                 // directly from the already-computed `l_values` (since `|x_i| / |diag| == |l_ik|`).
+                let mut max_l_ratio = T::Real::ZERO;
+
+                for &lv in &l_values[l_start..l_end] {
+                    let a = lv.abs();
+
+                    if !a.is_finite() {
+                        return Ok(true);
+                    }
+
+                    if a > max_l_ratio {
+                        max_l_ratio = a;
+                    }
+                }
+
+                if max_l_ratio > T::Real::ZERO && T::Real::ONE < piv_tol * max_l_ratio {
+                    return Ok(true);
+                }
+            } else if max_below_m > T::Real::ZERO && diag_m < piv_tol_m * max_below_m {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Stack-resident power-of-two scalar RefactorTape for `n <= CAP` (`CAP = 128, 256, 1024`):
+    /// preserves `O(nnz)` L1 cache footprint while eliminating every per-FMA `x[i]` bounds check
+    /// under `#![forbid(unsafe_code)]`.
+    #[allow(clippy::too_many_arguments)]
+    fn refactor_tape_fixed<const CAP: usize>(
+        &mut self,
+        col_ptrs: &[usize],
+        mat_values: &[T],
+        piv_tol: T::Real,
+        refac_tol: T::Real,
+        min_piv: T::Real,
+        exec: Executor<'_>,
+    ) -> Result<bool, SolveError> {
+        const { assert!(CAP.is_power_of_two()) };
+        let mask = CAP - 1;
+        let n = self.size;
+        debug_assert!(n <= CAP);
+
+        let mut x = [T::ZERO; CAP];
+        let scatter_pairs = &self.tape.scatter_pairs;
+        let u_indices = &self.u_indices;
+        let l_indices = &self.l_indices;
+        let l_ptrs = &self.l_ptrs;
+        let u_ptrs = &self.u_ptrs;
+        let l_values = &mut self.l_values;
+        let u_values = &mut self.u_values;
+        let u_diag = &mut self.u_diag;
+        let u_inv_diag = &mut self.u_inv_diag;
+
+        let piv_tol_m = fast_tol::<T>(piv_tol);
+        let refac_tol_m = fast_tol::<T>(refac_tol);
+        let min_piv_m = fast_tol::<T>(min_piv);
+
+        for k in 0..n {
+            if k % 64 == 0 {
+                exec.check_cancelled()?;
+            }
+
+            let c_start = col_ptrs[k];
+            let c_end = col_ptrs[k + 1];
+            let mut col_max_m = T::Real::ZERO;
+
+            for &(src, piv_r) in &scatter_pairs[c_start..c_end] {
+                let v = mat_values[src as usize];
+
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                let a = fast_mag(v);
+
+                if a > col_max_m {
+                    col_max_m = a;
+                }
+
+                x[(piv_r as usize) & mask] = v;
+            }
+
+            let mut nonfinite = false;
+            let us = u_ptrs[k];
+            let ue = u_ptrs[k + 1];
+
+            for (&u_idx, u_slot) in u_indices[us..ue].iter().zip(&mut u_values[us..ue]) {
+                let j = u_idx.to_usize() & mask;
+                let xj = x[j];
+                x[j] = T::ZERO;
+
+                if !xj.is_finite() {
+                    nonfinite = true;
+                }
+
+                *u_slot = xj;
+
+                if xj == T::ZERO {
+                    continue;
+                }
+
+                let neg_xj = -xj;
+                let ls = l_ptrs[j];
+                let le = l_ptrs[j + 1];
+
+                for (&l_idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                    let i = l_idx.to_usize() & mask;
+                    x[i] = Arithmetic::mul_add(lv, neg_xj, x[i]);
+                }
+            }
+
+            let diag = x[k & mask];
+            x[k & mask] = T::ZERO;
+
+            if nonfinite || !diag.is_finite() || diag == T::ZERO {
+                return Ok(true);
+            }
+
+            let diag_m = fast_mag(diag);
+            let col_fast_ok = fast_mag_in_range::<T>(diag_m, col_max_m, T::Real::ZERO, min_piv);
+
+            if col_fast_ok {
+                if diag_m < min_piv_m || diag_m < refac_tol_m * col_max_m {
+                    return Ok(true);
+                }
+            } else {
+                let diag_abs = diag.abs();
+                let mut col_max = T::Real::ZERO;
+
+                for &(src, _) in &scatter_pairs[c_start..c_end] {
+                    let a = mat_values[src as usize].abs();
+
+                    if a > col_max {
+                        col_max = a;
+                    }
+                }
+
+                if diag_abs < min_piv || diag_abs < refac_tol * col_max {
+                    return Ok(true);
+                }
+            }
+
+            u_diag[k] = diag;
+            let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+            let safe_inv = safe_inv_diag_from(diag, inv_diag);
+            u_inv_diag[k] = safe_inv;
+
+            let l_start = l_ptrs[k];
+            let l_end = l_ptrs[k + 1];
+            let mut max_below_m = T::Real::ZERO;
+            let mut need_exact_below = !T::IS_REAL && !col_fast_ok;
+            let mut l_nonfinite = false;
+
+            if safe_inv != T::ZERO {
+                for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                    .iter()
+                    .zip(&mut l_values[l_start..l_end])
+                {
+                    let i = r_idx.to_usize() & mask;
+                    let xi = x[i];
+                    x[i] = T::ZERO;
+
+                    let a = fast_mag(xi);
+
+                    if !a.is_finite() {
+                        need_exact_below = true;
+                    } else if a > max_below_m {
+                        max_below_m = a;
+                    }
+
+                    let val = KernelScalar::mul_fast(xi, safe_inv);
+                    l_nonfinite |= !xi.is_finite() || !val.is_finite();
+                    *l_slot = val;
+                }
+            } else {
+                let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+
+                for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                    .iter()
+                    .zip(&mut l_values[l_start..l_end])
+                {
+                    let i = r_idx.to_usize() & mask;
+                    let xi = x[i];
+                    x[i] = T::ZERO;
+
+                    let a = fast_mag(xi);
+
+                    if !a.is_finite() {
+                        need_exact_below = true;
+                    } else if a > max_below_m {
+                        max_below_m = a;
+                    }
+
+                    let val = div_with_inv(xi, diag, inv_diag, use_mul);
+                    l_nonfinite |= !xi.is_finite() || !val.is_finite();
+                    *l_slot = val;
+                }
+            }
+
+            if l_nonfinite {
+                return Ok(true);
+            }
+
+            if need_exact_below || !fast_mag_in_range::<T>(diag_m, col_max_m, max_below_m, min_piv)
+            {
                 let mut max_l_ratio = T::Real::ZERO;
 
                 for &lv in &l_values[l_start..l_end] {

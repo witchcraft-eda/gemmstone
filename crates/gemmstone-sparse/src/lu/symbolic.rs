@@ -9,7 +9,8 @@ use crate::lu::btf::{
     btf_weighted_scratch_req,
 };
 use crate::lu::ordering::{
-    amd_order_raw, colamd_order_raw, nested_dissection_order_raw, rcm_order_raw,
+    amd_order_raw, colamd_order_raw, markowitz_order_raw, nested_dissection_order_raw,
+    rcm_order_raw,
 };
 use crate::lu::{Ordering, SymbolicLuOptions};
 use gemmstone_core::{
@@ -451,6 +452,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 Ordering::NestedDissection => {
                     nested_dissection_order_raw(rem, &local_ptrs, &local_rows)
                 }
+                Ordering::Markowitz => markowitz_order_raw(rem, &local_ptrs, &local_rows),
                 Ordering::Natural => unreachable!(),
             };
             for &pk in &perm {
@@ -801,13 +803,17 @@ impl<I: SparseIndex> SymbolicLu<I> {
                     Ordering::Amd
                     | Ordering::Colamd
                     | Ordering::Rcm
-                    | Ordering::NestedDissection => {
+                    | Ordering::NestedDissection
+                    | Ordering::Markowitz => {
                         let perm = match options.ordering {
                             Ordering::Amd => amd_order_raw(bs, &local_ptrs, &local_rows),
                             Ordering::Colamd => colamd_order_raw(bs, bs, &local_ptrs, &local_rows),
                             Ordering::Rcm => rcm_order_raw(bs, &local_ptrs, &local_rows),
                             Ordering::NestedDissection => {
                                 nested_dissection_order_raw(bs, &local_ptrs, &local_rows)
+                            }
+                            Ordering::Markowitz => {
+                                markowitz_order_raw(bs, &local_ptrs, &local_rows)
                             }
                             Ordering::Natural => unreachable!(),
                         };

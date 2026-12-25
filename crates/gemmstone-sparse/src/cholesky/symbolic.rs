@@ -210,7 +210,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         let nnz = indices.len();
 
         let ordering = match options.ordering {
-            Ordering::Colamd => Ordering::Amd,
+            Ordering::Colamd | Ordering::Markowitz => Ordering::Amd,
             other => other,
         };
         let mut mirrors = Vec::new();
@@ -256,7 +256,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
 
         let mut perm = match options.ordering {
             Ordering::Natural => (0..n).collect::<Vec<usize>>(),
-            Ordering::Amd | Ordering::Colamd => {
+            Ordering::Amd | Ordering::Colamd | Ordering::Markowitz => {
                 if primal_count == n || primal_count == 0 {
                     amd_order_raw(n, ptrs, indices)
                 } else {

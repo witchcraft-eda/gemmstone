@@ -285,6 +285,39 @@ fn bench_sparse_lu_real() {
             lu.l_nnz() + lu.u_nnz()
         );
     }
+
+    // Compare AMD vs Markowitz on asymmetric 627-node single-block analog circuit.
+    let mk_mat = build_single_block_circuit(25, 25);
+    let mk_opts = LuOptions::new(Ordering::Markowitz, true);
+    let mk_sym = SymbolicLu::with_options(mk_mat.pattern(), mk_opts.symbolic).unwrap();
+    let mut mk_ws =
+        SparseLuWorkspace::<f64, u32>::from_symbolic(mk_sym.clone(), mk_opts.numeric).unwrap();
+    let mut mk_buf = MemBuffer::new(
+        mk_sym
+            .factor_scratch_req::<f64>(Executor::Seq)
+            .or(mk_sym.refactor_scratch_req::<f64>(Executor::Seq)),
+    );
+    mk_ws
+        .factor(
+            mk_mat.as_view(),
+            (Executor::Seq, MemStack::new(&mut mk_buf)),
+        )
+        .unwrap();
+    let mk_refac_us = median_us(9, 10, || {
+        mk_ws
+            .factor(
+                mk_mat.as_view(),
+                (Executor::Seq, MemStack::new(&mut mk_buf)),
+            )
+            .unwrap();
+    });
+    let mk_lu = mk_ws.current().unwrap();
+    println!(
+        "  markowitz 627      (n={:4}, blks={:3}, lu_nnz={:6}): refactor={mk_refac_us:7.1} us",
+        mk_mat.nrows(),
+        mk_sym.num_blocks(),
+        mk_lu.l_nnz() + mk_lu.u_nnz()
+    );
 }
 
 fn bench_sparse_lu_complex() {

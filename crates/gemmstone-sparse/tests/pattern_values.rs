@@ -284,3 +284,160 @@ fn factor_slots_unique_and_duplicate_match_standard_factor_bit_for_bit() {
     );
     assert!(ws_uniq.current().is_some());
 }
+
+#[test]
+fn markowitz_ordering_and_compact_tape_solve_asymmetric_mna_with_repivot() {
+    // Asymmetric analog MNA-style 64-node circuit with unidirectional transconductance and
+    // voltage-source saddle-point branches.
+    let grid = 8usize;
+    let nodes = grid * grid;
+    let n = nodes + 2;
+    let mut coo = Coo::<f64, u32>::new(n, n);
+
+    for r in 0..grid {
+        for c in 0..grid {
+            let u = r * grid + c;
+            coo.push(u, u, 0.25 + ((u * 7) % 11) as f64 * 0.05);
+
+            if c + 1 < grid {
+                let v = u + 1;
+                coo.push(u, u, 1.0);
+                coo.push(v, v, 1.0);
+                coo.push(u, v, -1.0);
+                coo.push(v, u, -1.0);
+                // Asymmetric transconductance coupling
+                coo.push(v, u, 0.45);
+            }
+
+            if r + 1 < grid {
+                let v = u + grid;
+                coo.push(u, u, 0.8);
+                coo.push(v, v, 0.8);
+                coo.push(u, v, -0.8);
+                coo.push(v, u, -0.8);
+            }
+        }
+    }
+
+    // Two voltage-source branches (zero diagonal saddle-point rows).
+    coo.push(0, nodes, 1.0);
+    coo.push(nodes, 0, 1.0);
+    coo.push(nodes - 1, nodes + 1, 1.0);
+    coo.push(nodes + 1, nodes - 1, 1.0);
+
+    let (mat, _) = coo.compile_csc().unwrap();
+    let opts_mk = LuOptions::new(Ordering::Markowitz, true);
+    let opts_amd = LuOptions::new(Ordering::Amd, true);
+
+    let mut ws_mk =
+        SparseLuWorkspace::<f64, u32>::analyze_with_options(mat.pattern(), opts_mk).unwrap();
+    let mut ws_amd =
+        SparseLuWorkspace::<f64, u32>::analyze_with_options(mat.pattern(), opts_amd).unwrap();
+    assert_eq!(ws_mk.symbolic().ordering(), Ordering::Markowitz);
+
+    let mut buf = MemBuffer::new(
+        ws_mk
+            .factor_scratch_req(Executor::Seq)
+            .or(ws_amd.factor_scratch_req(Executor::Seq)),
+    );
+
+    let rhs: Vec<f64> = (0..n).map(|i| 1.0 + 0.02 * i as f64).collect();
+    let mut x_mk = rhs.clone();
+    let mut x_amd = rhs.clone();
+
+    ws_mk
+        .factor(mat.as_view(), (Executor::Seq, MemStack::new(&mut buf)))
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_mk),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+
+    ws_amd
+        .factor(mat.as_view(), (Executor::Seq, MemStack::new(&mut buf)))
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_amd),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+
+    for (a, b) in x_mk.iter().zip(&x_amd) {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "Markowitz vs AMD mismatch: {a} vs {b}"
+        );
+    }
+
+    // Warm compact-tape refactor must hit `Reused` and match AMD accurately.
+    let mut mat2 = mat.clone();
+    for v in mat2.values_mut() {
+        *v *= 1.3;
+    }
+
+    let mut x_mk2 = rhs.clone();
+    let mut x_amd2 = rhs.clone();
+    let f_mk2 = ws_mk
+        .factor(mat2.as_view(), (Executor::Seq, MemStack::new(&mut buf)))
+        .unwrap();
+    assert_eq!(f_mk2.status(), Some(RefactorStatus::Reused));
+    f_mk2
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_mk2),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+
+    ws_amd
+        .factor(mat2.as_view(), (Executor::Seq, MemStack::new(&mut buf)))
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_amd2),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+
+    for (a, b) in x_mk2.iter().zip(&x_amd2) {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "Compact tape refactor mismatch: {a} vs {b}"
+        );
+    }
+
+    // Also test Complex<f64> compact tape refactor!
+    let mut ws_c = ws_mk.fork::<Complex<f64>>();
+    let mat_c_vals: Vec<_> = mat
+        .values()
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| Complex::from_cartesian(v, 0.05 * ((k % 5) as f64 - 2.0)))
+        .collect();
+    let mat_c =
+        gemmstone_sparse::CompressedMat::from_pattern_and_values(mat.pattern().clone(), mat_c_vals)
+            .unwrap();
+    let mut cbuf = MemBuffer::new(ws_c.factor_scratch_req(Executor::Seq));
+    ws_c.factor(mat_c.as_view(), (Executor::Seq, MemStack::new(&mut cbuf)))
+        .unwrap();
+    let fc2 = ws_c
+        .factor(mat_c.as_view(), (Executor::Seq, MemStack::new(&mut cbuf)))
+        .unwrap();
+    assert_eq!(fc2.status(), Some(RefactorStatus::Reused));
+    let mut xc = vec![Complex::from_cartesian(1.0, -0.5); n];
+    fc2.solve_vec_in_place(
+        VectorViewMut::from_slice(&mut xc),
+        ConjTrans::NoTrans,
+        Executor::Seq,
+        MemStack::new(&mut cbuf),
+    )
+    .unwrap();
+    assert!(xc.iter().all(|v| v.is_finite()));
+}
