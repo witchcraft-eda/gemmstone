@@ -825,3 +825,179 @@ fn backend_policies_empty_stack_and_multithreaded_pool_parity() {
         }
     }
 }
+
+fn verify_syr2k_her2k<T: TestScalar>(alpha: T) {
+    let dims: &[(usize, usize)] = if cfg!(miri) {
+        &[(0, 3), (5, 0), (15, 7), (33, 5)]
+    } else {
+        &[(0, 3), (5, 0), (15, 7), (49, 13), (80, 19)]
+    };
+
+    for &(n, k) in dims {
+        for side in [Side::Lower, Side::Upper] {
+            for accum in [Accum::Replace, Accum::Add] {
+                // syr2k NoTrans and Trans
+                for trans in [SyrkTrans::NoTrans, SyrkTrans::Trans] {
+                    let (rows, cols) = match trans {
+                        SyrkTrans::NoTrans => (n, k),
+                        SyrkTrans::Trans => (k, n),
+                    };
+                    let a_data: Vec<T> = (0..rows * cols).map(|i| T::make(i * 3 + 1)).collect();
+                    let b_data: Vec<T> = (0..rows * cols).map(|i| T::make(i * 5 + 7)).collect();
+                    let a_v = MatrixView::from_row_major(&a_data, rows, cols).unwrap();
+                    let b_v = MatrixView::from_row_major(&b_data, rows, cols).unwrap();
+
+                    let mut c = vec![T::make_nan(); n * n];
+                    for r in 0..n {
+                        for col in 0..n {
+                            if is_in_side(r, col, side) {
+                                c[r * n + col] = T::make(r * 11 + col * 17 + 2);
+                            }
+                        }
+                    }
+                    let c_init = c.clone();
+                    let mut buf = MemBuffer::new(syr2k_scratch_req::<T>(n, k, Executor::Seq));
+                    syr2k(
+                        side,
+                        trans,
+                        a_v,
+                        b_v,
+                        MatrixViewMut::from_row_major(&mut c, n, n).unwrap(),
+                        accum,
+                        alpha,
+                        Executor::Seq,
+                        MemStack::new(&mut buf),
+                    )
+                    .unwrap();
+
+                    for r in 0..n {
+                        for col in 0..n {
+                            if !is_in_side(r, col, side) {
+                                assert!(is_nan_field(c[r * n + col]));
+                                continue;
+                            }
+                            let mut s1 = T::ZERO;
+                            let mut s2 = T::ZERO;
+                            for p in 0..k {
+                                let (ar, bp, br, ap) = match trans {
+                                    SyrkTrans::NoTrans => {
+                                        (a_v[(r, p)], b_v[(col, p)], b_v[(r, p)], a_v[(col, p)])
+                                    }
+                                    SyrkTrans::Trans => {
+                                        (a_v[(p, r)], b_v[(p, col)], b_v[(p, r)], a_v[(p, col)])
+                                    }
+                                };
+                                s1 += ar * bp;
+                                s2 += br * ap;
+                            }
+                            let expected = match accum {
+                                Accum::Replace => alpha * (s1 + s2),
+                                Accum::Add => c_init[r * n + col] + alpha * (s1 + s2),
+                            };
+                            assert!(
+                                T::close(
+                                    c[r * n + col],
+                                    expected,
+                                    (k.max(1) as f64) * (1.0 + expected.abs().to_f64())
+                                ),
+                                "syr2k mismatch n={n} k={k} side={side:?} trans={trans:?} ({r},{col})"
+                            );
+                        }
+                    }
+                }
+
+                // her2k NoTrans and ConjTrans
+                for trans in [HerkTrans::NoTrans, HerkTrans::ConjTrans] {
+                    let (rows, cols) = match trans {
+                        HerkTrans::NoTrans => (n, k),
+                        HerkTrans::ConjTrans => (k, n),
+                    };
+                    let a_data: Vec<T> = (0..rows * cols).map(|i| T::make(i * 3 + 1)).collect();
+                    let b_data: Vec<T> = (0..rows * cols).map(|i| T::make(i * 5 + 7)).collect();
+                    let a_v = MatrixView::from_row_major(&a_data, rows, cols).unwrap();
+                    let b_v = MatrixView::from_row_major(&b_data, rows, cols).unwrap();
+
+                    let mut c = vec![T::make_nan(); n * n];
+                    for r in 0..n {
+                        for col in 0..n {
+                            if is_in_side(r, col, side) {
+                                c[r * n + col] = if r == col {
+                                    T::make_noisy_diag(r * 13 + 3)
+                                } else {
+                                    T::make(r * 11 + col * 17 + 2)
+                                };
+                            }
+                        }
+                    }
+                    let c_init = c.clone();
+                    let mut buf = MemBuffer::new(her2k_scratch_req::<T>(n, k, Executor::Seq));
+                    her2k(
+                        side,
+                        trans,
+                        a_v,
+                        b_v,
+                        MatrixViewMut::from_row_major(&mut c, n, n).unwrap(),
+                        accum,
+                        alpha,
+                        Executor::Seq,
+                        MemStack::new(&mut buf),
+                    )
+                    .unwrap();
+
+                    for r in 0..n {
+                        for col in 0..n {
+                            if !is_in_side(r, col, side) {
+                                assert!(is_nan_field(c[r * n + col]));
+                                continue;
+                            }
+                            let mut s1 = T::ZERO;
+                            let mut s2 = T::ZERO;
+                            for p in 0..k {
+                                let (ar, bp, br, ap) = match trans {
+                                    HerkTrans::NoTrans => (
+                                        a_v[(r, p)],
+                                        b_v[(col, p)].conj(),
+                                        b_v[(r, p)],
+                                        a_v[(col, p)].conj(),
+                                    ),
+                                    HerkTrans::ConjTrans => (
+                                        a_v[(p, r)].conj(),
+                                        b_v[(p, col)],
+                                        b_v[(p, r)].conj(),
+                                        a_v[(p, col)],
+                                    ),
+                                };
+                                s1 += ar * bp;
+                                s2 += br * ap;
+                            }
+                            let mut expected = alpha * s1 + alpha.conj() * s2;
+                            if accum == Accum::Add {
+                                expected += c_init[r * n + col];
+                            }
+                            if r == col && (k > 0 || accum == Accum::Replace) {
+                                assert_eq!(c[r * n + col].imag(), <T::Real as Zero>::ZERO);
+                                expected = T::from_real(expected.real());
+                            }
+                            assert!(
+                                T::close(
+                                    c[r * n + col],
+                                    expected,
+                                    (k.max(1) as f64) * (1.0 + expected.abs().to_f64())
+                                ),
+                                "her2k mismatch n={n} k={k} side={side:?} trans={trans:?} ({r},{col})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn syr2k_and_her2k_cover_all_fields_and_nonreal_alpha() {
+    verify_syr2k_her2k::<f32>(-1.25);
+    verify_syr2k_her2k::<f64>(-0.75);
+    verify_syr2k_her2k::<Complex<f32>>(Complex::new(0.5, -0.75));
+    verify_syr2k_her2k::<Complex<f64>>(Complex::new(-0.5, 1.25));
+}

@@ -11,8 +11,8 @@
 use crate::gemm::{field_real_work_factor, field_serial_scratch_req};
 use crate::{Accum, Conj, GemmDispatchOptions, gemm_conj_with_options};
 use gemmstone_core::{
-    ConjTrans, Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack, One, ShapeError, Side,
-    StackReq, Zero, check_shape,
+    ConjTrans, Executor, Float, KernelScalar, MatrixView, MatrixViewMut, MemStack, One, ShapeError,
+    Side, StackReq, Zero, check_shape,
 };
 
 /// Base-case threshold (`n <= 32`) computed directly in L1 cache without recursion or `MemStack`.
@@ -134,6 +134,20 @@ pub fn syrk_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>)
 /// contraction depth `k`, and executor `exec`.
 #[inline]
 pub fn herk_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>) -> StackReq {
+    syrk_scratch_req::<T>(n, k, exec)
+}
+
+/// Scratch memory requirement for [`syr2k`] and [`syr2k_with_options`] on output dimension `n`,
+/// contraction depth `k`, and executor `exec`.
+#[inline]
+pub fn syr2k_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>) -> StackReq {
+    syrk_scratch_req::<T>(n, k, exec)
+}
+
+/// Scratch memory requirement for [`her2k`] and [`her2k_with_options`] on output dimension `n`,
+/// contraction depth `k`, and executor `exec`.
+#[inline]
+pub fn her2k_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>) -> StackReq {
     syrk_scratch_req::<T>(n, k, exec)
 }
 
@@ -288,6 +302,466 @@ pub fn herk_with_options<T: KernelScalar>(
         stack,
     );
     Ok(())
+}
+
+/// Level-3 symmetric rank-`2k` triangular update without heap allocation:
+/// - [`SyrkTrans::NoTrans`]: `C <- alpha * A * B^T + alpha * B * A^T` ([`Accum::Replace`]) or
+///   `C += ...` ([`Accum::Add`]), where `A` and `B` are `n × k` and `C` is `n × n`.
+/// - [`SyrkTrans::Trans`]: `C <- alpha * A^T * B + alpha * B^T * A` ([`Accum::Replace`]) or
+///   `C += ...` ([`Accum::Add`]), where `A` and `B` are `k × n` and `C` is `n × n`.
+///
+/// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
+/// modified; the opposite strict triangle is left completely untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn syr2k<T: KernelScalar>(
+    side: Side,
+    trans: SyrkTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixView<'_, T>,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let opts = GemmDispatchOptions::for_executor(exec);
+    syr2k_with_options(side, trans, a, b, c, accum, alpha, exec, opts, stack)
+}
+
+/// Like [`syr2k`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn syr2k_with_options<T: KernelScalar>(
+    side: Side,
+    trans: SyrkTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixView<'_, T>,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let n = validate_square_output(&c)?;
+    let (u, v) = match trans {
+        SyrkTrans::NoTrans => {
+            let k = a.ncols();
+            check_shape((n, k), a.shape())?;
+            check_shape((n, k), b.shape())?;
+            (a, b)
+        }
+        SyrkTrans::Trans => {
+            let k = a.nrows();
+            check_shape((k, n), a.shape())?;
+            check_shape((k, n), b.shape())?;
+            (a.transpose(), b.transpose())
+        }
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    if u.ncols() == 0 || alpha == T::ZERO {
+        if accum == Accum::Replace {
+            zero_triangle(&mut c, side);
+        }
+        return Ok(());
+    }
+    let cap = opts.lanes(exec);
+    r2k_recursive(
+        side,
+        u,
+        v,
+        Conj::No,
+        Conj::No,
+        false,
+        c,
+        accum,
+        alpha,
+        alpha,
+        exec,
+        cap,
+        opts,
+        stack,
+    );
+    Ok(())
+}
+
+/// Level-3 Hermitian rank-`2k` triangular update without heap allocation:
+/// - [`HerkTrans::NoTrans`]: `C <- alpha * A * B^H + conj(alpha) * B * A^H` ([`Accum::Replace`])
+///   or `C += ...` ([`Accum::Add`]), where `A` and `B` are `n × k` and `C` is `n × n`.
+/// - [`HerkTrans::ConjTrans`]: `C <- alpha * A^H * B + conj(alpha) * B^H * A` ([`Accum::Replace`])
+///   or `C += ...` ([`Accum::Add`]), where `A` and `B` are `k × n` and `C` is `n × n`.
+///
+/// Only the triangle selected by `side` ([`Side::Lower`] or [`Side::Upper`]) of `c` is read or
+/// modified; the opposite strict triangle is left completely untouched. When `alpha != 0` and
+/// `k > 0` (or when `accum == Accum::Replace`), diagonal entries of `c` are enforced strictly
+/// real (`Im(C[i, i]) == 0`), matching BLAS `ZHER2K`/`CHER2K`.
+#[allow(clippy::too_many_arguments)]
+pub fn her2k<T: KernelScalar>(
+    side: Side,
+    trans: HerkTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixView<'_, T>,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let opts = GemmDispatchOptions::for_executor(exec);
+    her2k_with_options(side, trans, a, b, c, accum, exec, alpha, opts, stack)
+}
+
+/// Like [`her2k`], with explicit [`GemmDispatchOptions`] propagated across parallel worker lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn her2k_with_options<T: KernelScalar>(
+    side: Side,
+    trans: HerkTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixView<'_, T>,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    exec: Executor<'_>,
+    alpha: T,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), ShapeError> {
+    let n = validate_square_output(&c)?;
+    let (u, v, conj_row, conj_col, alpha_first, alpha_second) = match trans {
+        HerkTrans::NoTrans => {
+            let k = a.ncols();
+            check_shape((n, k), a.shape())?;
+            check_shape((n, k), b.shape())?;
+            (a, b, Conj::No, Conj::Yes, alpha, alpha.conj())
+        }
+        HerkTrans::ConjTrans => {
+            let k = a.nrows();
+            check_shape((k, n), a.shape())?;
+            check_shape((k, n), b.shape())?;
+            // A^H B = (A^T)^* (B^T)^T; B^H A = (B^T)^* (A^T)^T.
+            (
+                a.transpose(),
+                b.transpose(),
+                Conj::Yes,
+                Conj::No,
+                alpha,
+                alpha.conj(),
+            )
+        }
+    };
+    if n == 0 {
+        return Ok(());
+    }
+    if u.ncols() == 0 || alpha == T::ZERO {
+        if accum == Accum::Replace {
+            zero_triangle(&mut c, side);
+        }
+        return Ok(());
+    }
+    let cap = opts.lanes(exec);
+    r2k_recursive(
+        side,
+        u,
+        v,
+        conj_row,
+        conj_col,
+        true,
+        c,
+        accum,
+        alpha_first,
+        alpha_second,
+        exec,
+        cap,
+        opts,
+        stack,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn r2k_recursive<T: KernelScalar>(
+    side: Side,
+    u: MatrixView<'_, T>,
+    v: MatrixView<'_, T>,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha_first: T,
+    alpha_second: T,
+    exec: Executor<'_>,
+    lane_cap: usize,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) {
+    let n = u.nrows();
+    if n <= SYRK_BASE {
+        r2k_base(
+            side,
+            u,
+            v,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c,
+            accum,
+            alpha_first,
+            alpha_second,
+        );
+        return;
+    }
+
+    let mid = syrk_split(n);
+    let rest = n - mid;
+    let k = u.ncols();
+
+    let (u0, u1) = u.split_at_rows(mid).expect("valid r2k u row split");
+    let (v0, v1) = v.split_at_rows(mid).expect("valid r2k v row split");
+    let (c_top, c_bot) = c.split_at_rows(mid).expect("valid r2k output row split");
+    let (c00, c01) = c_top
+        .split_at_columns(mid)
+        .expect("valid r2k top col split");
+    let (c10, c11) = c_bot
+        .split_at_columns(mid)
+        .expect("valid r2k bottom col split");
+
+    let total_lanes = exec.lanes().min(lane_cap).max(1);
+    let mut sub_opts = opts;
+    sub_opts.max_parallel_lanes = Some(total_lanes);
+
+    match side {
+        Side::Lower => {
+            let _ = c01;
+            let mut c10 = c10;
+            gemm_conj_with_options(
+                u1,
+                conj_row,
+                v0.transpose(),
+                conj_col,
+                c10.reborrow(),
+                accum,
+                alpha_first,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal lower r2k GEMM 1");
+            gemm_conj_with_options(
+                v1,
+                conj_row,
+                u0.transpose(),
+                conj_col,
+                c10,
+                Accum::Add,
+                alpha_second,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal lower r2k GEMM 2");
+        }
+        Side::Upper => {
+            let _ = c10;
+            let mut c01 = c01;
+            gemm_conj_with_options(
+                u0,
+                conj_row,
+                v1.transpose(),
+                conj_col,
+                c01.reborrow(),
+                accum,
+                alpha_first,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal upper r2k GEMM 1");
+            gemm_conj_with_options(
+                v0,
+                conj_row,
+                u1.transpose(),
+                conj_col,
+                c01,
+                Accum::Add,
+                alpha_second,
+                exec,
+                sub_opts,
+                stack,
+            )
+            .expect("validated off-diagonal upper r2k GEMM 2");
+        }
+    }
+
+    if total_lanes > 1 && worth_parallelizing_diag::<T>(exec, mid, rest, k.saturating_mul(2), opts)
+    {
+        let left_lanes = (total_lanes / 2).max(1);
+        let right_lanes = (total_lanes - left_lanes).max(1);
+        exec.join(
+            stack,
+            |e_left, s_left| {
+                r2k_recursive(
+                    side,
+                    u0,
+                    v0,
+                    conj_row,
+                    conj_col,
+                    hermitian_diag,
+                    c00,
+                    accum,
+                    alpha_first,
+                    alpha_second,
+                    e_left,
+                    left_lanes,
+                    opts,
+                    s_left,
+                );
+            },
+            |e_right, s_right| {
+                r2k_recursive(
+                    side,
+                    u1,
+                    v1,
+                    conj_row,
+                    conj_col,
+                    hermitian_diag,
+                    c11,
+                    accum,
+                    alpha_first,
+                    alpha_second,
+                    e_right,
+                    right_lanes,
+                    opts,
+                    s_right,
+                );
+            },
+        );
+    } else {
+        r2k_recursive(
+            side,
+            u0,
+            v0,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c00,
+            accum,
+            alpha_first,
+            alpha_second,
+            Executor::Seq,
+            1,
+            opts,
+            stack,
+        );
+        r2k_recursive(
+            side,
+            u1,
+            v1,
+            conj_row,
+            conj_col,
+            hermitian_diag,
+            c11,
+            accum,
+            alpha_first,
+            alpha_second,
+            Executor::Seq,
+            1,
+            opts,
+            stack,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn r2k_base<T: KernelScalar>(
+    side: Side,
+    u: MatrixView<'_, T>,
+    v: MatrixView<'_, T>,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    mut c: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha_first: T,
+    alpha_second: T,
+) {
+    let n = u.nrows();
+    let k = u.ncols();
+    let two = T::Real::from_f64(2.0);
+    let write_cell = |c: &mut MatrixViewMut<'_, T>, r: usize, col: usize, s1: T, s2: T| {
+        let delta =
+            KernelScalar::mul_fast(alpha_first, s1) + KernelScalar::mul_fast(alpha_second, s2);
+        match accum {
+            Accum::Replace => c[(r, col)] = delta,
+            Accum::Add => c[(r, col)] += delta,
+        }
+    };
+
+    for i in 0..n {
+        if side == Side::Lower {
+            for j in 0..i {
+                let mut s1 = T::ZERO;
+                let mut s2 = T::ZERO;
+                for p in 0..k {
+                    s1 = gemmstone_core::Arithmetic::mul_add(
+                        apply_conj(u[(i, p)], conj_row),
+                        apply_conj(v[(j, p)], conj_col),
+                        s1,
+                    );
+                    s2 = gemmstone_core::Arithmetic::mul_add(
+                        apply_conj(v[(i, p)], conj_row),
+                        apply_conj(u[(j, p)], conj_col),
+                        s2,
+                    );
+                }
+                write_cell(&mut c, i, j, s1, s2);
+            }
+        }
+
+        // Diagonal (i, i)
+        let mut s1 = T::ZERO;
+        for p in 0..k {
+            s1 = gemmstone_core::Arithmetic::mul_add(
+                apply_conj(u[(i, p)], conj_row),
+                apply_conj(v[(i, p)], conj_col),
+                s1,
+            );
+        }
+        if hermitian_diag {
+            let re = two * KernelScalar::mul_fast(alpha_first, s1).real();
+            c[(i, i)] = match accum {
+                Accum::Replace => T::from_real(re),
+                Accum::Add => T::from_real(c[(i, i)].real() + re),
+            };
+        } else {
+            let delta =
+                KernelScalar::mul_fast(alpha_first, s1) + KernelScalar::mul_fast(alpha_second, s1);
+            match accum {
+                Accum::Replace => c[(i, i)] = delta,
+                Accum::Add => c[(i, i)] += delta,
+            }
+        }
+
+        if side == Side::Upper {
+            for j in (i + 1)..n {
+                let mut s1 = T::ZERO;
+                let mut s2 = T::ZERO;
+                for p in 0..k {
+                    s1 = gemmstone_core::Arithmetic::mul_add(
+                        apply_conj(u[(i, p)], conj_row),
+                        apply_conj(v[(j, p)], conj_col),
+                        s1,
+                    );
+                    s2 = gemmstone_core::Arithmetic::mul_add(
+                        apply_conj(v[(i, p)], conj_row),
+                        apply_conj(u[(j, p)], conj_col),
+                        s2,
+                    );
+                }
+                write_cell(&mut c, i, j, s1, s2);
+            }
+        }
+    }
 }
 
 #[inline]

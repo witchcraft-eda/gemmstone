@@ -23,7 +23,8 @@ pub use gemmstone_core::{Accum, Side, layout::Conj};
 pub use gemmstone_core::{KernelReal as RealGemmScalar, KernelScalar as GemmScalar};
 pub use panel::{axpy, gemv, ger, scal};
 pub use syrk::{
-    HerkTrans, SyrkTrans, herk, herk_scratch_req, herk_with_options, syrk, syrk_scratch_req,
+    HerkTrans, SyrkTrans, her2k, her2k_scratch_req, her2k_with_options, herk, herk_scratch_req,
+    herk_with_options, syr2k, syr2k_scratch_req, syr2k_with_options, syrk, syrk_scratch_req,
     syrk_with_options,
 };
 pub use trsm::{trsm, trsm_scratch_req};

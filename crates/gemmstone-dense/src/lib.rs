@@ -56,6 +56,7 @@ pub mod givens;
 pub mod householder;
 pub mod ldlt;
 pub mod lu;
+#[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
 mod owned;
 pub mod qr;
@@ -90,6 +91,7 @@ pub use hermitian_eigen::{HermitianEigen, HermitianEigenRef, HermitianEigenWorks
 pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, SaddleWorkspace};
 pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
 pub use mat::Mat;
+#[cfg(feature = "mixed-lu")]
 pub use mixed_lu::{
     MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedPrecisionScalar, MixedSolveMode,
     MixedSolveReport,

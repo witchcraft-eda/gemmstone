@@ -6,12 +6,12 @@ use gemmstone_core::div_entry_scale;
 use gemmstone_core::{ConjTrans, Diag, OpSide, Side, SolveError};
 
 use crate::trsm::{trsm, trsm_scratch_req};
-use crate::{Accum, Conj, gemm_conj, gemm_scratch_req};
+use crate::{Accum, HerkTrans, herk, herk_scratch_req};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
-    Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack,
-    One, StackReq, Zero,
+    Elementary, Executor, Float, KernelScalar, MatrixView, MatrixViewMut, MemStack, One, StackReq,
+    Zero,
 };
 
 const CHOL_BLOCK: usize = 64;
@@ -29,9 +29,8 @@ pub fn factor_scratch_req<T: KernelScalar>(n: usize, exec: Executor<'_>) -> Stac
         rem,
         exec,
     ));
-    let diag_tile = StackReq::new_aligned::<T>(nb * nb, LANE_ALIGN);
-    let gemm_req = gemm_scratch_req::<T>(nb, nb, nb, exec);
-    trsm_req.or(diag_tile.and(gemm_req))
+    let herk_req = herk_scratch_req::<T>(rem, nb, exec);
+    trsm_req.or(herk_req)
 }
 /// Workspace for a Cholesky solve.
 pub fn solve_scratch_req<T: KernelScalar>(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
@@ -258,7 +257,6 @@ fn cholesky_blocked_lower<T: KernelScalar>(
         }
 
         if k + kb < n {
-            let rem = n - (k + kb);
             let (_, mut active) = mat.reborrow().split_at_rows(k)?;
             let (mut top_strip, mut bot_strip) = active.reborrow().split_at_rows(kb)?;
             let (_, mut top_cols) = top_strip.reborrow().split_at_columns(k)?;
@@ -281,63 +279,16 @@ fn cholesky_blocked_lower<T: KernelScalar>(
             )?;
 
             // 3. Lower-triangular Hermitian rank-k update: A22 -= L21 * L21^H
-            let l21_view = l21.as_view();
-            let (mut diag_buf, stack) =
-                stack.make_aligned_with::<T>(CHOL_BLOCK * CHOL_BLOCK, LANE_ALIGN, |_| T::ZERO);
-
-            for jb in (0..rem).step_by(CHOL_BLOCK) {
-                let nb_j = CHOL_BLOCK.min(rem - jb);
-                let lj = l21_view.slice(jb..jb + nb_j, 0..kb)?;
-                let lj_t = lj.transpose();
-
-                // Diagonal tile (jb, jb): compute into scratch, subtract lower triangle only.
-                {
-                    let tmp =
-                        MatrixViewMut::from_row_major(&mut diag_buf[..nb_j * nb_j], nb_j, nb_j)?;
-                    gemm_conj(
-                        lj,
-                        Conj::No,
-                        lj_t,
-                        Conj::Yes,
-                        tmp,
-                        Accum::Replace,
-                        T::ONE,
-                        exec,
-                        stack,
-                    )?;
-                    for r in 0..nb_j {
-                        for c in 0..=r {
-                            let val = a22[(jb + r, jb + c)] - diag_buf[r * nb_j + c];
-                            if !val.is_finite() {
-                                return Err(SolveError::NonFinite);
-                            }
-                            a22[(jb + r, jb + c)] = if r == c {
-                                T::from_real(val.real())
-                            } else {
-                                val
-                            };
-                        }
-                    }
-                }
-
-                // Strictly lower tiles (ib, jb) for ib > jb: direct GEMM update.
-                for ib in (jb + nb_j..rem).step_by(CHOL_BLOCK) {
-                    let mb_i = CHOL_BLOCK.min(rem - ib);
-                    let li = l21_view.slice(ib..ib + mb_i, 0..kb)?;
-                    let dst = a22.slice_mut(ib..ib + mb_i, jb..jb + nb_j)?;
-                    gemm_conj(
-                        li,
-                        Conj::No,
-                        lj_t,
-                        Conj::Yes,
-                        dst,
-                        Accum::Add,
-                        -T::ONE,
-                        exec,
-                        stack,
-                    )?;
-                }
-            }
+            herk(
+                Side::Lower,
+                HerkTrans::NoTrans,
+                l21.as_view(),
+                a22.reborrow(),
+                Accum::Add,
+                -T::Real::ONE,
+                exec,
+                stack,
+            )?;
         }
     }
     Ok(())
@@ -360,7 +311,6 @@ fn cholesky_blocked_upper<T: KernelScalar>(
         }
 
         if k + kb < n {
-            let rem = n - (k + kb);
             let (_, mut active) = mat.reborrow().split_at_rows(k)?;
             let (mut top_strip, mut bot_strip) = active.reborrow().split_at_rows(kb)?;
             let (_, mut top_cols) = top_strip.reborrow().split_at_columns(k)?;
@@ -383,63 +333,16 @@ fn cholesky_blocked_upper<T: KernelScalar>(
             )?;
 
             // 3. Upper-triangular Hermitian rank-k update: A22 -= U12^H * U12
-            let u12_view = u12.as_view();
-            let (mut diag_buf, stack) =
-                stack.make_aligned_with::<T>(CHOL_BLOCK * CHOL_BLOCK, LANE_ALIGN, |_| T::ZERO);
-
-            for ib in (0..rem).step_by(CHOL_BLOCK) {
-                let mb_i = CHOL_BLOCK.min(rem - ib);
-                let ui = u12_view.slice(0..kb, ib..ib + mb_i)?;
-                let ui_t = ui.transpose();
-
-                // Diagonal tile (ib, ib): subtract upper triangle only.
-                {
-                    let tmp =
-                        MatrixViewMut::from_row_major(&mut diag_buf[..mb_i * mb_i], mb_i, mb_i)?;
-                    gemm_conj(
-                        ui_t,
-                        Conj::Yes,
-                        ui,
-                        Conj::No,
-                        tmp,
-                        Accum::Replace,
-                        T::ONE,
-                        exec,
-                        stack,
-                    )?;
-                    for r in 0..mb_i {
-                        for c in r..mb_i {
-                            let val = a22[(ib + r, ib + c)] - diag_buf[r * mb_i + c];
-                            if !val.is_finite() {
-                                return Err(SolveError::NonFinite);
-                            }
-                            a22[(ib + r, ib + c)] = if r == c {
-                                T::from_real(val.real())
-                            } else {
-                                val
-                            };
-                        }
-                    }
-                }
-
-                // Strictly upper tiles (ib, jb) for jb > ib: direct GEMM update.
-                for jb in (ib + mb_i..rem).step_by(CHOL_BLOCK) {
-                    let nb_j = CHOL_BLOCK.min(rem - jb);
-                    let uj = u12_view.slice(0..kb, jb..jb + nb_j)?;
-                    let dst = a22.slice_mut(ib..ib + mb_i, jb..jb + nb_j)?;
-                    gemm_conj(
-                        ui_t,
-                        Conj::Yes,
-                        uj,
-                        Conj::No,
-                        dst,
-                        Accum::Add,
-                        -T::ONE,
-                        exec,
-                        stack,
-                    )?;
-                }
-            }
+            herk(
+                Side::Upper,
+                HerkTrans::ConjTrans,
+                u12.as_view(),
+                a22.reborrow(),
+                Accum::Add,
+                -T::Real::ONE,
+                exec,
+                stack,
+            )?;
         }
     }
     Ok(())

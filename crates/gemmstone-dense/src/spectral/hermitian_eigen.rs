@@ -22,7 +22,7 @@ use gemmstone_core::{
     Elementary, Executor, KernelReal, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
     StackReq, Zero,
 };
-use gemmstone_kernels::{Accum, Conj, gemm_conj, gemm_scratch_req};
+use gemmstone_kernels::{Accum, HerkTrans, her2k, her2k_scratch_req};
 
 const HERM_BLOCK: usize = 32;
 const HERM_BLOCK_THRESHOLD: usize = 64;
@@ -67,7 +67,7 @@ impl<T: KernelScalar> HermitianEigen<T> {
             let panel_elems = n.saturating_mul(HERM_BLOCK);
             let tridiag_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
                 .and(StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN))
-                .and(gemm_scratch_req::<T>(n, HERM_BLOCK, n, exec));
+                .and(her2k_scratch_req::<T>(n, HERM_BLOCK, exec));
             let wy_q_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
                 .and(wy_scratch_req::<T>(n, HERM_BLOCK, n, exec));
             base.and(tridiag_req.or(wy_q_req))
@@ -237,7 +237,7 @@ impl<T: KernelScalar> HermitianEigen<T> {
             let panel_elems = n.saturating_mul(HERM_BLOCK);
             let tridiag_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
                 .and(StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN))
-                .and(gemm_scratch_req::<T>(n, HERM_BLOCK, n, exec));
+                .and(her2k_scratch_req::<T>(n, HERM_BLOCK, exec));
             if stack.can_hold(tridiag_req) {
                 while n - k_start > HERM_BLOCK + 2 {
                     exec.check_cancelled()?;
@@ -346,37 +346,30 @@ impl<T: KernelScalar> HermitianEigen<T> {
                         }
                     }
 
-                    // Trailing Level-3 GEMM update: `A_22 <- A_22 - V_2 * W_2^H - W_2 * V_2^H`.
+                    // Trailing Level-3 Hermitian rank-2k update:
+                    // `A_22 <- A_22 - V_2 * W_2^H - W_2 * V_2^H` (half the FLOPs of two full GEMMs).
                     let rem = m_panel - nb;
                     let v2 =
                         MatrixView::from_row_major(&v_buf[(nb * nb)..(m_panel * nb)], rem, nb)?;
                     let w2 =
                         MatrixView::from_row_major(&w_buf[(nb * nb)..(m_panel * nb)], rem, nb)?;
                     let mut a22 = q.view_mut().into_slice((k0 + nb)..n, (k0 + nb)..n)?;
-                    gemm_conj(
+                    her2k(
+                        Side::Lower,
+                        HerkTrans::NoTrans,
                         v2,
-                        Conj::No,
-                        w2.transpose(),
-                        Conj::Yes,
-                        a22.reborrow(),
-                        Accum::Add,
-                        -T::ONE,
-                        exec,
-                        sub_stack,
-                    )?;
-                    gemm_conj(
                         w2,
-                        Conj::No,
-                        v2.transpose(),
-                        Conj::Yes,
                         a22.reborrow(),
                         Accum::Add,
                         -T::ONE,
                         exec,
                         sub_stack,
                     )?;
-                    for r in 0..rem {
-                        a22[(r, r)] = T::from_real(a22[(r, r)].real());
+                    // Mirror lower triangle into upper triangle for contiguous panel matvecs.
+                    for c in 0..rem {
+                        for r in (c + 1)..rem {
+                            a22[(c, r)] = a22[(r, c)].conj();
+                        }
                     }
 
                     k_start += nb;
