@@ -80,11 +80,11 @@ pub use iterative::{
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
     BatchRefactorTape, BtfDecomposition, DEFAULT_TAPE_MIN_PIVOT, LuOptions, NumericLuOptions,
-    Ordering, RefactorStatus, SparseLu, SparseLuRef, SparseLuWorkspace, StagedLuPlan,
-    StagedLuWorkspace, StagedSparseLu, SymbolicLu, SymbolicLuOptions, TapeDivOp, TapeFmaOp,
-    TapeTriOp, WeightedTransversal, amd_order, btf_decompose, colamd_order, compressed_norm_1,
-    compressed_norm_1_scratch_req, compressed_norm_1_with_scratch, markowitz_order,
-    max_product_transversal, max_product_transversal_scratch_req,
+    Ordering, RefactorStatus, SOA_SLAB_WIDTH, SparseLu, SparseLuRef, SparseLuWorkspace,
+    StagedLuPlan, StagedLuWorkspace, StagedSparseLu, SymbolicLu, SymbolicLuOptions, TapeDivOp,
+    TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order, btf_decompose, colamd_order,
+    compressed_norm_1, compressed_norm_1_scratch_req, compressed_norm_1_with_scratch,
+    markowitz_order, max_product_transversal, max_product_transversal_scratch_req,
     max_product_transversal_with_scratch, max_transversal, nested_dissection_order, rcm_order,
     sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
     sparse_componentwise_backward_error_trans,

@@ -11,7 +11,9 @@ pub mod btf;
 pub mod btf_qz;
 mod numeric;
 mod plan;
-pub use batch_tape::{BatchRefactorTape, DEFAULT_TAPE_MIN_PIVOT, TapeDivOp, TapeFmaOp, TapeTriOp};
+pub use batch_tape::{
+    BatchRefactorTape, DEFAULT_TAPE_MIN_PIVOT, SOA_SLAB_WIDTH, TapeDivOp, TapeFmaOp, TapeTriOp,
+};
 #[cfg(feature = "dense")]
 pub use btf_qz::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};

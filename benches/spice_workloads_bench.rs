@@ -567,9 +567,157 @@ fn bench_batch_tape() {
     });
 
     println!(
-        "  n={n:3}, slots={:4}, fma_ops={:5}, B={batch}: factor={factor_us:7.1} us | solve={solve_us:6.1} us | fused={fused_us:7.1} us",
+        "  f64 n={n:3}, slots={:4}, fma_ops={:5}, B={batch}: factor={factor_us:6.1} us | solve={solve_us:5.1} us | fused_seq={fused_us:6.1} us",
         tape.num_slots(),
         tape.fma_ops().len()
+    );
+
+    let exec = WorkScheduler::global().fast_executor();
+    let mut par_buf = MemBuffer::new(tape.factor_and_solve_soa_scratch_req(batch, exec));
+    let fused_par_us = median_us(9, 15, || {
+        slots.copy_from_slice(&init_slots);
+        rhs.fill(1.0);
+        let cnt = tape
+            .factor_and_solve_pivoted_soa_with_executor(
+                &mut slots,
+                &mut rhs,
+                batch,
+                stride,
+                DEFAULT_TAPE_MIN_PIVOT,
+                &mut ok,
+                exec,
+                MemStack::new(&mut par_buf),
+            )
+            .unwrap();
+        black_box(cnt);
+    });
+
+    let mut init_slabs = vec![0.0_f64; tape.slab_slots_len(batch)];
+    for lane in 0..batch {
+        tape.scatter_compressed_slab_lane(&pat_slots, mat.values(), &mut init_slabs, lane, batch)
+            .unwrap();
+    }
+    let mut slabs = init_slabs.clone();
+    let mut slabs_rhs = vec![1.0_f64; tape.slab_rhs_len(batch)];
+    let slabs_par_us = median_us(9, 25, || {
+        slabs.copy_from_slice(&init_slabs);
+        slabs_rhs.fill(1.0);
+        let cnt = tape
+            .factor_and_solve_slabs_with_executor(
+                &mut slabs,
+                &mut slabs_rhs,
+                batch,
+                DEFAULT_TAPE_MIN_PIVOT,
+                &mut ok,
+                exec,
+            )
+            .unwrap();
+        black_box(cnt);
+    });
+
+    // Planar-SoA Complex64 batched AC / RF Monte Carlo sweep (B=256)
+    let cmat = make_complex_circuit(&mat, 0.35);
+    let mut init_re = vec![0.0_f64; tape.num_slots() * stride];
+    let mut init_im = vec![0.0_f64; tape.num_slots() * stride];
+    let mut init_slabs_re = vec![0.0_f64; tape.slab_slots_len(batch)];
+    let mut init_slabs_im = vec![0.0_f64; tape.slab_slots_len(batch)];
+    for lane in 0..batch {
+        tape.scatter_compressed_lane_complex(
+            &pat_slots,
+            cmat.values(),
+            &mut init_re,
+            &mut init_im,
+            lane,
+            stride,
+        )
+        .unwrap();
+        tape.scatter_compressed_slab_lane_complex(
+            &pat_slots,
+            cmat.values(),
+            &mut init_slabs_re,
+            &mut init_slabs_im,
+            lane,
+            batch,
+        )
+        .unwrap();
+    }
+    let mut cre = init_re.clone();
+    let mut cim = init_im.clone();
+    let mut crhs_re = vec![1.0_f64; n * stride];
+    let mut crhs_im = vec![-0.25_f64; n * stride];
+
+    let cfused_seq_us = median_us(9, 10, || {
+        cre.copy_from_slice(&init_re);
+        cim.copy_from_slice(&init_im);
+        crhs_re.fill(1.0);
+        crhs_im.fill(-0.25);
+        let cnt = tape
+            .factor_and_solve_pivoted_soa_complex(
+                &mut cre,
+                &mut cim,
+                &mut crhs_re,
+                &mut crhs_im,
+                batch,
+                stride,
+                DEFAULT_TAPE_MIN_PIVOT,
+                &mut ok,
+            )
+            .unwrap();
+        black_box(cnt);
+    });
+
+    let mut cpar_buf = MemBuffer::new(tape.factor_and_solve_soa_complex_scratch_req(batch, exec));
+    let cfused_par_us = median_us(9, 15, || {
+        cre.copy_from_slice(&init_re);
+        cim.copy_from_slice(&init_im);
+        crhs_re.fill(1.0);
+        crhs_im.fill(-0.25);
+        let cnt = tape
+            .factor_and_solve_pivoted_soa_complex_with_executor(
+                &mut cre,
+                &mut cim,
+                &mut crhs_re,
+                &mut crhs_im,
+                batch,
+                stride,
+                DEFAULT_TAPE_MIN_PIVOT,
+                &mut ok,
+                exec,
+                MemStack::new(&mut cpar_buf),
+            )
+            .unwrap();
+        black_box(cnt);
+    });
+
+    let mut cslabs_re = init_slabs_re.clone();
+    let mut cslabs_im = init_slabs_im.clone();
+    let mut cslabs_rhs_re = vec![1.0_f64; tape.slab_rhs_len(batch)];
+    let mut cslabs_rhs_im = vec![-0.25_f64; tape.slab_rhs_len(batch)];
+    let cslabs_par_us = median_us(9, 20, || {
+        cslabs_re.copy_from_slice(&init_slabs_re);
+        cslabs_im.copy_from_slice(&init_slabs_im);
+        cslabs_rhs_re.fill(1.0);
+        cslabs_rhs_im.fill(-0.25);
+        let cnt = tape
+            .factor_and_solve_slabs_complex_with_executor(
+                &mut cslabs_re,
+                &mut cslabs_im,
+                &mut cslabs_rhs_re,
+                &mut cslabs_rhs_im,
+                batch,
+                DEFAULT_TAPE_MIN_PIVOT,
+                &mut ok,
+                exec,
+            )
+            .unwrap();
+        black_box(cnt);
+    });
+
+    println!(
+        "  f64 parallel B={batch}: fused_par={fused_par_us:6.1} us | slabs_par={slabs_par_us:6.1} us"
+    );
+    println!(
+        "  c64 planar   B={batch}: fused_seq={cfused_seq_us:6.1} us | fused_par={cfused_par_us:6.1} us | slabs_par={cslabs_par_us:6.1} us"
     );
 }
 
