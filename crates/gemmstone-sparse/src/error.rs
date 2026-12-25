@@ -55,7 +55,7 @@ mod tests {
                 expected: (3, 1),
                 actual: (2, 1),
             },
-            SolveError::Operator("bad op".to_owned()),
+            SolveError::operator("bad op"),
             SolveError::Cancelled,
         ] {
             let sparse = SparseError::from(error.clone());

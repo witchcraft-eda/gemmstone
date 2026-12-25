@@ -1,7 +1,7 @@
 //! Errors shared across dense, sparse, and matrix-free linear algebra.
 #![forbid(unsafe_code)]
 
-use crate::ShapeError;
+use crate::{LayoutError, ShapeError};
 
 pub use crate::layout::{Accum, Major};
 
@@ -67,11 +67,32 @@ pub enum SolveError {
 
     /// An external matrix-free operator or preconditioner rejected the application.
     #[error("operator failed: {0}")]
-    Operator(String),
+    Operator(Box<str>),
 
     /// A view or storage layout was invalid.
     #[error("{0}")]
-    Shape(#[from] ShapeError),
+    Shape(ShapeError),
+}
+
+impl From<ShapeError> for SolveError {
+    fn from(error: ShapeError) -> Self {
+        match error {
+            ShapeError::ShapeMismatch { expected, actual } => {
+                Self::DimensionMismatch { expected, actual }
+            }
+            ShapeError::LengthMismatch { expected, actual } => Self::DimensionMismatch {
+                expected: (expected, 1),
+                actual: (actual, 1),
+            },
+            other => Self::Shape(other),
+        }
+    }
+}
+
+impl From<LayoutError> for SolveError {
+    fn from(error: LayoutError) -> Self {
+        Self::Shape(error.into())
+    }
 }
 
 impl From<broomstick_sum::LengthMismatch> for SolveError {
@@ -228,6 +249,11 @@ pub enum StructureError {
 // Preserve source compatibility for expressions and match patterns.
 #[allow(non_upper_case_globals)]
 impl SolveError {
+    /// An external matrix-free operator or preconditioner error message.
+    pub fn operator(message: impl Into<Box<str>>) -> Self {
+        Self::Operator(message.into())
+    }
+
     /// A singular pivot at a zero-based input index.
     pub const fn singular(pivot: usize) -> Self {
         Self::Numeric(NumericError::Singular { pivot })
@@ -264,4 +290,42 @@ impl SolveError {
     pub const Inaccurate: Self = Self::Numeric(NumericError::Inaccurate);
     /// Shorthand for [`NumericError::ConvergenceFailure`].
     pub const ConvergenceFailure: Self = Self::Numeric(NumericError::ConvergenceFailure);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_and_layout_conversions_collapse_dimension_mismatches() {
+        assert_eq!(
+            SolveError::from(ShapeError::ShapeMismatch {
+                expected: (2, 3),
+                actual: (4, 5),
+            }),
+            SolveError::DimensionMismatch {
+                expected: (2, 3),
+                actual: (4, 5),
+            }
+        );
+        assert_eq!(
+            SolveError::from(ShapeError::LengthMismatch {
+                expected: 3,
+                actual: 2,
+            }),
+            SolveError::DimensionMismatch {
+                expected: (3, 1),
+                actual: (2, 1),
+            }
+        );
+        let layout_err = LayoutError::NegativeOffset;
+        assert_eq!(
+            SolveError::from(layout_err.clone()),
+            SolveError::Shape(ShapeError::Layout(layout_err))
+        );
+        assert_eq!(
+            SolveError::operator("boom").to_string(),
+            "operator failed: boom"
+        );
+    }
 }

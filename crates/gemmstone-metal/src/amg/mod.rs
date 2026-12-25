@@ -274,7 +274,7 @@ impl LinOp<f32> for MetalCsrMatrix {
             return Ok(());
         }
         let arena = crate::SharedMetalArena::global().ok_or(SolveError::UnsupportedOperation)?;
-        let error = |e: MetalError| SolveError::Operator(e.to_string());
+        let error = |e: MetalError| SolveError::operator(e.to_string());
         let mut input = arena.lease::<f32>(self.n).map_err(error)?;
         let mut output = arena.lease::<f32>(self.n).map_err(error)?;
         for (dst, src) in input.as_mut_slice::<f32>(self.n).iter_mut().zip(x.iter()) {

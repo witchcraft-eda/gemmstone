@@ -79,10 +79,7 @@ fn invalid_product_preserves_output_and_does_not_grow_scratch() {
 
     for rhs in [&a, &b] {
         let result = a.try_mul_into(rhs.view(), out.view_mut(), Executor::Seq, (&mut buf).into());
-        assert!(matches!(
-            result,
-            Err(SolveError::Shape(ShapeError::ShapeMismatch { .. }))
-        ));
+        assert!(matches!(result, Err(SolveError::DimensionMismatch { .. })));
         assert_eq!(out, mat![[9., 8.]]);
         assert!(buf.is_empty());
     }

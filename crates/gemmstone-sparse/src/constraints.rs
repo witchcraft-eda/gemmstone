@@ -190,9 +190,10 @@ impl ProjectedGaussSeidel {
             }
         }
         if !self.tolerance.is_finite() || self.tolerance < 0.0 {
-            return Err(crate::SolveError::Operator(
-                "invalid projected residual tolerance".into(),
-            ));
+            return Err(crate::SolveError::InvalidOption {
+                name: "tolerance",
+                requirement: "finite non-negative value",
+            });
         }
         for i in 0..n {
             let (lo, hi) = bounds[i];
@@ -202,9 +203,10 @@ impl ProjectedGaussSeidel {
                 || lo == f64::INFINITY
                 || hi == f64::NEG_INFINITY
             {
-                return Err(crate::SolveError::Operator(
-                    "invalid constraint bounds".into(),
-                ));
+                return Err(crate::SolveError::InvalidOption {
+                    name: "bounds",
+                    requirement: "lo <= hi with finite non-NaN endpoints (lo != +inf, hi != -inf)",
+                });
             }
             if !b[i].is_finite() || !x[i].is_finite() {
                 return Err(NumericError::NonFinite.into());
