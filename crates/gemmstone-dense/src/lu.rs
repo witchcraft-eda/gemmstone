@@ -9,8 +9,8 @@ use crate::mat::Mat;
 use crate::trsm::{trsm, trsm_scratch_req};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::{
-    Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, One, Scaled,
-    StackReq, VectorView, VectorViewMut, Zero,
+    DirectWorkspace, ExecContext, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView,
+    MatrixViewMut, MemStack, One, Scaled, StackReq, VectorView, VectorViewMut, Zero,
 };
 use gemmstone_kernels::{Accum, gemm, gemm_scratch_req};
 
@@ -75,8 +75,8 @@ impl<T: KernelScalar> Lu<T> {
 }
 
 impl<T: KernelScalar> Lu<T> {
-    /// Scratch memory required for [`Lu::factor_with_scratch`], [`Lu::factor_in_place`],
-    /// or [`LuWorkspace::factor_with_scratch`].
+    /// Scratch memory required for [`Lu::factor_with_scratch`], [`LuWorkspace::factor`],
+    /// [`LuWorkspace::factor_with`], or [`Lu::factor_in_place`].
     pub fn factor_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
         if n <= LU_BLOCK {
             return StackReq::EMPTY;
@@ -999,10 +999,13 @@ impl<T: KernelScalar> DenseSolve<T> for Mat<T> {
     }
 }
 
-/// Reusable buffers for [`Lu`]. Only a successful update yields a factor.
+/// Reusable factor storage for [`Lu`]. Only a successful update yields a factor.
+///
+/// Pair with a shared [`gemmstone_core::SolveWorkspace`] for multi-solver scratch reuse, or call
+/// [`DirectWorkspace::into_solver`] for single-object factor-and-solve ergonomics.
 pub struct LuWorkspace<T: KernelScalar> {
     lu: Lu<T>,
-    scratch: gemmstone_core::MemBuffer,
+    valid: bool,
 }
 
 /// A factor borrowed until the next mutable use of the workspace.
@@ -1013,60 +1016,62 @@ impl<T: KernelScalar> Default for LuWorkspace<T> {
         Self::new()
     }
 }
+
 impl<T: KernelScalar> LuWorkspace<T> {
-    /// Start with empty buffers. They grow to fit the largest factorization.
-    pub fn new() -> Self {
+    /// Create empty factor storage with **zero heap allocations**.
+    pub const fn new() -> Self {
         Self {
             lu: Lu::empty(),
-            scratch: crate::owned::scratch(),
+            valid: false,
         }
     }
 
-    /// Factor using the default policy, retaining both scratch and factor storage.
-    pub fn factor(&mut self, mat: MatrixView<'_, T>) -> Result<LuRef<'_, T>, SolveError> {
-        self.factor_with(mat, LuOptions::default())
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<LuRef<'_, T>> {
+        self.valid.then_some(&self.lu)
     }
 
-    /// Reuse both the factors and temporary storage for a changing system.
-    pub fn factor_and_solve_into(
+    /// Factor `mat` with [`LuOptions::default()`] using `ctx` (`&mut SolveWorkspace`,
+    /// `&mut MemBuffer`, `&mut MemStack`, or `(Executor, scratch)`).
+    pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
-        rhs: &[T],
-        output: &mut [T],
-    ) -> Result<(), SolveError> {
-        let exec = Executor::Seq;
-        self.lu
-            .update(mat, LuOptions::default(), exec, &mut self.scratch)?;
-        gemmstone_core::Factorization::solve_slice_into(
-            &self.lu,
-            rhs,
-            output,
-            exec,
-            (&mut self.scratch).into(),
-        )
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<LuRef<'_, T>, SolveError> {
+        self.factor_with(mat, LuOptions::default(), ctx)
     }
 
-    /// Reuse storage with a custom policy.
-    pub fn factor_with(
+    /// Factor `mat` with custom [`LuOptions`] using `ctx`.
+    pub fn factor_with<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
         options: LuOptions<T::Real>,
+        ctx: impl Into<ExecContext<'c>>,
     ) -> Result<LuRef<'_, T>, SolveError> {
-        self.lu
-            .update(mat, options, Executor::Seq, &mut self.scratch)?;
-        Ok(&self.lu)
-    }
-
-    /// Supply an executor and checked scratch instead of using the internal buffer.
-    pub fn factor_with_scratch<'s>(
-        &mut self,
-        mat: MatrixView<'_, T>,
-        options: LuOptions<T::Real>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
-    ) -> Result<LuRef<'_, T>, SolveError> {
+        let ExecContext { exec, scratch } = ctx.into();
+        self.valid = false;
         self.lu.update(mat, options, exec, scratch)?;
+        self.valid = true;
         Ok(&self.lu)
+    }
+}
+
+impl<T: KernelScalar> DirectWorkspace for LuWorkspace<T> {
+    type Scalar = T;
+    type Input<'a> = MatrixView<'a, T>;
+    type Factor = Lu<T>;
+
+    fn factor_with_context(
+        &mut self,
+        input: MatrixView<'_, T>,
+        ctx: ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError> {
+        self.factor(input, ctx)
+    }
+
+    fn current_factor(&self) -> Option<&Self::Factor> {
+        self.current()
     }
 }
 

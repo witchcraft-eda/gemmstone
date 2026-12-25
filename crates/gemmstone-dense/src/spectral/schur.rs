@@ -809,8 +809,11 @@ fn complex_sqrt_field<T: KernelScalar>(z: T) -> T {
     }
 }
 
-/// Reusable buffers for [`Schur`]. Only a successful update yields a factor.
-pub struct SchurWorkspace<T: KernelScalar>(Schur<T>);
+/// Reusable factor storage for [`Schur`]. Only a successful update yields a factor.
+pub struct SchurWorkspace<T: KernelScalar> {
+    factor: Schur<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type SchurRef<'a, T> = &'a Schur<T>;
 
@@ -822,23 +825,33 @@ impl<T: KernelScalar> Default for SchurWorkspace<T> {
 impl<T: KernelScalar> SchurWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(Schur::empty())
+        Self {
+            factor: Schur::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed decomposition, if any.
+    #[inline]
+    pub fn current(&self) -> Option<SchurRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn compute<'s>(
+    pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<SchurRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Schur::<T>::compute_scratch_req(mat.nrows(), exec))?;
-        self.0.compute_into(mat, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.compute_into(mat, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }

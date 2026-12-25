@@ -434,6 +434,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         }
     }
 
+    /// Scratch memory required only for [`MixedLu::factor`] and [`MixedLuWorkspace::factor`].
+    pub fn factor_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
+        Lu::<T::Inner>::factor_scratch_req(n, exec)
+    }
+
     /// Scratch memory required for [`MixedLu::factor`], [`MixedLuWorkspace::factor`],
     /// [`MixedLu::solve_with_original`], or [`MixedLu::solve_equilibrated`]
     /// (covers default options and up to `16` FGMRES steps with zero heap allocation).
@@ -483,6 +488,16 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         ir_req.and(fgmres_req).and(lu32_solve_req)
     }
 
+    /// One-shot mixed-precision factorization with the default Ruiz sweep budget (`5`).
+    pub fn new(a: MatrixView<'_, T>) -> Result<Self, SolveError> {
+        Self::factor(
+            a,
+            MixedLuOptions::default().ruiz_sweeps,
+            Executor::Seq,
+            &mut gemmstone_core::MemBuffer::new(StackReq::EMPTY),
+        )
+    }
+
     /// Equilibrate `a` in `FP64` via multi-pass Ruiz scaling and factor `A_hat` in `FP32` (`SME2`).
     pub fn factor<'s>(
         a: MatrixView<'_, T>,
@@ -495,7 +510,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             return Err(SolveError::NonSquare);
         }
         let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(Lu::<T::Inner>::factor_scratch_req(a.nrows(), exec))?;
+        let stack = scratch.try_as_stack(Self::factor_scratch_req(a.nrows(), exec))?;
         let mut mixed = Self::empty();
         mixed.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
         Ok(mixed)
@@ -892,8 +907,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     }
 }
 
-/// Reusable buffers for [`MixedLu`]. Only a successful update yields a factor.
-pub struct MixedLuWorkspace<T: MixedPrecisionScalar>(MixedLu<T>);
+/// Reusable factor storage for [`MixedLu`]. Only a successful update yields a factor.
+pub struct MixedLuWorkspace<T: MixedPrecisionScalar> {
+    factor: MixedLu<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type MixedLuRef<'a, T> = &'a MixedLu<T>;
 
@@ -905,25 +923,35 @@ impl<T: MixedPrecisionScalar> Default for MixedLuWorkspace<T> {
 impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(MixedLu::empty())
+        Self {
+            factor: MixedLu::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<MixedLuRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn factor<'s>(
+    pub fn factor<'c>(
         &mut self,
         a: MatrixView<'_, T>,
         ruiz_sweeps: usize,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<MixedLuRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         if a.nrows() != a.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(MixedLu::<T>::scratch_req(a.nrows(), exec))?;
-        self.0.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
-        Ok(&self.0)
+        let stack = scratch.try_as_stack(MixedLu::<T>::factor_scratch_req(a.nrows(), exec))?;
+        self.valid = false;
+        self.factor.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }
 

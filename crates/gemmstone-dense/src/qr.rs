@@ -110,8 +110,8 @@ impl<T: KernelScalar> Qr<T> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
         let mut workspace = QrWorkspace::new();
-        workspace.factor(mat, exec, scratch)?;
-        Ok(workspace.0)
+        workspace.factor(mat, (exec, scratch.into()))?;
+        Ok(workspace.factor)
     }
 
     /// Factorize `mat` (`m ≥ n`) into `self`, reusing internal `factors` and `tau` buffers
@@ -650,8 +650,11 @@ fn apply_unblocked_q_loop<T: KernelScalar>(
     Ok(())
 }
 
-/// Reusable buffers for [`Qr`]. Only a successful update yields a factor.
-pub struct QrWorkspace<T: KernelScalar>(Qr<T>);
+/// Reusable factor storage for [`Qr`]. Only a successful update yields a factor.
+pub struct QrWorkspace<T: KernelScalar> {
+    factor: Qr<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type QrRef<'a, T> = &'a Qr<T>;
 
@@ -663,23 +666,33 @@ impl<T: KernelScalar> Default for QrWorkspace<T> {
 impl<T: KernelScalar> QrWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(Qr::empty())
+        Self {
+            factor: Qr::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<QrRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn factor<'s>(
+    pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<QrRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         let (m, n) = mat.shape();
         check_tall(m, n)?;
 
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Qr::<T>::factor_scratch_req(m, n, exec))?;
-        self.0.factor_into(mat, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.factor_into(mat, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }

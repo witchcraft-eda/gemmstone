@@ -154,7 +154,7 @@ fn wide_qr_inputs_are_rejected_before_sizing_scratch() {
     );
     assert_eq!(
         QrWorkspace::new()
-            .factor(wide, Executor::Seq, &mut buffer)
+            .factor(wide, (Executor::Seq, &mut buffer))
             .unwrap_err(),
         expected
     );
@@ -187,11 +187,10 @@ fn lu_rejects_invalid_tolerances_before_sizing_scratch() {
             expected
         );
         assert_eq!(
-            ws.factor_with_scratch(
+            ws.factor_with(
                 a.view(),
                 gemmstone_dense::LuOptions::default().pivot_tolerance(tol),
-                exec,
-                MemStack::new(&mut buffer)
+                (exec, MemStack::new(&mut buffer)),
             )
             .unwrap_err(),
             expected
@@ -200,13 +199,12 @@ fn lu_rejects_invalid_tolerances_before_sizing_scratch() {
     }
 
     let tiny = MatrixView::from_row_major(&[1., 0., 0., 1e-30], 2, 2).unwrap();
-    ws.factor_with_scratch(
+    ws.factor_with(
         tiny,
         gemmstone_dense::LuOptions::default()
             .equilibrate(false)
             .pivot_tolerance(0.),
-        exec,
-        &mut buffer,
+        (exec, &mut buffer),
     )
     .unwrap();
 }

@@ -865,8 +865,11 @@ fn laev2_real<R: KernelReal>(a: R, b: R, c: R) -> (R, R, R, R) {
     (rt1, rt2, cs1, sn1)
 }
 
-/// Reusable buffers for [`HermitianEigen`]. Only a successful update yields a factor.
-pub struct HermitianEigenWorkspace<T: KernelScalar>(HermitianEigen<T>);
+/// Reusable factor storage for [`HermitianEigen`]. Only a successful update yields a factor.
+pub struct HermitianEigenWorkspace<T: KernelScalar> {
+    factor: HermitianEigen<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type HermitianEigenRef<'a, T> = &'a HermitianEigen<T>;
 
@@ -878,25 +881,35 @@ impl<T: KernelScalar> Default for HermitianEigenWorkspace<T> {
 impl<T: KernelScalar> HermitianEigenWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(HermitianEigen::empty())
+        Self {
+            factor: HermitianEigen::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed decomposition, if any.
+    #[inline]
+    pub fn current(&self) -> Option<HermitianEigenRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn compute<'s>(
+    pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
         side: Side,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<HermitianEigenRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let mut scratch = scratch.into();
         let stack =
             scratch.try_as_stack(HermitianEigen::<T>::compute_scratch_req(mat.nrows(), exec))?;
-        self.0.compute_into(mat, side, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.compute_into(mat, side, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }

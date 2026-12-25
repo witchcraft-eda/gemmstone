@@ -181,8 +181,11 @@ impl<T: KernelScalar> Cholesky<T> {
 
 pub use gemmstone_kernels::potrf::solve_with_cholesky_in_place;
 
-/// Reusable buffers for [`Cholesky`]. Only a successful update yields a factor.
-pub struct CholeskyWorkspace<T: KernelScalar>(Cholesky<T>);
+/// Reusable factor storage for [`Cholesky`]. Only a successful update yields a factor.
+pub struct CholeskyWorkspace<T: KernelScalar> {
+    factor: Cholesky<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type CholeskyRef<'a, T> = &'a Cholesky<T>;
 
@@ -194,25 +197,53 @@ impl<T: KernelScalar> Default for CholeskyWorkspace<T> {
 impl<T: KernelScalar> CholeskyWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(Cholesky::empty())
+        Self {
+            factor: Cholesky::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<CholeskyRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn factor<'s>(
+    pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
         side: Side,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<CholeskyRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Cholesky::<T>::factor_scratch_req(mat.nrows(), exec))?;
-        self.0.factor_into(mat, side, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.factor_into(mat, side, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
+    }
+}
+
+impl<T: KernelScalar> gemmstone_core::DirectWorkspace for CholeskyWorkspace<T> {
+    type Scalar = T;
+    type Input<'a> = (MatrixView<'a, T>, Side);
+    type Factor = Cholesky<T>;
+
+    fn factor_with_context(
+        &mut self,
+        (mat, side): (MatrixView<'_, T>, Side),
+        ctx: gemmstone_core::ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError> {
+        self.factor(mat, side, ctx)
+    }
+
+    fn current_factor(&self) -> Option<&Self::Factor> {
+        self.current()
     }
 }
 

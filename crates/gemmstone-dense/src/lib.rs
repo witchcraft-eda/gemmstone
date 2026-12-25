@@ -15,18 +15,17 @@
 //! may grow its own buffers on the first update or when dimensions increase.
 //!
 //! ```
-//! use gemmstone_dense::{ConjTrans, Executor::Seq, Lu, LuOptions, LuWorkspace, MemBuffer, MemStack, SolveError, mat};
+//! use gemmstone_dense::{ConjTrans, Executor::Seq, Lu, LuOptions, LuWorkspace, SolveError, SolveWorkspace, mat};
 //!
 //! let a = mat![[2.0_f64, 0.0], [0.0, 4.0]];
 //! let mut rhs = mat![[2.0], [8.0]];
 //! let req = Lu::<f64>::factor_scratch_req(2, Seq)
 //!     .or(Lu::<f64>::solve_scratch_req(2, 1, Seq));
-//! let mut scratch = MemBuffer::new(req);
-//! let stack = MemStack::new(&mut scratch);
+//! let mut ctx = SolveWorkspace::prepared(Seq, req)?;
 //! let mut ws = LuWorkspace::new();
 //! let options = LuOptions::default().equilibrate(false);
-//! let lu = ws.factor_with_scratch(a.view(), options, Seq, &mut *stack)?;
-//! lu.solve_in_place(rhs.view_mut(), ConjTrans::NoTrans, Seq, stack)?;
+//! let lu = ws.factor_with(a.view(), options, &mut ctx)?;
+//! ctx.solve_in_place(lu, rhs.view_mut(), ConjTrans::NoTrans)?;
 //! assert_eq!(rhs, mat![[1.0], [2.0]]);
 //! # Ok::<(), SolveError>(())
 //! ```
@@ -38,11 +37,12 @@
 //! ws.solve(Mat::identity(2).view());
 //! ```
 //! ```compile_fail
-//! use gemmstone_dense::{LuWorkspace, Mat};
+//! use gemmstone_dense::{LuWorkspace, Mat, SolveWorkspace};
 //! let mut ws = LuWorkspace::<f64>::new();
+//! let mut ctx = SolveWorkspace::seq();
 //! let a = Mat::identity(2);
-//! let f = ws.factor(a.view()).unwrap();
-//! ws.factor(a.view()).unwrap();
+//! let f = ws.factor(a.view(), &mut ctx).unwrap();
+//! ws.factor(a.view(), &mut ctx).unwrap();
 //! f.determinant();
 //! ```
 #![forbid(unsafe_code)]
@@ -77,16 +77,17 @@ pub use col_piv_qr::{
 pub use equilibrate::Equilibration;
 pub use error::{ConjTrans, Diag, OpSide, Side, SolveError};
 pub use gemmstone_core::{
-    Arithmetic, Complex, Conjugate, Elementary, Executor, Factorization, Field, Float, Inverse,
-    KernelReal, KernelScalar, Layout, LayoutError, Magnitude, MatrixView, MatrixViewMut, MemBuffer,
-    MemStack, NumericError, One, Real, Scalar, Scratch, Shape, ShapeError, StackReq, Strides,
-    VectorView, VectorViewMut, Zero,
+    Arithmetic, Complex, Conjugate, DirectWorkspace, Elementary, ExecContext, Executor,
+    Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout, LayoutError,
+    LinearSolver, Magnitude, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, One,
+    Real, Scalar, Scratch, Shape, ShapeError, SolveWorkspace, StackReq, Strides, VectorView,
+    VectorViewMut, Zero,
 };
 pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
 pub use gemmstone_matrix::{OpView, SelfAdjointView, TriangularView, col, macros, mat, ops};
 pub use givens::Givens;
 pub use hermitian_eigen::{HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace, SymEigen};
-pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltWorkspace, SaddleWorkspace};
+pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, SaddleWorkspace};
 pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
 pub use mat::Mat;
 pub use mixed_lu::{

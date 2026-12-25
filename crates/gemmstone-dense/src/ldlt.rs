@@ -1,8 +1,8 @@
 //! Real symmetric indefinite factorization for constraint and saddle-point systems.
 //! Complete symmetric pivot search is intended for small and medium systems.
 use crate::{
-    ConjTrans, Executor, Factorization, Mat, MatrixView, MatrixViewMut, Scratch, Side, SolveError,
-    StackReq,
+    ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, Mat, MatrixView,
+    MatrixViewMut, Scratch, Side, SolveError, StackReq,
 };
 use gemmstone_core::NumericError;
 
@@ -29,7 +29,11 @@ pub struct PivotedLdlt {
 #[derive(Default, Debug)]
 pub struct PivotedLdltWorkspace {
     storage: Option<PivotedLdlt>,
+    valid: bool,
 }
+
+/// A factor borrowed until the next mutable use of [`PivotedLdltWorkspace`].
+pub type PivotedLdltRef<'a> = &'a PivotedLdlt;
 
 /// Reusable storage for the saddle-point system with block rows `[H, Jᵀ]` and `[J, -C]`.
 #[derive(Default)]
@@ -39,15 +43,32 @@ pub struct SaddleWorkspace {
 }
 
 impl SaddleWorkspace {
+    /// Create an empty saddle-point workspace without allocating.
+    pub const fn new() -> Self {
+        Self {
+            matrix: Mat::empty(),
+            workspace: PivotedLdltWorkspace::new(),
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<PivotedLdltRef<'_>> {
+        self.workspace.current()
+    }
+
     /// Assemble and factor the system. Only the lower triangles of `h` and `c` are read.
     /// For an `m × n` Jacobian `j`, supply an `n × n` matrix `h` and either an
     /// `m × m` compliance matrix `c` or `None` for exact constraints.
-    pub fn factor(
+    pub fn factor<'c>(
         &mut self,
         h: MatrixView<'_, f64>,
         j: MatrixView<'_, f64>,
         c: Option<MatrixView<'_, f64>>,
-    ) -> Result<&PivotedLdlt, SolveError> {
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<PivotedLdltRef<'_>, SolveError> {
+        let ctx = ctx.into();
+        ctx.exec.check_cancelled()?;
         let (m, n) = j.shape();
         for (expected, actual) in [
             ((n, n), h.shape()),
@@ -71,26 +92,58 @@ impl SaddleWorkspace {
             }
         })?;
 
-        self.workspace.factor(self.matrix.view(), Side::Lower)
+        self.workspace.factor(self.matrix.view(), Side::Lower, ctx)
     }
 }
 
 impl PivotedLdltWorkspace {
-    /// Create an empty workspace. The first factorization allocates the buffers.
-    pub fn new() -> Self {
-        Self::default()
+    /// Create an empty workspace without allocating.
+    pub const fn new() -> Self {
+        Self {
+            storage: None,
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<PivotedLdltRef<'_>> {
+        self.valid.then_some(self.storage.as_ref()).flatten()
     }
 
     /// Factor the selected triangle, borrowing the result until the next update.
     /// The workspace can be reused after a failed factorization.
-    pub fn factor(
+    pub fn factor<'c>(
         &mut self,
         a: MatrixView<'_, f64>,
         side: Side,
-    ) -> Result<&PivotedLdlt, SolveError> {
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<PivotedLdltRef<'_>, SolveError> {
+        let ctx = ctx.into();
+        ctx.exec.check_cancelled()?;
+        self.valid = false;
         let f = self.storage.get_or_insert_with(PivotedLdlt::empty);
         f.update(a, side)?;
+        self.valid = true;
         Ok(f)
+    }
+}
+
+impl DirectWorkspace for PivotedLdltWorkspace {
+    type Scalar = f64;
+    type Input<'a> = (MatrixView<'a, f64>, Side);
+    type Factor = PivotedLdlt;
+
+    fn factor_with_context(
+        &mut self,
+        (a, side): (MatrixView<'_, f64>, Side),
+        ctx: ExecContext<'_>,
+    ) -> Result<&Self::Factor, SolveError> {
+        self.factor(a, side, ctx)
+    }
+
+    fn current_factor(&self) -> Option<&Self::Factor> {
+        self.current()
     }
 }
 
@@ -345,24 +398,28 @@ impl Factorization<f64> for PivotedLdlt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mat;
+    use crate::{SolveWorkspace, mat};
     #[test]
     fn exact_constraint_and_compliance() {
-        let mut ws = SaddleWorkspace::default();
+        let mut ws = SaddleWorkspace::new();
+        let mut ctx = SolveWorkspace::seq();
         let h = mat![[2.0]];
         let j = mat![[1.0]];
         let b = mat![[4.0], [0.0]];
-        let f = ws.factor(h.view(), j.view(), None).unwrap();
+        let f = ws.factor(h.view(), j.view(), None, &mut ctx).unwrap();
         assert_eq!(f.solve(b.view()).unwrap(), mat![[0.0], [4.0]]);
         let c = mat![[0.5]];
-        let g = ws.factor(h.view(), j.view(), Some(c.view())).unwrap();
+        let g = ws
+            .factor(h.view(), j.view(), Some(c.view()), &mut ctx)
+            .unwrap();
         assert_eq!(g.solve(b.view()).unwrap(), mat![[1.0], [2.0]]);
     }
     #[test]
     fn zero_diagonal_and_reuse() {
         let mut ws = PivotedLdltWorkspace::new();
+        let mut ctx = SolveWorkspace::seq();
         let kkt = mat![[0.0, 2.0], [2.0, 0.0]];
-        let f = ws.factor(kkt.view(), Side::Upper).unwrap();
+        let f = ws.factor(kkt.view(), Side::Upper, &mut ctx).unwrap();
         assert_eq!(
             f.inertia(),
             Inertia {
@@ -371,13 +428,17 @@ mod tests {
             }
         );
         assert_eq!(f.solve(kkt.view()).unwrap(), Mat::identity(2));
-        assert!(ws.factor(Mat::zeros(3, 3).view(), Side::Lower).is_err());
+        assert!(
+            ws.factor(Mat::zeros(3, 3).view(), Side::Lower, &mut ctx)
+                .is_err()
+        );
+        assert!(ws.current().is_none());
         for n in 1..16 {
             let a = Mat::from_fn(n, n, |i, j| {
                 ((i.min(j) * 19 + i.max(j) * 13 + 1) as f64).sin() + if i == j { 0.12 } else { 0.0 }
             });
             let x = ws
-                .factor(a.view(), Side::Lower)
+                .factor(a.view(), Side::Lower, &mut ctx)
                 .unwrap()
                 .solve(a.view())
                 .unwrap();

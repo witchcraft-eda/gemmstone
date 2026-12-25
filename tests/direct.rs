@@ -66,13 +66,17 @@ fn direct_factors_share_checked_solves_and_preconditioning() {
 
 #[test]
 fn prepared_solves_check_storage_before_modifying_the_destination() {
+    use gemmstone::DirectWorkspace;
+
     let a = mat![[2.0_f64, 0.0], [0.0, 4.0]];
-    let mut ws = gemmstone::LuWorkspace::new();
+    let mut solver = gemmstone::LuWorkspace::new().into_solver(Seq);
     let mut output = [0.; 2];
-    ws.factor_and_solve_into(a.view(), &[6., 8.], &mut output)
+    solver
+        .factor_and_solve_into(a.view(), &[6., 8.], &mut output)
         .unwrap();
     assert_eq!(output, [3., 2.]);
-    let factor = ws.factor(a.view()).unwrap();
+    let (mut ws, mut ctx) = solver.into_parts();
+    let factor = ws.factor(a.view(), &mut ctx).unwrap();
     let req = Factorization::solve_scratch_req(factor, 1, Seq);
     let mut solve = gemmstone::SolveWorkspace::prepared(Seq, req).unwrap();
     solve.solve_into(factor, &[2., 4.], &mut output).unwrap();

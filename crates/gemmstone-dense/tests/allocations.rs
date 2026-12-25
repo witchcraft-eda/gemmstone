@@ -150,11 +150,10 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
 
     let mut lu_ws = gemmstone_dense::LuWorkspace::new();
     lu_ws
-        .factor_with_scratch(
+        .factor_with(
             a.view(),
             gemmstone_dense::LuOptions::default(),
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     let mlu_owned = MixedLu::factor(a.view(), 4, Executor::Seq, MemStack::new(&mut buf)).unwrap();
@@ -168,7 +167,7 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
     let qr_owned = Qr::factor(a.view(), Executor::Seq, MemStack::new(&mut buf)).unwrap();
     let mut cpqr_ws = gemmstone_dense::ColPivQrWorkspace::new();
     cpqr_ws
-        .factor(a.view(), Executor::Seq, MemStack::new(&mut buf))
+        .factor(a.view(), (Executor::Seq, MemStack::new(&mut buf)))
         .unwrap();
     let svd_owned = Svd::compute(
         a.view(),
@@ -248,11 +247,10 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
         }
         for _ in 0..3 {
             let lu = lu_ws
-                .factor_with_scratch(
+                .factor_with(
                     a.view(),
                     gemmstone_dense::LuOptions::default(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             rhs.view_mut().copy_from(b_orig.view()).unwrap();
@@ -393,7 +391,7 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
             assert!(rc_lu > 0.0 && rc_chol > 0.0 && rc_c > 0.0);
 
             let cpqr_owned = cpqr_ws
-                .factor(a.view(), Executor::Seq, MemStack::new(&mut buf))
+                .factor(a.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             cpqr_owned
                 .solve_least_squares_in_place(
@@ -629,72 +627,71 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
     mat_ws.resize_and_copy_from(rect_tall_big.view());
     eq_ws.compute_into(a_big.view()).unwrap();
     lu_ws
-        .factor_with_scratch(
+        .factor_with(
             a_big.view(),
             gemmstone_dense::LuOptions::default(),
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     chol_ws
         .factor(
             a_big.view(),
             Side::Lower,
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     qr_ws
-        .factor(rect_tall_big.view(), Executor::Seq, MemStack::new(&mut buf))
+        .factor(
+            rect_tall_big.view(),
+            (Executor::Seq, MemStack::new(&mut buf)),
+        )
         .unwrap();
     cpqr_ws
-        .factor(rect_wide_big.view(), Executor::Seq, MemStack::new(&mut buf))
+        .factor(
+            rect_wide_big.view(),
+            (Executor::Seq, MemStack::new(&mut buf)),
+        )
         .unwrap();
     svd_ws
         .compute(
             svd_tall_big.view(),
             SvdJob::Full,
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     svd_ws
         .compute(
             svd_wide_big.view(),
             SvdJob::Full,
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     qz_ws
         .compute(
             qz_a_big.view(),
             qz_b_big.view(),
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     schur_ws
-        .compute(schur_big.view(), Executor::Seq, MemStack::new(&mut buf))
+        .compute(schur_big.view(), (Executor::Seq, MemStack::new(&mut buf)))
         .unwrap();
     herm_r_ws
         .compute(
             herm_r_big.view(),
             Side::Lower,
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     herm_c_ws
         .compute(
             herm_c_big.view(),
             Side::Lower,
-            Executor::Seq,
-            MemStack::new(&mut buf),
+            (Executor::Seq, MemStack::new(&mut buf)),
         )
         .unwrap();
     mixed_ws
-        .factor(a_big.view(), 5, Executor::Seq, MemStack::new(&mut buf))
+        .factor(a_big.view(), 5, (Executor::Seq, MemStack::new(&mut buf)))
         .unwrap();
 
     let mut schur_eigs_out = [Complex::from_cartesian(0.0_f64, 0.0); 32];
@@ -716,27 +713,24 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
 
             // 1. Lu (toggling equilibrate + smaller + larger + pivot_tol)
             lu_ws
-                .factor_with_scratch(
+                .factor_with(
                     a_small.view(),
                     gemmstone_dense::LuOptions::default().equilibrate(false),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             lu_ws
-                .factor_with_scratch(
+                .factor_with(
                     a_small.view(),
                     gemmstone_dense::LuOptions::default(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             lu_ws
-                .factor_with_scratch(
+                .factor_with(
                     a_big.view(),
                     gemmstone_dense::LuOptions::default().pivot_tolerance(0.0),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
 
@@ -745,16 +739,14 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
                 .factor(
                     a_small.view(),
                     Side::Upper,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             chol_ws
                 .factor(
                     a_big.view(),
                     Side::Lower,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
 
@@ -762,8 +754,7 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
             qr_ws
                 .factor(
                     rect_tall_small.view(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap()
                 .solve_least_squares_into(
@@ -774,7 +765,10 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
                 )
                 .unwrap();
             qr_ws
-                .factor(rect_tall_big.view(), Executor::Seq, MemStack::new(&mut buf))
+                .factor(
+                    rect_tall_big.view(),
+                    (Executor::Seq, MemStack::new(&mut buf)),
+                )
                 .unwrap()
                 .solve_least_squares_into(
                     rhs_tall_big.view(),
@@ -788,47 +782,45 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
             cpqr_ws
                 .factor(
                     rect_tall_small.view(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             cpqr_ws
                 .factor(
                     rect_wide_small.view(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             cpqr_ws
-                .factor(rect_tall_big.view(), Executor::Seq, MemStack::new(&mut buf))
+                .factor(
+                    rect_tall_big.view(),
+                    (Executor::Seq, MemStack::new(&mut buf)),
+                )
                 .unwrap();
 
             // 5. Svd (ValuesOnly, Thin, Full, tall, wide, smaller, and back to Full larger)
             svd_ws
-                .compute_values(svd_small.view(), Executor::Seq, MemStack::new(&mut buf))
+                .compute_values(svd_small.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             svd_ws
                 .compute(
                     svd_small.view(),
                     SvdJob::Thin,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             svd_ws
                 .compute(
                     svd_wide_big.view(),
                     SvdJob::Thin,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             let factor = svd_ws
                 .compute(
                     svd_tall_big.view(),
                     SvdJob::Full,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             assert_eq!(factor.singular_values().len(), 16);
@@ -838,8 +830,7 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
                 .compute(
                     qz_a_small.view(),
                     qz_b_small.view(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             let n_fin_s = factor.write_finite_eigenvalues(1e-12, &mut qz_eigs_out);
@@ -848,8 +839,7 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
                 .compute(
                     qz_a_big.view(),
                     qz_b_big.view(),
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             let n_fin_b = factor.finite_eigenvalues_iter(1e-12).count();
@@ -857,12 +847,12 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
 
             // 7. RealSchur + non-allocating eigenvalues_iter / write_eigenvalues
             let factor = schur_ws
-                .compute(schur_small.view(), Executor::Seq, MemStack::new(&mut buf))
+                .compute(schur_small.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             let n_sch_s = factor.write_eigenvalues(&mut schur_eigs_out);
             assert_eq!(n_sch_s, n_eig_small);
             let factor = schur_ws
-                .compute(schur_big.view(), Executor::Seq, MemStack::new(&mut buf))
+                .compute(schur_big.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             assert_eq!(factor.eigenvalues_iter().count(), n_eig_big);
 
@@ -871,42 +861,38 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
                 .compute(
                     herm_r_small.view(),
                     Side::Upper,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             herm_r_ws
                 .compute(
                     herm_r_big.view(),
                     Side::Lower,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             herm_c_ws
                 .compute(
                     herm_c_small.view(),
                     Side::Upper,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             let factor = herm_c_ws
                 .compute(
                     herm_c_big.view(),
                     Side::Lower,
-                    Executor::Seq,
-                    MemStack::new(&mut buf),
+                    (Executor::Seq, MemStack::new(&mut buf)),
                 )
                 .unwrap();
             assert_eq!(factor.eigenvalues().len(), n_eig_big);
 
             // Bonus: MixedLu::factor_into smaller & larger
             mixed_ws
-                .factor(a_small.view(), 5, Executor::Seq, MemStack::new(&mut buf))
+                .factor(a_small.view(), 5, (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             mixed_ws
-                .factor(a_big.view(), 5, Executor::Seq, MemStack::new(&mut buf))
+                .factor(a_big.view(), 5, (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
         },
     );
@@ -967,41 +953,36 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
         .compute(
             a_blk_r.view(),
             Side::Lower,
-            Executor::Seq,
-            MemStack::new(&mut blk_buf),
+            (Executor::Seq, MemStack::new(&mut blk_buf)),
         )
         .unwrap();
     he_blk_c
         .compute(
             a_blk_c.view(),
             Side::Lower,
-            Executor::Seq,
-            MemStack::new(&mut blk_buf),
+            (Executor::Seq, MemStack::new(&mut blk_buf)),
         )
         .unwrap();
     svd_blk
         .compute(
             a_blk_r.view(),
             SvdJob::Full,
-            Executor::Seq,
-            MemStack::new(&mut blk_buf),
+            (Executor::Seq, MemStack::new(&mut blk_buf)),
         )
         .unwrap();
     sch_blk_r
-        .compute(a_blk_r.view(), Executor::Seq, MemStack::new(&mut blk_buf))
+        .compute(a_blk_r.view(), (Executor::Seq, MemStack::new(&mut blk_buf)))
         .unwrap();
     sch_blk_c
         .compute(
             schur_blk_c.view(),
-            Executor::Seq,
-            MemStack::new(&mut blk_buf),
+            (Executor::Seq, MemStack::new(&mut blk_buf)),
         )
         .unwrap();
     cp_blk_c
         .factor(
             schur_blk_c.view(),
-            Executor::Seq,
-            MemStack::new(&mut blk_buf),
+            (Executor::Seq, MemStack::new(&mut blk_buf)),
         )
         .unwrap();
 
@@ -1011,51 +992,45 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
             .compute(
                 a_blk_r.view(),
                 Side::Upper,
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         he_blk_c
             .compute(
                 a_blk_c.view(),
                 Side::Upper,
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         svd_blk
             .compute(
                 a_blk_r.view(),
                 SvdJob::Thin,
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         svd_blk
             .compute(
                 a_blk_r.view(),
                 SvdJob::Full,
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         let sch_blk_r = sch_blk_r
-            .compute(a_blk_r.view(), Executor::Seq, MemStack::new(&mut blk_buf))
+            .compute(a_blk_r.view(), (Executor::Seq, MemStack::new(&mut blk_buf)))
             .unwrap();
         assert_eq!(sch_blk_r.write_eigenvalues(&mut blk_eigs_out), n_blk);
         let sch_blk_c = sch_blk_c
             .compute(
                 schur_blk_c.view(),
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         assert_eq!(sch_blk_c.write_eigenvalues(&mut blk_eigs_out), n_blk);
         let cp_blk_c = cp_blk_c
             .factor(
                 schur_blk_c.view(),
-                Executor::Seq,
-                MemStack::new(&mut blk_buf),
+                (Executor::Seq, MemStack::new(&mut blk_buf)),
             )
             .unwrap();
         assert_eq!(cp_blk_c.rank(), n_blk);
@@ -1076,16 +1051,15 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
         let tr = a_big.trace().unwrap();
         let nf = a_big.norm_frobenius();
         let det = lu_ws
-            .factor_with_scratch(
+            .factor_with(
                 a_big.view(),
                 gemmstone_dense::LuOptions::default(),
-                Executor::Seq,
-                &mut buf,
+                (Executor::Seq, &mut buf),
             )
             .unwrap()
             .determinant();
         let ldet = chol_ws
-            .factor(a_big.view(), Side::Upper, Executor::Seq, &mut buf)
+            .factor(a_big.view(), Side::Upper, (Executor::Seq, &mut buf))
             .unwrap()
             .log_determinant();
         assert!(d > 0.0 && n2 > 0.0 && tr > 0.0 && nf > 0.0 && det.is_finite() && ldet.is_finite());

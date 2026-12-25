@@ -18,39 +18,37 @@ Dense solves, least squares and spectral decompositions. Enable `dense`.
 
 When only the right-hand side changes, keep the factor from `Lu::new`
 and call `solve_vec` for each vector or `solve` for a block of columns.
-When coefficients change, refactor in the same workspace. Use
-`factor_with(a.view(), LuOptions::default().equilibrate(false))` for
-already scaled inputs or `factor_with_scratch` to supply a scratch budget.
+When coefficients change, reuse typed factor storage (`LuWorkspace`) with a
+shared `SolveWorkspace` (which carries both the `Executor` and growable or
+prepared scratch). Use `factor_with(a.view(), LuOptions::default().equilibrate(false), &mut ctx)`
+for already scaled inputs, or pair a workspace via `ws.into_solver(Executor::Seq)`
+for single-object factor-and-solve loops.
 
 ```rust
-use gemmstone::{ConjTrans, Executor, LuWorkspace, MemBuffer, SolveError, StackReq, VectorViewMut, mat};
+use gemmstone::{ConjTrans, LuWorkspace, SolveError, SolveWorkspace, VectorViewMut, mat};
 
 fn main() -> Result<(), SolveError> {
     let mut a = mat![[4.0_f64, 1.0], [2.0, 3.0]];
     let mut workspace = LuWorkspace::new();
-    let mut scratch = MemBuffer::new(StackReq::EMPTY);
+    let mut ctx = SolveWorkspace::seq();
 
     for diagonal in [4.0, 6.0] {
         a[(0, 0)] = diagonal;
-        let lu = workspace.factor(a.view())?;
+        let lu = workspace.factor(a.view(), &mut ctx)?;
         let mut x = [diagonal + 1.0, 5.0];
 
-        lu.solve_vec_in_place(
-            VectorViewMut::from_slice(&mut x),
-            ConjTrans::NoTrans,
-            Executor::Seq,
-            &mut scratch,
-        )?;
+        ctx.solve_vec_in_place(lu, VectorViewMut::from_slice(&mut x), ConjTrans::NoTrans)?;
         assert!((x[0] - 1.0).abs() < 1e-14);
     }
     Ok(())
 }
 ```
 
-The factor borrows its workspace. You can reuse the workspace after a failed
-update. A `MemBuffer` grows as needed. For a fixed limit, combine the factor
-and solve requirements with `StackReq::or` and pass a `MemStack`. Checked
-solves return `SolveError::InsufficientScratch` if the stack is too small.
+The factor borrows its workspace while releasing `ctx` immediately for solving.
+You can reuse the workspace after a failed update. `SolveWorkspace::growable`
+grows as needed. For a fixed limit, combine factor and solve requirements with
+`StackReq::or` and construct `SolveWorkspace::prepared` (or pass `(exec, MemStack::new(&mut buf))`).
+Checked solves return `SolveError::InsufficientScratch` if the stack is too small.
 
 ## Accuracy
 

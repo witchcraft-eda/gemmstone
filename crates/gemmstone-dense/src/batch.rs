@@ -1,6 +1,6 @@
 //! Small independent linear systems, using a common LU workspace.
 use crate::{
-    ConjTrans, Executor, KernelScalar, LuWorkspace, MatrixView, MemBuffer, SolveError, StackReq,
+    ConjTrans, KernelScalar, LuOptions, LuWorkspace, MatrixView, SolveError, SolveWorkspace,
     VectorViewMut,
 };
 
@@ -9,25 +9,40 @@ use crate::{
 /// output and later right-hand sides are untouched.
 pub struct BatchedLu<T: KernelScalar> {
     workspace: LuWorkspace<T>,
-    scratch: MemBuffer,
+    ctx: SolveWorkspace<'static>,
 }
 
 impl<T: KernelScalar> Default for BatchedLu<T> {
     fn default() -> Self {
-        Self {
-            workspace: LuWorkspace::new(),
-            scratch: MemBuffer::new(StackReq::EMPTY),
-        }
+        Self::new()
     }
 }
 
 impl<T: KernelScalar> BatchedLu<T> {
-    /// Solve a batch of row-major small matrices. Storage grows on the
-    /// first solve and when the order increases, independent of batch size.
+    /// Create an empty batched solver without allocating scratch up front.
+    pub fn new() -> Self {
+        Self {
+            workspace: LuWorkspace::new(),
+            ctx: SolveWorkspace::seq(),
+        }
+    }
+
+    /// Solve a batch of row-major small matrices with [`LuOptions::default()`].
+    /// Storage grows on the first solve and when the order increases, independent of batch size.
     pub fn solve_in_place<const N: usize>(
         &mut self,
         matrices: &[[[T; N]; N]],
         rhs: &mut [[T; N]],
+    ) -> Result<(), BatchError> {
+        self.solve_in_place_with_options(matrices, rhs, LuOptions::default())
+    }
+
+    /// Solve a batch of row-major small matrices using custom [`LuOptions`].
+    pub fn solve_in_place_with_options<const N: usize>(
+        &mut self,
+        matrices: &[[[T; N]; N]],
+        rhs: &mut [[T; N]],
+        options: LuOptions<T::Real>,
     ) -> Result<(), BatchError> {
         if matrices.len() != rhs.len() {
             return Err(BatchError {
@@ -41,18 +56,9 @@ impl<T: KernelScalar> BatchedLu<T> {
         for (index, (matrix, b)) in matrices.iter().zip(rhs).enumerate() {
             let mut solve = || -> Result<(), SolveError> {
                 let view = MatrixView::from_row_major(matrix.as_flattened(), N, N)?;
-                let lu = self.workspace.factor_with_scratch(
-                    view,
-                    crate::LuOptions::default(),
-                    Executor::Seq,
-                    &mut self.scratch,
-                )?;
-                lu.solve_vec_in_place(
-                    VectorViewMut::from_slice(b),
-                    ConjTrans::NoTrans,
-                    Executor::Seq,
-                    &mut self.scratch,
-                )
+                let lu = self.workspace.factor_with(view, options, &mut self.ctx)?;
+                self.ctx
+                    .solve_vec_in_place(lu, VectorViewMut::from_slice(b), ConjTrans::NoTrans)
             };
             solve().map_err(|error| BatchError { index, error })?;
         }

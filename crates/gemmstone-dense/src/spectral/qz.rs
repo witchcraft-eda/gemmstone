@@ -1728,8 +1728,11 @@ fn canonicalize_zero<T: KernelScalar>(v: T) -> T {
     }
 }
 
-/// Reusable buffers for [`GeneralizedSchur`]. Only a successful update yields a factor.
-pub struct GeneralizedSchurWorkspace<T: KernelScalar>(GeneralizedSchur<T>);
+/// Reusable factor storage for [`GeneralizedSchur`]. Only a successful update yields a factor.
+pub struct GeneralizedSchurWorkspace<T: KernelScalar> {
+    factor: GeneralizedSchur<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type GeneralizedSchurRef<'a, T> = &'a GeneralizedSchur<T>;
 
@@ -1741,24 +1744,34 @@ impl<T: KernelScalar> Default for GeneralizedSchurWorkspace<T> {
 impl<T: KernelScalar> GeneralizedSchurWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(GeneralizedSchur::empty())
+        Self {
+            factor: GeneralizedSchur::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed decomposition, if any.
+    #[inline]
+    pub fn current(&self) -> Option<GeneralizedSchurRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn compute<'s>(
+    pub fn compute<'c>(
         &mut self,
         a: MatrixView<'_, T>,
         b: MatrixView<'_, T>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<GeneralizedSchurRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
         GeneralizedSchur::check_pencil(a, b)?;
-        let mut scratch = scratch.into();
         let stack =
             scratch.try_as_stack(GeneralizedSchur::<T>::compute_scratch_req(a.nrows(), exec))?;
-        self.0.compute_into(a, b, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.compute_into(a, b, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }
 

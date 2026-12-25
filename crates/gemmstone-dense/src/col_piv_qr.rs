@@ -1008,8 +1008,11 @@ fn apply_col_piv_q_raw<T: KernelScalar>(
     )
 }
 
-/// Reusable buffers for [`ColPivQr`]. Only a successful update yields a factor.
-pub struct ColPivQrWorkspace<T: KernelScalar>(ColPivQr<T>);
+/// Reusable factor storage for [`ColPivQr`]. Only a successful update yields a factor.
+pub struct ColPivQrWorkspace<T: KernelScalar> {
+    factor: ColPivQr<T>,
+    valid: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type ColPivQrRef<'a, T> = &'a ColPivQr<T>;
 
@@ -1021,24 +1024,34 @@ impl<T: KernelScalar> Default for ColPivQrWorkspace<T> {
 impl<T: KernelScalar> ColPivQrWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(ColPivQr::empty())
+        Self {
+            factor: ColPivQr::empty(),
+            valid: false,
+        }
+    }
+
+    /// Borrow the last valid completed factor, if any.
+    #[inline]
+    pub fn current(&self) -> Option<ColPivQrRef<'_, T>> {
+        self.valid.then_some(&self.factor)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn factor<'s>(
+    pub fn factor<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<ColPivQrRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(ColPivQr::<T>::factor_scratch_req(
             mat.nrows(),
             mat.ncols(),
             exec,
         ))?;
-        self.0.factor_into(mat, exec, stack)?;
-        Ok(&self.0)
+        self.valid = false;
+        self.factor.factor_into(mat, exec, stack)?;
+        self.valid = true;
+        Ok(&self.factor)
     }
 }

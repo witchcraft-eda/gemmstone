@@ -76,8 +76,8 @@ impl<T: KernelScalar> SingularValues<T> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
         let mut ws = SvdWorkspace::new();
-        ws.compute_values(mat, exec, scratch)?;
-        Ok(ws.0.values)
+        ws.compute_values(mat, (exec, scratch.into()))?;
+        Ok(ws.factor.values)
     }
 
     /// Number of rows in the input matrix.
@@ -1269,8 +1269,12 @@ fn swap_mat_cols<T: Copy>(mat: &mut Mat<T>, c1: usize, c2: usize) {
     }
 }
 
-/// Reusable buffers for [`Svd`]. Only a successful update yields a factor.
-pub struct SvdWorkspace<T: KernelScalar>(Svd<T>);
+/// Reusable factor storage for [`Svd`]. Only a successful update yields a factor.
+pub struct SvdWorkspace<T: KernelScalar> {
+    factor: Svd<T>,
+    valid_svd: bool,
+    valid_values: bool,
+}
 /// A factor borrowed until the next mutable use of the workspace.
 pub type SvdRef<'a, T> = &'a Svd<T>;
 
@@ -1283,45 +1287,66 @@ impl<T: KernelScalar> Default for SvdWorkspace<T> {
 impl<T: KernelScalar> SvdWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
-        Self(Svd::empty())
+        Self {
+            factor: Svd::empty(),
+            valid_svd: false,
+            valid_values: false,
+        }
+    }
+
+    /// Borrow the last valid full/thin SVD, if any.
+    #[inline]
+    pub fn current(&self) -> Option<SvdRef<'_, T>> {
+        self.valid_svd.then_some(&self.factor)
+    }
+
+    /// Borrow the last valid singular values (from either [`Self::compute`] or [`Self::compute_values`]).
+    #[inline]
+    pub fn current_values(&self) -> Option<&SingularValues<T>> {
+        self.valid_values.then_some(&self.factor.values)
     }
 
     /// Compute only singular values, reusing the workspace on subsequent calls.
-    pub fn compute_values<'s>(
+    pub fn compute_values<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<&SingularValues<T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(SingularValues::<T>::compute_scratch_req(
             mat.nrows(),
             mat.ncols(),
             exec,
         ))?;
-        self.0.compute_into(mat, None, exec, stack)?;
-        Ok(&self.0.values)
+        self.valid_svd = false;
+        self.valid_values = false;
+        self.factor.compute_into(mat, None, exec, stack)?;
+        self.valid_values = true;
+        Ok(&self.factor.values)
     }
 
     /// Reuse storage and check scratch before any buffers are overwritten.
-    pub fn compute<'s>(
+    pub fn compute<'c>(
         &mut self,
         mat: MatrixView<'_, T>,
         job: SvdJob,
-        exec: Executor<'_>,
-        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<SvdRef<'_, T>, SolveError> {
+        let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
-        let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Svd::<T>::compute_scratch_req(
             mat.nrows(),
             mat.ncols(),
             job,
             exec,
         ))?;
-        self.0.compute_into(mat, Some(job), exec, stack)?;
-        Ok(&self.0)
+        self.valid_svd = false;
+        self.valid_values = false;
+        self.factor.compute_into(mat, Some(job), exec, stack)?;
+        self.valid_svd = true;
+        self.valid_values = true;
+        Ok(&self.factor)
     }
 }
 
