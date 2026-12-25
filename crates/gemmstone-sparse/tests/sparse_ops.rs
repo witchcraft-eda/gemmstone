@@ -494,3 +494,186 @@ fn sparse_qr_overdetermined_satisfies_normal_equations() {
         Err(SolveError::Numeric(NumericError::NonFinite))
     ));
 }
+
+#[test]
+fn generic_ic0_and_configurable_amg_preconditioners() {
+    use gemmstone_core::Preconditioner;
+    use gemmstone_sparse::{
+        AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
+        equilibrate_spd_fp32,
+    };
+
+    // 1. Generic IC(0) on Complex<f64> HPD system across full CSC, full CSR, lower-only, upper-only.
+    let n = 6usize;
+    let c = Complex::from_cartesian;
+    let mut coo_full = Coo::<Complex<f64>, u32>::new(n, n);
+    let mut coo_lo = Coo::<Complex<f64>, u32>::new(n, n);
+    let mut coo_hi = Coo::<Complex<f64>, u32>::new(n, n);
+    for i in 0..n {
+        let d = c(5.0 + i as f64, 0.0);
+        coo_full.push(i, i, d);
+        coo_lo.push(i, i, d);
+        coo_hi.push(i, i, d);
+        if i + 1 < n {
+            let off = c(-0.8, 0.4);
+            coo_full.push(i, i + 1, off);
+            coo_full.push(i + 1, i, c(off.re, -off.im));
+            coo_hi.push(i, i + 1, off);
+            coo_lo.push(i + 1, i, c(off.re, -off.im));
+        }
+    }
+    let (full_csc, _) = coo_full.clone().compile_csc().unwrap();
+    let (full_csr, _) = coo_full.compile_csr().unwrap();
+    let (lo_csc, _) = coo_lo.clone().compile_csc().unwrap();
+    let (lo_csr, _) = coo_lo.compile_csr().unwrap();
+    let (hi_csc, _) = coo_hi.clone().compile_csc().unwrap();
+    let (hi_csr, _) = coo_hi.compile_csr().unwrap();
+
+    let rhs_c: Vec<Complex<f64>> = (0..n)
+        .map(|i| c(1.0 + 0.2 * i as f64, -0.5 + 0.1 * i as f64))
+        .collect();
+    let mut ref_z = vec![c(0.0, 0.0); n];
+    let ic0_ref = Ic0Preconditioner::factor(full_csr.as_view()).unwrap();
+    ic0_ref.try_apply(&rhs_c, &mut ref_z).unwrap();
+
+    for view in [
+        full_csc.as_view(),
+        lo_csc.as_view(),
+        lo_csr.as_view(),
+        hi_csc.as_view(),
+        hi_csr.as_view(),
+    ] {
+        let ic0 = Ic0Preconditioner::factor(view).unwrap();
+        let mut z = vec![c(0.0, 0.0); n];
+        ic0.try_apply(&rhs_c, &mut z).unwrap();
+        for i in 0..n {
+            let diff = z[i] - ref_z[i];
+            assert!(diff.re.hypot(diff.im) < 1e-13, "i={i}");
+        }
+    }
+
+    // Tridiagonal HPD has zero fill-in, so IC(0) is exact and CG converges in 1 iteration!
+    let x_ic0 = Cg::solve(
+        &full_csr,
+        &ic0_ref,
+        VectorView::from_slice(&rhs_c),
+        IterativeOptions::default().with_rtol(1e-13),
+    )
+    .unwrap();
+    for i in 0..n {
+        let diff = x_ic0[i] - ref_z[i];
+        assert!(diff.re.hypot(diff.im) < 1e-12);
+    }
+
+    // `Ic0Workspace` reuses pattern and updates values cleanly; strict NPD option fails on indefinite.
+    let mut ws = Ic0Workspace::<f64, u32>::new();
+    let mut coo_spd = Coo::<f64, u32>::new(3, 3);
+    for i in 0..3 {
+        coo_spd.push(i, i, 4.0);
+        if i + 1 < 3 {
+            coo_spd.push(i, i + 1, -1.0);
+            coo_spd.push(i + 1, i, -1.0);
+        }
+    }
+    let (mut spd, _) = coo_spd.compile_csc().unwrap();
+    ws.factor(spd.as_view()).unwrap();
+    assert!(ws.current().is_some());
+    spd.values_mut()[0] = 6.0;
+    let updated = ws.factor(spd.as_view()).unwrap();
+    let mut z3 = [0.0_f64; 3];
+    updated.try_apply(&[6.0, 0.0, 0.0], &mut z3).unwrap();
+    assert!(z3[0] > 0.0 && z3[0].is_finite());
+
+    let mut coo_indef = Coo::<f64, u32>::new(2, 2);
+    coo_indef.push(0, 0, -2.0);
+    coo_indef.push(1, 1, 2.0);
+    let (indef, _) = coo_indef.compile_csr().unwrap();
+    let strict = Ic0Options::default()
+        .with_max_shift_attempts(0)
+        .with_fallback_to_diagonal(false);
+    assert_eq!(
+        Ic0Preconditioner::factor_with_options(indef.as_view(), strict).unwrap_err(),
+        SolveError::not_positive_definite(0)
+    );
+
+    // 2. Configurable `AmgPreconditioner` option validation and pure variational Galerkin solve.
+    assert!(matches!(
+        AmgOptions::default().with_coarse_scale(0.0).validate(),
+        Err(SolveError::InvalidOption {
+            name: "coarse_scale",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AmgOptions::default()
+            .with_strength_threshold(1.5)
+            .validate(),
+        Err(SolveError::InvalidOption {
+            name: "strength_threshold",
+            ..
+        })
+    ));
+    assert_eq!(AmgOptions::default().coarse_scale, 1.0);
+
+    // 20x20 2D Laplacian equilibrated into FP32 CSR -> multi-level variational AMG + FlexibleCg.
+    let side = 20usize;
+    let m = side * side;
+    let mut grid = Coo::<f64, u32>::new(m, m);
+    for y in 0..side {
+        for x in 0..side {
+            let u = y * side + x;
+            let mut d = if x == 0 && y == 0 { 1.0 } else { 1e-3 };
+            if x > 0 {
+                grid.push(u, u - 1, -1.0);
+                d += 1.0;
+            }
+            if x + 1 < side {
+                grid.push(u, u + 1, -1.0);
+                d += 1.0;
+            }
+            if y > 0 {
+                grid.push(u, u - side, -1.0);
+                d += 1.0;
+            }
+            if y + 1 < side {
+                grid.push(u, u + side, -1.0);
+                d += 1.0;
+            }
+            grid.push(u, u, d);
+        }
+    }
+    let (grid_csr, _) = grid.compile_csr().unwrap();
+    let (csr32, inv_sqrt) = equilibrate_spd_fp32(grid_csr.as_view()).unwrap();
+    let amg_opts = AmgOptions::default()
+        .with_max_coarse_size(32)
+        .with_pre_post_sweeps(2);
+    let amg = AmgPreconditioner::build_with_options(csr32.as_view(), amg_opts).unwrap();
+    assert!(amg.num_levels() >= 2);
+
+    let mp = gemmstone_krylov::MixedPrecisionPreconditioner::with_diagonal_scaling(amg, inv_sqrt)
+        .unwrap();
+    let rhs_g: Vec<f64> = (0..m).map(|i| ((i as f64) * 0.11).sin()).collect();
+    let mut x_g = vec![0.0_f64; m];
+    let mut mem = MemBuffer::new(gemmstone_krylov::FlexibleCg::scratch_req(
+        &grid_csr,
+        &mp,
+        Executor::Seq,
+    ));
+    let out = gemmstone_krylov::FlexibleCg::solve_in_place(
+        &grid_csr,
+        &mp,
+        VectorView::from_slice(&rhs_g),
+        VectorViewMut::from_slice(&mut x_g),
+        IterativeOptions::default()
+            .with_max_iterations(100)
+            .with_rtol(1e-12),
+        Executor::Seq,
+        MemStack::new(&mut mem),
+    )
+    .unwrap();
+    assert!(
+        out.is_converged(),
+        "variational AMG + FlexibleCg failed: {out:?}"
+    );
+    let _ = Preconditioner::<f64>::dim(&mp);
+}

@@ -5,11 +5,13 @@
 //! 2. `Metal` GPU vs. CPU `Fp32AmgPreconditioner` (`EDA_DISABLE_METAL=1` parity) agrees to
 //!    `<= 1e-10` (`<< 1e-9` release contract).
 //! 3. `MetalCsrMatrix` zero-copy Unified-Memory SpMV matches CPU `Fp32Csr::spmv`.
+use gemmstone_core::{Accum, ConjTrans, MemBuffer};
 use gemmstone_krylov::{IterativeOptions, IterativeOutcome};
 use gemmstone_metal::{MetalAmgPreconditioner, MetalCsrMatrix};
 use gemmstone_metal::{MetalContext, SharedMetalArena};
 use gemmstone_sparse::{
-    CompressedMat, Coo, Fp32AmgPreconditioner, Fp32Csr, MixedPcg, VectorView, VectorViewMut,
+    AmgPreconditioner, CompressedMat, Coo, Major, MixedPcg, VectorView, VectorViewMut,
+    equilibrate_spd_fp32, spmv,
 };
 
 fn build_2d_skewed_power_grid(nx: usize, ny: usize) -> (CompressedMat<f64, u32>, Vec<f64>) {
@@ -58,7 +60,7 @@ fn build_2d_skewed_power_grid(nx: usize, ny: usize) -> (CompressedMat<f64, u32>,
 fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
     let (mat, rhs) = build_2d_skewed_power_grid(128, 128); // 16,384 nodes
     let n = mat.nrows();
-    let (csr32, inv_sqrt_d) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+    let (csr32, inv_sqrt_d) = equilibrate_spd_fp32(mat.as_view()).expect("equilibrate");
 
     let opts = IterativeOptions {
         max_iterations: 200,
@@ -69,7 +71,9 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
     };
 
     // 1. CPU FP32 AMG + FP64 outer MixedPcg reference
-    let cpu_amg = Fp32AmgPreconditioner::build(csr32.clone());
+    let cpu_amg = AmgPreconditioner::build(csr32.as_view()).expect("cpu amg");
+    let mut cpu_amg_buf =
+        MemBuffer::new(cpu_amg.cycle_scratch_req(0, gemmstone_core::Executor::Seq));
     let mut x_cpu = vec![0.0_f64; n];
     let out_cpu = MixedPcg::solve_with_fp32_precond(
         mat.as_view(),
@@ -77,7 +81,11 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
         VectorView::from_slice(&rhs),
         VectorViewMut::from_slice(&mut x_cpu),
         opts,
-        |r32, z32| cpu_amg.apply(r32, z32),
+        |r32, z32| {
+            cpu_amg
+                .apply_slices(r32, z32, &mut cpu_amg_buf)
+                .expect("cpu amg vcycle")
+        },
     )
     .expect("cpu mixed pcg");
     assert!(
@@ -86,7 +94,8 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
     );
 
     // 2. Metal GPU AMG + FP64 outer MixedPcg (or seamless CPU fallback if Metal unavailable)
-    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 1024);
+    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(csr32.as_view(), 1024)
+        .expect("metal amg");
     let mut x_gpu = vec![0.0_f64; n];
     let out_gpu = MixedPcg::solve_with_fp32_precond(
         mat.as_view(),
@@ -152,7 +161,7 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
 
     // 3. Also verify MetalCsrMatrix SpMV parity when Metal is active
     if let Some(arena) = SharedMetalArena::global() {
-        let gpu_csr = MetalCsrMatrix::from_fp32_csr(&csr32).expect("upload MetalCsrMatrix");
+        let gpu_csr = MetalCsrMatrix::from_csr(csr32.as_view()).expect("upload MetalCsrMatrix");
         let mut x_buf = arena.lease::<f32>(n).expect("lease x");
         let mut y_buf = arena.lease::<f32>(n).expect("lease y");
         for (i, s) in x_buf.as_mut_slice::<f32>(n).iter_mut().enumerate() {
@@ -162,7 +171,15 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
             .spmv_buffers(&x_buf, &mut y_buf, 1.0, 0.0)
             .expect("spmv");
         let mut y_cpu = vec![0.0_f32; n];
-        csr32.spmv(x_buf.as_slice::<f32>(n), &mut y_cpu);
+        spmv(
+            csr32.as_view(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(x_buf.as_slice::<f32>(n)),
+            VectorViewMut::from_slice(&mut y_cpu),
+            Accum::Replace,
+            1.0,
+        )
+        .unwrap();
         let y_gpu = y_buf.as_slice::<f32>(n);
         for i in 0..n {
             assert!(
@@ -179,8 +196,9 @@ fn metal_amg_mixed_pcg_reaches_fp64_kcl_and_matches_cpu_within_1e10() {
 fn reject_wrong_length_before_dispatch() {
     use gemmstone_sparse::SolveError;
     let mut z = [0.; 2];
-    let csr = Fp32Csr::new(2, vec![0, 0, 1], vec![0], vec![-0.5]).unwrap();
-    let mut metal_amg = MetalAmgPreconditioner::build(&csr);
+    let csr = CompressedMat::<f32, u32>::new(Major::Row, 2, 2, vec![0, 0, 1], vec![0], vec![-0.5])
+        .unwrap();
+    let mut metal_amg = MetalAmgPreconditioner::build(csr.as_view()).unwrap();
     assert_eq!(
         metal_amg.try_apply(&[1.0], &mut z),
         Err(SolveError::DimensionMismatch {
@@ -241,7 +259,7 @@ fn build_2d_biharmonic_spd(
 fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
     let (mat, rhs) = build_2d_biharmonic_spd(32, 32, 0.5); // 1,024 nodes
     let n = mat.nrows();
-    let (csr32, inv_sqrt_d) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+    let (csr32, inv_sqrt_d) = equilibrate_spd_fp32(mat.as_view()).expect("equilibrate");
 
     // Verify the test matrix genuinely has lambda_max(D^{-1} A) > 2.5 via Rayleigh quotient on
     // the checkerboard mode v_{x,y} = (-1)^(x + y).
@@ -252,7 +270,15 @@ fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
         }
     }
     let mut av = vec![0.0_f32; n];
-    csr32.spmv(&v, &mut av);
+    spmv(
+        csr32.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&v),
+        VectorViewMut::from_slice(&mut av),
+        Accum::Replace,
+        1.0,
+    )
+    .unwrap();
     let num: f64 = v
         .iter()
         .zip(&av)
@@ -260,8 +286,11 @@ fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
         .sum();
     let den: f64 = v
         .iter()
-        .zip(csr32.inv_diag())
-        .map(|(&a, &inv_d)| f64::from(a) * f64::from(a) / f64::from(inv_d))
+        .enumerate()
+        .map(|(i, &a)| {
+            let d = csr32.get(i, i).copied().unwrap_or(1.0);
+            f64::from(a) * f64::from(a) * f64::from(d)
+        })
         .sum();
     let rayleigh = num / den;
     assert!(
@@ -276,7 +305,8 @@ fn metal_amg_converges_on_non_m_matrix_spd_with_lambda_max_above_2_5() {
         restart: 0,
         ..IterativeOptions::default()
     };
-    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 256);
+    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(csr32.as_view(), 256)
+        .expect("metal amg");
     let mut x = vec![0.0_f64; n];
     let out = MixedPcg::solve_with_fp32_precond(
         mat.as_view(),
@@ -366,10 +396,11 @@ fn metal_amg_propagates_cancelled_without_cpu_fallback() {
 
     let (mat, rhs_f64) = build_2d_skewed_power_grid(16, 16); // 256 nodes
     let n = mat.nrows();
-    let (csr32, _) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
+    let (csr32, _) = equilibrate_spd_fp32(mat.as_view()).expect("equilibrate");
     let r: Vec<f32> = rhs_f64.iter().map(|&v| v as f32).collect();
 
-    let mut metal_amg = MetalAmgPreconditioner::build_with_min_level_nodes(&csr32, 64);
+    let mut metal_amg =
+        MetalAmgPreconditioner::build_with_min_level_nodes(csr32.as_view(), 64).expect("metal amg");
     let mut z = vec![99.0_f32; n];
     // Checks 0 and 1 (MetalAmgAdapter::apply entry and try_apply_with_executor entry) pass;
     // check 2 (inside solve_coarse after GPU downward pass) returns cancelled!
@@ -407,8 +438,8 @@ fn metal_csr_matrix_spmv_prevalidated_fast_path_and_mutated_dim_guard() {
     };
     let (mat, _) = build_2d_skewed_power_grid(16, 16);
     let n = mat.nrows();
-    let (csr32, _) = Fp32Csr::from_equilibrated_spd(mat.as_view()).expect("equilibrate");
-    let mut gpu_csr = MetalCsrMatrix::from_fp32_csr(&csr32).expect("upload MetalCsrMatrix");
+    let (csr32, _) = equilibrate_spd_fp32(mat.as_view()).expect("equilibrate");
+    let mut gpu_csr = MetalCsrMatrix::from_csr(csr32.as_view()).expect("upload MetalCsrMatrix");
     let mut x_buf = arena.lease::<f32>(n).expect("lease x");
     let mut y_buf = arena.lease::<f32>(n).expect("lease y");
     for (i, s) in x_buf.as_mut_slice::<f32>(n).iter_mut().enumerate() {
@@ -418,7 +449,15 @@ fn metal_csr_matrix_spmv_prevalidated_fast_path_and_mutated_dim_guard() {
         .spmv_buffers(&x_buf, &mut y_buf, 1.0, 0.0)
         .expect("prevalidated spmv");
     let mut y_cpu = vec![0.0_f32; n];
-    csr32.spmv(x_buf.as_slice::<f32>(n), &mut y_cpu);
+    spmv(
+        csr32.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(x_buf.as_slice::<f32>(n)),
+        VectorViewMut::from_slice(&mut y_cpu),
+        Accum::Replace,
+        1.0,
+    )
+    .unwrap();
     for (i, (&got, &want)) in y_buf.as_slice::<f32>(n).iter().zip(&y_cpu).enumerate() {
         assert!(
             (got - want).abs() <= 1e-5 * want.abs().max(1.0),

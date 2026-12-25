@@ -1,8 +1,13 @@
-//! Sparse preconditioners and mixed-precision PCG.
+//! Sparse preconditioners (`ILU(0)`, `ILUT`, generic `IC(0)`, configurable `AMG`) and
+//! mixed-precision PCG built on [`gemmstone_krylov::FlexibleCg`].
+mod amg;
+mod ic0;
 mod ilu;
 mod mixed_pcg;
+mod spd;
+
+pub use amg::{AmgLevel, AmgOptions, AmgPreconditioner};
+pub use ic0::{Ic0Options, Ic0Preconditioner, Ic0Workspace};
 pub use ilu::{Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace};
-pub use mixed_pcg::{
-    AmgLevel, AmgScratch, Fp32AmgPreconditioner, Fp32Csr, Fp32Ic0Preconditioner, MixedPcg,
-    MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg,
-};
+pub use mixed_pcg::{MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg};
+pub use spd::equilibrate_spd_fp32;

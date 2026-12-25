@@ -1,7 +1,7 @@
 //! Comprehensive regression and API verification tests covering sparse direct solvers
 //! (`SparseLu`, `SymbolicCholesky`, `SparseCholesky`, `SparseLdlt`), Krylov solvers
 //! (`Cg`, `Gmres`, `Fgmres`, `BiCgStab`, `MixedPcg`), incomplete factorizations
-//! (`Ilu0Preconditioner`, `IlutPreconditioner`, `Fp32Ic0Preconditioner`), `SpMV`/`SpMM`,
+//! (`Ilu0Preconditioner`, `IlutPreconditioner`, `Ic0Preconditioner`), `SpMV`/`SpMM`,
 //! and container overflow invariants.
 use gemmstone_core::Factorization;
 use gemmstone_core::StructureError;
@@ -13,16 +13,15 @@ use gemmstone_dense::Mat;
 use gemmstone_krylov::{
     BiCgStab, Cg, Fgmres, Gmres, IterativeOptions, IterativeOutcome, TerminationReason,
 };
-use gemmstone_sparse::iterative::AmgScratch as IterativeAmgScratch;
+use gemmstone_sparse::iterative::AmgOptions as IterativeAmgOptions;
 use gemmstone_sparse::{
-    Accum, AmgScratch, CholeskyOptions, CompressedMat, CompressedPattern, ConjTrans, Coo,
-    Fp32AmgPreconditioner, Fp32Csr, Fp32Ic0Preconditioner, IdentityPreconditioner,
-    Ilu0Preconditioner, IlutOptions, IlutPreconditioner, LinOp, LuOptions, Major, MixedPcg,
-    MixedPcgPreconditioner, Ordering, Preconditioner, SolveError, SparseCholesky, SparseLdlt,
-    SparseLu, SymbolicCholesky, SymbolicLu, compressed_hermitian_norm_1,
-    compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
-    sparse_componentwise_backward_error, sparse_componentwise_backward_error_trans, spmm, spmv,
-    spmv_real_complex,
+    Accum, AmgOptions, AmgPreconditioner, CholeskyOptions, CompressedMat, CompressedPattern,
+    ConjTrans, Coo, Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IlutOptions,
+    IlutPreconditioner, LinOp, LuOptions, Major, MixedPcg, MixedPcgPreconditioner, Ordering,
+    Preconditioner, SolveError, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky, SymbolicLu,
+    compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
+    compressed_hermitian_norm_1_with_scratch, sparse_componentwise_backward_error,
+    sparse_componentwise_backward_error_trans, spmm, spmv, spmv_real_complex,
 };
 
 // 1. SparseLdlt local complex diagonal scale check (no global ||A||_max masking).
@@ -779,13 +778,13 @@ fn sparse_ldlt_handles_zero_stamp_slot_vsource_and_coupled_two_tier_dual_constra
     }
 }
 
-// 7 & 8. MixedPcg single-triangle SPD support, unsymmetric rejection, and public AmgScratch export.
+// 7 & 8. MixedPcg single-triangle SPD support, unsymmetric rejection, and public AmgOptions export.
 #[test]
-fn mixed_pcg_solves_single_triangle_spd_rejects_asymmetric_and_exports_amg_scratch() {
-    // Verify `AmgScratch` is publicly exported from both `gemmstone_sparse` and `gemmstone_sparse::iterative`
+fn mixed_pcg_solves_single_triangle_spd_rejects_asymmetric_and_exports_amg_options() {
+    // Verify `AmgOptions` is publicly exported from both `gemmstone_sparse` and `gemmstone_sparse::iterative`
     // and implements `Debug`.
-    let default_scratch: AmgScratch = IterativeAmgScratch::default();
-    assert!(!format!("{default_scratch:?}").is_empty());
+    let default_opts: AmgOptions = IterativeAmgOptions::default();
+    assert!(!format!("{default_opts:?}").is_empty());
 
     // Lower-only `[[4, 0], [-1, 4]]` and upper-only `[[4, -1], [0, 4]]` with `b = [3, 3]` -> `x = [1, 1]`.
     let mut coo_low = Coo::<f64, u32>::new(2, 2);
@@ -935,12 +934,13 @@ fn compressed_pattern_and_coo_reject_index_overflow() {
     );
 }
 
-// 10. Fp32Ic0Preconditioner::build missing-diagonal underflow guard & slice bounds.
+// 10. Ic0Preconditioner missing-diagonal underflow guard & slice bounds.
 #[test]
-fn fp32_ic0_missing_diagonal_guard_and_fp32_preconditioner_slice_bounds() {
+fn ic0_missing_diagonal_guard_and_preconditioner_slice_bounds() {
     // Row 0 is completely empty (missing (0,0)); row 1 has off-diagonal (1,0) = -0.5 and NO (1,1)!
-    let csr = Fp32Csr::new(2, vec![0, 0, 1], vec![0], vec![-0.5]).unwrap();
-    let ic0 = Fp32Ic0Preconditioner::build(&csr);
+    let csr = CompressedMat::<f32, u32>::new(Major::Row, 2, 2, vec![0, 0, 1], vec![0], vec![-0.5])
+        .unwrap();
+    let ic0 = Ic0Preconditioner::factor(csr.as_view()).unwrap();
     assert_eq!(ic0.dim(), 2);
     let mut z = [0.0_f32; 2];
     ic0.try_apply(&[1.0, 2.0], &mut z).unwrap();
@@ -957,21 +957,7 @@ fn fp32_ic0_missing_diagonal_guard_and_fp32_preconditioner_slice_bounds() {
     .unwrap();
     assert_eq!(strided, [z[0], 42., z[1]]);
 
-    // Dimension mismatch checks across Fp32Csr, Fp32Ic0Preconditioner, Fp32AmgPreconditioner
-    assert_eq!(
-        csr.try_spmv(&[1.0], &mut z),
-        Err(SolveError::DimensionMismatch {
-            expected: (2, 1),
-            actual: (1, 1),
-        })
-    );
-    assert_eq!(
-        csr.try_sgs_smooth(&[1.0, 2.0], &mut z[..1], 1),
-        Err(SolveError::DimensionMismatch {
-            expected: (2, 1),
-            actual: (1, 1),
-        })
-    );
+    // Dimension mismatch checks across CompressedMat, Ic0Preconditioner, AmgPreconditioner
     assert_eq!(
         ic0.try_apply(&[1.0], &mut z),
         Err(SolveError::DimensionMismatch {
@@ -1008,10 +994,10 @@ fn fp32_ic0_missing_diagonal_guard_and_fp32_preconditioner_slice_bounds() {
         })
     );
 
-    let amg = Fp32AmgPreconditioner::build(csr.clone());
-    let mut scratch = amg.alloc_scratch();
+    let amg = AmgPreconditioner::build(csr.as_view()).unwrap();
+    let mut scratch = MemBuffer::new(amg.cycle_scratch_req(0, Executor::Seq));
     assert_eq!(
-        amg.try_apply_with_scratch(&[1.0, 2.0], &mut z[..1], &mut scratch),
+        amg.apply_slices(&[1.0, 2.0], &mut z[..1], &mut scratch),
         Err(SolveError::DimensionMismatch {
             expected: (2, 1),
             actual: (1, 1),
@@ -1568,37 +1554,39 @@ fn compressed_hermitian_norm_1_and_cholesky_ldlt_solve_with_trans_in_place() {
 }
 
 #[test]
-fn fp32_csr_rejects_bad_structure_before_multiplication() {
-    use gemmstone_core::StructureError;
+fn amg_and_ic0_reject_bad_structure_and_invalid_level_before_writing() {
     assert!(matches!(
-        Fp32Csr::new(1, vec![0, 1], vec![1], vec![2.0]),
-        Err(SolveError::Structure(StructureError::IndexOutOfBounds {
-            index: 1,
-            bound: 1
-        }))
+        CompressedMat::<f32, u32>::new(Major::Row, 1, 1, vec![0, 1], vec![1], vec![2.0]),
+        Err(StructureError::IndexOutOfBounds { index: 1, bound: 1 })
     ));
-    assert!(Fp32Csr::new(1, vec![0, 2], vec![0, 0], vec![1., 1.]).is_err());
-    assert!(Fp32Csr::new(1, vec![0, 1], vec![0], vec![]).is_err());
-    assert!(Fp32Csr::new(1, vec![0, 1], vec![0], vec![f32::NAN]).is_err());
-    let csc = CompressedPattern::new(Major::Col, 1, 1, vec![0u32, 1], vec![0]).unwrap();
-    assert!(Fp32Csr::from_pattern_and_values(csc, vec![4.]).is_err());
-    let rectangular = CompressedPattern::new(Major::Row, 1, 2, vec![0u32, 1], vec![0]).unwrap();
-    assert!(matches!(
-        Fp32Csr::from_pattern_and_values(rectangular, vec![4.]),
-        Err(SolveError::NonSquare)
-    ));
-}
-
-#[test]
-fn amg_rejects_an_invalid_level_before_writing() {
-    let pattern = CompressedPattern::new(Major::Row, 1, 1, vec![0u32, 1], vec![0]).unwrap();
-    let a = Fp32Csr::from_pattern_and_values(pattern, vec![4.]).unwrap();
-    assert_eq!(a.inv_diag(), &[0.25]);
-    let amg = Fp32AmgPreconditioner::build(a);
-    let mut x = [9.];
-    assert!(
-        amg.solve_from_level_with_scratch(1, &[1.], &mut x, &mut AmgScratch::default())
-            .is_err()
+    let nan_mat =
+        CompressedMat::<f32, u32>::new(Major::Row, 1, 1, vec![0, 1], vec![0], vec![f32::NAN])
+            .unwrap();
+    assert_eq!(
+        AmgPreconditioner::build(nan_mat.as_view()).unwrap_err(),
+        SolveError::NonFinite
     );
-    assert_eq!(x, [9.]);
+    assert_eq!(
+        Ic0Preconditioner::factor(nan_mat.as_view()).unwrap_err(),
+        SolveError::NonFinite
+    );
+
+    let rectangular = CompressedPattern::new(Major::Row, 1, 2, vec![0u32, 1], vec![0]).unwrap();
+    let rect_mat = CompressedMat::from_pattern_and_values(rectangular, vec![4.0_f32]).unwrap();
+    assert_eq!(
+        AmgPreconditioner::build(rect_mat.as_view()).unwrap_err(),
+        SolveError::NonSquare
+    );
+    assert_eq!(
+        Ic0Preconditioner::factor(rect_mat.as_view()).unwrap_err(),
+        SolveError::NonSquare
+    );
+
+    let pattern = CompressedPattern::new(Major::Row, 1, 1, vec![0u32, 1], vec![0]).unwrap();
+    let a = CompressedMat::from_pattern_and_values(pattern, vec![4.0_f32]).unwrap();
+    let amg = AmgPreconditioner::build(a.as_view()).unwrap();
+    let mut x = [9.0_f32];
+    let mut buf = MemBuffer::new(gemmstone_core::StackReq::EMPTY);
+    assert!(amg.solve_from_level(1, &[1.0], &mut x, &mut buf).is_err());
+    assert_eq!(x, [9.0]);
 }

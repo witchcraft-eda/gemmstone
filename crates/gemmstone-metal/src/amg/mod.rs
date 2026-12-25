@@ -1,5 +1,6 @@
 //! Zero-`unsafe` Unified-Memory `Metal` GPU `FP32` CSR & Algebraic Multigrid (`AMG`)
-//! V-Cycle Preconditioner for [`MixedPcg`](gemmstone_sparse::iterative::MixedPcg).
+//! V-Cycle Preconditioner for [`MixedPcg`](gemmstone_sparse::MixedPcg) and
+//! `gemmstone_krylov::FlexibleCg`.
 //!
 //! All `Metal` FFI and `16 KiB`-page-aligned Unified-Memory buffer management lives inside
 //! `gemmstone-metal`, keeping `gemmstone-sparse` `#![forbid(unsafe_code)]`.
@@ -11,10 +12,13 @@
 //!   solves the small coarse grid (`<= 256` nodes) in `FP64` Cholesky on CPU directly out of
 //!   Unified Memory, and encodes the entire upward V-cycle (`amg_prolong_add_f32` + reversed
 //!   Chebyshev post-smoothing for exact symmetry!) into **ONE `MTLCommandBuffer`**.
-//! * Falls back seamlessly to CPU [`Fp32AmgPreconditioner`] on non-Apple targets, headless VMs, small matrices below cutoff, or when
-//!   `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
-use gemmstone_core::SolveError;
-use gemmstone_sparse::{AmgScratch, Fp32AmgPreconditioner, Fp32Csr};
+//! * Falls back seamlessly to CPU [`AmgPreconditioner`] on non-Apple targets, headless VMs, small
+//!   matrices below cutoff, or when `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
+use gemmstone_core::{
+    Accum, Executor, LinOp, Major, MemBuffer, MemStack, Preconditioner, Scratch, SolveError,
+    StackReq, VectorView, VectorViewMut,
+};
+use gemmstone_sparse::{AmgOptions, AmgPreconditioner, CompressedView};
 
 mod hierarchy;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
@@ -34,34 +38,56 @@ pub struct MetalCsrMatrix {
 }
 
 impl MetalCsrMatrix {
-    /// Upload an [`Fp32Csr`] into `16 KiB`-page-aligned `MTLResourceStorageModeShared` buffers.
-    pub fn from_fp32_csr(csr: &Fp32Csr) -> Result<Self, MetalError> {
-        validate_csr_u32(csr.dim(), csr.row_ptr(), csr.col_idx(), csr.values().len())?;
+    /// Upload a square CSR `FP32` [`CompressedView`] into `16 KiB`-page-aligned
+    /// `MTLResourceStorageModeShared` buffers.
+    pub fn from_csr(csr: CompressedView<'_, f32, u32>) -> Result<Self, MetalError> {
+        if csr.major() != Major::Row {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "MetalCsrMatrix requires CSR (Major::Row), got {:?}",
+                    csr.major()
+                ),
+            });
+        }
+        if csr.nrows() != csr.ncols() {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "MetalCsrMatrix requires a square matrix, got {}x{}",
+                    csr.nrows(),
+                    csr.ncols()
+                ),
+            });
+        }
+        let n = csr.nrows();
+        let row_ptr_src = csr.ptrs();
+        let col_idx_src = csr.indices();
+        let values_src = csr.values();
+        validate_csr_u32(n, row_ptr_src, col_idx_src, values_src.len())?;
         let Some(ctx) = MetalContext::global() else {
             return Err(MetalError::Unavailable);
         };
         let kernels = MetalCoreKernels::global()?;
-        let mut row_ptr = ctx.alloc_shared::<u32>(csr.row_ptr().len())?;
+        let mut row_ptr = ctx.alloc_shared::<u32>(row_ptr_src.len())?;
         row_ptr
-            .as_mut_slice::<u32>(csr.row_ptr().len())
-            .copy_from_slice(csr.row_ptr());
-        let mut col_idx = ctx.alloc_shared::<u32>(csr.col_idx().len().max(1))?;
-        if !csr.col_idx().is_empty() {
+            .as_mut_slice::<u32>(row_ptr_src.len())
+            .copy_from_slice(row_ptr_src);
+        let mut col_idx = ctx.alloc_shared::<u32>(col_idx_src.len().max(1))?;
+        if !col_idx_src.is_empty() {
             col_idx
-                .as_mut_slice::<u32>(csr.col_idx().len())
-                .copy_from_slice(csr.col_idx());
+                .as_mut_slice::<u32>(col_idx_src.len())
+                .copy_from_slice(col_idx_src);
         }
-        let mut values = ctx.alloc_shared::<f32>(csr.values().len().max(1))?;
-        if !csr.values().is_empty() {
+        let mut values = ctx.alloc_shared::<f32>(values_src.len().max(1))?;
+        if !values_src.is_empty() {
             values
-                .as_mut_slice::<f32>(csr.values().len())
-                .copy_from_slice(csr.values());
+                .as_mut_slice::<f32>(values_src.len())
+                .copy_from_slice(values_src);
         }
         Ok(Self {
             ctx,
             kernels,
-            n: csr.dim(),
-            validated_n: csr.dim(),
+            n,
+            validated_n: n,
             row_ptr,
             col_idx,
             values,
@@ -84,7 +110,7 @@ impl MetalCsrMatrix {
                 ),
             });
         }
-        // SAFETY: `from_fp32_csr` validated `(row_ptr, col_idx, values)` via `validate_csr_u32`
+        // SAFETY: `from_csr` validated `(row_ptr, col_idx, values)` via `validate_csr_u32`
         // for `validated_n`, those buffers are private and immutable, and `self.n == self.validated_n`.
         unsafe {
             self.kernels.run_csr_spmv_f32_prevalidated(
@@ -103,13 +129,14 @@ impl MetalCsrMatrix {
 }
 
 /// Hybrid Unified-Memory `Metal` GPU / CPU `FP32` Aggregation Algebraic Multigrid (`AMG`)
-/// preconditioner for [`gemmstone_sparse::MixedPcg`].
+/// preconditioner for [`gemmstone_sparse::MixedPcg`] and `gemmstone_krylov::FlexibleCg`.
 ///
-/// Uses `Metal` GPU compute passes on large levels (`n >= gpu_min_level_nodes`) when a device is available and seamless CPU `FP64` Cholesky / `FP32` AMG below the cutoff, when
-/// `metal` is disabled, or when `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
+/// Uses `Metal` GPU compute passes on large levels (`n >= gpu_min_level_nodes`) when a device is
+/// available and seamless CPU `FP64` Cholesky / `FP32` [`AmgPreconditioner`] below the cutoff,
+/// when `metal` is disabled, or when `GEMMSTONE_DISABLE_METAL=1` / `EDA_DISABLE_METAL=1` is set.
 pub struct MetalAmgPreconditioner {
-    cpu_amg: Fp32AmgPreconditioner,
-    cpu_scratch: AmgScratch,
+    cpu_amg: AmgPreconditioner,
+    cpu_scratch: MemBuffer,
     gpu: Option<MetalAmgHierarchy>,
     gpu_vcycles_executed: usize,
 }
@@ -119,22 +146,36 @@ impl MetalAmgPreconditioner {
     /// the ~`15 µs` Metal command-buffer floor).
     pub const DEFAULT_GPU_MIN_LEVEL_NODES: usize = 2048;
 
-    /// Build a [`MetalAmgPreconditioner`] with an explicit GPU level cutoff (`min_level_nodes`).
-    /// Falls back transparently to CPU [`Fp32AmgPreconditioner`] if Metal is unavailable or disabled.
-    pub fn build_with_min_level_nodes(a: &Fp32Csr, min_level_nodes: usize) -> Self {
-        let cpu_amg = Fp32AmgPreconditioner::build(a.clone());
-        let cpu_scratch = cpu_amg.alloc_scratch();
+    /// Build a [`MetalAmgPreconditioner`] with explicit [`AmgOptions`] and GPU level cutoff.
+    /// Falls back transparently to CPU [`AmgPreconditioner`] if Metal is unavailable or disabled.
+    pub fn build_with_options(
+        a: CompressedView<'_, f32, u32>,
+        options: AmgOptions,
+        min_level_nodes: usize,
+    ) -> Result<Self, SolveError> {
+        let cpu_amg = AmgPreconditioner::build_with_options(a, options)?;
+        let cpu_scratch = MemBuffer::new(cpu_amg.cycle_scratch_req(0, Executor::Seq));
         let gpu = Self::try_build_gpu(&cpu_amg, min_level_nodes).ok();
-        Self {
+        Ok(Self {
             cpu_amg,
             cpu_scratch,
             gpu,
             gpu_vcycles_executed: 0,
-        }
+        })
     }
 
-    /// Build a [`MetalAmgPreconditioner`] using the default calibrated GPU level threshold (`2048`).
-    pub fn build(a: &Fp32Csr) -> Self {
+    /// Build a [`MetalAmgPreconditioner`] with default [`AmgOptions`] and an explicit GPU level
+    /// cutoff (`min_level_nodes`).
+    pub fn build_with_min_level_nodes(
+        a: CompressedView<'_, f32, u32>,
+        min_level_nodes: usize,
+    ) -> Result<Self, SolveError> {
+        Self::build_with_options(a, AmgOptions::default(), min_level_nodes)
+    }
+
+    /// Build a [`MetalAmgPreconditioner`] using default [`AmgOptions`] and the calibrated GPU
+    /// level threshold (`2048`).
+    pub fn build(a: CompressedView<'_, f32, u32>) -> Result<Self, SolveError> {
         Self::build_with_min_level_nodes(a, Self::DEFAULT_GPU_MIN_LEVEL_NODES)
     }
 
@@ -157,18 +198,18 @@ impl MetalAmgPreconditioner {
     }
 
     fn try_build_gpu(
-        cpu_amg: &Fp32AmgPreconditioner,
+        cpu_amg: &AmgPreconditioner,
         min_level_nodes: usize,
     ) -> Result<MetalAmgHierarchy, MetalError> {
         let levels = cpu_amg
             .levels()
             .iter()
-            .take_while(|lvl| lvl.a.dim() >= min_level_nodes)
+            .take_while(|lvl| lvl.matrix.nrows() >= min_level_nodes)
             .map(|lvl| MetalAmgLevel {
-                row_ptr: lvl.a.row_ptr(),
-                col_idx: lvl.a.col_idx(),
-                values: lvl.a.values(),
-                inv_diag: lvl.a.inv_diag(),
+                row_ptr: lvl.matrix.pattern().ptrs(),
+                col_idx: lvl.matrix.pattern().indices(),
+                values: lvl.matrix.values(),
+                inv_diag: &lvl.inv_diag,
                 agg_of: &lvl.agg_of,
                 n_coarse: lvl.n_coarse,
             });
@@ -210,7 +251,7 @@ impl MetalAmgPreconditioner {
             match gpu.apply_fallible_coarse(r, z, |level, rhs, x| {
                 exec.check_cancelled()?;
                 self.cpu_amg
-                    .solve_from_level_with_scratch(level, rhs, x, &mut self.cpu_scratch)?;
+                    .solve_from_level(level, rhs, x, (exec, &mut self.cpu_scratch))?;
                 exec.check_cancelled()
             }) {
                 Ok(Ok(())) => {
@@ -223,11 +264,11 @@ impl MetalAmgPreconditioner {
         }
         exec.check_cancelled()?;
         self.cpu_amg
-            .try_apply_with_scratch(r, z, &mut self.cpu_scratch)
+            .apply_slices(r, z, (exec, &mut self.cpu_scratch))
     }
 
     /// Apply one symmetric `FP32` AMG V-cycle `z = B^{-1} r` on Unified-Memory `Metal` GPU
-    /// (falling back transparently to CPU `Fp32AmgPreconditioner` when Metal is unavailable or
+    /// (falling back transparently to CPU [`AmgPreconditioner`] when Metal is unavailable or
     /// disabled).
     ///
     /// # Panics
@@ -237,10 +278,6 @@ impl MetalAmgPreconditioner {
             .expect("MetalAmgPreconditioner::apply slice length must match preconditioner dim");
     }
 }
-
-use gemmstone_core::{
-    Accum, Executor, LinOp, MemStack, Preconditioner, Scratch, StackReq, VectorView, VectorViewMut,
-};
 
 impl LinOp<f32> for MetalCsrMatrix {
     fn nrows(&self) -> usize {

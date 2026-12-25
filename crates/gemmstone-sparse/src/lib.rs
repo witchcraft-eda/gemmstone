@@ -64,9 +64,9 @@ pub use gemmstone_core::{
 pub use gemmstone_matrix::{Col, Mat};
 pub use index::SparseIndex;
 pub use iterative::{
-    AmgScratch, Fp32AmgPreconditioner, Fp32Csr, Fp32Ic0Preconditioner, Ilu0Preconditioner,
-    Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg,
-    MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg,
+    AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
+    Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg,
+    MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, equilibrate_spd_fp32,
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{

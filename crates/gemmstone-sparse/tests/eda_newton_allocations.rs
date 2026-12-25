@@ -802,35 +802,37 @@ fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
 // Run under the same test as the other measurements so the global allocator
 // never counts a concurrently running test.
 fn check_amg_allocations(n: usize) {
-    use gemmstone_sparse::{Fp32AmgPreconditioner, Fp32Csr, Preconditioner, SolveError};
+    use gemmstone_sparse::{
+        AmgPreconditioner, CompressedMat, Ic0Workspace, Major, Preconditioner, SolveError,
+    };
 
-    let mut ptr = vec![0];
+    let mut ptr = vec![0u32];
     let mut col = Vec::new();
     let mut values = Vec::new();
     for i in 0..n {
         for j in i.saturating_sub(1)..=(i + 1).min(n - 1) {
             col.push(j as u32);
-            values.push(if i == j { 4.0 } else { -1.0 });
+            values.push(if i == j { 4.0_f32 } else { -1.0_f32 });
         }
         ptr.push(col.len() as u32);
     }
 
-    let a = Fp32Csr::new(n, ptr, col, values).unwrap();
-    let amg = Fp32AmgPreconditioner::build(a);
+    let a = CompressedMat::<f32, u32>::new(Major::Row, n, n, ptr, col, values).unwrap();
+    let amg = AmgPreconditioner::build(a.as_view()).unwrap();
     if n > 128 {
         assert!(amg.num_levels() > 1);
     }
     let exec = Executor::Seq;
     let req = amg.apply_scratch_req(exec);
     let mut mem = MemBuffer::new(req);
-    let rhs: Vec<_> = (0..n).map(|i| (i % 7) as f32).collect();
+    let rhs: Vec<f32> = (0..n).map(|i| (i % 7) as f32).collect();
     let mut input = vec![f32::NAN; 2 * n];
     for (dst, &x) in input.iter_mut().step_by(2).zip(&rhs) {
         *dst = x;
     }
-    let mut output = vec![42.0; 2 * n];
-    let mut reference = vec![0.0; n];
-    let mut scratch = amg.alloc_scratch();
+    let mut output = vec![42.0_f32; 2 * n];
+    let mut reference = vec![0.0_f32; n];
+    let mut slice_buf = MemBuffer::new(amg.cycle_scratch_req(0, exec));
     let r = VectorView::from_strided(&input, n, 2).unwrap();
 
     let result = Preconditioner::apply(
@@ -846,10 +848,15 @@ fn check_amg_allocations(n: usize) {
     ));
     assert!(output.iter().all(|&x| x == 42.0));
 
+    // Also warm up `Ic0Workspace` once to verify zero-allocation pattern-locked IC(0) refactor.
+    let mut ic0_ws = Ic0Workspace::<f32, u32>::new();
+    ic0_ws.factor(a.as_view()).unwrap();
+    let mut ic0_out = vec![0.0_f32; n];
+
     ALLOCATIONS.store(0, SeqCst);
     TRACK.store(true, SeqCst);
     for _ in 0..3 {
-        amg.try_apply_with_scratch(&rhs, &mut reference, &mut scratch)
+        amg.apply_slices(&rhs, &mut reference, MemStack::new(&mut slice_buf))
             .unwrap();
         Preconditioner::apply(
             &amg,
@@ -859,17 +866,20 @@ fn check_amg_allocations(n: usize) {
             MemStack::new(&mut mem),
         )
         .unwrap();
+        let ic0 = ic0_ws.factor(a.as_view()).unwrap();
+        ic0.try_apply(&rhs, &mut ic0_out).unwrap();
     }
     TRACK.store(false, SeqCst);
     assert_eq!(
         ALLOCATIONS.load(SeqCst),
         0,
-        "AMG allocated during a V-cycle"
+        "AMG V-cycle or IC(0) refactor allocated on heap"
     );
     for (pair, &expected) in output.as_chunks::<2>().0.iter().zip(&reference) {
         assert!(expected.is_finite());
         assert_eq!(*pair, [expected, 42.0]);
     }
+    assert!(ic0_out.iter().all(|v| v.is_finite()));
 }
 
 fn check_repeated_solve() {

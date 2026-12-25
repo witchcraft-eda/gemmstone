@@ -388,8 +388,9 @@ fn facade_reexports_dense_and_sparse_numerics_cleanly() {
     use gemmstone::dense::{GeneralizedSchur, Givens, Qz, matrix_norm_1};
     use gemmstone::iterative::{Gmres, IterativeOptions};
     use gemmstone::sparse::{
-        AmgScratch, CholeskyOptions, Ilu0Preconditioner, IlutOptions, IlutPreconditioner,
-        SymbolicCholesky, compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
+        AmgOptions, AmgPreconditioner, CholeskyOptions, Ic0Options, Ic0Preconditioner,
+        Ilu0Preconditioner, IlutOptions, IlutPreconditioner, SymbolicCholesky,
+        compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
         compressed_hermitian_norm_1_with_scratch, compressed_norm_1,
     };
     use gemmstone::{
@@ -397,10 +398,13 @@ fn facade_reexports_dense_and_sparse_numerics_cleanly() {
         SparseLdlt, Svd, SvdJob, VectorView,
     };
 
-    // Verify HermitianEigen, Givens, AmgScratch, and compressed_hermitian_norm_1* root exports:
+    // Verify HermitianEigen, Givens, Amg/Ic0, and compressed_hermitian_norm_1* root exports:
     let (rot, r_giv) = Givens::<f64>::lartg(3.0, 4.0);
     assert!((r_giv - 5.0).abs() < 1e-14 && rot.c > 0.0);
-    let _amg_scratch: Option<AmgScratch> = None;
+    let _amg_opts = AmgOptions::default();
+    let _ic0_opts = Ic0Options::default();
+    let _amg_type: Option<AmgPreconditioner> = None;
+    let _ic0_type: Option<Ic0Preconditioner<f64>> = None;
     let h_mat = Mat::from_row_major_vec(
         2,
         2,
