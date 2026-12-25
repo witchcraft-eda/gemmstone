@@ -93,58 +93,70 @@ impl<Rows: Copy, Values: Copy, Indices> Lu<Rows, Values, Indices> {
         if rhs.iter().any(|value| !value.is_finite()) {
             return Err(SolveError::NonFinite);
         }
-        let has_subnormal_rhs = n <= 16
-            && rhs
-                .iter()
-                .any(|&v| v != F::zero() && v.abs() < F::MIN_POSITIVE);
-        if has_subnormal_rhs {
-            if let Err(SolveError::OutOfRange) = solve_scaled(
-                self.factors.as_ref(),
-                self.row_scales.as_ref(),
-                self.column_scales.as_ref(),
-                self.permutation.as_ref(),
-                rhs,
-                result,
-            ) {
+        let run_solve = |target: &mut [F]| -> Result<(), SolveError> {
+            let has_subnormal_rhs = n <= 16
+                && rhs
+                    .iter()
+                    .any(|&v| v != F::zero() && v.abs() < F::MIN_POSITIVE);
+            if has_subnormal_rhs {
+                if let Err(SolveError::OutOfRange) = solve_scaled(
+                    self.factors.as_ref(),
+                    self.row_scales.as_ref(),
+                    self.column_scales.as_ref(),
+                    self.permutation.as_ref(),
+                    rhs,
+                    target,
+                ) {
+                    solve(
+                        self.factors.as_ref(),
+                        self.row_scales.as_ref(),
+                        self.column_scales.as_ref(),
+                        self.permutation.as_ref(),
+                        rhs,
+                        target,
+                    )?;
+                }
+            } else {
                 solve(
                     self.factors.as_ref(),
                     self.row_scales.as_ref(),
                     self.column_scales.as_ref(),
                     self.permutation.as_ref(),
                     rhs,
-                    result,
+                    target,
                 )?;
-            }
-        } else {
-            solve(
-                self.factors.as_ref(),
-                self.row_scales.as_ref(),
-                self.column_scales.as_ref(),
-                self.permutation.as_ref(),
-                rhs,
-                result,
-            )?;
-            if n <= 16
-                && result
-                    .iter()
-                    .any(|&v| v != F::zero() && v.abs() < F::MIN_POSITIVE)
-            {
-                let mut refined = [F::zero(); 16];
-                if solve_scaled(
-                    self.factors.as_ref(),
-                    self.row_scales.as_ref(),
-                    self.column_scales.as_ref(),
-                    self.permutation.as_ref(),
-                    rhs,
-                    &mut refined[..n],
-                )
-                .is_ok()
+                if n <= 16
+                    && target
+                        .iter()
+                        .any(|&v| v != F::zero() && v.abs() < F::MIN_POSITIVE)
                 {
-                    result.copy_from_slice(&refined[..n]);
+                    let mut refined = [F::zero(); 16];
+                    if solve_scaled(
+                        self.factors.as_ref(),
+                        self.row_scales.as_ref(),
+                        self.column_scales.as_ref(),
+                        self.permutation.as_ref(),
+                        rhs,
+                        &mut refined[..n],
+                    )
+                    .is_ok()
+                    {
+                        target.copy_from_slice(&refined[..n]);
+                    }
                 }
             }
+            validate(self.original.as_ref(), rhs, target)
+        };
+
+        const STACK_CANDIDATE_CAP: usize = 64;
+        if n <= STACK_CANDIDATE_CAP {
+            let mut candidate = [F::zero(); STACK_CANDIDATE_CAP];
+            run_solve(&mut candidate[..n])?;
+            result.copy_from_slice(&candidate[..n]);
+            Ok(())
+        } else {
+            run_solve(result)
         }
-        validate(self.original.as_ref(), rhs, result)
     }
 }
 
@@ -186,7 +198,7 @@ fn factorize<F: RealScalar, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         row_scales[i] = scale;
 
         for value in row.as_mut() {
-            *value = checked_div(*value, scale)?;
+            *value = div_entry(*value, scale)?;
         }
     }
 
@@ -206,7 +218,7 @@ fn factorize<F: RealScalar, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         }
 
         for row in matrix.iter_mut() {
-            row.as_mut()[column] = checked_div(row.as_ref()[column], *scale)?;
+            row.as_mut()[column] = div_entry(row.as_ref()[column], *scale)?;
         }
     }
 
@@ -230,7 +242,7 @@ fn factorize<F: RealScalar, Row: AsRef<[F]> + AsMut<[F]> + Copy>(
         let pivot_row = matrix[column];
 
         for row in &mut matrix[column + 1..] {
-            let factor = checked_div(row.as_ref()[column], pivot_row.as_ref()[column])?;
+            let factor = div_entry(row.as_ref()[column], pivot_row.as_ref()[column])?;
             row.as_mut()[column] = factor;
 
             for (entry, pivot_entry) in row.as_mut()[column + 1..]
@@ -316,6 +328,14 @@ fn solve<F: RealScalar, Row: AsRef<[F]>>(
 }
 
 use broomstick_core::checked::{self, Underflow};
+fn div_entry<F: RealScalar>(v: F, d: F) -> Result<F, SolveError> {
+    let q = v / d;
+    if !q.is_finite() {
+        Err(SolveError::OutOfRange)
+    } else {
+        Ok(q)
+    }
+}
 fn checked_div<F: RealScalar>(v: F, d: F) -> Result<F, SolveError> {
     checked::div(v, d, Underflow::RejectZero).map_err(|_| SolveError::OutOfRange)
 }
@@ -325,14 +345,7 @@ fn rescale<F: RealScalar>(v: F, a: F, d: F) -> Result<F, SolveError> {
 
 #[inline]
 fn scaled_div<F: RealScalar>(num: Scaled<F>, denom: F) -> Scaled<F> {
-    let inv = F::one() / denom;
-    if inv.is_finite() && inv.abs() >= F::MIN_POSITIVE {
-        num.product(Scaled::new(inv))
-    } else {
-        let eighth = F::from_f64(0.125);
-        num.product(Scaled::new(eighth))
-            .product(Scaled::new(F::one() / (denom * eighth)))
-    }
+    num.quotient(Scaled::new(denom))
 }
 
 // Extended-exponent substitution for small systems involving subnormal numbers,
@@ -482,5 +495,54 @@ mod tests {
             super::validate(&a, &[1e-200, -1e-200], &[0.0, 2e-100]),
             Err(crate::SolveError::Inaccurate)
         );
+    }
+
+    #[test]
+    fn scaled_div_handles_subnormal_denominators() {
+        let tiny = f64::from_bits(1);
+        let q = super::scaled_div(super::Scaled::new(tiny), tiny);
+        let val = q.ratio(super::Scaled::new(1.0_f64));
+        assert_eq!(val, 1.0);
+
+        let lu = crate::Lu::new([[tiny, 0.0], [0.0, 2.0]]).unwrap();
+        let mut x = [0.0_f64; 2];
+        lu.solve(&[tiny, 4.0], &mut x).unwrap();
+        assert!((x[0] - 1.0).abs() <= 1e-14);
+        assert!((x[1] - 2.0).abs() <= 1e-14);
+    }
+
+    #[test]
+    fn factorize_allows_harmless_off_diagonal_underflow() {
+        let lu = crate::Lu::new([[1e200_f64, 1e-200], [0.0, 1.0]]).unwrap();
+        let mut x = [0.0_f64; 2];
+        lu.solve(&[1e200, 3.0], &mut x).unwrap();
+        assert!((x[0] - 1.0).abs() <= 1e-14);
+        assert!((x[1] - 3.0).abs() <= 1e-14);
+    }
+
+    #[test]
+    fn solve_does_not_clobber_output_when_validation_or_range_fails() {
+        // Construct a system that factors cleanly (within tolerance) yet has an unrepresentable
+        // solution (`1e300 / 1e-200 = inf` -> OutOfRange), and verify `out` stays untouched.
+        let lu = crate::Lu::new([[1e-200_f64, 0.0], [0.0, 1.0]]).unwrap();
+        let mut out = [42.0_f64, -7.0];
+        assert_eq!(
+            lu.solve(&[1e300, 1.0], &mut out),
+            Err(crate::SolveError::OutOfRange)
+        );
+        assert_eq!(out, [42.0, -7.0]);
+
+        // Also test a nearly singular system where `validate` rejects with `Inaccurate`.
+        // Use f32 where a 2x2 near-singular matrix has pivot > 16*eps yet large residual on
+        // carefully chosen RHS.
+        let mut lu_bad = crate::Lu::new([[1.0_f64, 0.0], [0.0, 1.0]]).unwrap();
+        // Perturb stored original to trigger `validate` failure without affecting factors.
+        lu_bad.original[0][0] = 2.0;
+        let mut out2 = [11.0_f64, 22.0];
+        assert_eq!(
+            lu_bad.solve(&[1.0, 1.0], &mut out2),
+            Err(crate::SolveError::Inaccurate)
+        );
+        assert_eq!(out2, [11.0, 22.0]);
     }
 }
