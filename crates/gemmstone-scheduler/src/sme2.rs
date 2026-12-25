@@ -100,6 +100,7 @@ impl Sme2Governor {
     /// Wake any parked waiters (called by [`HardwareArbiter`] when an [`InteractiveLease`](crate::InteractiveLease) releases).
     #[inline]
     pub fn notify_all_waiters(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) > 0 {
             let _g = self.wait_mu.lock();
             self.wait_cv.notify_all();
@@ -108,7 +109,7 @@ impl Sme2Governor {
 
     #[inline]
     fn id(&self) -> usize {
-        self as *const Self as usize
+        std::ptr::from_ref(self).addr()
     }
 
     /// Configured concurrency limit (`K_sme2*`).
@@ -177,7 +178,7 @@ impl Sme2Governor {
             });
         }
 
-        let mut cur = self.available.load(Ordering::Relaxed);
+        let mut cur = self.available.load(Ordering::SeqCst);
         loop {
             if cur <= reserved {
                 return None;
@@ -185,8 +186,8 @@ impl Sme2Governor {
             match self.available.compare_exchange_weak(
                 cur,
                 cur - 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
+                Ordering::AcqRel,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => {
                     self.sme2_acquired.fetch_add(1, Ordering::Relaxed);
@@ -260,12 +261,18 @@ impl Sme2Governor {
                 continue;
             }
             // Park quietly on the turnstile until an active holder drops its permit or lease expires.
+            struct WaiterGuard<'g>(&'g AtomicUsize);
+            impl Drop for WaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             self.waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter_guard = WaiterGuard(&self.waiters);
             let mut guard = self.wait_mu.lock().expect("sme2 wait mutex poisoned");
             loop {
                 if let Some(permit) = try_fn() {
                     drop(guard);
-                    self.waiters.fetch_sub(1, Ordering::Release);
                     return permit;
                 }
                 if has_reservation() {
@@ -334,8 +341,10 @@ impl Sme2Governor {
             self.available.fetch_add(1, Ordering::SeqCst);
             if self.waiters.load(Ordering::SeqCst) > 0 {
                 // Acquire lock briefly to avoid lost wakeup between waiter's `try_acquire` and `wait`.
+                // `notify_all()` ensures an interactive waiter is never stranded when a batch
+                // waiter wakes first and observes `available <= reserved`.
                 let _g = self.wait_mu.lock();
-                self.wait_cv.notify_one();
+                self.wait_cv.notify_all();
             }
         }
     }
@@ -495,26 +504,22 @@ mod tests {
             // Spawn 2 batch holders on separate threads (reentrancy is per-thread).
             let g1 = Arc::clone(&gov);
             let g2 = Arc::clone(&gov);
-            let arb_ptr = &arbiter as *const HardwareArbiter as usize;
+            let arb_ref = &arbiter;
             let tx_r1 = tx_ready.clone();
             let tx_r2 = tx_ready;
             let (tx_h2, rx_h2) = std::sync::mpsc::channel::<()>();
 
             thread::scope(|s| {
                 s.spawn(move || {
-                    // SAFETY: `arbiter` lives for the entire `thread::scope`.
-                    let arb = unsafe { &*(arb_ptr as *const HardwareArbiter) };
                     let _p = g1
-                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                        .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
                         .expect("batch holder 1 gets permit");
                     tx_r1.send(()).unwrap();
                     let _ = rx_hold.recv();
                 });
                 s.spawn(move || {
-                    // SAFETY: `arbiter` lives for the entire `thread::scope`.
-                    let arb = unsafe { &*(arb_ptr as *const HardwareArbiter) };
                     let _p = g2
-                        .try_acquire_with_arbiter(JobPriority::Batch, arb)
+                        .try_acquire_with_arbiter(JobPriority::Batch, arb_ref)
                         .expect("batch holder 2 gets permit");
                     tx_r2.send(()).unwrap();
                     let _ = rx_h2.recv();
@@ -566,5 +571,90 @@ mod tests {
         });
         assert_eq!(acquired.load(Ordering::SeqCst), 3);
         assert_eq!(gov.available_permits(), 3);
+    }
+
+    #[test]
+    fn interactive_waiter_is_not_starved_when_batch_waiters_are_parked_under_lease() {
+        use std::sync::mpsc;
+
+        let mut policy = SchedulerPolicy::default_for_host().clone();
+        policy.max_concurrent_sme2 = 2;
+        let arbiter = HardwareArbiter::with_policy(policy);
+        let gov = Arc::new(Sme2Governor::with_limit(2));
+
+        let lease = arbiter.acquire_interactive_lease("ui-client", Duration::from_secs(2));
+        let (tx_hold1, rx_hold1) = mpsc::channel::<()>();
+        let (tx_hold2, rx_hold2) = mpsc::channel::<()>();
+        let (tx_held, rx_held) = mpsc::channel::<()>();
+        let (tx_ui_got, rx_ui_got) = mpsc::channel::<()>();
+
+        thread::scope(|s| {
+            // Hold both permits so `available == 0`.
+            let g1 = Arc::clone(&gov);
+            let arb = &arbiter;
+            let th1 = tx_held.clone();
+            s.spawn(move || {
+                let _p = g1
+                    .try_acquire_with_arbiter(JobPriority::Interactive, arb)
+                    .expect("holder 1");
+                th1.send(()).unwrap();
+                let _ = rx_hold1.recv();
+            });
+            let g2 = Arc::clone(&gov);
+            let th2 = tx_held;
+            s.spawn(move || {
+                let _p = g2
+                    .try_acquire_with_arbiter(JobPriority::Interactive, arb)
+                    .expect("holder 2");
+                th2.send(()).unwrap();
+                let _ = rx_hold2.recv();
+            });
+
+            rx_held.recv().unwrap();
+            rx_held.recv().unwrap();
+            assert_eq!(gov.available_permits(), 0);
+
+            // Park 4 Batch waiters first (cannot acquire when `available == 1 <= reserved`).
+            let batch_done = Arc::new(AtomicUsize::new(0));
+            for _ in 0..4 {
+                let gb = Arc::clone(&gov);
+                let bd = Arc::clone(&batch_done);
+                s.spawn(move || {
+                    let _p = gb.acquire_or_yield_with_arbiter(JobPriority::Batch, arb);
+                    bd.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+
+            // Park 1 Interactive waiter behind them on the same condvar.
+            let gui = Arc::clone(&gov);
+            s.spawn(move || {
+                let _p = gui.acquire_or_yield_with_arbiter(JobPriority::Interactive, arb);
+                tx_ui_got.send(()).unwrap();
+            });
+
+            // Wait until all 5 waiters are parked on `wait_cv`.
+            let start = std::time::Instant::now();
+            while gov.waiters.load(Ordering::SeqCst) < 5 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "waiters failed to park"
+                );
+                thread::yield_now();
+            }
+
+            // Release ONE permit (`available` becomes `1 == reserved`).
+            // Batch waiters are still blocked by the reservation, so Interactive MUST wake and win.
+            tx_hold1.send(()).unwrap();
+            rx_ui_got
+                .recv_timeout(Duration::from_secs(2))
+                .expect("interactive waiter must not starve behind parked batch waiters");
+
+            // Now release the second permit and the interactive lease so Batch waiters finish.
+            drop(lease);
+            gov.notify_all_waiters();
+            tx_hold2.send(()).unwrap();
+        });
+
+        assert_eq!(gov.available_permits(), 2);
     }
 }
