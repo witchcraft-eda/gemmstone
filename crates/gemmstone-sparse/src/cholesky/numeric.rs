@@ -339,11 +339,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                     let (head, tail) = work.split_at_mut((j + 1) * bcols);
                     let row_j = &mut head[j * bcols..(j + 1) * bcols];
                     for v in row_j.iter_mut() {
-                        let q = KernelScalar::div_fast(*v, dj_t);
-                        if !q.is_finite() {
-                            return Err(SolveError::OutOfRange);
-                        }
-                        *v = q;
+                        *v = gemmstone_core::checked_div_field(*v, dj_t)?;
                     }
                     for pos in l_ptrs[j]..l_ptrs[j + 1] {
                         let i = l_rows[pos].to_usize();
@@ -373,11 +369,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                         }
                     }
                     for v in row_j.iter_mut() {
-                        let q = KernelScalar::div_fast(*v, dj_t);
-                        if !q.is_finite() {
-                            return Err(SolveError::OutOfRange);
-                        }
-                        *v = q;
+                        *v = gemmstone_core::checked_div_field(*v, dj_t)?;
                     }
                 }
                 for (k, &orig) in perm.iter().enumerate() {
@@ -400,10 +392,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                 if j % 128 == 0 {
                     exec.check_cancelled()?;
                 }
-                let zj = KernelScalar::div_fast(work[j], T::from_real(self.l_diag[j]));
-                if !zj.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
+                let zj = gemmstone_core::checked_div_field(work[j], T::from_real(self.l_diag[j]))?;
                 work[j] = zj;
                 if zj != T::ZERO {
                     let neg_zj = -zj;
@@ -430,10 +419,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                         sum,
                     );
                 }
-                let uj = KernelScalar::div_fast(sum, T::from_real(self.l_diag[j]));
-                if !uj.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
+                let uj = gemmstone_core::checked_div_field(sum, T::from_real(self.l_diag[j]))?;
                 work[j] = uj;
             }
             for (k, &orig) in perm.iter().enumerate() {
@@ -819,11 +805,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                     }
                     let dj_t = T::from_real(self.d[j]);
                     for v in &mut work[j * bcols..(j + 1) * bcols] {
-                        let q = KernelScalar::div_fast(*v, dj_t);
-                        if !q.is_finite() {
-                            return Err(SolveError::OutOfRange);
-                        }
-                        *v = q;
+                        *v = gemmstone_core::checked_div_field(*v, dj_t)?;
                     }
                 }
                 // 3. Unit-upper backward solve: L^H * U = Y
@@ -883,10 +865,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 if j % 128 == 0 {
                     exec.check_cancelled()?;
                 }
-                let yj = KernelScalar::div_fast(work[j], T::from_real(self.d[j]));
-                if !yj.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
+                let yj = gemmstone_core::checked_div_field(work[j], T::from_real(self.d[j]))?;
                 work[j] = yj;
             }
             for j in (0..n).rev() {
@@ -1051,4 +1030,56 @@ fn validate_input<T: KernelScalar, I: SparseIndex>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Coo;
+    use gemmstone_core::MemBuffer;
+
+    #[test]
+    fn cholesky_and_ldlt_reject_silent_solution_underflow_with_out_of_range() {
+        // A = diag(1e200, 1.0), b = [1e-200, 1.0] -> true x[0] = 1e-400 underflows to 0.0.
+        let mut coo = Coo::<f64>::new(2, 2);
+        coo.push(0, 0, 1e200);
+        coo.push(1, 1, 1.0);
+        let mat = coo.compile_csc().unwrap().0;
+        let sym = SymbolicCholesky::from_matrix(mat.as_view()).unwrap();
+
+        let mut fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));
+        let chol = SparseCholesky::<f64>::factor(
+            mat.as_view(),
+            &sym,
+            Executor::Seq,
+            MemStack::new(&mut fbuf),
+        )
+        .unwrap();
+
+        let mut sbuf = MemBuffer::new(sym.solve_scratch_req::<f64>(1, Executor::Seq));
+        let mut rhs1 = [1e-200_f64, 1.0];
+        assert_eq!(
+            chol.solve_vec_in_place(
+                &sym,
+                VectorViewMut::from_slice(&mut rhs1),
+                Executor::Seq,
+                MemStack::new(&mut sbuf),
+            ),
+            Err(SolveError::OutOfRange)
+        );
+
+        let ldlt =
+            SparseLdlt::<f64>::factor(mat.as_view(), &sym, Executor::Seq, MemStack::new(&mut fbuf))
+                .unwrap();
+        let mut rhs2 = [1e-200_f64, 1.0];
+        assert_eq!(
+            ldlt.solve_vec_in_place(
+                &sym,
+                VectorViewMut::from_slice(&mut rhs2),
+                Executor::Seq,
+                MemStack::new(&mut sbuf),
+            ),
+            Err(SolveError::OutOfRange)
+        );
+    }
 }

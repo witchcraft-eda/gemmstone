@@ -129,10 +129,7 @@ impl SparseQr {
             for (&j, &a) in r.range(i + 1..) {
                 v = (-a).mul_add(x[j], v);
             }
-            x[i] = v / r[&i];
-            if !x[i].is_finite() {
-                return Err(NumericError::OutOfRange.into());
-            }
+            x[i] = gemmstone_core::checked_div_field(v, r[&i])?;
         }
         if !norm.is_finite() {
             return Err(NumericError::OutOfRange.into());
@@ -203,5 +200,19 @@ mod tests {
                 expected: 2
             }))
         ));
+    }
+
+    #[test]
+    fn sparse_qr_rejects_silent_solution_underflow_with_out_of_range() {
+        let mut c = crate::Coo::<f64>::new(2, 2);
+        c.push(0, 0, 1e200);
+        c.push(1, 1, 1.0);
+        let matrix = c.compile_csc().unwrap().0;
+        let qr = SparseQr::new(matrix.as_view()).unwrap();
+        let mut x = [0.0_f64; 2];
+        assert_eq!(
+            qr.solve_into(&[1e-200, 1.0], &mut x),
+            Err(SolveError::OutOfRange)
+        );
     }
 }

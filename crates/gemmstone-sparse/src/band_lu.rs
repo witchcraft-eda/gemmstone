@@ -196,11 +196,11 @@ impl Factorization<f64> for BandLu<'_> {
                     for j in k + 1..right(k) {
                         v = (-at(k, j)).mul_add(x[(j, c)], v);
                     }
-                    x[(k, c)] = v / at(k, k);
+                    x[(k, c)] = gemmstone_core::checked_div_field(v, at(k, k))?;
                 }
             } else {
                 for k in 0..n {
-                    let v = x[(k, c)] / at(k, k);
+                    let v = gemmstone_core::checked_div_field(x[(k, c)], at(k, k))?;
                     x[(k, c)] = v;
                     for j in k + 1..right(k) {
                         x[(j, c)] = (-at(k, j)).mul_add(v, x[(j, c)]);
@@ -407,5 +407,29 @@ impl Factorization<f64> for BlockFactor {
             Backend::Chain(ws) => BandLu(ws).solve_with_scratch(rhs, mode, exec, scratch),
             Backend::General(lu) => lu.solve_with_scratch(rhs, mode, exec, scratch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_lu_rejects_silent_solution_underflow_with_out_of_range() {
+        let mut ws = BandLuWorkspace::default();
+        let lu = ws.tridiagonal(&[0.0], &[1e200, 1.0], &[0.0]).unwrap();
+        let mut x = [1e-200_f64, 1.0];
+        assert_eq!(lu.solve_in_place(&mut x), Err(SolveError::OutOfRange));
+
+        let mut x_t = [1e-200_f64, 1.0];
+        assert_eq!(
+            lu.solve_with_scratch(
+                MatrixViewMut::from_col_major(&mut x_t, 2, 1).unwrap(),
+                ConjTrans::Trans,
+                Executor::Seq,
+                Scratch::Fixed(MemStack::new(&mut [])),
+            ),
+            Err(SolveError::OutOfRange)
+        );
     }
 }
