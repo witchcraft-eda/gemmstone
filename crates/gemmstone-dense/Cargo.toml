@@ -5,7 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["linear-algebra", "lapack", "lu", "svd", "eigenvalues"]
 description = "Standalone unit-blind dense matrices and blocked LU/Cholesky/QR/SVD/QZ/HermitianEigen solvers"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["mixed-lu"]

@@ -5,7 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["krylov", "gmres", "cg", "arnoldi", "linear-algebra"]
 description = "Matrix-free Krylov methods over gemmstone-core operators"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

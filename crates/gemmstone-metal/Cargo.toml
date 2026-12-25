@@ -5,8 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
 readme = "README.md"
+keywords = ["metal", "gpu", "apple-silicon", "linear-algebra", "sparse"]
 description = "Zero-copy Apple Silicon Unified-Memory Metal compute runtime, shared page-aligned buffer arena, and core FP32 / double-single MSL kernels"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

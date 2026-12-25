@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/witchcraft-eda/gemmstone"
+categories = ["mathematics", "science"]
 
 [workspace.dependencies]
 broomstick-core = { path = "../broomstick/crates/broomstick-core", version = "0.1.0" }
@@ -35,7 +36,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
 readme = "README.md"
+keywords = ["linear-algebra", "matrix", "sparse", "lapack", "solver"]
 description = "Dense, sparse and matrix-free linear algebra"
 
 [package.metadata.docs.rs]

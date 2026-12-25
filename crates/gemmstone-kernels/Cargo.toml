@@ -5,8 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
 readme = "README.md"
+keywords = ["gemm", "blas", "linear-algebra", "simd", "sme2"]
 description = "Allocation-free scalar and complex GEMM engine with Apple SME2/NEON microkernels for strided matrices"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

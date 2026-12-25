@@ -5,7 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["linear-algebra", "matrix", "views", "numerical"]
 description = "Matrix views, kernel scalar contracts, operators, solve errors, refinement and execution policies"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

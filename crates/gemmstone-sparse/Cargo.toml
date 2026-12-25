@@ -5,7 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["sparse", "linear-algebra", "lu", "cholesky", "amg"]
 description = "Standalone sparse matrices, pattern-locked stamping, reusable KLU-style sparse LU, and Krylov solvers"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

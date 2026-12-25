@@ -5,7 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["linear-algebra", "matrix", "vector", "numerical"]
 description = "Owned matrices, columns and structured views with optional accelerated kernels"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

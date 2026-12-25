@@ -13,22 +13,34 @@ import publish
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        packages = [
-            {"name": name, "version": "0.1.0", "publish": None}
+        self.packages = [
+            {"name": name, "version": "0.1.0", "publish": None, "dependencies": []}
             for name in ("gemmstone-core", "gemmstone")
         ]
-        metadata = json.dumps({"packages": packages})
+        self.git_status = ""
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch("publish.subprocess.check_output", return_value=metadata))
+        self.check_output = stack.enter_context(
+            patch("publish.subprocess.check_output", side_effect=self._fake_check_output)
+        )
         self.run_command = stack.enter_context(patch("publish.subprocess.run"))
         self.index = stack.enter_context(patch("publish.urlopen"))
         stack.enter_context(redirect_stdout(io.StringIO()))
         self.errors = stack.enter_context(redirect_stderr(io.StringIO()))
 
+    def _fake_check_output(self, cmd, **kwargs):
+        if cmd[:2] == ["git", "status"]:
+            return self.git_status
+        return json.dumps({"packages": self.packages})
+
     def test_default_checks_then_dry_runs_the_workspace(self):
+        self.git_status = " M README.md\n"  # dry-run allows dirty tree
         self.assertEqual(publish.main([]), 0)
         commands = [call.args[0] for call in self.run_command.call_args_list]
+        self.assertEqual(
+            commands[0],
+            ["cargo", "fmt", "--check", "-p", "gemmstone-core", "-p", "gemmstone"],
+        )
         self.assertIn(["cargo", "test", "--workspace", "--all-features"], commands[:-1])
         self.assertTrue(all(call.kwargs["check"] for call in self.run_command.call_args_list))
         self.assertEqual([cmd for cmd in commands if cmd[1] == "publish"], [commands[-1]])
@@ -37,11 +49,19 @@ class ReleaseTests(unittest.TestCase):
             "--all-features", "--dry-run", "--allow-dirty",
         ])
 
+    def test_publish_rejects_dirty_worktree(self):
+        self.git_status = " M Cargo.toml\n"
+        self.assertEqual(publish.main(["--publish"]), 1)
+        self.assertIn("uncommitted changes", self.errors.getvalue())
+        self.run_command.assert_not_called()
+
     def test_failed_checks_stop_publication(self):
         self.run_command.side_effect = subprocess.CalledProcessError(1, "cargo fmt")
         self.assertEqual(publish.main(["--publish"]), 1)
         self.run_command.assert_called_once_with(
-            ["cargo", "fmt", "--all", "--check"], cwd=publish.ROOT, check=True
+            ["cargo", "fmt", "--check", "-p", "gemmstone-core", "-p", "gemmstone"],
+            cwd=publish.ROOT,
+            check=True,
         )
 
     def test_interrupted_upload_suggests_resuming(self):
@@ -50,6 +70,49 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(publish.main(["--publish"]), 101)
         self.assertIn("--resume --publish", self.errors.getvalue())
         self.run_command.assert_called_once()
+
+    def test_skips_private_registry_and_non_publishable_packages(self):
+        self.packages.extend([
+            {"name": "internal-only", "version": "0.1.0", "publish": ["corp-reg"], "dependencies": []},
+            {"name": "unpublishable", "version": "0.1.0", "publish": [], "dependencies": []},
+            {"name": "explicit-crates-io", "version": "0.1.0", "publish": ["crates-io"], "dependencies": []},
+        ])
+        self.assertTrue(publish.is_crates_io_publishable(self.packages[0]))
+        self.assertFalse(publish.is_crates_io_publishable(self.packages[2]))
+        self.assertFalse(publish.is_crates_io_publishable(self.packages[3]))
+        self.assertTrue(publish.is_crates_io_publishable(self.packages[4]))
+        self.index.side_effect = [
+            io.BytesIO(b'{"vers":"0.1.0","yanked":false}'),
+            io.BytesIO(b'{"vers":"0.1.0","yanked":false}'),
+            io.BytesIO(b'{"vers":"0.1.0","yanked":false}'),
+        ]
+        # Only the 3 crates-io-publishable crates are queried on --resume.
+        self.assertEqual(publish.main(["--resume"]), 0)
+        self.assertEqual(self.index.call_count, 3)
+        self.run_command.assert_not_called()
+
+    def test_publish_verifies_external_path_dependencies_on_crates_io(self):
+        self.packages[0]["dependencies"] = [
+            {
+                "name": "broomstick-core",
+                "req": "^0.1.0",
+                "kind": None,
+                "registry": None,
+                "path": "/workspace/broomstick/crates/broomstick-core",
+            }
+        ]
+        # Unpublished external dependency blocks --publish before Cargo runs.
+        self.index.return_value = io.BytesIO(b'{"vers":"0.0.9","yanked":false}')
+        self.assertEqual(publish.main(["--publish"]), 1)
+        self.assertIn("broomstick-core ^0.1.0", self.errors.getvalue())
+        self.run_command.assert_not_called()
+
+        # Published external dependency allows --publish to proceed.
+        self.index.return_value = io.BytesIO(b'{"vers":"0.1.0","yanked":false}')
+        self.assertEqual(publish.main(["--publish"]), 0)
+        self.assertEqual(self.index.call_args.args[0].full_url,
+                         "https://index.crates.io/br/oo/broomstick-core")
+        self.assertTrue(self.run_command.called)
 
     def test_resume_skips_only_exact_versions(self):
         self.index.side_effect = [

@@ -5,8 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+categories.workspace = true
 readme = "README.md"
+keywords = ["linear-algebra", "lu", "no-std", "fixed-size", "solver"]
 description = "Allocation-free pivoted LU solves with fixed array storage"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["std"]

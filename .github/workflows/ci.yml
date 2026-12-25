@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -20,22 +21,48 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: python3 -m unittest discover -s scripts
-      - run: cargo fmt --all --check
+      - name: Check formatting of all gemmstone workspace crates
+        run: >
+          cargo fmt --check
+          -p gemmstone
+          -p gemmstone-core
+          -p gemmstone-fixed
+          -p gemmstone-matrix
+          -p gemmstone-kernels
+          -p gemmstone-dense
+          -p gemmstone-krylov
+          -p gemmstone-sparse
+          -p gemmstone-scheduler
+          -p gemmstone-metal
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests (default CPU features including the scheduler)
         run: cargo test --workspace
-      - name: Run workspace tests (all features including serde)
+      - name: Run workspace tests (all features including serde and Metal)
         run: cargo test --workspace --all-features
       - name: Test pure-CPU multi-threaded mode (zero Metal)
         run: cargo test -p gemmstone --no-default-features --features "dense,sparse,scheduler"
       - name: Test minimal single-threaded dense mode (without the scheduler or Metal)
         run: cargo test -p gemmstone --no-default-features --features "dense"
-      - name: Test individual facade features
+      - name: Test Metal disable fallback via GEMMSTONE_DISABLE_METAL=1
+        env:
+          GEMMSTONE_DISABLE_METAL: "1"
+        run: cargo test -p gemmstone-metal --all-features
+      - name: Test Apple Silicon Metal GPU under MTL_DEBUG_LAYER=1
+        if: runner.os == 'macOS'
+        env:
+          MTL_DEBUG_LAYER: "1"
+        run: cargo test -p gemmstone-metal --all-features
+      - name: Test individual facade features and combinations
         run: |
           cargo check -p gemmstone --all-targets --no-default-features
-          for features in fixed matrix matrix,serde kernels matrix,kernels iterative sparse scheduler full; do
+          for features in fixed matrix matrix,serde kernels matrix,kernels iterative sparse scheduler metal metal,sparse serde dense,sparse,iterative,serde full full,serde; do
             cargo test -p gemmstone --no-default-features --features "$features"
           done
+      - name: Verify OSS test suite shims and runner compile cleanly
+        run: |
+          bash -n tools/gemmstone-oss-suites/run.sh
+          cargo clippy --manifest-path tools/gemmstone-oss-suites/gemmstone-fortran-shim/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path tools/gemmstone-oss-suites/sparse-suite-runner/Cargo.toml --all-targets -- -D warnings
       - name: Compile and test runnable examples
         run: |
           cargo test --examples
@@ -47,8 +74,29 @@ jobs:
           RUSTDOCFLAGS: "-D warnings -D missing-docs"
         run: cargo doc --no-deps --workspace --all-features
 
-  msrv:
+  miri:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri on core, fixed, matrix, and krylov crates
+        run: |
+          cargo +nightly miri test -p gemmstone-core
+          cargo +nightly miri test -p gemmstone-fixed
+          cargo +nightly miri test -p gemmstone-matrix
+          cargo +nightly miri test -p gemmstone-krylov
+
+  msrv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/checkout-broomstick
