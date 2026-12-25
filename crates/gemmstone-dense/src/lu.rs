@@ -605,6 +605,20 @@ fn solve_batch_attempt<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let (n, nrhs) = work.shape();
+    if nrhs == 1 && n <= LU_BLOCK && factors.layout().row_stride() == 1 {
+        let mut work_col = work.column_mut(0)?;
+        if let Some(work_slice) = work_col.as_mut_slice() {
+            return solve_small_col_major_vec(
+                factors,
+                row_perm,
+                equilibration,
+                orig,
+                work_slice,
+                rhs,
+                trans,
+            );
+        }
+    }
     let _batch_permit = if nrhs >= exec.kernel_thresholds().multi_rhs_batch_min && n > 64 {
         exec.record_batch();
         exec.try_acquire_matrix_unit()
@@ -715,6 +729,148 @@ fn solve_batch_attempt<T: KernelScalar>(
                     for j in 0..nrhs {
                         rhs[(orig_row, j)] = work[(i, j)];
                     }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fast stride-1 column-major triangular solve for small (`n <= LU_BLOCK`) single-RHS systems,
+/// avoiding `trsm` dispatch overhead while preserving exact overflow/underflow checks.
+fn solve_small_col_major_vec<T: KernelScalar>(
+    factors: MatrixView<'_, T>,
+    row_perm: &[usize],
+    equilibration: Option<&Equilibration<T::Real>>,
+    orig: &[T],
+    work: &mut [T],
+    mut rhs: MatrixViewMut<'_, T>,
+    trans: ConjTrans,
+) -> Result<(), SolveError> {
+    let n = factors.nrows();
+
+    match trans {
+        ConjTrans::NoTrans => {
+            if let Some(eq) = equilibration {
+                for (i, &orig_row) in row_perm.iter().enumerate() {
+                    let v = orig[orig_row];
+                    let w = checked_div_scale(v, eq.row_scales[orig_row])?;
+                    if v.abs() >= T::Real::MIN_POSITIVE && w.abs() < T::Real::MIN_POSITIVE {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    work[i] = w;
+                }
+            } else {
+                for (i, &orig_row) in row_perm.iter().enumerate() {
+                    work[i] = orig[orig_row];
+                }
+            }
+
+            // Forward unit-lower solve L * y = P * b (contiguous AXPY down column j).
+            for j in 0..n {
+                let yj = work[j];
+                if yj == T::ZERO {
+                    continue;
+                }
+                let neg_yj = -yj;
+                let col_j = factors
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                for (dst, &l_ij) in work[j + 1..n].iter_mut().zip(&col_j[j + 1..n]) {
+                    let updated = Arithmetic::mul_add(neg_yj, l_ij, *dst);
+                    if !updated.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    *dst = updated;
+                }
+            }
+
+            // Backward upper solve U * x = y (contiguous AXPY up column j).
+            for j in (0..n).rev() {
+                let col_j = factors
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let xj = gemmstone_core::equilibrate::checked_div_field(work[j], col_j[j])?;
+                work[j] = xj;
+                if xj == T::ZERO {
+                    continue;
+                }
+                let neg_xj = -xj;
+                for (dst, &u_ij) in work[..j].iter_mut().zip(&col_j[..j]) {
+                    let updated = Arithmetic::mul_add(neg_xj, u_ij, *dst);
+                    if !updated.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    *dst = updated;
+                }
+            }
+
+            if let Some(eq) = equilibration {
+                for i in 0..n {
+                    rhs[(i, 0)] = checked_div_scale(work[i], eq.col_scales[i])?;
+                }
+            } else {
+                for (i, &val) in work[..n].iter().enumerate() {
+                    rhs[(i, 0)] = val;
+                }
+            }
+        }
+        ConjTrans::Trans | ConjTrans::ConjTrans => {
+            let conj = trans == ConjTrans::ConjTrans;
+            if let Some(eq) = equilibration {
+                for i in 0..n {
+                    let v = orig[i];
+                    let w = checked_div_scale(v, eq.col_scales[i])?;
+                    if v.abs() >= T::Real::MIN_POSITIVE && w.abs() < T::Real::MIN_POSITIVE {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    work[i] = w;
+                }
+            } else {
+                work[..n].copy_from_slice(&orig[..n]);
+            }
+
+            // Forward op(U) * y = b (contiguous dot product down column j).
+            for j in 0..n {
+                let col_j = factors
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let mut sum = work[j];
+                for (&u_raw, &wi) in col_j[..j].iter().zip(&work[..j]) {
+                    let u_ij = if conj { u_raw.conj() } else { u_raw };
+                    sum = Arithmetic::mul_add(-u_ij, wi, sum);
+                }
+                let diag = if conj { col_j[j].conj() } else { col_j[j] };
+                work[j] = gemmstone_core::equilibrate::checked_div_field(sum, diag)?;
+            }
+
+            // Backward op(L) * x = y (contiguous dot product down column j).
+            for j in (0..n).rev() {
+                let col_j = factors
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let mut sum = work[j];
+                for (&l_raw, &wi) in col_j[j + 1..n].iter().zip(&work[j + 1..n]) {
+                    let l_ij = if conj { l_raw.conj() } else { l_raw };
+                    sum = Arithmetic::mul_add(-l_ij, wi, sum);
+                }
+                if !sum.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                work[j] = sum;
+            }
+
+            if let Some(eq) = equilibration {
+                for (i, &orig_row) in row_perm.iter().enumerate() {
+                    rhs[(orig_row, 0)] = checked_div_scale(work[i], eq.row_scales[orig_row])?;
+                }
+            } else {
+                for (i, &orig_row) in row_perm.iter().enumerate() {
+                    rhs[(orig_row, 0)] = work[i];
                 }
             }
         }
@@ -843,17 +999,34 @@ fn factor_in_place_inner<T: KernelScalar>(
         return Ok(());
     }
 
-    // Validate finiteness and determine scale-appropriate singularity threshold.
+    // Validate finiteness and determine scale-appropriate singularity threshold
+    // in the matrix's contiguous layout order.
     let mut max_norm = T::Real::ZERO;
-    for i in 0..n {
+    if mat.layout().row_stride() == 1 {
+        let view = mat.as_view();
         for j in 0..n {
-            let v = mat[(i, j)];
-            if !v.is_finite() {
-                return Err(SolveError::NonFinite);
+            let col = view.column(j)?.as_slice().expect("unit row stride column");
+            for &v in col {
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = v.abs();
+                if a > max_norm {
+                    max_norm = a;
+                }
             }
-            let a = v.abs();
-            if a > max_norm {
-                max_norm = a;
+        }
+    } else {
+        for i in 0..n {
+            for j in 0..n {
+                let v = mat[(i, j)];
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                let a = v.abs();
+                if a > max_norm {
+                    max_norm = a;
+                }
             }
         }
     }
@@ -959,6 +1132,84 @@ pub(crate) fn lu_unblocked_panel<T: KernelScalar>(
     let cols = panel.ncols();
     debug_assert_eq!(cols, width);
     debug_assert!(m >= width);
+
+    // Fast stride-1 column-major path: pivot search, multiplier scaling, and trailing rank-1
+    // updates all stream contiguously down each column.
+    if panel.layout().row_stride() == 1 {
+        for j in 0..width {
+            let mut pivot_row = j;
+            let mut pivot_abs = T::Real::ZERO;
+            {
+                let col_j = panel
+                    .as_view()
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                for (offset, &v) in col_j[j..m].iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+                    let a = v.abs();
+                    if a > pivot_abs {
+                        pivot_abs = a;
+                        pivot_row = j + offset;
+                    }
+                }
+            }
+            if pivot_abs <= tolerance {
+                return Err(SolveError::singular(j));
+            }
+
+            if let Some(swaps) = local_swaps.as_deref_mut() {
+                swaps[j] = pivot_row;
+            }
+            if pivot_row != j {
+                row_perm.swap(j, pivot_row);
+                for c in 0..cols {
+                    let mut col_c = panel.column_mut(c)?;
+                    col_c
+                        .as_mut_slice()
+                        .expect("unit row stride column")
+                        .swap(j, pivot_row);
+                }
+            }
+
+            {
+                let mut col_j_view = panel.column_mut(j)?;
+                let col_j = col_j_view.as_mut_slice().expect("unit row stride column");
+                let pivot = col_j[j];
+                for v in &mut col_j[j + 1..m] {
+                    *v = div_entry_field(*v, pivot)?;
+                }
+            }
+
+            if j + 1 < cols {
+                let (left_part, mut right_part) = panel.reborrow().split_at_columns(j + 1)?;
+                let l_col = &left_part
+                    .as_view()
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column")[j + 1..m];
+                for c_rel in 0..right_part.ncols() {
+                    let mut col_c_view = right_part.column_mut(c_rel)?;
+                    let col_c = col_c_view.as_mut_slice().expect("unit row stride column");
+                    let u_jc = col_c[j];
+                    if u_jc == T::ZERO {
+                        continue;
+                    }
+                    let neg_u = -u_jc;
+                    for (dst, &l_rj) in col_c[j + 1..m].iter_mut().zip(l_col.iter()) {
+                        let updated = gemmstone_core::Arithmetic::mul_add(neg_u, l_rj, *dst);
+                        if !updated.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        *dst = updated;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     for j in 0..width {
         let mut pivot_row = j;

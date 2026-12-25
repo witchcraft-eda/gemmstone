@@ -619,6 +619,9 @@ impl WorkScheduler {
     }
 
     /// Fallible deterministic indexed parallel map with lazy reusable per-lane state (`S`).
+    ///
+    /// Automatically bypasses per-lane `Mutex` allocation and job-slot synchronization when the
+    /// effective lane budget is `<= 1`, `n <= 1`, or the caller is already inside a parallel scope.
     pub fn par_try_map_with_lane_state<S, R, E, Init, F>(
         &self,
         n: usize,
@@ -636,42 +639,170 @@ impl WorkScheduler {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let lane_slots = self.total_lanes().max(1);
-        let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
-        self.par_try_map_indexed(n, opts, |i, ctx| {
-            let preferred = ctx.lane_id.min(states.len() - 1);
-            let mut guard = match states[preferred].try_lock() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let mut acquired = None;
-                    for offset in 1..states.len() {
-                        let idx = (preferred + offset) % states.len();
-                        match states[idx].try_lock() {
-                            Ok(g) => {
-                                acquired = Some(g);
-                                break;
-                            }
-                            Err(std::sync::TryLockError::Poisoned(p)) => {
-                                acquired = Some(p.into_inner());
-                                break;
-                            }
-                            Err(std::sync::TryLockError::WouldBlock) => {}
-                        }
-                    }
-                    acquired.unwrap_or_else(|| {
-                        states[preferred]
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    })
-                }
+        let effective_cancel = if matches!(opts.cancel, CancelToken::None) {
+            current_ambient_cancel()
+        } else {
+            opts.cancel.clone()
+        };
+        if self.should_run_lanes_serially(n, &opts) || effective_cancel.is_cancelled() {
+            let mut state = init_lane()?;
+            let mut out = Vec::with_capacity(n);
+            let min_bytes = if is_in_parallel_scope() && opts.scratch_req.size_bytes() == 0 {
+                0
+            } else {
+                self.core.policy.worker_arena_bytes
             };
-            if guard.is_none() {
-                *guard = Some(init_lane()?);
-            }
-            let state = guard.as_mut().expect("lane state initialized");
-            f(i, state, ctx)
-        })
+            with_ambient_context(opts.priority, effective_cancel.clone(), || {
+                context::with_driver_arena(min_bytes, opts.scratch_req, |arena| {
+                    for i in 0..n {
+                        let mut ctx = TaskContext {
+                            stack: MemStack::new(arena),
+                            lane_id: 0,
+                            is_fast_core: true,
+                            cancel: &effective_cancel,
+                        };
+                        let val = f(i, &mut state, &mut ctx)?;
+                        self.core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+                        out.push(val);
+                    }
+                    Ok(out)
+                })
+            })
+        } else {
+            let lane_slots = self.total_lanes().max(1);
+            let states: Vec<Mutex<Option<S>>> = (0..lane_slots).map(|_| Mutex::new(None)).collect();
+            self.par_try_map_indexed(n, opts, |i, ctx| {
+                let preferred = ctx.lane_id.min(states.len() - 1);
+                let mut guard = match states[preferred].try_lock() {
+                    Ok(g) => g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        let mut acquired = None;
+                        for offset in 1..states.len() {
+                            let idx = (preferred + offset) % states.len();
+                            match states[idx].try_lock() {
+                                Ok(g) => {
+                                    acquired = Some(g);
+                                    break;
+                                }
+                                Err(std::sync::TryLockError::Poisoned(p)) => {
+                                    acquired = Some(p.into_inner());
+                                    break;
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => {}
+                            }
+                        }
+                        acquired.unwrap_or_else(|| {
+                            states[preferred]
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        })
+                    }
+                };
+                if guard.is_none() {
+                    *guard = Some(init_lane()?);
+                }
+                let state = guard.as_mut().expect("lane state initialized");
+                f(i, state, ctx)
+            })
+        }
+    }
+
+    /// Fallible deterministic indexed map with reusable per-lane state (`S`), automatic
+    /// cancellation mapping via `on_cancel`, and a zero-overhead serial bypass.
+    ///
+    /// - If cancellation is already active, returns `Err(on_cancel())` before calling `init_lane`.
+    /// - When `n <= 1`, `opts.max_lanes == Some(1)`, only one effective lane is available for
+    ///   `opts`, or the caller is already inside a parallel scope, executes inline on the calling
+    ///   thread with a single `init_lane()` state (zero `Mutex` / `JobSlot` allocations).
+    /// - Otherwise dispatches across persistent worker lanes and maps any cancellation observed
+    ///   between items to `Err(on_cancel())`.
+    pub fn par_try_map_lanes_or_serial<S, R, E, Init, CancelErr, F>(
+        &self,
+        n: usize,
+        opts: DispatchOptions,
+        init_lane: Init,
+        on_cancel: CancelErr,
+        f: F,
+    ) -> Result<Vec<R>, E>
+    where
+        S: Send,
+        R: Send,
+        E: Send,
+        Init: Fn() -> Result<S, E> + Sync,
+        CancelErr: Fn() -> E + Sync,
+        F: Fn(usize, &mut S, &mut TaskContext<'_>) -> Result<R, E> + Sync,
+    {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let effective_cancel = if matches!(opts.cancel, CancelToken::None) {
+            current_ambient_cancel()
+        } else {
+            opts.cancel.clone()
+        };
+        if effective_cancel.is_cancelled() {
+            self.core
+                .stats
+                .cancelled_jobs
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(on_cancel());
+        }
+        if self.should_run_lanes_serially(n, &opts) {
+            let mut state = init_lane()?;
+            let mut out = Vec::with_capacity(n);
+            let min_bytes = if is_in_parallel_scope() && opts.scratch_req.size_bytes() == 0 {
+                0
+            } else {
+                self.core.policy.worker_arena_bytes
+            };
+            with_ambient_context(opts.priority, effective_cancel.clone(), || {
+                context::with_driver_arena(min_bytes, opts.scratch_req, |arena| {
+                    for i in 0..n {
+                        if effective_cancel.is_cancelled() {
+                            self.core
+                                .stats
+                                .cancelled_jobs
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(on_cancel());
+                        }
+                        let mut ctx = TaskContext {
+                            stack: MemStack::new(arena),
+                            lane_id: 0,
+                            is_fast_core: true,
+                            cancel: &effective_cancel,
+                        };
+                        let val = f(i, &mut state, &mut ctx)?;
+                        self.core.stats.fast_tasks.fetch_add(1, Ordering::Relaxed);
+                        out.push(val);
+                    }
+                    Ok(out)
+                })
+            })
+        } else {
+            self.par_try_map_with_lane_state(n, opts, init_lane, |i, state, ctx| {
+                if ctx.is_cancelled() {
+                    return Err(on_cancel());
+                }
+                f(i, state, ctx)
+            })
+        }
+    }
+
+    #[inline]
+    fn should_run_lanes_serially(&self, n: usize, opts: &DispatchOptions) -> bool {
+        if n <= 1 || is_in_parallel_scope() || self.core.fast_wakers.is_empty() {
+            return true;
+        }
+        let effective_lanes = if opts.fast_cores_only || opts.priority == JobPriority::Interactive {
+            self.effective_fast_lanes()
+        } else {
+            self.effective_total_lanes()
+        };
+        let capped = opts
+            .max_lanes
+            .map_or(effective_lanes, |m| effective_lanes.min(m.max(1)));
+        capped <= 1
     }
 
     /// Format host topology, policy, and counters for display, optionally including
@@ -1002,5 +1133,83 @@ pub(super) mod tests {
         drop(p_a);
         drop(lease_a);
         assert_eq!(sched_a.arbiter().stats().sme2_available_permits, 2);
+    }
+
+    #[test]
+    fn par_try_map_lanes_or_serial_handles_serial_bypass_parallel_and_cancellation() {
+        let scheduler = WorkScheduler::with_policy(test_policy(4, 0));
+
+        // 1. Serial bypass via `with_max_lanes(1)`: calls `init_lane` exactly once on lane 0.
+        let init_count = AtomicUsize::new(0);
+        let serial = scheduler
+            .par_try_map_lanes_or_serial(
+                16,
+                DispatchOptions::interactive().with_max_lanes(1),
+                || {
+                    init_count.fetch_add(1, Ordering::Relaxed);
+                    Ok::<usize, &'static str>(10)
+                },
+                || "cancelled",
+                |i, acc, ctx| {
+                    assert_eq!(ctx.lane_id, 0);
+                    *acc += 1;
+                    Ok(i * 100 + *acc)
+                },
+            )
+            .unwrap();
+        assert_eq!(init_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            serial,
+            (0..16).map(|i| i * 100 + 11 + i).collect::<Vec<_>>()
+        );
+
+        // 2. Pre-cancelled short-circuits BEFORE calling `init_lane`.
+        let epoch = GenerationEpoch::new();
+        let stale = epoch.token_for(1);
+        epoch.set(2);
+        let pre_init = AtomicUsize::new(0);
+        let err: Result<Vec<usize>, &'static str> = scheduler.par_try_map_lanes_or_serial(
+            8,
+            DispatchOptions::interactive().with_cancel(stale),
+            || {
+                pre_init.fetch_add(1, Ordering::Relaxed);
+                Ok::<(), &'static str>(())
+            },
+            || "pre-cancelled",
+            |i, _, _| Ok(i),
+        );
+        assert_eq!(err, Err("pre-cancelled"));
+        assert_eq!(pre_init.load(Ordering::Relaxed), 0);
+
+        // 3. Mid-flight cancellation in serial bypass maps via `on_cancel`.
+        let flag = Arc::new(AtomicBool::new(false));
+        let tok = CancelToken::flag(Arc::clone(&flag));
+        let mid_err: Result<Vec<usize>, &'static str> = scheduler.par_try_map_lanes_or_serial(
+            16,
+            DispatchOptions::interactive()
+                .with_max_lanes(1)
+                .with_cancel(tok),
+            || Ok::<usize, &'static str>(0),
+            || "mid-cancelled",
+            |i, _, _| {
+                if i == 3 {
+                    flag.store(true, Ordering::Release);
+                }
+                Ok(i)
+            },
+        );
+        assert_eq!(mid_err, Err("mid-cancelled"));
+
+        // 4. Parallel execution preserves deterministic canonical order.
+        let parallel = scheduler
+            .par_try_map_lanes_or_serial(
+                64,
+                DispatchOptions::interactive().with_grain(1),
+                || Ok::<usize, &'static str>(5),
+                || "cancelled",
+                |i, bias, _| Ok(i * 3 + *bias),
+            )
+            .unwrap();
+        assert_eq!(parallel, (0..64).map(|i| i * 3 + 5).collect::<Vec<_>>());
     }
 }
