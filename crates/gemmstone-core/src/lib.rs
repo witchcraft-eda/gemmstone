@@ -17,8 +17,8 @@ pub mod refine;
 
 pub use broomstick_complex::{Complex, Complex32, Complex64, ComplexFactor};
 pub use broomstick_core::{
-    Arithmetic, Conjugate, Coordinate, Elementary, Field, Float, Magnitude, One, Real, Scalar,
-    Scaled, Zero,
+    Arithmetic, Conjugate, Coordinate, Elementary, Field, Float, Magnitude, One, ProductBounds,
+    Real, Scalar, Scaled, Zero,
 };
 pub use broomstick_sum::{ProductAccumulator, ScaledSum};
 pub use broomstick_views::{
@@ -44,7 +44,6 @@ pub use layout::{
     Strides, check_shape, checked_count,
 };
 pub use op::{IdentityPreconditioner, LinOp, Preconditioner};
-pub use product::ProductBounds;
 pub use rcond::{
     estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1, rcond_estimate_scratch_req,
 };

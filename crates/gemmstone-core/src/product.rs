@@ -1,83 +1,9 @@
 //! Conservative magnitude checks for kernels that can scale before or after a dot product.
 
+pub use broomstick_core::ProductBounds;
+
+use crate::KernelScalar;
 use crate::ProductAccumulator;
-use crate::{KernelReal, KernelScalar};
-
-/// Operand range for a scaled dot product in working precision.
-///
-/// Use the same bounds for **both** inputs. A value outside this range
-/// signals that the kernel may need wider intermediates. Passing the check
-/// does not guarantee relative accuracy under cancellation.
-#[derive(Clone, Copy, Debug)]
-pub struct ProductBounds<R> {
-    lower: R,
-    upper: R,
-}
-
-impl<R: KernelReal> ProductBounds<R> {
-    /// Bound both `alpha * dot(a, b)` and `dot(alpha * a, b)` for up to
-    /// `depth` products, accounting for the Cartesian terms of complex values.
-    /// Non-finite or subnormal scale components force the extended-range path.
-    #[inline]
-    pub fn for_dot<T: KernelScalar<Real = R>>(alpha: T, depth: usize) -> Self {
-        let mut min_scale = R::ONE;
-        let mut max_scale = R::ONE;
-        for component in [alpha.real().abs(), alpha.imag().abs()] {
-            if component != R::ZERO {
-                if !component.is_normal() {
-                    return Self {
-                        lower: R::ONE,
-                        upper: R::ZERO,
-                    };
-                }
-                min_scale = min_scale.min(component);
-                max_scale = max_scale.max(component);
-            }
-        }
-        // Each nonzero triple product must remain normal. Reserve headroom
-        // for the whole sum, not just one term, before and after scaling.
-        Self {
-            lower: (R::MIN_POSITIVE / min_scale).sqrt(),
-            upper: (R::MAX / R::from_f64(depth.max(1) as f64) / max_scale).sqrt()
-                * R::from_f64(0.25),
-        }
-    }
-
-    /// Check both components. The comparisons are independent so contiguous
-    /// matrix scans can test several elements per instruction.
-    #[inline]
-    pub fn contains<T: KernelScalar<Real = R>>(&self, value: T) -> bool {
-        // An empty interval forces the extended-range path, even for zeros.
-        if self.lower > self.upper {
-            return false;
-        }
-
-        // Nonnegative IEEE bits sort as unsigned integers, with infinity and
-        // NaNs above every finite upper bound. Subtracting the lower bound
-        // folds both comparisons into one. Smaller magnitudes wrap past the
-        // span, except that we always allow zero in a valid interval.
-        macro_rules! contains_components {
-            ($float:ty) => {{
-                let bits = |x: R| (x.to_f64() as $float).to_bits();
-                let lower = bits(self.lower);
-                let span = bits(self.upper).wrapping_sub(lower);
-                let inside = |v: R| {
-                    let magnitude = bits(v.abs());
-                    (magnitude == 0) | (magnitude.wrapping_sub(lower) <= span)
-                };
-                inside(value.real()) & inside(value.imag())
-            }};
-        }
-
-        // KernelReal is sealed to f32 and f64. Use the native lane width for
-        // each precision. Finite f32 values round trip through f64 exactly.
-        if size_of::<R>() == size_of::<f32>() {
-            contains_components!(f32)
-        } else {
-            contains_components!(f64)
-        }
-    }
-}
 
 /// Check whether a scaled dot product needs exponent-range protection.
 /// Unit scaling preserves the ordinary working-precision reduction path.
@@ -146,8 +72,8 @@ mod tests {
                 ] {
                     let bounds = ProductBounds::for_dot(alpha, 257);
                     let check = |x: $float| {
-                        let expected = bounds.lower <= bounds.upper
-                            && (x == 0.0 || (bounds.lower..=bounds.upper).contains(&x.abs()));
+                        let expected = bounds.lower() <= bounds.upper()
+                            && (x == 0.0 || (bounds.lower()..=bounds.upper()).contains(&x.abs()));
                         assert_eq!(bounds.contains(x), expected, "{alpha:?}, {x:?}");
                         assert_eq!(bounds.contains(Complex::new(0.0, x)), expected);
                     };
@@ -162,7 +88,7 @@ mod tests {
                         check(x);
                         check(-x);
                     }
-                    for limit in [bounds.lower, bounds.upper] {
+                    for limit in [bounds.lower(), bounds.upper()] {
                         for x in [limit.next_down(), limit, limit.next_up()] {
                             check(x);
                             check(-x);
