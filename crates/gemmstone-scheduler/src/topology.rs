@@ -512,44 +512,28 @@ fn probe_macos() -> Option<HardwareTopology> {
     ))
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
-fn probe_linux() -> Option<HardwareTopology> {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::Path;
-
-    let cpu_root = Path::new("/sys/devices/system/cpu");
-    let entries = fs::read_dir(cpu_root).ok()?;
-    let mut cap_buckets: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut total = 0usize;
-
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        let Some(suffix) = name.strip_prefix("cpu") else {
-            continue;
-        };
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
+#[cfg(any(all(target_os = "linux", not(miri)), test))]
+fn cap_linux_capacity_buckets(
+    cap_buckets: &std::collections::BTreeMap<u32, usize>,
+    max_cpus: usize,
+) -> (usize, Vec<PerfLevel>) {
+    let mut remaining = max_cpus.max(1);
+    let mut ordered = Vec::new();
+    for (&cap, &count) in cap_buckets.iter().rev() {
+        if remaining == 0 {
+            break;
         }
-        total += 1;
-        let cap_path = entry.path().join("cpu_capacity");
-        let cap = fs::read_to_string(cap_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(1024);
-        *cap_buckets.entry(cap).or_insert(0) += 1;
+        let take = count.min(remaining);
+        if take > 0 {
+            ordered.push((cap, take));
+            remaining -= take;
+        }
     }
-
-    if total == 0 {
-        return None;
-    }
-
-    // Order buckets from highest capacity (fastest tier) to lowest capacity.
-    let ordered: Vec<(u32, usize)> = cap_buckets.into_iter().rev().collect();
     let nlevels = ordered.len();
+    let mut total = 0usize;
     let mut levels = Vec::with_capacity(nlevels);
     for (idx, (_cap, count)) in ordered.into_iter().enumerate() {
+        total += count;
         let kind = PerfTierKind::classify("", idx, nlevels);
         let name = match kind {
             PerfTierKind::Super => "Super",
@@ -569,6 +553,51 @@ fn probe_linux() -> Option<HardwareTopology> {
             l1i_cache_bytes: 0,
         });
     }
+    (total, levels)
+}
+
+#[cfg(any(all(target_os = "linux", not(miri)), all(test, not(miri))))]
+fn probe_linux_from_dir(
+    cpu_root: &std::path::Path,
+    available_cap: Option<usize>,
+) -> Option<HardwareTopology> {
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    let entries = fs::read_dir(cpu_root).ok()?;
+    let mut cap_buckets: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut online_total = 0usize;
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let online_path = entry.path().join("online");
+        if let Ok(online) = fs::read_to_string(online_path)
+            && online.trim() == "0"
+        {
+            continue;
+        }
+        online_total += 1;
+        let cap_path = entry.path().join("cpu_capacity");
+        let cap = fs::read_to_string(cap_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(1024);
+        *cap_buckets.entry(cap).or_insert(0) += 1;
+    }
+
+    if online_total == 0 {
+        return None;
+    }
+
+    let max_cpus = available_cap.map_or(online_total, |cap| online_total.min(cap.max(1)));
+    let (total, levels) = cap_linux_capacity_buckets(&cap_buckets, max_cpus);
 
     Some(HardwareTopology::from_levels(
         "Linux CPU",
@@ -578,6 +607,12 @@ fn probe_linux() -> Option<HardwareTopology> {
         false,
         false,
     ))
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn probe_linux() -> Option<HardwareTopology> {
+    let available = std::thread::available_parallelism().ok().map(usize::from);
+    probe_linux_from_dir(std::path::Path::new("/sys/devices/system/cpu"), available)
 }
 
 #[cfg(test)]
@@ -702,5 +737,75 @@ mod tests {
         assert!(topo.fast_cores <= topo.total_cpus);
         assert_eq!(crate::recommended_performance_lanes(), topo.fast_cores);
         assert!(!topo.summary_line().is_empty());
+    }
+
+    #[test]
+    fn linux_capacity_capping_respects_container_limit() {
+        use std::collections::BTreeMap;
+
+        let mut host = BTreeMap::new();
+        host.insert(1024u32, 64usize);
+        host.insert(512u32, 64usize);
+
+        let (total2, levels2) = cap_linux_capacity_buckets(&host, 2);
+        let topo2 = HardwareTopology::from_levels("Linux", total2, levels2, false, false, false);
+        assert_eq!(topo2.total_cpus, 2);
+        assert_eq!(topo2.fast_cores, 2);
+        assert_eq!(topo2.efficiency_cores, 0);
+
+        let mut heterog = BTreeMap::new();
+        heterog.insert(1024u32, 4usize);
+        heterog.insert(512u32, 8usize);
+        let (total6, levels6) = cap_linux_capacity_buckets(&heterog, 6);
+        let topo6 = HardwareTopology::from_levels("Linux", total6, levels6, false, false, false);
+        assert_eq!(topo6.total_cpus, 6);
+        assert_eq!(topo6.fast_cores, 4);
+        assert_eq!(topo6.efficiency_cores, 2);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn probe_linux_from_dir_skips_offline_cpus_and_caps_by_available() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gemmstone_linux_topo_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let make_cpu = |idx: usize, online: Option<&str>, cap: &str| {
+            let dir = root.join(format!("cpu{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(val) = online {
+                fs::write(dir.join("online"), val).unwrap();
+            }
+            fs::write(dir.join("cpu_capacity"), cap).unwrap();
+        };
+
+        make_cpu(0, None, "1024\n");
+        make_cpu(1, Some("1\n"), "1024\n");
+        make_cpu(2, Some("0\n"), "1024\n"); // offline -> must be skipped
+        make_cpu(3, Some("1\n"), "512\n");
+        make_cpu(4, Some("1\n"), "512\n");
+        fs::create_dir_all(root.join("cpufreq")).unwrap();
+
+        let uncapped = probe_linux_from_dir(&root, None).expect("uncapped linux probe");
+        assert_eq!(uncapped.total_cpus, 4);
+        assert_eq!(uncapped.fast_cores, 2);
+        assert_eq!(uncapped.efficiency_cores, 2);
+
+        let capped = probe_linux_from_dir(&root, Some(2)).expect("capped linux probe");
+        assert_eq!(capped.total_cpus, 2);
+        assert_eq!(capped.fast_cores, 2);
+        assert_eq!(capped.efficiency_cores, 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
