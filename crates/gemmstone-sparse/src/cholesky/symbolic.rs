@@ -5,7 +5,7 @@ use crate::cholesky::CholeskyOptions;
 use crate::compressed::{CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::Ordering;
-use crate::lu::ordering::amd_order_raw;
+use crate::lu::ordering::{amd_order_raw, rcm_order_raw};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemStack, SolveError, StackReq, StructureError,
 };
@@ -218,6 +218,17 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                     amd_order_raw(n, ptrs, indices)
                 } else {
                     partitioned_amd_order(n, ptrs, indices, &is_primal)
+                }
+            }
+            Ordering::Rcm => {
+                let raw = rcm_order_raw(n, ptrs, indices);
+                if primal_count == n || primal_count == 0 {
+                    raw
+                } else {
+                    // Keep primal vertices ordered by RCM ahead of deferred dual constraints.
+                    let mut p: Vec<usize> = raw.iter().copied().filter(|&v| is_primal[v]).collect();
+                    p.extend(raw.into_iter().filter(|&v| !is_primal[v]));
+                    p
                 }
             }
         };

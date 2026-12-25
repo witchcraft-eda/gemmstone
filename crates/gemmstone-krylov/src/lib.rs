@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-mod arnoldi;
+pub mod arnoldi;
 mod bicgstab;
 mod cg;
 pub mod cycle;
@@ -14,6 +14,10 @@ mod plan;
 
 use gemmstone_core::{Float, KernelReal, KernelScalar, Magnitude, Scaled, Zero};
 
+pub use arnoldi::{
+    Arnoldi, ArnoldiDecomposition, ArnoldiStep, EigenpairOutcome, ShiftInvertOptions,
+    shift_invert_eigenpair, shift_invert_eigenpair_with_inverse,
+};
 pub use bicgstab::BiCgStab;
 pub use cg::Cg;
 pub use fcg::FlexibleCg;

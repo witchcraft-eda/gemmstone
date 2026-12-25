@@ -1,12 +1,19 @@
 //! Shared zero-allocation (`MemStack`-backed) Modified Gram–Schmidt Arnoldi basis,
+//! public [`Arnoldi`] / [`ArnoldiDecomposition`] matrix-free Krylov factorization,
+//! [`shift_invert_eigenpair`] / [`shift_invert_eigenpair_with_inverse`] solvers,
 //! unitary Givens Hessenberg triangularization, and upper-triangular least-squares back-substitution
-//! powering both [`super::Gmres`] and [`super::Fgmres`].
+//! powering [`super::Gmres`] and [`super::Fgmres`].
 
-use crate::{TerminationReason, inner_product as dot_conj, norm2 as vec_norm2};
-use gemmstone_core::{
-    Arithmetic, Float, Givens, KernelReal, KernelScalar, LANE_ALIGN, MemStack, SolveError,
-    StackReq, Zero,
+use crate::{
+    Gmres, IterativeOptions, IterativeOutcome, TerminationReason, inner_product as dot_conj,
+    norm2 as vec_norm2,
 };
+use gemmstone_core::{
+    Accum, Arithmetic, Executor, Float, Givens, KernelReal, KernelScalar, LANE_ALIGN, LinOp,
+    MatrixView, MemStack, One, Preconditioner, Scratch, SolveError, StackReq, VectorView,
+    VectorViewMut, Zero,
+};
+use gemmstone_matrix::{Col, Mat};
 
 /// Perform two-pass (DGKS) Modified Gram-Schmidt orthogonalization of `w` (`len == n`) against
 /// the first `j + 1` orthonormal basis vectors stored column-major in `v_basis` (`(j + 1) * n`),
@@ -261,4 +268,628 @@ pub(crate) fn termination_reason(error: SolveError) -> TerminationReason {
         SolveError::NonFinite => TerminationReason::NonFinite,
         _ => TerminationReason::Breakdown,
     }
+}
+
+/// Completed `k`-step Arnoldi decomposition `A V_k = V_{k+1} H_bar` of a matrix-free linear
+/// operator `A`, built with two-pass (DGKS) Modified Gram–Schmidt reorthogonalization.
+#[derive(Clone, Debug)]
+pub struct ArnoldiDecomposition<T: KernelScalar> {
+    n: usize,
+    steps: usize,
+    invariant_subspace: bool,
+    basis: Mat<T>,
+    hessenberg: Mat<T>,
+}
+
+impl<T: KernelScalar> ArnoldiDecomposition<T> {
+    /// Dimension `n` of the linear operator.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.n
+    }
+
+    /// Number of Arnoldi steps completed (`k <= max_steps`).
+    #[inline]
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// `true` if Arnoldi terminated early on an exact Krylov invariant subspace
+    /// (`||w_perp||_2 <= eps * ||A v_j||_2`).
+    #[inline]
+    pub fn invariant_subspace(&self) -> bool {
+        self.invariant_subspace
+    }
+
+    /// Full `n × (k + 1)` orthonormal basis `V_{k+1}` (column `k` is zero when
+    /// [`Self::invariant_subspace`] is `true`).
+    #[inline]
+    pub fn basis(&self) -> MatrixView<'_, T> {
+        self.basis.view()
+    }
+
+    /// Leading `n × k` orthonormal basis `V_k`.
+    #[inline]
+    pub fn basis_k(&self) -> MatrixView<'_, T> {
+        self.basis
+            .view()
+            .slice(0..self.n, 0..self.steps)
+            .expect("steps <= basis ncols")
+    }
+
+    /// Full `(k + 1) × k` upper-Hessenberg matrix `H_bar` satisfying `A V_k = V_{k+1} H_bar`.
+    #[inline]
+    pub fn hessenberg(&self) -> MatrixView<'_, T> {
+        self.hessenberg.view()
+    }
+
+    /// Leading `k × k` square upper-Hessenberg Ritz projection `H_k = V_kᴴ A V_k`.
+    #[inline]
+    pub fn hessenberg_square(&self) -> MatrixView<'_, T> {
+        self.hessenberg
+            .view()
+            .slice(0..self.steps, 0..self.steps)
+            .expect("steps <= hessenberg nrows")
+    }
+
+    /// Final subdiagonal Arnoldi residual norm `|H[k, k - 1]|` (`0` when `steps == 0`).
+    #[inline]
+    pub fn residual_norm(&self) -> T::Real {
+        if self.steps == 0 {
+            T::Real::ZERO
+        } else {
+            self.hessenberg[(self.steps, self.steps - 1)].abs()
+        }
+    }
+
+    /// Consume `self` and return `(basis, hessenberg)`.
+    #[inline]
+    pub fn into_parts(self) -> (Mat<T>, Mat<T>) {
+        (self.basis, self.hessenberg)
+    }
+}
+
+/// Public matrix-free Arnoldi Krylov factorization driver.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arnoldi;
+
+impl Arnoldi {
+    /// Transient scratch required by [`Self::decompose`].
+    pub fn decompose_scratch_req<T: KernelScalar, A: LinOp<T> + ?Sized>(
+        op: &A,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        let n = op.nrows();
+        if n == 0 {
+            return StackReq::EMPTY;
+        }
+        let v = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+        v.and(v).and(op.apply_scratch_req(exec))
+    }
+
+    /// Build up to `max_steps` Arnoldi steps starting from nonzero seed vector `v0`, producing
+    /// `A V_k = V_{k+1} H_bar` with two-pass (DGKS) orthonormal basis columns.
+    pub fn decompose<'s, T, A>(
+        op: &A,
+        v0: VectorView<'_, T>,
+        max_steps: usize,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<ArnoldiDecomposition<T>, SolveError>
+    where
+        T: KernelScalar,
+        A: LinOp<T> + ?Sized,
+    {
+        exec.check_cancelled()?;
+        let n = op.nrows();
+        if op.ncols() != n {
+            return Err(SolveError::NonSquare);
+        }
+        if v0.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (v0.len(), 1),
+            });
+        }
+        if n == 0 || max_steps == 0 {
+            return Ok(ArnoldiDecomposition {
+                n,
+                steps: 0,
+                invariant_subspace: false,
+                basis: Mat::zeros(n, usize::from(n > 0)),
+                hessenberg: Mat::zeros(usize::from(n > 0), 0),
+            });
+        }
+
+        let m = max_steps.min(n);
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::decompose_scratch_req(op, exec))?;
+        let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |i| v0[i]);
+        let (mut v_next, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+        let v0_norm = vec_norm2(&w);
+        if !v0_norm.is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+        if v0_norm == T::Real::ZERO {
+            return Err(SolveError::InvalidOption {
+                name: "v0",
+                requirement: "nonzero initial vector",
+            });
+        }
+
+        let mut v_flat = vec![T::ZERO; n * (m + 1)];
+        let v0_t = T::from_real(v0_norm);
+        for i in 0..n {
+            v_flat[i] = KernelScalar::div_fast(w[i], v0_t);
+        }
+        let mut h_flat = vec![T::ZERO; (m + 1) * m];
+        let mut steps = 0usize;
+        let mut invariant_subspace = false;
+
+        for j in 0..m {
+            exec.check_cancelled()?;
+            let vj = &v_flat[j * n..(j + 1) * n];
+            op.apply(
+                VectorView::from_slice(vj),
+                VectorViewMut::from_slice(&mut w),
+                Accum::Replace,
+                T::ONE,
+                exec,
+                stack,
+            )?;
+
+            let h_col = &mut h_flat[j * (m + 1)..(j + 1) * (m + 1)];
+            let (w_norm, h_next) =
+                mgs_orthogonalize_column(&v_flat[..(j + 1) * n], n, j, &mut w, h_col, &mut v_next)?;
+            steps = j + 1;
+            let breakdown = h_next <= T::Real::EPSILON * w_norm;
+            if breakdown {
+                h_col[j + 1] = T::ZERO;
+                invariant_subspace = true;
+                break;
+            }
+            v_flat[(j + 1) * n..(j + 2) * n].copy_from_slice(&v_next);
+        }
+
+        let mut basis = Mat::<T>::zeros(n, steps + 1);
+        for col in 0..=steps {
+            for row in 0..n {
+                basis[(row, col)] = v_flat[col * n + row];
+            }
+        }
+        let mut hessenberg = Mat::<T>::zeros(steps + 1, steps);
+        for col in 0..steps {
+            for row in 0..=(col + 1) {
+                hessenberg[(row, col)] = h_flat[col * (m + 1) + row];
+            }
+        }
+
+        Ok(ArnoldiDecomposition {
+            n,
+            steps,
+            invariant_subspace,
+            basis,
+            hessenberg,
+        })
+    }
+}
+
+/// Configuration for [`shift_invert_eigenpair`] and [`shift_invert_eigenpair_with_inverse`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShiftInvertOptions<R: KernelReal> {
+    /// Maximum outer shifted inverse-iteration steps (default `32`).
+    pub max_iterations: usize,
+    /// Relative eigenpair residual tolerance: converge when
+    /// `||A v - λ v||_2 <= max(atol, rtol * max(|λ|, 1))`.
+    pub rtol: R,
+    /// Absolute eigenpair residual tolerance floor (default `0`).
+    pub atol: R,
+    /// Inner GMRES configuration used by matrix-free [`shift_invert_eigenpair`].
+    pub gmres: IterativeOptions<R>,
+}
+
+impl<R: KernelReal> Default for ShiftInvertOptions<R> {
+    fn default() -> Self {
+        let rtol = (R::EPSILON.sqrt() * R::from_f64(1e-2)).max(R::EPSILON * R::from_f64(64.0));
+        Self {
+            max_iterations: 32,
+            rtol,
+            atol: R::ZERO,
+            gmres: IterativeOptions::default().with_rtol(R::from_f64(1e-8).max(rtol)),
+        }
+    }
+}
+
+impl<R: KernelReal> ShiftInvertOptions<R> {
+    /// Return a copy with [`Self::max_iterations`] updated.
+    #[inline]
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Return a copy with [`Self::rtol`] updated, tightening `gmres.rtol` if needed so inner
+    /// matrix-free solves can reach the requested eigenpair residual.
+    #[inline]
+    pub fn with_rtol(mut self, rtol: R) -> Self {
+        self.rtol = rtol;
+        if rtol.is_finite() && rtol > R::ZERO && self.gmres.rtol > rtol {
+            self.gmres.rtol = rtol;
+        }
+        self
+    }
+
+    /// Return a copy with [`Self::atol`] updated.
+    #[inline]
+    pub fn with_atol(mut self, atol: R) -> Self {
+        self.atol = atol;
+        self
+    }
+
+    /// Return a copy with inner [`Self::gmres`] options updated.
+    #[inline]
+    pub fn with_gmres(mut self, gmres: IterativeOptions<R>) -> Self {
+        self.gmres = gmres;
+        self
+    }
+
+    fn validate(&self) -> Result<(), SolveError> {
+        if !self.rtol.is_finite() || self.rtol < R::ZERO {
+            return Err(SolveError::InvalidOption {
+                name: "rtol",
+                requirement: "finite and nonnegative",
+            });
+        }
+        if !self.atol.is_finite() || self.atol < R::ZERO {
+            return Err(SolveError::InvalidOption {
+                name: "atol",
+                requirement: "finite and nonnegative",
+            });
+        }
+        self.gmres.validate(true)
+    }
+}
+
+/// Eigenpair `(λ, v)` and residual diagnostics returned by [`shift_invert_eigenpair`] and
+/// [`shift_invert_eigenpair_with_inverse`].
+#[must_use = "check convergence before accepting the computed eigenpair"]
+#[derive(Clone, Debug, PartialEq)]
+pub struct EigenpairOutcome<T: KernelScalar> {
+    /// Rayleigh quotient eigenvalue estimate `λ = vᴴ A v`.
+    pub eigenvalue: T,
+    /// Unit-norm eigenvector estimate (`||v||_2 = 1`).
+    pub eigenvector: Col<T>,
+    /// True residual norm `||A v - λ v||_2`.
+    pub residual: T::Real,
+    /// Number of outer shifted inverse iterations executed.
+    pub iterations: usize,
+    /// `true` if `residual <= max(atol, rtol * max(|λ|, 1))`.
+    pub converged: bool,
+}
+
+struct ShiftedLinOp<'a, T: KernelScalar, A: LinOp<T> + ?Sized> {
+    op: &'a A,
+    shift: T,
+}
+
+impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for ShiftedLinOp<'_, T, A> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        self.op.nrows()
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        self.op.ncols()
+    }
+
+    #[inline]
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.op.apply_scratch_req(exec)
+    }
+
+    fn apply(
+        &self,
+        x: VectorView<'_, T>,
+        mut y: VectorViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.op.apply(x, y.reborrow(), accum, alpha, exec, stack)?;
+        if self.shift != T::ZERO && alpha != T::ZERO {
+            let neg_alpha_shift = -(alpha * self.shift);
+            for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+                *yi = gemmstone_core::Arithmetic::mul_add(neg_alpha_shift, xi, *yi);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compute the eigenpair `(λ, v)` of `op` closest to a shift using a pre-factored or custom
+/// shifted inverse operator `shifted_inv ≈ (A - σ I)^{-1}` (for example, `Inverse::new(&lu)`).
+pub fn shift_invert_eigenpair_with_inverse<'s, T, A, P>(
+    op: &A,
+    shifted_inv: &P,
+    v0: VectorView<'_, T>,
+    options: ShiftInvertOptions<T::Real>,
+    exec: Executor<'_>,
+    scratch: impl Into<Scratch<'s>>,
+) -> Result<EigenpairOutcome<T>, SolveError>
+where
+    T: KernelScalar,
+    A: LinOp<T> + ?Sized,
+    P: Preconditioner<T> + ?Sized,
+{
+    exec.check_cancelled()?;
+    options.validate()?;
+    let n = op.nrows();
+    if op.ncols() != n {
+        return Err(SolveError::NonSquare);
+    }
+    if n == 0 {
+        return Err(SolveError::InvalidOption {
+            name: "dim",
+            requirement: "at least one",
+        });
+    }
+    if shifted_inv.dim() != n {
+        return Err(SolveError::DimensionMismatch {
+            expected: (n, 1),
+            actual: (shifted_inv.dim(), 1),
+        });
+    }
+    if v0.len() != n {
+        return Err(SolveError::DimensionMismatch {
+            expected: (n, 1),
+            actual: (v0.len(), 1),
+        });
+    }
+
+    let sub_req = op
+        .apply_scratch_req(exec)
+        .or(shifted_inv.apply_scratch_req(exec));
+    let v_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+    let mut scratch = scratch.into();
+    let stack = scratch.try_as_stack(v_req.and(v_req).and(v_req).and(sub_req))?;
+    let (mut v, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |i| v0[i]);
+    let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+    let (mut av, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+    run_shift_invert_loop(
+        op,
+        &mut v,
+        &mut w,
+        &mut av,
+        options,
+        exec,
+        stack,
+        |rhs, dst, ex, st| shifted_inv.apply(rhs, dst, ex, st),
+    )
+}
+
+/// Compute the eigenpair `(λ, v)` of a matrix-free linear operator `op` closest to `shift`
+/// (`(A - shift * I) w = v`) using restarted [`Gmres`] with preconditioner `precond` for each
+/// outer inverse iteration.
+#[allow(clippy::too_many_arguments)]
+pub fn shift_invert_eigenpair<'s, T, A, P>(
+    op: &A,
+    precond: &P,
+    shift: T,
+    v0: VectorView<'_, T>,
+    options: ShiftInvertOptions<T::Real>,
+    exec: Executor<'_>,
+    scratch: impl Into<Scratch<'s>>,
+) -> Result<EigenpairOutcome<T>, SolveError>
+where
+    T: KernelScalar,
+    A: LinOp<T> + ?Sized,
+    P: Preconditioner<T> + ?Sized,
+{
+    exec.check_cancelled()?;
+    if !shift.is_finite() {
+        return Err(SolveError::NonFinite);
+    }
+    options.validate()?;
+    let n = op.nrows();
+    if op.ncols() != n {
+        return Err(SolveError::NonSquare);
+    }
+    if n == 0 {
+        return Err(SolveError::InvalidOption {
+            name: "dim",
+            requirement: "at least one",
+        });
+    }
+    if precond.dim() != n {
+        return Err(SolveError::DimensionMismatch {
+            expected: (n, 1),
+            actual: (precond.dim(), 1),
+        });
+    }
+    if v0.len() != n {
+        return Err(SolveError::DimensionMismatch {
+            expected: (n, 1),
+            actual: (v0.len(), 1),
+        });
+    }
+
+    let shifted_op = ShiftedLinOp { op, shift };
+    let gmres_opts = options
+        .gmres
+        .with_restart(options.gmres.restart.min(n).max(1));
+    let sub_req = op.apply_scratch_req(exec).or(Gmres::scratch_req(
+        &shifted_op,
+        precond,
+        gmres_opts.restart,
+        exec,
+    ));
+    let v_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+    let mut scratch = scratch.into();
+    let stack = scratch.try_as_stack(v_req.and(v_req).and(v_req).and(sub_req))?;
+    let (mut v, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |i| v0[i]);
+    let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+    let (mut av, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+    run_shift_invert_loop(
+        op,
+        &mut v,
+        &mut w,
+        &mut av,
+        options,
+        exec,
+        stack,
+        |rhs, mut dst, ex, st| {
+            dst.fill(T::ZERO);
+            let outcome = Gmres::solve_in_place(
+                &shifted_op,
+                precond,
+                rhs,
+                dst,
+                gmres_opts,
+                ex,
+                Scratch::Fixed(st),
+            )?;
+            if matches!(
+                outcome,
+                IterativeOutcome::NotConverged {
+                    reason: TerminationReason::NonFinite,
+                    ..
+                }
+            ) {
+                return Err(SolveError::NonFinite);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shift_invert_loop<T, A, F>(
+    op: &A,
+    v: &mut [T],
+    w: &mut [T],
+    av: &mut [T],
+    options: ShiftInvertOptions<T::Real>,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    mut solve_shifted: F,
+) -> Result<EigenpairOutcome<T>, SolveError>
+where
+    T: KernelScalar,
+    A: LinOp<T> + ?Sized,
+    F: FnMut(
+        VectorView<'_, T>,
+        VectorViewMut<'_, T>,
+        Executor<'_>,
+        &mut MemStack,
+    ) -> Result<(), SolveError>,
+{
+    let n = v.len();
+    let init_norm = vec_norm2(v);
+    if !init_norm.is_finite() {
+        return Err(SolveError::NonFinite);
+    }
+    if init_norm == T::Real::ZERO {
+        return Err(SolveError::InvalidOption {
+            name: "v0",
+            requirement: "nonzero initial vector",
+        });
+    }
+    let init_t = T::from_real(init_norm);
+    for vi in v.iter_mut() {
+        *vi = KernelScalar::div_fast(*vi, init_t);
+    }
+
+    let eval_rayleigh =
+        |v_cur: &[T], av_buf: &mut [T], st: &mut MemStack| -> Result<(T, T::Real), SolveError> {
+            op.apply(
+                VectorView::from_slice(v_cur),
+                VectorViewMut::from_slice(av_buf),
+                Accum::Replace,
+                T::ONE,
+                exec,
+                st,
+            )?;
+            let lambda = dot_conj(v_cur, av_buf)?;
+            if !lambda.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            let neg_lam = -lambda;
+            for (a_i, &v_i) in av_buf.iter_mut().zip(v_cur.iter()) {
+                *a_i = gemmstone_core::Arithmetic::mul_add(neg_lam, v_i, *a_i);
+            }
+            let res = vec_norm2(av_buf);
+            if !res.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            Ok((lambda, res))
+        };
+
+    let (mut best_lambda, mut best_res) = eval_rayleigh(v, av, stack)?;
+    let mut best_v = v.to_vec();
+    let tol_for = |lam: T| {
+        let scale = lam.abs().max(T::Real::ONE);
+        options.atol.max(options.rtol * scale)
+    };
+    if best_res <= tol_for(best_lambda) {
+        return Ok(EigenpairOutcome {
+            eigenvalue: best_lambda,
+            eigenvector: Col::from_slice(&best_v),
+            residual: best_res,
+            iterations: 0,
+            converged: true,
+        });
+    }
+
+    let mut iterations = 0usize;
+    for iter in 1..=options.max_iterations {
+        exec.check_cancelled()?;
+        iterations = iter;
+        solve_shifted(
+            VectorView::from_slice(v),
+            VectorViewMut::from_slice(w),
+            exec,
+            stack,
+        )?;
+        let wn = vec_norm2(w);
+        if !wn.is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+        if wn == T::Real::ZERO {
+            break;
+        }
+        let wn_t = T::from_real(wn);
+        for i in 0..n {
+            v[i] = KernelScalar::div_fast(w[i], wn_t);
+        }
+
+        let (lambda, res) = eval_rayleigh(v, av, stack)?;
+        if res < best_res {
+            best_res = res;
+            best_lambda = lambda;
+            best_v.copy_from_slice(v);
+        }
+        if res <= tol_for(lambda) {
+            return Ok(EigenpairOutcome {
+                eigenvalue: lambda,
+                eigenvector: Col::from_slice(v),
+                residual: res,
+                iterations,
+                converged: true,
+            });
+        }
+    }
+
+    Ok(EigenpairOutcome {
+        eigenvalue: best_lambda,
+        eigenvector: Col::from_slice(&best_v),
+        residual: best_res,
+        iterations,
+        converged: false,
+    })
 }

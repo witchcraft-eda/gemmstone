@@ -973,6 +973,136 @@ fn colamd_graph<P: SparseIndex, I: SparseIndex>(
     perm
 }
 
+/// Compute a Reverse Cuthill–McKee (`RCM`) bandwidth-reducing symmetric permutation on the
+/// undirected graph of `A + Aᵀ` for a square CSC or CSR pattern.
+///
+/// Returns `perm` (`len == n`) where `perm[new_idx] = orig_idx`. Uses George–Liu pseudo-peripheral
+/// starting vertices per connected component and sorts neighbors by ascending degree for
+/// deterministic bandwidth and profile reduction.
+pub fn rcm_order<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<Vec<usize>, SolveError> {
+    if pattern.nrows() != pattern.ncols() {
+        return Err(SolveError::NonSquare);
+    }
+    let n = pattern.nrows();
+    if n <= 1 {
+        return Ok((0..n).collect());
+    }
+    Ok(rcm_order_raw(n, pattern.ptrs(), pattern.indices()))
+}
+
+/// Internal Reverse Cuthill–McKee ordering directly from raw square CSC/CSR arrays `(ptrs, indices)`.
+pub(crate) fn rcm_order_raw<I: SparseIndex>(n: usize, ptrs: &[I], indices: &[I]) -> Vec<usize> {
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    // 1. Build undirected adjacency lists of `A + Aᵀ` (deduplicated, excluding self-loops).
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for lane in 0..n {
+        let s = ptrs[lane].to_usize();
+        let e = ptrs[lane + 1].to_usize();
+        for &nbr_i in &indices[s..e] {
+            let nbr = nbr_i.to_usize();
+            if nbr != lane {
+                adj[lane].push(nbr);
+                adj[nbr].push(lane);
+            }
+        }
+    }
+    for list in &mut adj {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let degrees: Vec<usize> = adj.iter().map(Vec::len).collect();
+
+    // Sort each neighbor list by `(degree, vertex_index)` once for fast deterministic CM BFS.
+    for list in &mut adj {
+        list.sort_unstable_by_key(|&v| (degrees[v], v));
+    }
+
+    let mut visited = vec![false; n];
+    let mut perm = Vec::with_capacity(n);
+    let mut queue = std::collections::VecDeque::new();
+    let mut bfs_dist = vec![usize::MAX; n];
+    let mut bfs_seen = Vec::new();
+
+    for start_scan in 0..n {
+        if visited[start_scan] {
+            continue;
+        }
+        // Pick the minimum-degree unvisited vertex as the initial seed for this component.
+        // Wait: scanning linearly for the first unvisited node and finding the minimum-degree
+        // vertex inside its connected component handles arbitrary disconnected graphs cleanly.
+        let mut root = start_scan;
+        let mut best_ecc = 0usize;
+
+        // George–Liu pseudo-peripheral vertex search (typically converges in 2–3 passes).
+        for _ in 0..8 {
+            queue.clear();
+            bfs_seen.clear();
+            bfs_dist[root] = 0;
+            queue.push_back(root);
+            bfs_seen.push(root);
+
+            let mut max_d = 0usize;
+            while let Some(u) = queue.pop_front() {
+                let du = bfs_dist[u];
+                if du > max_d {
+                    max_d = du;
+                }
+                for &v in &adj[u] {
+                    if bfs_dist[v] == usize::MAX {
+                        bfs_dist[v] = du + 1;
+                        queue.push_back(v);
+                        bfs_seen.push(v);
+                    }
+                }
+            }
+
+            // Choose minimum-degree vertex in the deepest BFS level (tie-break by smallest index).
+            let mut next_root = root;
+            let mut next_deg = usize::MAX;
+            for &u in &bfs_seen {
+                if bfs_dist[u] == max_d {
+                    let deg = degrees[u];
+                    if deg < next_deg || (deg == next_deg && u < next_root) {
+                        next_deg = deg;
+                        next_root = u;
+                    }
+                }
+                bfs_dist[u] = usize::MAX;
+            }
+
+            if max_d > best_ecc {
+                best_ecc = max_d;
+                root = next_root;
+            } else {
+                // On the first pass when `max_d == 0` (isolated vertex), `root` is already optimal.
+                break;
+            }
+        }
+
+        // Cuthill–McKee BFS from `root`, appending neighbors in ascending degree order, then reverse.
+        let comp_start = perm.len();
+        visited[root] = true;
+        queue.clear();
+        queue.push_back(root);
+        while let Some(u) = queue.pop_front() {
+            perm.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        perm[comp_start..].reverse();
+    }
+
+    debug_assert_eq!(perm.len(), n);
+    perm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

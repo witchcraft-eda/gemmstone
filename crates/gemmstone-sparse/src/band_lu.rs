@@ -1,5 +1,8 @@
 //! Compact real band LU with partial pivoting, including across block boundaries.
-use crate::{BlockCsr, CompressedMat, CompressedPattern, SparseLu, SparseLuRef, SparseLuWorkspace};
+use crate::{
+    BlockCsr, CompressedMat, CompressedPattern, CompressedView, Major, SparseIndex, SparseLu,
+    SparseLuRef, SparseLuWorkspace,
+};
 use gemmstone_core::{
     Accum, ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, LinOp, MatrixViewMut,
     MemStack, Scratch, SolveError, StackReq, StructureError, VectorView, VectorViewMut,
@@ -85,6 +88,191 @@ impl BandLuWorkspace {
                 }
             }
             if a[at(p, k)] == 0. {
+                return Err(SolveError::singular(k));
+            }
+            self.swaps[k] = p;
+            if p != k {
+                for j in k..stop {
+                    a.swap(at(k, j), at(p, j));
+                }
+            }
+            for i in k + 1..end {
+                let m = a[at(i, k)] / a[at(k, k)];
+                a[at(i, k)] = m;
+                for j in k + 1..stop {
+                    let v = (-m).mul_add(a[at(k, j)], a[at(i, j)]);
+                    if !v.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    a[at(i, j)] = v;
+                }
+            }
+        }
+        self.valid = true;
+        Ok(BandLu(self))
+    }
+
+    /// Compute the exact `(lower_bandwidth, upper_bandwidth)` of a square compressed pattern
+    /// (`lower = max_{r > c} (r - c)`, `upper = max_{c > r} (c - r)`).
+    pub fn pattern_bandwidth<I: SparseIndex>(
+        pattern: &CompressedPattern<I>,
+    ) -> Result<(usize, usize), SolveError> {
+        if pattern.nrows() != pattern.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let n = pattern.nrows();
+        let mut lower = 0usize;
+        let mut upper = 0usize;
+        match pattern.major() {
+            Major::Row => {
+                for r in 0..n {
+                    for &c_i in pattern.lane_indices(r) {
+                        let c = c_i.to_usize();
+                        if r > c {
+                            lower = lower.max(r - c);
+                        } else if c > r {
+                            upper = upper.max(c - r);
+                        }
+                    }
+                }
+            }
+            Major::Col => {
+                for c in 0..n {
+                    for &r_i in pattern.lane_indices(c) {
+                        let r = r_i.to_usize();
+                        if r > c {
+                            lower = lower.max(r - c);
+                        } else if c > r {
+                            upper = upper.max(c - r);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((lower, upper))
+    }
+
+    /// Factor a square CSC or CSR sparse matrix directly into compact band storage in one
+    /// `O(nnz)` scatter pass, reusing workspace capacity across repeated updates.
+    ///
+    /// Automatically detects `(lower_bw, upper_bw)` from `mat`. For general sparse matrices with
+    /// unknown bandwidth, prefer [`Self::factor_sparse_with_max_bandwidth`] to guard against
+    /// unexpectedly wide bands.
+    pub fn factor_sparse<I: SparseIndex>(
+        &mut self,
+        mat: CompressedView<'_, f64, I>,
+    ) -> Result<BandLu<'_>, SolveError> {
+        self.factor_sparse_with_max_bandwidth(mat, usize::MAX)
+    }
+
+    /// Factor a square CSC or CSR sparse matrix into compact band storage if
+    /// `max(lower_bw, upper_bw) <= max_bandwidth`, returning [`StructureError::PatternMismatch`]
+    /// before allocating band storage if the matrix exceeds `max_bandwidth`.
+    pub fn factor_sparse_with_max_bandwidth<I: SparseIndex>(
+        &mut self,
+        mat: CompressedView<'_, f64, I>,
+        max_bandwidth: usize,
+    ) -> Result<BandLu<'_>, SolveError> {
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+        let n = mat.nrows();
+        let mut lower = 0usize;
+        let mut upper = 0usize;
+        match mat.major() {
+            Major::Row => {
+                for r in 0..n {
+                    let (cols, vals) = mat.lane(r);
+                    for (&c_i, &v) in cols.iter().zip(vals) {
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        if v == 0.0 {
+                            continue;
+                        }
+                        let c = c_i.to_usize();
+                        if r > c {
+                            lower = lower.max(r - c);
+                        } else if c > r {
+                            upper = upper.max(c - r);
+                        }
+                    }
+                }
+            }
+            Major::Col => {
+                for c in 0..n {
+                    let (rows, vals) = mat.lane(c);
+                    for (&r_i, &v) in rows.iter().zip(vals) {
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        if v == 0.0 {
+                            continue;
+                        }
+                        let r = r_i.to_usize();
+                        if r > c {
+                            lower = lower.max(r - c);
+                        } else if c > r {
+                            upper = upper.max(c - r);
+                        }
+                    }
+                }
+            }
+        }
+        if lower.max(upper) > max_bandwidth {
+            return Err(StructureError::PatternMismatch.into());
+        }
+
+        let width = lower
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(upper + 1))
+            .ok_or(SolveError::OutOfRange)?;
+        let len = n.checked_mul(width).ok_or(SolveError::OutOfRange)?;
+        self.data
+            .try_reserve(len.saturating_sub(self.data.len()))
+            .map_err(|_| SolveError::OutOfRange)?;
+        self.valid = false;
+        self.data.resize(len, 0.0);
+        self.data.fill(0.0);
+        self.swaps.resize(n, 0);
+        self.lower = lower;
+        self.width = width;
+        let at = |i: usize, j: usize| i * width + lower + j - i;
+        let a = &mut self.data;
+
+        match mat.major() {
+            Major::Row => {
+                for r in 0..n {
+                    let (cols, vals) = mat.lane(r);
+                    for (&c_i, &v) in cols.iter().zip(vals) {
+                        if v != 0.0 {
+                            a[at(r, c_i.to_usize())] = v;
+                        }
+                    }
+                }
+            }
+            Major::Col => {
+                for c in 0..n {
+                    let (rows, vals) = mat.lane(c);
+                    for (&r_i, &v) in rows.iter().zip(vals) {
+                        if v != 0.0 {
+                            a[at(r_i.to_usize(), c)] = v;
+                        }
+                    }
+                }
+            }
+        }
+
+        for k in 0..n {
+            let end = (k + lower + 1).min(n);
+            let stop = (k + lower + upper + 1).min(n);
+            let mut p = k;
+            for i in k + 1..end {
+                if a[at(i, k)].abs() > a[at(p, k)].abs() {
+                    p = i;
+                }
+            }
+            if a[at(p, k)] == 0.0 {
                 return Err(SolveError::singular(k));
             }
             self.swaps[k] = p;
