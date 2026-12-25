@@ -16,6 +16,11 @@ struct Analysis<I: SparseIndex> {
     options: NumericLuOptions,
 }
 
+enum CachedSlotBinding<T> {
+    Unique(BoundLuSlots),
+    WithDuplicates { slots_id: u64, gather_buf: Vec<T> },
+}
+
 /// Storage for repeated CSC factorizations. Each update checks the new pattern.
 /// Shared index arrays make the check constant-time. Independently assembled
 /// matrices with identical coordinates also work.
@@ -37,11 +42,6 @@ struct Analysis<I: SparseIndex> {
 ///     ws.solve_in_place(&mut [0.0]).unwrap();
 /// }
 /// ```
-enum CachedSlotBinding<T> {
-    Unique(BoundLuSlots),
-    WithDuplicates { slots_id: u64, gather_buf: Vec<T> },
-}
-
 pub struct SparseLuWorkspace<T: KernelScalar, I: SparseIndex = usize> {
     analysis: Arc<Analysis<I>>,
     numeric: Option<SparseLu<T, I>>,

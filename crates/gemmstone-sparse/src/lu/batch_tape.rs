@@ -886,7 +886,7 @@ impl BatchRefactorTape {
 
     /// Solve `A x = rhs_orig` in original coordinates for a single lane using factored `slots`,
     /// writing the unpermuted solution to `sol_orig` with zero heap allocations for `n <= 256`
-    /// (or any `n` via [`Self::solve_single_with_scratch`]).
+    /// (or any `n` via [`Self::solve_single_with_work`]).
     pub fn solve_single(
         &self,
         slots: &[f64],
