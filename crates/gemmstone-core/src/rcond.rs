@@ -8,8 +8,8 @@
 use crate::error::SolveError;
 use crate::scaled::{Scaled, ScaledSum};
 use crate::{
-    Arithmetic, ConjTrans, Float, KernelReal, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
-    Side, StackReq, VectorViewMut, Zero,
+    Arithmetic, ConjTrans, Float, KernelReal, KernelScalar, LANE_ALIGN, Magnitude, MatrixView,
+    MemStack, One, Side, StackReq, VectorViewMut, Zero,
 };
 
 const MAX_HIGHAM_ITERS: usize = 5;
@@ -57,16 +57,24 @@ pub fn matrix_hermitian_norm_1<T: KernelScalar>(
     for j in 0..n {
         let mut col_sum = T::Real::ZERO;
         for i in 0..n {
+            if i == j {
+                let re = mat[(i, i)].real();
+                if !re.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                col_sum += re.abs();
+                continue;
+            }
             let v = match side {
                 Side::Lower => {
-                    if i >= j {
+                    if i > j {
                         mat[(i, j)]
                     } else {
                         mat[(j, i)]
                     }
                 }
                 Side::Upper => {
-                    if i <= j {
+                    if i < j {
                         mat[(i, j)]
                     } else {
                         mat[(j, i)]
@@ -118,8 +126,14 @@ where
     T: KernelScalar,
     F: FnMut(ConjTrans, VectorViewMut<'_, T>, &mut MemStack) -> Result<(), SolveError>,
 {
-    if !a_norm_1.is_finite() || a_norm_1 < T::Real::ZERO {
+    if !a_norm_1.is_finite() {
         return Err(SolveError::NonFinite);
+    }
+    if a_norm_1 < T::Real::ZERO {
+        return Err(SolveError::InvalidOption {
+            name: "a_norm_1",
+            requirement: "non-negative",
+        });
     }
     if n == 0 {
         return Ok(T::Real::ONE);
@@ -188,9 +202,10 @@ where
         return Ok(T::Real::ZERO);
     }
 
-    let mut j = argmax_abs(&v)?;
+    let Some(mut j) = argmax_abs(&v) else {
+        return Ok(T::Real::ZERO);
+    };
     let mut no_trans_solves = 1usize;
-    let mut conj_trans_solves = 1usize;
 
     // Iterations 2..=MAX_HIGHAM_ITERS: unit-vector ascent on scaled vertices `rhs_scale * e_j`.
     for iter in 2..=MAX_HIGHAM_ITERS {
@@ -235,10 +250,11 @@ where
         if !try_solve(ConjTrans::ConjTrans, &mut v)? {
             return Ok(T::Real::ZERO);
         }
-        conj_trans_solves += 1;
 
+        let Some(j_new) = argmax_abs(&v) else {
+            return Ok(T::Real::ZERO);
+        };
         let z_j_last = v[j].abs();
-        let j_new = argmax_abs(&v)?;
         let z_j_new = v[j_new].abs();
 
         // Higham convexity test: if ||z||_inf = |z[j_new]| <= |z^H e_j| = |z[j]|,
@@ -249,10 +265,9 @@ where
         j = j_new;
     }
 
-    // Higham alternating-sign safeguard probe when total solves used so far still leave
-    // headroom within the 5-solve budget (defeats cancellation on pathological matrices).
-    if no_trans_solves < MAX_HIGHAM_ITERS && no_trans_solves + conj_trans_solves < MAX_HIGHAM_ITERS
-    {
+    // Higham alternating-sign safeguard probe whenever early termination left headroom
+    // within the 5 NoTrans solve budget (defeats cancellation on pathological matrices).
+    if no_trans_solves < MAX_HIGHAM_ITERS {
         let nm1 = T::Real::from_usize(n - 1).ok_or(SolveError::OutOfRange)?;
         let denom = T::Real::from_f64(1.5) * n_real; // sum_{i=0}^{n-1} (1 + i/(n-1)) = 3*n/2
         let mut alt_sign = T::Real::ONE;
@@ -392,12 +407,12 @@ fn overwrite_with_dual_phase<T: KernelScalar>(
 }
 
 #[inline]
-fn argmax_abs<T: KernelScalar>(v: &[T]) -> Result<usize, SolveError> {
+fn argmax_abs<T: KernelScalar>(v: &[T]) -> Option<usize> {
     let mut best_idx = 0usize;
     let mut best_abs = T::Real::ZERO;
     for (i, &x) in v.iter().enumerate() {
         if !x.is_finite() {
-            return Err(SolveError::NonFinite);
+            return None;
         }
         let a = x.abs();
         if a > best_abs {
@@ -405,20 +420,77 @@ fn argmax_abs<T: KernelScalar>(v: &[T]) -> Result<usize, SolveError> {
             best_idx = i;
         }
     }
-    Ok(best_idx)
+    Some(best_idx)
 }
 
-#[test]
-fn short_stack_is_rejected_before_invoking_solve() {
-    let mut buffer = crate::MemBuffer::new(StackReq::EMPTY);
-    let result = estimate_rcond_1_with::<f64, _>(
-        2,
-        1.0,
-        MemStack::new(&mut buffer),
-        |_, _, _| unreachable!(),
-    );
-    assert!(matches!(
-        result,
-        Err(SolveError::InsufficientScratch { .. })
-    ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Complex;
+
+    #[test]
+    fn short_stack_is_rejected_before_invoking_solve() {
+        let mut buffer = crate::MemBuffer::new(StackReq::EMPTY);
+        let result = estimate_rcond_1_with::<f64, _>(
+            2,
+            1.0,
+            MemStack::new(&mut buffer),
+            |_, _, _| unreachable!(),
+        );
+        assert!(matches!(
+            result,
+            Err(SolveError::InsufficientScratch { .. })
+        ));
+    }
+
+    #[test]
+    fn negative_norm_returns_invalid_option_and_conj_trans_overflow_returns_zero() {
+        let mut buffer =
+            crate::MemBuffer::new(rcond_estimate_scratch_req::<f64>(2, StackReq::EMPTY));
+        assert!(matches!(
+            estimate_rcond_1_with::<f64, _>(2, -1.0, MemStack::new(&mut buffer), |_, _, _| Ok(())),
+            Err(SolveError::InvalidOption {
+                name: "a_norm_1",
+                ..
+            })
+        ));
+        assert_eq!(
+            estimate_rcond_1_with::<f64, _>(2, f64::NAN, MemStack::new(&mut buffer), |_, _, _| Ok(
+                ()
+            )),
+            Err(SolveError::NonFinite)
+        );
+
+        // Overflow on ConjTrans solve must return Ok(0.0), matching NoTrans overflow behavior.
+        let rc = estimate_rcond_1_with::<f64, _>(
+            2,
+            1.0,
+            MemStack::new(&mut buffer),
+            |trans, mut v, _| {
+                if trans == ConjTrans::ConjTrans {
+                    v[0] = f64::INFINITY;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rc, 0.0);
+    }
+
+    #[test]
+    fn matrix_hermitian_norm_1_ignores_diagonal_imaginary_part() {
+        let data = [
+            Complex::new(3.0_f64, 100.0),
+            Complex::new(999.0, 999.0),
+            Complex::new(0.0, 4.0),
+            Complex::new(-2.0, -50.0),
+        ];
+        let mat = MatrixView::from_row_major(&data, 2, 2).unwrap();
+        // Lower triangle: diag = [3, -2], (1,0) = 4i -> col 0 sum = |3| + |4i| = 7, col 1 sum = |4i| + |-2| = 6.
+        let norm = matrix_hermitian_norm_1(mat, Side::Lower).unwrap();
+        assert!(
+            (norm - 7.0).abs() <= 1e-13,
+            "expected Hermitian 1-norm ~7.0 ignoring diagonal imag, got {norm}"
+        );
+    }
 }

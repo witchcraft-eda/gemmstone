@@ -700,10 +700,13 @@ fn hager_higham_rcond_1_accuracy_solve_budget_and_edge_cases() {
             .unwrap(),
         0.0
     );
-    assert_eq!(
+    assert!(matches!(
         lu1.estimate_rcond_1(-1.0, Executor::Seq, MemStack::new(&mut buf)),
-        Err(SolveError::NonFinite)
-    );
+        Err(SolveError::InvalidOption {
+            name: "a_norm_1",
+            ..
+        })
+    ));
     assert_eq!(
         lu1.estimate_rcond_1(f64::NAN, Executor::Seq, MemStack::new(&mut buf)),
         Err(SolveError::NonFinite)
