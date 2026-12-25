@@ -330,7 +330,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         self.lu.off_diag_nnz()
     }
 
-    /// Solve a block of right-hand sides, allocating the output and scratch.
+    /// Solve a block of right-hand sides (`A * X = rhs`), allocating the output and scratch.
     pub fn solve(
         &self,
         rhs: crate::MatrixView<'_, T>,
@@ -338,12 +338,30 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         gemmstone_matrix::solve::solve(self, rhs)
     }
 
-    /// Solve a vector, allocating the output and scratch.
+    /// Solve a block of right-hand sides (`op(A) * X = rhs`), allocating the output and scratch.
+    pub fn solve_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        gemmstone_matrix::solve::solve_trans(self, mode, rhs)
+    }
+
+    /// Solve a vector (`A * x = rhs`), allocating the output and scratch.
     pub fn solve_vec(
         &self,
         rhs: crate::VectorView<'_, T>,
     ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
         gemmstone_matrix::solve::solve_vec(self, rhs)
+    }
+
+    /// Solve a vector (`op(A) * x = rhs`), allocating the output and scratch.
+    pub fn solve_vec_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: crate::VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        gemmstone_matrix::solve::solve_vec_trans(self, mode, rhs)
     }
 
     /// Solve a matrix in place with checked scratch.

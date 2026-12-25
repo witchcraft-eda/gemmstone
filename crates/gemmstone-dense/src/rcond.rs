@@ -5,7 +5,7 @@ use gemmstone_core::{Executor, KernelScalar, SolveError, StackReq};
 impl<T: KernelScalar> Lu<T> {
     /// Scratch memory required for [`Lu::estimate_rcond_1`].
     pub fn rcond_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
-        rcond_estimate_scratch_req::<T>(n, Self::solve_scratch_req(n, 1, exec))
+        rcond_estimate_scratch_req::<T>(n, Self::solve_scratch_req_for(n, 1, exec))
     }
 
     /// Estimate the 1-norm reciprocal condition number `0 ≤ rcond₁(A) ≤ 1`
@@ -30,7 +30,7 @@ impl<T: KernelScalar> Lu<T> {
 impl<T: KernelScalar> Cholesky<T> {
     /// Scratch memory required for [`Cholesky::estimate_rcond_1`].
     pub fn rcond_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
-        rcond_estimate_scratch_req::<T>(n, Self::solve_scratch_req(n, 1, exec))
+        rcond_estimate_scratch_req::<T>(n, Self::solve_scratch_req_for(n, 1, exec))
     }
 
     /// Estimate the 1-norm reciprocal condition number `0 ≤ rcond₁(A) ≤ 1`

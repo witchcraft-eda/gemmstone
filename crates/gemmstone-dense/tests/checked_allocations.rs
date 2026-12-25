@@ -268,3 +268,105 @@ fn qr_rank_diagnostics_respect_fixed_scratch_and_preserve_rhs() {
     assert_eq!(err, SolveError::rank_deficient(2, 4));
     assert_eq!(rhs, Mat::identity(4));
 }
+
+#[test]
+fn invalid_rtol_and_backward_tol_return_invalid_option_before_scratch() {
+    use gemmstone_dense::{
+        ColPivQr, MemStack, MixedLu, MixedLuOptions, Svd, SvdJob, VectorView, VectorViewMut,
+    };
+
+    let a = MatrixView::from_row_major(&[2.0_f64, 1.0, 0.0, 3.0], 2, 2).unwrap();
+    let rhs = MatrixView::from_row_major(&[4.0_f64, 6.0], 2, 1).unwrap();
+    let mut sol = Mat::<f64>::zeros(2, 1);
+    let cpqr = ColPivQr::new(a).unwrap();
+    let svd = Svd::new(a, SvdJob::Thin).unwrap();
+    let mixed = MixedLu::new(a).unwrap();
+    let mut empty = MemBuffer::new(StackReq::EMPTY);
+
+    for bad in [-1e-6_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let expected_rtol = SolveError::InvalidOption {
+            name: "rtol",
+            requirement: "finite and nonnegative",
+        };
+        assert_eq!(
+            cpqr.solve_least_squares_into(
+                rhs,
+                sol.view_mut(),
+                Some(bad),
+                Executor::Seq,
+                MemStack::new(&mut empty),
+            )
+            .unwrap_err(),
+            expected_rtol
+        );
+        assert_eq!(
+            svd.solve_min_norm_into(
+                rhs,
+                sol.view_mut(),
+                Some(bad),
+                Executor::Seq,
+                MemStack::new(&mut empty),
+            )
+            .unwrap_err(),
+            expected_rtol
+        );
+        assert_eq!(
+            svd.solve_min_norm(rhs, Some(bad)).unwrap_err(),
+            expected_rtol
+        );
+
+        let mut x = [0.0_f64; 2];
+        let opts = MixedLuOptions {
+            backward_tol: Some(bad),
+            ..MixedLuOptions::default()
+        };
+        assert_eq!(
+            mixed
+                .solve_with_original(
+                    a,
+                    VectorView::from_slice(&[4.0, 6.0]),
+                    VectorViewMut::from_slice(&mut x),
+                    opts,
+                    Executor::Seq,
+                    MemStack::new(&mut empty),
+                )
+                .unwrap_err(),
+            SolveError::InvalidOption {
+                name: "backward_tol",
+                requirement: "finite and nonnegative",
+            }
+        );
+    }
+}
+
+#[test]
+fn dense_transpose_solves_and_schur_eigenvalues() {
+    use gemmstone_dense::{ConjTrans, Lu, PivotedLdlt, Schur, Side, VectorView};
+
+    let a = MatrixView::from_row_major(&[2.0_f64, 3.0, 0.0, 4.0], 2, 2).unwrap();
+    let lu = Lu::new(a).unwrap();
+    // A^T = [[2, 0], [3, 4]], A^T * [1, 2]^T = [2, 11]^T
+    let x = lu
+        .solve_vec_trans(ConjTrans::Trans, VectorView::from_slice(&[2.0, 11.0]))
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-13 && (x[1] - 2.0).abs() < 1e-13);
+
+    let xm = lu
+        .solve_trans(
+            ConjTrans::Trans,
+            MatrixView::from_row_major(&[2.0, 4.0, 11.0, 14.0], 2, 2).unwrap(),
+        )
+        .unwrap();
+    assert!((xm[(0, 0)] - 1.0).abs() < 1e-13 && (xm[(1, 0)] - 2.0).abs() < 1e-13);
+    assert!((xm[(0, 1)] - 2.0).abs() < 1e-13 && (xm[(1, 1)] - 2.0).abs() < 1e-13);
+
+    let s = MatrixView::from_row_major(&[2.0_f64, 0.0, 0.0, -4.0], 2, 2).unwrap();
+    let ldlt = PivotedLdlt::new(s, Side::Lower).unwrap();
+    let xl = ldlt.solve_vec(VectorView::from_slice(&[6.0, 8.0])).unwrap();
+    assert!((xl[0] - 3.0).abs() < 1e-13 && (xl[1] + 2.0).abs() < 1e-13);
+
+    let schur = Schur::new(a).unwrap();
+    let eigs = schur.eigenvalues();
+    assert_eq!(eigs, schur.complex_eigenvalues());
+    assert_eq!(eigs.len(), 2);
+}

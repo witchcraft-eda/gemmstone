@@ -302,6 +302,14 @@ impl PivotedLdlt {
         crate::owned::solve(self, rhs)
     }
 
+    /// Solve for a single right-hand side vector and return the owned solution column.
+    pub fn solve_vec(
+        &self,
+        rhs: crate::VectorView<'_, f64>,
+    ) -> Result<crate::Col<f64>, SolveError> {
+        crate::owned::solve_vec(self, rhs)
+    }
+
     /// Overwrite each column of `rhs` with its solution, reusing the factors.
     pub fn solve_in_place(&self, rhs: MatrixViewMut<'_, f64>) -> Result<(), SolveError> {
         self.solve_columns(rhs, Executor::Seq)

@@ -89,8 +89,9 @@ impl<T: KernelScalar> Lu<T> {
         pivots_req.and(trsm_req.or(gemm_req))
     }
 
-    /// Scratch memory required for [`Lu::solve_in_place`] with `nrhs` right-hand side columns.
-    pub fn solve_scratch_req(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
+    /// Scratch memory required for [`Lu::solve_in_place`] with dimension `n` and `nrhs`
+    /// right-hand side columns before a factor has been constructed.
+    pub fn solve_scratch_req_for(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
         if n == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
@@ -101,6 +102,12 @@ impl<T: KernelScalar> Lu<T> {
         let trsm_batch = trsm_scratch_req::<T>(OpSide::Left, n, nrhs, exec);
         let trsm_col = trsm_scratch_req::<T>(OpSide::Left, n, 1, exec);
         orig_req.and(work_req.and(trsm_batch).or(col_req.and(trsm_col)))
+    }
+
+    /// Scratch memory required for solving `nrhs` right-hand side columns with this factor.
+    #[inline]
+    pub fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        Self::solve_scratch_req_for(self.nrows(), nrhs, exec)
     }
 
     /// Compute an owned factor with a named scaling and pivot policy.
@@ -256,8 +263,7 @@ impl<T: KernelScalar> Lu<T> {
         exec.check_cancelled()?;
         crate::owned::check_rhs(self.nrows(), rhs.shape())?;
         let mut scratch = scratch.into();
-        let stack =
-            scratch.try_as_stack(Self::solve_scratch_req(self.nrows(), rhs.ncols(), exec))?;
+        let stack = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
         solve_validated(
             self.factors.view(),
             &self.row_perm,
@@ -291,9 +297,27 @@ impl<T: KernelScalar> Lu<T> {
         crate::owned::solve(self, rhs)
     }
 
+    /// Solve `op(A) * X = rhs` and return the owned `n × nrhs` solution matrix.
+    pub fn solve_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: MatrixView<'_, T>,
+    ) -> Result<Mat<T>, SolveError> {
+        crate::owned::solve_trans(self, mode, rhs)
+    }
+
     /// Solve `A * x = rhs` and return the owned length-`n` solution column vector.
     pub fn solve_vec(&self, rhs: VectorView<'_, T>) -> Result<Col<T>, SolveError> {
         crate::owned::solve_vec(self, rhs)
+    }
+
+    /// Solve `op(A) * x = rhs` and return the owned length-`n` solution column vector.
+    pub fn solve_vec_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: VectorView<'_, T>,
+    ) -> Result<Col<T>, SolveError> {
+        crate::owned::solve_vec_trans(self, mode, rhs)
     }
 
     /// Compute `det(A)` from the LU factors, row permutation parity, and optional Ruiz
@@ -377,7 +401,7 @@ fn permutation_is_odd(perm: &[usize]) -> bool {
 
 /// Solve `op(A) * X = B` from caller-owned factors. The row permutation must be
 /// a bijection of `0..n` and both scale vectors must contain n positive finite entries.
-/// Uses the same workspace as [`Lu::solve_scratch_req`].
+/// Uses the same workspace as [`Lu::solve_scratch_req_for`].
 pub fn solve_with_factors_in_place<T: KernelScalar>(
     factors: MatrixView<'_, T>,
     row_perm: &[usize],
@@ -413,7 +437,7 @@ pub fn solve_with_factors_in_place<T: KernelScalar>(
     }
     crate::owned::check_rhs(n, rhs.shape())?;
     let mut scratch = gemmstone_core::Scratch::Fixed(stack);
-    let stack = scratch.try_as_stack(Lu::<T>::solve_scratch_req(
+    let stack = scratch.try_as_stack(Lu::<T>::solve_scratch_req_for(
         factors.nrows(),
         rhs.ncols(),
         exec,
@@ -1080,7 +1104,7 @@ impl<T: KernelScalar> gemmstone_core::Factorization<T> for Lu<T> {
         self.nrows()
     }
     fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
-        Self::solve_scratch_req(self.nrows(), nrhs, exec)
+        Self::solve_scratch_req_for(self.nrows(), nrhs, exec)
     }
     fn solve_with_scratch(
         &self,

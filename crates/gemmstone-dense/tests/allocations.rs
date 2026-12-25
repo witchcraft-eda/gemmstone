@@ -101,24 +101,28 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
     let a_c = complex_hpd(n);
 
     let req = Lu::<f64>::factor_scratch_req(n, Executor::Seq)
-        .or(Lu::<f64>::solve_scratch_req(n, 2, Executor::Seq))
+        .or(Lu::<f64>::solve_scratch_req_for(n, 2, Executor::Seq))
         .or(Lu::<f64>::refine_scratch_req(n, Executor::Seq))
         .or(Lu::<f64>::rcond_scratch_req(n, Executor::Seq))
         .or(Cholesky::<f64>::factor_scratch_req(n, Executor::Seq))
-        .or(Cholesky::<f64>::solve_scratch_req(n, 2, Executor::Seq))
+        .or(Cholesky::<f64>::solve_scratch_req_for(n, 2, Executor::Seq))
         .or(Cholesky::<f64>::rcond_scratch_req(n, Executor::Seq))
         .or(Qr::<f64>::factor_scratch_req(n, n, Executor::Seq))
         .or(Qr::<f64>::solve_scratch_req(n, n, 2, Executor::Seq))
         .or(ColPivQr::<f64>::factor_scratch_req(n, n, Executor::Seq))
         .or(ColPivQr::<f64>::solve_scratch_req(n, n, 2, Executor::Seq))
         .or(Lu::<Complex<f64>>::factor_scratch_req(n, Executor::Seq))
-        .or(Lu::<Complex<f64>>::solve_scratch_req(n, 2, Executor::Seq))
+        .or(Lu::<Complex<f64>>::solve_scratch_req_for(
+            n,
+            2,
+            Executor::Seq,
+        ))
         .or(Lu::<Complex<f64>>::rcond_scratch_req(n, Executor::Seq))
         .or(Cholesky::<Complex<f64>>::factor_scratch_req(
             n,
             Executor::Seq,
         ))
-        .or(Cholesky::<Complex<f64>>::solve_scratch_req(
+        .or(Cholesky::<Complex<f64>>::solve_scratch_req_for(
             n,
             2,
             Executor::Seq,
@@ -394,7 +398,7 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
                 .factor(a.view(), (Executor::Seq, MemStack::new(&mut buf)))
                 .unwrap();
             cpqr_owned
-                .solve_least_squares_in_place(
+                .solve_least_squares_into(
                     b_orig.view(),
                     sol_cpqr.view_mut(),
                     None,
@@ -424,7 +428,7 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
             .unwrap();
 
             svd_owned
-                .solve_min_norm_in_place(
+                .solve_min_norm_into(
                     b_orig.view(),
                     sol_cpqr.view_mut(),
                     None,

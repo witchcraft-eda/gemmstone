@@ -16,9 +16,18 @@ pub fn check_rhs(rows: usize, actual: (usize, usize)) -> Result<(), SolveError> 
     Ok(())
 }
 
-/// Copy the right-hand sides and solve using a temporary, growable workspace.
+/// Copy the right-hand sides and solve `A * X = rhs` using a temporary, growable workspace.
 pub fn solve<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
+    rhs: MatrixView<'_, T>,
+) -> Result<Mat<T>, SolveError> {
+    solve_trans(factor, ConjTrans::NoTrans, rhs)
+}
+
+/// Copy the right-hand sides and solve `op(A) * X = rhs` using a temporary, growable workspace.
+pub fn solve_trans<T: KernelScalar>(
+    factor: &(impl Factorization<T> + ?Sized),
+    mode: ConjTrans,
     rhs: MatrixView<'_, T>,
 ) -> Result<Mat<T>, SolveError> {
     check_rhs(factor.dim(), rhs.shape())?;
@@ -29,7 +38,7 @@ pub fn solve<T: KernelScalar>(
 
     factor.solve_with_scratch(
         out.view_mut(),
-        ConjTrans::NoTrans,
+        mode,
         Executor::Seq,
         (&mut MemBuffer::new(StackReq::EMPTY)).into(),
     )?;
@@ -37,9 +46,18 @@ pub fn solve<T: KernelScalar>(
     Ok(out)
 }
 
-/// Copy a strided right-hand side and solve using a temporary, growable workspace.
+/// Copy a strided right-hand side and solve `A * x = rhs` using a temporary, growable workspace.
 pub fn solve_vec<T: KernelScalar>(
     factor: &(impl Factorization<T> + ?Sized),
+    rhs: VectorView<'_, T>,
+) -> Result<Col<T>, SolveError> {
+    solve_vec_trans(factor, ConjTrans::NoTrans, rhs)
+}
+
+/// Copy a strided right-hand side and solve `op(A) * x = rhs` using a temporary, growable workspace.
+pub fn solve_vec_trans<T: KernelScalar>(
+    factor: &(impl Factorization<T> + ?Sized),
+    mode: ConjTrans,
     rhs: VectorView<'_, T>,
 ) -> Result<Col<T>, SolveError> {
     check_rhs(factor.dim(), (rhs.len(), 1))?;
@@ -47,7 +65,7 @@ pub fn solve_vec<T: KernelScalar>(
 
     factor.solve_vec_with_scratch(
         out.view_mut(),
-        ConjTrans::NoTrans,
+        mode,
         Executor::Seq,
         (&mut MemBuffer::new(StackReq::EMPTY)).into(),
     )?;

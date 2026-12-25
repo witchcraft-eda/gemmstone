@@ -157,7 +157,7 @@ fn check_col_piv_qr_all_aspects<T: TestScalar>() {
             let b_empty = Mat::<T>::zeros(m, 2);
             let mut x_empty = Mat::from_fn(n, 2, |_, _| T::ONE);
             let r = qr
-                .solve_least_squares_in_place(
+                .solve_least_squares_into(
                     b_empty.view(),
                     x_empty.view_mut(),
                     None,
@@ -220,7 +220,7 @@ fn check_col_piv_qr_all_aspects<T: TestScalar>() {
         let b = Mat::from_fn(m, 3, |r, c| T::sample(r + 2, c + 7, idx + 19));
         let mut x = Mat::<T>::zeros(n, 3);
         let used_rank = qr
-            .solve_least_squares_in_place(
+            .solve_least_squares_into(
                 b.view(),
                 x.view_mut(),
                 None,
@@ -284,7 +284,7 @@ fn check_col_piv_qr_rank_deficient<T: TestScalar>() {
         let b = Mat::from_fn(m, 2, |r, c| T::sample(r + 3, c + 9, 29));
         let mut x = Mat::<T>::zeros(n, 2);
         let used_rank = qr
-            .solve_least_squares_in_place(
+            .solve_least_squares_into(
                 b.view(),
                 x.view_mut(),
                 Some(rtol),
@@ -423,7 +423,7 @@ fn exact_rcond_1_via_lu<T: TestScalar>(a: MatrixView<'_, T>) -> T::Real {
         return T::Real::ZERO;
     }
     let mut buf = MemBuffer::new(
-        Lu::<T>::factor_scratch_req(n, Executor::Seq).or(Lu::<T>::solve_scratch_req(
+        Lu::<T>::factor_scratch_req(n, Executor::Seq).or(Lu::<T>::solve_scratch_req_for(
             n,
             n,
             Executor::Seq,
@@ -639,7 +639,7 @@ fn hager_higham_rcond_1_accuracy_solve_budget_and_edge_cases() {
         let mut sbuf = MemBuffer::new(Lu::<Complex<f64>>::factor_scratch_req(n, Executor::Seq).or(
             rcond_estimate_scratch_req::<Complex<f64>>(
                 n,
-                Lu::<Complex<f64>>::solve_scratch_req(n, 1, Executor::Seq),
+                Lu::<Complex<f64>>::solve_scratch_req_for(n, 1, Executor::Seq),
             ),
         ));
         let lu = Lu::factor_with_scratch(

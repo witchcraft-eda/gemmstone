@@ -35,9 +35,16 @@ impl<T: KernelScalar> Cholesky<T> {
         gemmstone_kernels::potrf::factor_scratch_req::<T>(n, exec)
     }
 
-    /// Scratch memory required for [`Cholesky::solve_in_place`].
-    pub fn solve_scratch_req(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
+    /// Scratch memory required for [`Cholesky::solve_in_place`] with dimension `n` and `nrhs`
+    /// right-hand side columns before a factor has been constructed.
+    pub fn solve_scratch_req_for(n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
         gemmstone_kernels::potrf::solve_scratch_req::<T>(n, nrhs, exec)
+    }
+
+    /// Scratch memory required for solving `nrhs` right-hand side columns with this factor.
+    #[inline]
+    pub fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
+        Self::solve_scratch_req_for(self.nrows(), nrhs, exec)
     }
 
     /// Factorize the selected triangle (`side`) of `mat` into an owned [`Cholesky<T>`].
@@ -128,8 +135,7 @@ impl<T: KernelScalar> Cholesky<T> {
         exec.check_cancelled()?;
         crate::owned::check_rhs(self.nrows(), rhs.shape())?;
         let mut scratch = scratch.into();
-        let stack =
-            scratch.try_as_stack(Self::solve_scratch_req(self.nrows(), rhs.ncols(), exec))?;
+        let stack = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
         solve_with_cholesky_in_place(self.factors.view(), self.side, rhs, exec, stack)
     }
 
@@ -252,7 +258,7 @@ impl<T: KernelScalar> gemmstone_core::Factorization<T> for Cholesky<T> {
         self.nrows()
     }
     fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
-        Self::solve_scratch_req(self.nrows(), nrhs, exec)
+        Self::solve_scratch_req_for(self.nrows(), nrhs, exec)
     }
     fn solve_with_scratch(
         &self,

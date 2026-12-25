@@ -340,7 +340,7 @@ unsafe fn getrs_impl<T: KernelScalar>(
         _ => unreachable!(),
     };
     let res = with_executor(|exec| {
-        let mut buf = MemBuffer::new(Lu::<T>::solve_scratch_req(nu, nrhsu, exec));
+        let mut buf = MemBuffer::new(Lu::<T>::solve_scratch_req_for(nu, nrhsu, exec));
         solve_with_factors_in_place(a, &row_perm, None, b, ctrans, exec, MemStack::new(&mut buf))
     });
     if let Err(e) = res {
@@ -460,7 +460,7 @@ unsafe fn gecon_impl<T: KernelScalar>(
     let a = unsafe { col_major_view(a_ptr, nu, nu, lda as usize) };
     let id_perm: Vec<usize> = (0..nu).collect();
     let res = with_executor(|exec| {
-        let solve_req = Lu::<T>::solve_scratch_req(nu, 1, exec);
+        let solve_req = Lu::<T>::solve_scratch_req_for(nu, 1, exec);
         let req = rcond_estimate_scratch_req::<T>(nu, solve_req);
         let mut buf = MemBuffer::new(req);
         estimate_rcond_1_with(nu, anorm, MemStack::new(&mut buf), |tr, v, st| {
@@ -747,7 +747,7 @@ unsafe fn potrs_impl<T: KernelScalar>(
     let a = unsafe { col_major_view(a_ptr, nu, nu, lda as usize) };
     let b = unsafe { col_major_view_mut(b_ptr, nu, nrhsu, ldb as usize) };
     let res = with_executor(|exec| {
-        let mut buf = MemBuffer::new(Cholesky::<T>::solve_scratch_req(nu, nrhsu, exec));
+        let mut buf = MemBuffer::new(Cholesky::<T>::solve_scratch_req_for(nu, nrhsu, exec));
         solve_with_cholesky_in_place(a, side, b, exec, MemStack::new(&mut buf))
     });
     if let Err(e) = res {
@@ -859,7 +859,7 @@ unsafe fn pocon_impl<T: KernelScalar>(
     let nu = n as usize;
     let a = unsafe { col_major_view(a_ptr, nu, nu, lda as usize) };
     let res = with_executor(|exec| {
-        let solve_req = Cholesky::<T>::solve_scratch_req(nu, 1, exec);
+        let solve_req = Cholesky::<T>::solve_scratch_req_for(nu, 1, exec);
         let req = rcond_estimate_scratch_req::<T>(nu, solve_req);
         let mut buf = MemBuffer::new(req);
         estimate_rcond_1_with(nu, anorm, MemStack::new(&mut buf), |_tr, v, st| {

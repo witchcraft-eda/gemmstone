@@ -17,7 +17,7 @@ impl<T: KernelScalar> Lu<T> {
     pub fn refine_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
         let res_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
         let cand_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
-        let solve_req = Self::solve_scratch_req(n, 1, exec);
+        let solve_req = Self::solve_scratch_req_for(n, 1, exec);
         res_req.and(cand_req).and(solve_req)
     }
 

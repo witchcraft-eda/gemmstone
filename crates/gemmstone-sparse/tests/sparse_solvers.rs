@@ -247,7 +247,11 @@ macro_rules! sparse_field_suite {
                     .factor_scratch_req::<$ty>(Executor::Seq)
                     .or(sym.solve_scratch_req::<$ty>(nrhs, Executor::Seq))
                     .or(DenseLu::<$ty>::factor_scratch_req(n, Executor::Seq))
-                    .or(DenseLu::<$ty>::solve_scratch_req(n, nrhs, Executor::Seq));
+                    .or(DenseLu::<$ty>::solve_scratch_req_for(
+                        n,
+                        nrhs,
+                        Executor::Seq,
+                    ));
                 let mut buf = MemBuffer::new(req);
 
                 let num = SparseLu::factor(

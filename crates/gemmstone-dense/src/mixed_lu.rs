@@ -74,13 +74,13 @@ impl MixedLuOptions {
                 });
             }
         }
-        if let Some(tol) = self.backward_tol {
-            if !tol.is_finite() {
-                return Err(SolveError::NonFinite);
-            }
-            if tol < 0.0 {
-                return Err(SolveError::OutOfRange);
-            }
+        if let Some(tol) = self.backward_tol
+            && (!tol.is_finite() || tol < 0.0)
+        {
+            return Err(SolveError::InvalidOption {
+                name: "backward_tol",
+                requirement: "finite and nonnegative",
+            });
         }
         Ok(self.backward_tol.unwrap_or(64.0 * n as f64 * f64::EPSILON))
     }
@@ -467,7 +467,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
 
     fn fallback_req(n: usize, exec: Executor<'_>) -> StackReq {
         Lu::<T>::factor_scratch_req(n, exec)
-            .or(Lu::<T>::solve_scratch_req(n, 1, exec))
+            .or(Lu::<T>::solve_scratch_req_for(n, 1, exec))
             .or(Lu::<T>::refine_scratch_req(n, exec))
     }
 
@@ -477,7 +477,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         if n == 0 {
             return StackReq::EMPTY;
         }
-        let lu32_solve_req = Lu::<T::Inner>::solve_scratch_req(n, 1, exec);
+        let lu32_solve_req = Lu::<T::Inner>::solve_scratch_req_for(n, 1, exec);
         let v = StackReq::new_aligned::<T>(n, LANE_ALIGN);
         let ir_req = v
             .and(v)

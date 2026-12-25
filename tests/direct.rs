@@ -77,7 +77,7 @@ fn prepared_solves_check_storage_before_modifying_the_destination() {
     assert_eq!(output, [3., 2.]);
     let (mut ws, mut ctx) = solver.into_parts();
     let factor = ws.factor(a.view(), &mut ctx).unwrap();
-    let req = Factorization::solve_scratch_req(factor, 1, Seq);
+    let req = factor.solve_scratch_req(1, Seq);
     let mut solve = gemmstone::SolveWorkspace::prepared(Seq, req).unwrap();
     solve.solve_into(factor, &[2., 4.], &mut output).unwrap();
     assert_eq!(output, [1., 1.]);
@@ -89,4 +89,23 @@ fn prepared_solves_check_storage_before_modifying_the_destination() {
         ));
         assert_eq!(output, [1., 1.]);
     }
+
+    // Verify sparse transpose convenience solves match A^T * x = b.
+    let mut coo = Coo::<f64, u32>::new(2, 2);
+    coo.push(0, 0, 2.0);
+    coo.push(0, 1, 3.0);
+    coo.push(1, 1, 4.0);
+    let (sp, _) = coo.compile_csc().unwrap();
+    let slu = gemmstone::SparseLu::new(sp.as_view()).unwrap();
+    let x = slu
+        .solve_vec_trans(
+            ConjTrans::Trans,
+            gemmstone::VectorView::from_slice(&[2.0, 11.0]),
+        )
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-13 && (x[1] - 2.0).abs() < 1e-13);
+    let xm = slu
+        .solve_trans(ConjTrans::Trans, mat![[2.0], [11.0]].view())
+        .unwrap();
+    assert!((xm[(0, 0)] - 1.0).abs() < 1e-13 && (xm[(1, 0)] - 2.0).abs() < 1e-13);
 }

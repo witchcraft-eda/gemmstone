@@ -330,7 +330,7 @@ macro_rules! field_suite {
                     });
 
                     let req = Lu::<$ty>::factor_scratch_req(n, Executor::Seq)
-                        .or(Lu::<$ty>::solve_scratch_req(n, nrhs, Executor::Seq))
+                        .or(Lu::<$ty>::solve_scratch_req_for(n, nrhs, Executor::Seq))
                         .or(gemm_scratch_req::<$ty>(n, n, nrhs, Executor::Seq));
                     let mut buf = MemBuffer::new(req);
 
@@ -414,7 +414,11 @@ macro_rules! field_suite {
                     });
                     let mut b = Mat::<$ty>::zeros(n, nrhs);
                     let req = Cholesky::<$ty>::factor_scratch_req(n, Executor::Seq)
-                        .or(Cholesky::<$ty>::solve_scratch_req(n, nrhs, Executor::Seq))
+                        .or(Cholesky::<$ty>::solve_scratch_req_for(
+                            n,
+                            nrhs,
+                            Executor::Seq,
+                        ))
                         .or(gemm_scratch_req::<$ty>(n, n, nrhs, Executor::Seq));
                     let mut buf = MemBuffer::new(req);
                     gemm(
@@ -697,9 +701,9 @@ macro_rules! field_suite {
                 let x_true = Mat::from_fn(n, 2, |r, c| deterministic_val::<$ty>(r * 11 + c * 5));
                 let mut b = Mat::<$ty>::zeros(n, 2);
                 let req = Lu::<$ty>::factor_scratch_req(n, Executor::Seq)
-                    .or(Lu::<$ty>::solve_scratch_req(n, 2, Executor::Seq))
+                    .or(Lu::<$ty>::solve_scratch_req_for(n, 2, Executor::Seq))
                     .or(Cholesky::<$ty>::factor_scratch_req(n, Executor::Seq))
-                    .or(Cholesky::<$ty>::solve_scratch_req(n, 2, Executor::Seq))
+                    .or(Cholesky::<$ty>::solve_scratch_req_for(n, 2, Executor::Seq))
                     .or(Qr::<$ty>::factor_scratch_req(n, n, Executor::Seq))
                     .or(Qr::<$ty>::solve_scratch_req(n, n, 2, Executor::Seq))
                     .or(gemm_scratch_req::<$ty>(n, n, 2, Executor::Seq));
@@ -907,11 +911,10 @@ macro_rules! solver_range_suite {
                 )
                 .unwrap();
                 let rhs_vals = [large, u, 2.0 * u];
-                let mut buf =
-                    MemBuffer::new(
-                        Lu::<$f>::factor_scratch_req(3, Executor::Seq)
-                            .or(Lu::<$f>::solve_scratch_req(3, 1, Executor::Seq)),
-                    );
+                let mut buf = MemBuffer::new(
+                    Lu::<$f>::factor_scratch_req(3, Executor::Seq)
+                        .or(Lu::<$f>::solve_scratch_req_for(3, 1, Executor::Seq)),
+                );
                 let lu = Lu::factor_with_scratch(
                     a.view(),
                     gemmstone_dense::LuOptions::default(),
@@ -1018,11 +1021,10 @@ macro_rules! solver_range_suite {
 
             #[test]
             fn singular_nonfinite_and_normalized_rhs_retry() {
-                let mut buf =
-                    MemBuffer::new(
-                        Lu::<$f>::factor_scratch_req(2, Executor::Seq)
-                            .or(Lu::<$f>::solve_scratch_req(2, 1, Executor::Seq)),
-                    );
+                let mut buf = MemBuffer::new(
+                    Lu::<$f>::factor_scratch_req(2, Executor::Seq)
+                        .or(Lu::<$f>::solve_scratch_req_for(2, 1, Executor::Seq)),
+                );
 
                 // Singular matrix
                 let sing = Mat::from_row_major_vec(2, 2, vec![1.0 as $f, 2.0, 2.0, 4.0]).unwrap();
@@ -1107,7 +1109,7 @@ fn iterative_refinement_improves_ill_conditioned_system() {
     }
 
     let req = Lu::<f32>::factor_scratch_req(n, Executor::Seq)
-        .or(Lu::<f32>::solve_scratch_req(n, 1, Executor::Seq))
+        .or(Lu::<f32>::solve_scratch_req_for(n, 1, Executor::Seq))
         .or(Lu::<f32>::refine_scratch_req(n, Executor::Seq));
     let mut buf = MemBuffer::new(req);
 
@@ -1161,7 +1163,7 @@ fn iterative_refinement_improves_ill_conditioned_system() {
         }
     }
     let req64 = Lu::<f64>::factor_scratch_req(n64, Executor::Seq)
-        .or(Lu::<f64>::solve_scratch_req(n64, 1, Executor::Seq))
+        .or(Lu::<f64>::solve_scratch_req_for(n64, 1, Executor::Seq))
         .or(Lu::<f64>::refine_scratch_req(n64, Executor::Seq));
     let mut buf64 = MemBuffer::new(req64);
     let lu64 = Lu::factor_with_scratch(
@@ -1206,9 +1208,9 @@ fn parallel_thread_pool_blocked_lu_cholesky_qr() {
     let mut b = Mat::<f64>::zeros(n, 4);
 
     let req = Lu::<f64>::factor_scratch_req(n, exec)
-        .or(Lu::<f64>::solve_scratch_req(n, 4, exec))
+        .or(Lu::<f64>::solve_scratch_req_for(n, 4, exec))
         .or(Cholesky::<f64>::factor_scratch_req(n, exec))
-        .or(Cholesky::<f64>::solve_scratch_req(n, 4, exec))
+        .or(Cholesky::<f64>::solve_scratch_req_for(n, 4, exec))
         .or(Qr::<f64>::factor_scratch_req(n, n, exec))
         .or(Qr::<f64>::solve_scratch_req(n, n, 4, exec))
         .or(gemm_scratch_req::<f64>(n, n, 4, exec));
@@ -1259,9 +1261,9 @@ fn parallel_thread_pool_blocked_lu_cholesky_qr() {
 fn extreme_scaling_recovery_overflow_underflow_and_non_hermitian_cholesky() {
     let mut buf = MemBuffer::new(
         Lu::<f64>::factor_scratch_req(2, Executor::Seq)
-            .or(Lu::<f64>::solve_scratch_req(2, 1, Executor::Seq))
+            .or(Lu::<f64>::solve_scratch_req_for(2, 1, Executor::Seq))
             .or(Lu::<f32>::factor_scratch_req(2, Executor::Seq))
-            .or(Lu::<f32>::solve_scratch_req(2, 1, Executor::Seq)),
+            .or(Lu::<f32>::solve_scratch_req_for(2, 1, Executor::Seq)),
     );
 
     // 1. Recover representable solution after RHS equilibration underflow (f64 & f32).
@@ -1739,9 +1741,9 @@ fn extreme_off_diagonal_underflow_equilibration_lu_and_cholesky_succeed() {
     let a = Mat::from_row_major_vec(2, 2, vec![1e200_f64, 1e-200, 1e-200, 1e200]).unwrap();
     let mut buf = MemBuffer::new(
         Lu::<f64>::factor_scratch_req(2, Executor::Seq)
-            .or(Lu::<f64>::solve_scratch_req(2, 1, Executor::Seq))
+            .or(Lu::<f64>::solve_scratch_req_for(2, 1, Executor::Seq))
             .or(Cholesky::<f64>::factor_scratch_req(2, Executor::Seq))
-            .or(Cholesky::<f64>::solve_scratch_req(2, 1, Executor::Seq)),
+            .or(Cholesky::<f64>::solve_scratch_req_for(2, 1, Executor::Seq)),
     );
     let lu = Lu::factor_with_scratch(
         a.view(),
@@ -1809,10 +1811,9 @@ fn blocked_complex_hpd_ill_conditioned_cholesky_and_non_hermitian_rejection() {
         }
     }
 
-    let req =
-        Cholesky::<Complex<f64>>::factor_scratch_req(n, Executor::Seq).or(
-            Cholesky::<Complex<f64>>::solve_scratch_req(n, 2, Executor::Seq),
-        );
+    let req = Cholesky::<Complex<f64>>::factor_scratch_req(n, Executor::Seq).or(
+        Cholesky::<Complex<f64>>::solve_scratch_req_for(n, 2, Executor::Seq),
+    );
     let mut buf = MemBuffer::new(req);
 
     for side in [Side::Lower, Side::Upper] {
@@ -1997,7 +1998,11 @@ fn real_schur_standardizes_near_coincident_real_2x2_and_trans_refinement() {
         .map(|i| Complex::from_cartesian((i + 1) as f32, -0.5 * (i as f32)))
         .collect();
     let req = Lu::<Complex<f32>>::factor_scratch_req(n, Executor::Seq)
-        .or(Lu::<Complex<f32>>::solve_scratch_req(n, 1, Executor::Seq))
+        .or(Lu::<Complex<f32>>::solve_scratch_req_for(
+            n,
+            1,
+            Executor::Seq,
+        ))
         .or(Lu::<Complex<f32>>::refine_scratch_req(n, Executor::Seq));
     let mut rbuf = MemBuffer::new(req);
     let lu = Lu::factor_with_scratch(
@@ -2055,7 +2060,7 @@ fn damped_ruiz_sweep0_and_qr_trsm_nonfinite_validation() {
         Mat::from_row_major_vec(2, 2, vec![1.0e-220_f64, 1.0e110, 1.0e-110, 2.0e220]).unwrap();
     let mut buf = MemBuffer::new(
         Lu::<f64>::factor_scratch_req(2, Executor::Seq)
-            .or(Lu::<f64>::solve_scratch_req(2, 1, Executor::Seq))
+            .or(Lu::<f64>::solve_scratch_req_for(2, 1, Executor::Seq))
             .or(Qr::<f64>::factor_scratch_req(3, 2, Executor::Seq))
             .or(Qr::<f64>::solve_scratch_req(3, 2, 1, Executor::Seq))
             .or(trsm_scratch_req::<f64>(OpSide::Left, 3, 1, Executor::Seq)),

@@ -20,7 +20,7 @@
 //! let a = mat![[2.0_f64, 0.0], [0.0, 4.0]];
 //! let mut rhs = mat![[2.0], [8.0]];
 //! let req = Lu::<f64>::factor_scratch_req(2, Seq)
-//!     .or(Lu::<f64>::solve_scratch_req(2, 1, Seq));
+//!     .or(Lu::<f64>::solve_scratch_req_for(2, 1, Seq));
 //! let mut ctx = SolveWorkspace::prepared(Seq, req)?;
 //! let mut ws = LuWorkspace::new();
 //! let options = LuOptions::default().equilibrate(false);

@@ -985,7 +985,7 @@ fn higham_test_matrix_toolbox_dense_suite() {
                 Ok(lu) => {
                     let mut x = b.clone();
                     let mut sbuf =
-                        MemBuffer::new(Lu::<f64>::solve_scratch_req(n, 1, Executor::Seq));
+                        MemBuffer::new(Lu::<f64>::solve_scratch_req_for(n, 1, Executor::Seq));
                     lu.solve_vec_in_place(
                         VectorViewMut::from_slice(&mut x),
                         ConjTrans::NoTrans,
@@ -1050,7 +1050,7 @@ fn higham_test_matrix_toolbox_dense_suite() {
                 Ok(chol) => {
                     let mut x = b.clone();
                     let mut sbuf =
-                        MemBuffer::new(Cholesky::<f64>::solve_scratch_req(n, 1, Executor::Seq));
+                        MemBuffer::new(Cholesky::<f64>::solve_scratch_req_for(n, 1, Executor::Seq));
                     chol.solve_vec_in_place(
                         VectorViewMut::from_slice(&mut x),
                         Executor::Seq,

@@ -112,7 +112,7 @@ fn run_col_piv_qr_least_squares() -> Result<(usize, [f64; 3]), Box<dyn std::erro
     let mut buf = MemBuffer::new(req);
     let qr = ColPivQr::factor(a.view(), Executor::Seq, MemStack::new(&mut buf))?;
     let mut sol = Mat::<f64>::zeros(n, 1);
-    let rank = qr.solve_least_squares_in_place(
+    let rank = qr.solve_least_squares_into(
         rhs.view(),
         sol.view_mut(),
         Some(1e-12),

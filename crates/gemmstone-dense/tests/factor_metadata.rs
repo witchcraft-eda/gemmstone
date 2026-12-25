@@ -4,7 +4,7 @@ use gemmstone_dense::{ConjTrans, Equilibration, Lu, Mat, SolveError, solve_with_
 fn raw_lu_solve(perm: &[usize]) {
     let factors = Mat::<f64>::identity(2);
     let mut x = [2., 3.];
-    let mut mem = MemBuffer::new(Lu::<f64>::solve_scratch_req(2, 1, Seq));
+    let mut mem = MemBuffer::new(Lu::<f64>::solve_scratch_req_for(2, 1, Seq));
     let result = solve_with_factors_in_place(
         factors.view(),
         perm,
@@ -30,7 +30,7 @@ fn lu_out_of_bounds_perm() {
 fn lu_short_equilibration() {
     let factors = Mat::<f64>::identity(2);
     let mut x = [2., 3.];
-    let mut mem = MemBuffer::new(Lu::<f64>::solve_scratch_req(2, 1, Seq));
+    let mut mem = MemBuffer::new(Lu::<f64>::solve_scratch_req_for(2, 1, Seq));
     let eq = Equilibration {
         row_scales: vec![1.],
         col_scales: vec![1.; 2],

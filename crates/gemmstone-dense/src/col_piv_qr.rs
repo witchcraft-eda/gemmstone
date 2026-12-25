@@ -90,7 +90,7 @@ impl<T: KernelScalar> ColPivQr<T> {
         }
     }
 
-    /// Scratch memory required for [`ColPivQr::solve_least_squares_in_place`] or
+    /// Scratch memory required for [`ColPivQr::solve_least_squares_into`] or
     /// [`solve_col_piv_qr_least_squares_raw`] with `nrhs` right-hand side columns.
     pub fn solve_scratch_req(m: usize, n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
         let k_max = m.min(n);
@@ -662,7 +662,7 @@ impl<T: KernelScalar> ColPivQr<T> {
     /// Truncates `R` to its leading `r × r` nonsingular block `R_{11}` (using `rtol` or
     /// [`Self::default_rtol`] when `None`), solves `R_{11} * Y_1 = (Q^H * B)[0..r, :]`,
     /// sets `Y_2 = 0` on truncated/free columns `r..n`, and scatters `X = P * [Y_1; 0]`.
-    pub fn solve_least_squares_in_place<'s>(
+    pub fn solve_least_squares_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
         sol: MatrixViewMut<'_, T>,
@@ -671,6 +671,7 @@ impl<T: KernelScalar> ColPivQr<T> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<usize, SolveError> {
         exec.check_cancelled()?;
+        crate::owned::check_rtol(rtol)?;
         crate::owned::check_least_squares(self.shape(), rhs.shape(), sol.shape())?;
 
         let mut scratch = scratch.into();
@@ -692,8 +693,8 @@ impl<T: KernelScalar> ColPivQr<T> {
         )
     }
 
-    /// Single-vector convenience wrapper around [`Self::solve_least_squares_in_place`].
-    pub fn solve_vec_least_squares_in_place<'s>(
+    /// Single-vector convenience wrapper around [`Self::solve_least_squares_into`].
+    pub fn solve_vec_least_squares_into<'s>(
         &self,
         rhs: VectorView<'_, T>,
         sol: VectorViewMut<'_, T>,
@@ -701,7 +702,7 @@ impl<T: KernelScalar> ColPivQr<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<usize, SolveError> {
-        self.solve_least_squares_in_place(rhs.as_matrix(), sol.into_matrix(), rtol, exec, scratch)
+        self.solve_least_squares_into(rhs.as_matrix(), sol.into_matrix(), rtol, exec, scratch)
     }
 
     /// Factorize `mat` (`m × n`) with internally managed scratch memory on [`Executor::Seq`].
@@ -716,7 +717,7 @@ impl<T: KernelScalar> ColPivQr<T> {
         crate::owned::check_rhs(m, rhs.shape())?;
         let mut sol = Mat::try_zeros(n, rhs.ncols())?;
 
-        self.solve_least_squares_in_place(
+        self.solve_least_squares_into(
             rhs,
             sol.view_mut(),
             None,
@@ -733,7 +734,7 @@ impl<T: KernelScalar> ColPivQr<T> {
         crate::owned::check_rhs(m, (rhs.len(), 1))?;
         let mut sol = Col::try_zeros(n)?;
 
-        self.solve_vec_least_squares_in_place(
+        self.solve_vec_least_squares_into(
             rhs,
             sol.view_mut(),
             None,
@@ -758,6 +759,7 @@ pub fn solve_col_piv_qr_least_squares_raw<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<usize, SolveError> {
     exec.check_cancelled()?;
+    crate::owned::check_rtol(rtol)?;
     crate::owned::check_least_squares(factors.shape(), rhs.shape(), sol.shape())?;
 
     let mut scratch = gemmstone_core::Scratch::Fixed(stack);
@@ -824,11 +826,7 @@ fn solve_validated<T: KernelScalar>(
     let nrhs = rhs.ncols();
 
     crate::owned::check_finite(rhs)?;
-    if let Some(tol) = rtol
-        && !tol.is_finite()
-    {
-        return Err(SolveError::NonFinite);
-    }
+    crate::owned::check_rtol(rtol)?;
 
     let eff_rtol = rtol.unwrap_or_else(|| {
         let dim = m.max(n).max(1);

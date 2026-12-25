@@ -104,7 +104,7 @@ fn facade_dense_lu_solve() {
     use gemmstone::dense::{Lu, Mat};
     let a = Mat::from_row_major_vec(2, 2, vec![4.0_f64, 1.0, 2.0, 3.0]).unwrap();
     let mut buf = MemBuffer::new(
-        Lu::<f64>::factor_scratch_req(2, Executor::Seq).or(Lu::<f64>::solve_scratch_req(
+        Lu::<f64>::factor_scratch_req(2, Executor::Seq).or(Lu::<f64>::solve_scratch_req_for(
             2,
             1,
             Executor::Seq,
@@ -327,7 +327,7 @@ fn batched_multi_rhs_sparse_and_dense_solves_match_single_vector_bit_identically
         }
     });
     let mut dbuf = MemBuffer::new(
-        Lu::<f64>::factor_scratch_req(dn, Executor::Seq).or(Lu::<f64>::solve_scratch_req(
+        Lu::<f64>::factor_scratch_req(dn, Executor::Seq).or(Lu::<f64>::solve_scratch_req_for(
             dn,
             dnrhs,
             Executor::Seq,
@@ -427,7 +427,7 @@ fn facade_reexports_dense_and_sparse_numerics_cleanly() {
     assert_eq!(cpqr.numerical_rank(1e-12), 2);
     let rhs = Mat::from_row_major_vec(3, 1, vec![5.0, 4.0, 6.0]).unwrap();
     let mut sol = Mat::<f64>::zeros(2, 1);
-    cpqr.solve_least_squares_in_place(
+    cpqr.solve_least_squares_into(
         rhs.view(),
         sol.view_mut(),
         None,

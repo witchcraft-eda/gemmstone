@@ -254,7 +254,7 @@ impl<T: KernelScalar> Svd<T> {
         }
     }
 
-    /// Scratch memory required for [`Svd::solve_min_norm_in_place`] with `nrhs` right-hand side columns.
+    /// Scratch memory required for [`Svd::solve_min_norm_into`] with `nrhs` right-hand side columns.
     pub fn solve_scratch_req(m: usize, n: usize, nrhs: usize, _exec: Executor<'_>) -> StackReq {
         let k = m.min(n);
         if k == 0 || nrhs == 0 {
@@ -469,7 +469,7 @@ impl<T: KernelScalar> Svd<T> {
     /// effective numerical rank `r` retained at threshold `rtol` (or [`SingularValues::default_rtol`]).
     ///
     /// Requires singular vectors ([`SvdJob::Thin`] or [`SvdJob::Full`]).
-    pub fn solve_min_norm_in_place<'s>(
+    pub fn solve_min_norm_into<'s>(
         &self,
         rhs: MatrixView<'_, T>,
         mut sol: MatrixViewMut<'_, T>,
@@ -478,6 +478,7 @@ impl<T: KernelScalar> Svd<T> {
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<usize, SolveError> {
         exec.check_cancelled()?;
+        crate::owned::check_rtol(rtol)?;
         crate::owned::check_least_squares((self.nrows, self.ncols), rhs.shape(), sol.shape())?;
 
         let mut scratch = scratch.into();
@@ -492,11 +493,6 @@ impl<T: KernelScalar> Svd<T> {
         let nrhs = rhs.ncols();
 
         crate::owned::check_finite(rhs)?;
-        if let Some(tol) = rtol
-            && !tol.is_finite()
-        {
-            return Err(SolveError::NonFinite);
-        }
 
         let eff_rtol = rtol.unwrap_or_else(|| self.default_rtol());
         let rank = self.numerical_rank(eff_rtol);
@@ -559,10 +555,11 @@ impl<T: KernelScalar> Svd<T> {
         rhs: MatrixView<'_, T>,
         rtol: Option<T::Real>,
     ) -> Result<Mat<T>, SolveError> {
+        crate::owned::check_rtol(rtol)?;
         crate::owned::check_rhs(self.nrows, rhs.shape())?;
         let mut sol = Mat::try_zeros(self.ncols, rhs.ncols())?;
 
-        self.solve_min_norm_in_place(
+        self.solve_min_norm_into(
             rhs,
             sol.view_mut(),
             rtol,
@@ -572,8 +569,8 @@ impl<T: KernelScalar> Svd<T> {
         Ok(sol)
     }
 
-    /// Single-vector convenience wrapper around [`Self::solve_min_norm_in_place`].
-    pub fn solve_vec_min_norm_in_place<'s>(
+    /// Single-vector convenience wrapper around [`Self::solve_min_norm_into`].
+    pub fn solve_vec_min_norm_into<'s>(
         &self,
         rhs: VectorView<'_, T>,
         sol: VectorViewMut<'_, T>,
@@ -581,7 +578,7 @@ impl<T: KernelScalar> Svd<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<usize, SolveError> {
-        self.solve_min_norm_in_place(rhs.as_matrix(), sol.into_matrix(), rtol, exec, scratch)
+        self.solve_min_norm_into(rhs.as_matrix(), sol.into_matrix(), rtol, exec, scratch)
     }
 
     /// Compute the Singular Value Decomposition of `mat` (`m × n`) with internally managed
@@ -603,7 +600,7 @@ impl<T: KernelScalar> Svd<T> {
         crate::owned::check_rhs(self.nrows, (rhs.len(), 1))?;
         let mut sol = Col::try_zeros(self.ncols)?;
 
-        self.solve_vec_min_norm_in_place(
+        self.solve_vec_min_norm_into(
             rhs,
             sol.view_mut(),
             None,

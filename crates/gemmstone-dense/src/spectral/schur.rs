@@ -273,8 +273,13 @@ impl<T: KernelScalar> Schur<T> {
     }
 
     /// Extract all `n` eigenvalues from the Schur form `T`.
-    pub fn complex_eigenvalues(&self) -> Vec<Complex<T::Real>> {
+    pub fn eigenvalues(&self) -> Vec<Complex<T::Real>> {
         self.eigenvalues_iter().collect()
+    }
+
+    /// Alias for [`Self::eigenvalues`].
+    pub fn complex_eigenvalues(&self) -> Vec<Complex<T::Real>> {
+        self.eigenvalues()
     }
 }
 

@@ -430,9 +430,9 @@ fn bench_experiment_1() -> (usize, usize) {
         // Equilibrated FP64 LU vs Mixed FP32->FP64 LU
         let (mat, rhs) = build_skewed_real_matrix(n);
         let lu64_req = Lu::<f64>::factor_scratch_req(n, Executor::Seq)
-            .or(Lu::<f64>::solve_scratch_req(n, 1, Executor::Seq));
+            .or(Lu::<f64>::solve_scratch_req_for(n, 1, Executor::Seq));
         let lu32_req = Lu::<f32>::factor_scratch_req(n, Executor::Seq)
-            .or(Lu::<f32>::solve_scratch_req(n, 1, Executor::Seq));
+            .or(Lu::<f32>::solve_scratch_req_for(n, 1, Executor::Seq));
         let mut s64 = MemBuffer::new(lu64_req);
         let mut s32 = MemBuffer::new(lu32_req);
         let mut a32_lu = vec![0.0_f32; n * n];
@@ -548,10 +548,12 @@ fn bench_experiment_1() -> (usize, usize) {
 
     for &n in &[64usize, 128, 192, 256, 384, 512, 1024] {
         let (mat, rhs) = build_skewed_complex_matrix(n);
-        let lu64_req = Lu::<Complex<f64>>::factor_scratch_req(n, Executor::Seq)
-            .or(Lu::<Complex<f64>>::solve_scratch_req(n, 1, Executor::Seq));
-        let lu32_req = Lu::<Complex<f32>>::factor_scratch_req(n, Executor::Seq)
-            .or(Lu::<Complex<f32>>::solve_scratch_req(n, 1, Executor::Seq));
+        let lu64_req = Lu::<Complex<f64>>::factor_scratch_req(n, Executor::Seq).or(
+            Lu::<Complex<f64>>::solve_scratch_req_for(n, 1, Executor::Seq),
+        );
+        let lu32_req = Lu::<Complex<f32>>::factor_scratch_req(n, Executor::Seq).or(
+            Lu::<Complex<f32>>::solve_scratch_req_for(n, 1, Executor::Seq),
+        );
         let mut s64 = MemBuffer::new(lu64_req);
         let mut s32 = MemBuffer::new(lu32_req);
         let mut a32_lu = vec![Complex::from_cartesian(0.0_f32, 0.0_f32); n * n];

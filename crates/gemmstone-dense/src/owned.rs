@@ -1,6 +1,8 @@
 //! Shared validation and fallible storage for allocating solver entry points.
-use crate::{KernelScalar, MatrixView, MemBuffer, ShapeError, SolveError, StackReq};
-pub(crate) use gemmstone_matrix::solve::{check_rhs, solve, solve_vec};
+use crate::{Float, KernelScalar, MatrixView, MemBuffer, ShapeError, SolveError, StackReq};
+pub(crate) use gemmstone_matrix::solve::{
+    check_rhs, solve, solve_trans, solve_vec, solve_vec_trans,
+};
 
 // Let the operation's checked scratch path determine the actual size.
 pub(crate) fn scratch() -> MemBuffer {
@@ -37,6 +39,18 @@ pub(crate) fn check_finite<T: KernelScalar>(rhs: MatrixView<'_, T>) -> Result<()
         }
     }
 
+    Ok(())
+}
+
+pub(crate) fn check_rtol<R: Float>(rtol: Option<R>) -> Result<(), SolveError> {
+    if let Some(tol) = rtol
+        && (!tol.is_finite() || tol < R::ZERO)
+    {
+        return Err(SolveError::InvalidOption {
+            name: "rtol",
+            requirement: "finite and nonnegative",
+        });
+    }
     Ok(())
 }
 
