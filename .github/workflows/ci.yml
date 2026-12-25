@@ -69,6 +69,9 @@ jobs:
           cargo run --example sparse_klu_refactor
           cargo run --example mixed_precision_pcg
           cargo run --example svd_qz_and_sparse_cholesky
+          cargo run --example workspaces_and_linear_solver
+          cargo run --example matrix_free_krylov_and_eig
+          cargo run --example batched_taped_and_spd
       - name: Verify zero-warning rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings -D missing-docs"

@@ -90,6 +90,18 @@ required-features = ["sparse", "scheduler"]
 name = "svd_qz_and_sparse_cholesky"
 required-features = ["dense", "sparse"]
 
+[[example]]
+name = "workspaces_and_linear_solver"
+required-features = ["dense", "sparse"]
+
+[[example]]
+name = "matrix_free_krylov_and_eig"
+required-features = ["iterative"]
+
+[[example]]
+name = "batched_taped_and_spd"
+required-features = ["sparse"]
+
 [[bench]]
 name = "gemmstone_bench"
 harness = false

@@ -1,0 +1,48 @@
+name: OSS Linear Algebra Suites
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC verification against Netlib BLAS-3, Reference LAPACK 3.12.1, and SuiteSparse.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Suite target to run (all, blas3, lapack, sparse)"
+        required: false
+        default: "all"
+
+jobs:
+  oss-suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/checkout-broomstick
+        with:
+          broomstick-ref: ${{ vars.BROOMSTICK_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Fortran compiler (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gfortran
+
+      - name: Install Fortran compiler (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install gcc
+
+      - name: Cache upstream LAPACK and SuiteSparse checkouts
+        uses: actions/cache@v4
+        with:
+          path: tools/gemmstone-oss-suites/.cache
+          key: oss-suites-cache-v1-${{ runner.os }}
+
+      - name: Run upstream OSS linear algebra test suites
+        run: |
+          TARGET="${{ inputs.suite || 'all' }}"
+          ./tools/gemmstone-oss-suites/run.sh "$TARGET" --quick
