@@ -101,11 +101,25 @@ impl Scratch<'_> {
         match self {
             Self::Growable(buf) => {
                 if !MemStack::new(buf).can_hold(req) {
-                    **buf =
-                        MemBuffer::try_new(req).map_err(|_| SolveError::InsufficientScratch {
-                            required_bytes: req.size_bytes(),
-                            available_bytes: buf.len(),
-                        })?;
+                    let prev_len = buf.len();
+                    let prev_align = if prev_len == 0 {
+                        1
+                    } else {
+                        (1usize << buf.as_ptr().addr().trailing_zeros()).min(4096)
+                    };
+                    let grown_req = req.or(StackReq::new_aligned::<u8>(prev_len, prev_align));
+                    if grown_req.layout().is_err() {
+                        return Err(SolveError::InsufficientScratch {
+                            required_bytes: usize::MAX,
+                            available_bytes: prev_len,
+                        });
+                    }
+                    **buf = MemBuffer::try_new(grown_req).map_err(|_| {
+                        SolveError::InsufficientScratch {
+                            required_bytes: grown_req.size_bytes(),
+                            available_bytes: prev_len,
+                        }
+                    })?;
                 }
 
                 Ok(MemStack::new(buf))
@@ -191,5 +205,31 @@ mod tests {
             })
         ));
         assert_eq!(scratch.try_as_stack(req).unwrap().as_ptr(), original.cast());
+    }
+
+    #[test]
+    fn growable_scratch_never_shrinks_or_ping_pongs_across_alignment_and_size() {
+        let large_low_align = StackReq::new_aligned::<u8>(2048, 8);
+        let small_high_align = StackReq::new_aligned::<u8>(64, 512);
+
+        let mut buf = MemBuffer::new(StackReq::EMPTY);
+        let mut scratch = Scratch::from(&mut buf);
+
+        // Warm both requirements in either order.
+        let _ = scratch.try_as_stack(large_low_align).unwrap();
+        let _ = scratch.try_as_stack(small_high_align).unwrap();
+        let stable_ptr = scratch.try_as_stack(large_low_align).unwrap().as_ptr();
+
+        // Subsequent alternating calls must reuse the exact same allocation.
+        for _ in 0..32 {
+            assert_eq!(
+                scratch.try_as_stack(small_high_align).unwrap().as_ptr(),
+                stable_ptr
+            );
+            assert_eq!(
+                scratch.try_as_stack(large_low_align).unwrap().as_ptr(),
+                stable_ptr
+            );
+        }
     }
 }
