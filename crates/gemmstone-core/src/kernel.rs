@@ -92,6 +92,16 @@ impl<T: KernelReal> KernelScalar for Complex<T> {
         let out = if c.abs() >= d.abs() {
             let r = d / c;
             let denom = d.mul_add(r, c);
+            let br = b * r;
+            let ar = a * r;
+            if r == T::ZERO
+                || !r.is_finite()
+                || denom.abs() < T::MIN_POSITIVE
+                || (b != T::ZERO && br.abs() < T::MIN_POSITIVE)
+                || (a != T::ZERO && ar.abs() < T::MIN_POSITIVE)
+            {
+                return self / rhs;
+            }
             Complex {
                 re: b.mul_add(r, a) / denom,
                 im: (-a).mul_add(r, b) / denom,
@@ -99,6 +109,16 @@ impl<T: KernelReal> KernelScalar for Complex<T> {
         } else {
             let r = c / d;
             let denom = c.mul_add(r, d);
+            let ar = a * r;
+            let br = b * r;
+            if r == T::ZERO
+                || !r.is_finite()
+                || denom.abs() < T::MIN_POSITIVE
+                || (a != T::ZERO && ar.abs() < T::MIN_POSITIVE)
+                || (b != T::ZERO && br.abs() < T::MIN_POSITIVE)
+            {
+                return self / rhs;
+            }
             Complex {
                 re: a.mul_add(r, b) / denom,
                 im: b.mul_add(r, -a) / denom,
@@ -180,5 +200,36 @@ mod tests {
         );
         assert!((q2.re - 1.6).abs() < 1e-15);
         assert!((q2.im + 1.2).abs() < 1e-15);
+    }
+
+    #[test]
+    fn complex_div_fast_avoids_baudin_smith_underflow() {
+        let num = Complex::new(0.0_f64, 1e-250);
+        let den = Complex::new(1e-200_f64, 1e-320);
+        let q = KernelScalar::div_fast(num, den);
+        let exact = num / den;
+        // `1e-320_f64` is subnormal (~9.9998887e-321), so compare against the exact quotient.
+        assert!(q.re > 0.9e-170 && q.re < 1.1e-170, "got {q:?}");
+        assert!((q.re - exact.re).abs() <= 1e-13 * exact.re.abs());
+        assert!((q.im - exact.im).abs() <= 1e-13 * exact.im.abs());
+
+        // Also check `checked_div_field` does not falsely report OutOfRange.
+        let checked = crate::checked_div_field(num, den).unwrap();
+        assert_eq!(checked, q);
+
+        // And the symmetric `|c| < |d|` branch plus `r == 0` underflow branch.
+        let num2 = Complex::new(1e-250_f64, 0.0);
+        let den2 = Complex::new(1e-320_f64, 1e-200);
+        let exact2 = num2 / den2;
+        let q2 = crate::checked_div_field(num2, den2).unwrap();
+        assert!(q2.re > 0.9e-170 && q2.re < 1.1e-170, "got {q2:?}");
+        assert!((q2.re - exact2.re).abs() <= 1e-13 * exact2.re.abs());
+        assert!((q2.im - exact2.im).abs() <= 1e-13 * exact2.im.abs());
+
+        let num3 = Complex::new(0.0_f64, 1e250);
+        let den3 = Complex::new(1e100_f64, 1e-250);
+        let q3 = crate::checked_div_field(num3, den3).unwrap();
+        assert!((q3.re - 1e-200).abs() / 1e-200 < 1e-13, "got {q3:?}");
+        assert!((q3.im - 1e150).abs() / 1e150 < 1e-13, "got {q3:?}");
     }
 }
