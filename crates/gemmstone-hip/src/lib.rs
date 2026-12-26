@@ -10,6 +10,8 @@ pub mod kernels;
 #[cfg(feature = "sparse")]
 pub mod amg;
 #[cfg(feature = "sparse")]
+pub mod batched_sparse_lu;
+#[cfg(feature = "sparse")]
 pub mod batched_taped_lu;
 #[cfg(feature = "dense")]
 pub mod wmma_gmres_ir;
@@ -34,6 +36,11 @@ pub use kernels::{
 #[cfg(feature = "sparse")]
 pub use amg::{
     HipAmgAdapter, HipAmgHierarchy, HipAmgLevel, HipAmgPreconditioner, HipCsrMatrix, HipSpdSolver,
+};
+#[cfg(feature = "sparse")]
+pub use batched_sparse_lu::{
+    HipBatchedSparseLu, HipBatchedSparseLuOptions, HipBatchedSparseLuReport,
+    HipBatchedSparsePrecision,
 };
 #[cfg(feature = "sparse")]
 pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
