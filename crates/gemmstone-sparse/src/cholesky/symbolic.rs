@@ -7,7 +7,7 @@ use crate::index::SparseIndex;
 use crate::lu::Ordering;
 use crate::lu::ordering::{amd_order_raw, nested_dissection_order_raw, rcm_order_raw};
 use gemmstone_core::{
-    Executor, KernelScalar, LANE_ALIGN, MemStack, SolveError, StackReq, StructureError,
+    Executor, KernelScalar, LANE_ALIGN, MemStack, OpSide, SolveError, StackReq, StructureError,
 };
 use std::sync::Arc;
 
@@ -17,6 +17,18 @@ pub(crate) const NONE: usize = usize::MAX;
 const MIN_ETREE_PARALLEL_COLS: usize = 64;
 /// Maximum fork depth (`2^4 = 16` leaf subtrees).
 const MAX_ETREE_PARALLEL_DEPTH: usize = 4;
+/// Maximum columns in one amalgamated supernode (aligned with `potrf` and `trsm` block size `64`).
+pub(crate) const MAX_SUPERNODE_WIDTH: usize = 64;
+/// Deterministic fixed multi-RHS column tile width for BLAS-3 supernodal solves.
+pub(crate) const SUPERNODAL_SOLVE_RHS_BLK: usize = 4;
+/// Minimum matrix dimension for automatic supernodal dispatch.
+const MIN_SUPERNODAL_DIM: usize = 16;
+/// Minimum average supernode width for automatic supernodal dispatch.
+const MIN_SUPERNODAL_AVG_WIDTH: f64 = 3.0;
+/// CHOLMOD-style relaxed amalgamation width tiers (`nrelax = [4, 16, 48]`).
+const RELAX_WIDTH_SMALL: usize = 4;
+const RELAX_WIDTH_MED: usize = 16;
+const RELAX_WIDTH_LARGE: usize = 48;
 
 /// Static binary fork-join task node over contiguous post-ordered elimination-tree column ranges.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +62,107 @@ impl EtreeParallelPlan {
     #[inline]
     pub(crate) fn has_parallelism(&self) -> bool {
         matches!(self.nodes.first(), Some(EtreeTask::Fork { .. }))
+    }
+}
+
+/// Static binary fork-join task node over contiguous post-ordered supernode ranges.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SnodeTask {
+    /// Factor supernodes `s_start..s_end` sequentially.
+    Seq { s_start: usize, s_end: usize },
+    /// Factor disjoint independent supernode subtrees `[s_start..s_mid)` and `[s_mid..s_sep)`
+    /// concurrently via `Executor::join`, then factor separator supernodes `s_sep..s_end`.
+    Fork {
+        left: usize,
+        right: usize,
+        s_start: usize,
+        s_mid: usize,
+        s_sep: usize,
+        s_end: usize,
+    },
+}
+
+/// Precomputed static fork-join schedule for lock-free, zero-allocation parallel
+/// supernodal factorization.
+#[derive(Clone, Debug)]
+pub(crate) struct SnodeParallelPlan {
+    pub(crate) nodes: Vec<SnodeTask>,
+}
+
+impl SnodeParallelPlan {
+    #[inline]
+    pub(crate) fn has_parallelism(&self) -> bool {
+        matches!(self.nodes.first(), Some(SnodeTask::Fork { .. }))
+    }
+}
+
+/// Pre-resolved lower-triangle input scatter entry mapping `mat.values()` directly into a
+/// supernode's column-major dense panel buffer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LowerPanelEntry {
+    pub(crate) panel_offset: usize,
+    pub(crate) src_offset: usize,
+    pub(crate) mirror_offset: usize,
+    pub(crate) conj: bool,
+    pub(crate) is_diag: bool,
+}
+
+/// Precomputed descendant-to-ancestor update descriptor for left-looking supernodal factorization.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SupernodeUpdate {
+    /// Source descendant supernode `k < target_s`.
+    pub(crate) src_snode: usize,
+    /// Inclusive start index within `src_snode`'s row list where rows enter `target_s`.
+    pub(crate) p_start: usize,
+    /// Exclusive end index within `src_snode`'s row list where rows leave `target_s`'s diagonal columns.
+    pub(crate) p_end: usize,
+}
+
+/// Precomputed supernodal symbolic representation shared by supernodal [`crate::SparseCholesky`]
+/// and [`crate::SparseLdlt`].
+#[derive(Clone, Debug)]
+pub(crate) struct SupernodalSymbolic {
+    /// Column boundaries (`len == num_snodes + 1`): supernode `s` covers `col_ptrs[s]..col_ptrs[s + 1]`.
+    pub(crate) col_ptrs: Vec<usize>,
+    /// Supernode elimination tree parent (`NONE` for tree roots).
+    pub(crate) parent: Vec<usize>,
+    /// Compressed row structure boundaries (`len == num_snodes + 1`) into `rows`.
+    pub(crate) row_ptrs: Vec<usize>,
+    /// Strictly ascending permuted row indices per supernode (first `w_s` entries are `col_ptrs[s]..col_ptrs[s + 1]`).
+    pub(crate) rows: Vec<usize>,
+    /// Dense column-major panel value offsets (`len == num_snodes + 1`).
+    pub(crate) val_ptrs: Vec<usize>,
+    /// Pre-resolved lower-triangle input scatter boundaries (`len == num_snodes + 1`).
+    pub(crate) lower_ptrs: Vec<usize>,
+    pub(crate) lower_entries: Vec<LowerPanelEntry>,
+    /// Precomputed ascending descendant update list boundaries (`len == num_snodes + 1`).
+    pub(crate) upd_ptrs: Vec<usize>,
+    pub(crate) upd_entries: Vec<SupernodeUpdate>,
+    /// Maximum supernode width `max_s w_s` (`<= MAX_SUPERNODE_WIDTH`).
+    pub(crate) max_width: usize,
+    /// Maximum total rows `max_s m_s` in any supernode panel.
+    pub(crate) max_panel_rows: usize,
+    /// Maximum off-diagonal rows `max_s (m_s - w_s)` in any supernode panel.
+    pub(crate) max_offdiag_rows: usize,
+    /// Maximum diagonal columns touched by a single descendant update `max_u (p_end - p_start)`.
+    pub(crate) max_upd_cols: usize,
+    /// Maximum dense update tile elements `max_u ((m_k - p_start) * (p_end - p_start))`.
+    pub(crate) max_upd_elems: usize,
+    /// Maximum scaled `A1 * D_k` buffer elements `max_u ((p_end - p_start) * w_k)` for supernodal LDLT.
+    pub(crate) max_upd_a1_elems: usize,
+    /// Static fork-join parallel schedule over disjoint supernode subtrees.
+    pub(crate) snode_plan: SnodeParallelPlan,
+}
+
+impl SupernodalSymbolic {
+    #[inline]
+    pub(crate) fn num_supernodes(&self) -> usize {
+        self.col_ptrs.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(crate) fn total_panel_len(&self) -> usize {
+        self.val_ptrs.last().copied().unwrap_or(0)
     }
 }
 
@@ -89,8 +202,18 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
     pub(crate) l_col_ptrs: Arc<[usize]>,
     /// Strictly ascending row indices (`row > col`) within each column of `L`.
     pub(crate) l_row_indices: Arc<[I]>,
-    /// Precomputed elimination-tree fork-join plan for parallel factorization.
+    /// Precomputed elimination-tree fork-join plan for parallel simplicial factorization.
     pub(crate) etree_plan: Arc<EtreeParallelPlan>,
+    /// Number of amalgamated supernodes (`0` when `n == 0`).
+    num_supernodes: usize,
+    /// Width of the widest amalgamated supernode (`0` when `n == 0`).
+    max_supernode_width: usize,
+    /// Average columns per supernode (`0.0` when `n == 0`).
+    avg_supernode_width: f64,
+    /// Whether numeric factorization and solves dispatch to the BLAS-3 supernodal kernel.
+    use_supernodal: bool,
+    /// Full supernodal panel metadata, populated whenever `use_supernodal` is active.
+    supernodal: Option<Arc<SupernodalSymbolic>>,
 }
 
 impl<I: SparseIndex> SymbolicCholesky<I> {
@@ -160,6 +283,31 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         Self::analyze_with_dual_mask(pattern, None, options, exec, stack)
     }
 
+    /// Analyze a square `CSC` or `CSR` sparsity pattern with an explicit supernodal dispatch
+    /// override (`None` = automatic heuristic `n >= 16 && avg_supernode_width >= 3.0`,
+    /// `Some(true)` = force BLAS-3 supernodal whenever `n > 0`, `Some(false)` = force simplicial).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::NotHermitian`] if a mixed-triangle pattern is
+    /// structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if factor index counts overflow `I`.
+    pub fn analyze_with_supernodal(
+        pattern: &CompressedPattern<I>,
+        options: CholeskyOptions,
+        supernodal: Option<bool>,
+        exec: Executor<'_>,
+        _stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        if pattern.nrows() != pattern.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+
+        Self::analyze_raw(pattern.clone(), None, options, supernodal, exec)
+    }
+
     /// Analyze a square `CSC` or `CSR` sparsity pattern with an optional explicit `dual_mask`
     /// marking zero-diagonal saddle-point / MNA constraint vertices (`dual_mask[v] == true`)
     /// so they are deferred in topological fill-in dependency order behind primal vertices.
@@ -191,7 +339,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 actual: (mask.len(), 1),
             });
         }
-        Self::analyze_raw(pattern.clone(), dual_mask, options, exec)
+        Self::analyze_raw(pattern.clone(), dual_mask, options, None, exec)
     }
 
     /// Analyze a square `CSC` or `CSR` matrix view, automatically treating both structurally
@@ -208,6 +356,27 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     pub fn analyze_matrix<T: KernelScalar>(
         mat: CompressedView<'_, T, I>,
         options: CholeskyOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        Self::analyze_matrix_with_supernodal(mat, options, None, exec, stack)
+    }
+
+    /// Like [`Self::analyze_matrix`], with an explicit supernodal dispatch override (`None` =
+    /// automatic heuristic, `Some(true)` = force supernodal whenever `n > 0`, `Some(false)` =
+    /// force simplicial).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `mat` is not square, [`SolveError::NonFinite`] if `mat` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] if a lane index exceeds `I`, [`SolveError::NotHermitian`] if a
+    /// mixed-triangle pattern is structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] on index overflow.
+    pub fn analyze_matrix_with_supernodal<T: KernelScalar>(
+        mat: CompressedView<'_, T, I>,
+        options: CholeskyOptions,
+        supernodal: Option<bool>,
         exec: Executor<'_>,
         _stack: &mut MemStack,
     ) -> Result<Self, SolveError> {
@@ -230,13 +399,56 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 Err(_) => true,
             };
         }
-        Self::analyze_raw(mat.to_pattern(), Some(&dual_mask), options, exec)
+        Self::analyze_raw(
+            mat.to_pattern(),
+            Some(&dual_mask),
+            options,
+            supernodal,
+            exec,
+        )
+    }
+
+    /// Return a copy of this symbolic analysis with a fresh plan identity and explicit supernodal
+    /// dispatch toggle (`enabled == true` forces BLAS-3 supernodal when `n > 0`; `enabled == false`
+    /// forces the simplicial fast path), without recomputing AMD or the elimination tree.
+    pub fn with_supernodal(&self, enabled: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.plan = Arc::new(());
+
+        if !enabled || self.n == 0 {
+            cloned.use_supernodal = false;
+            return cloned;
+        }
+
+        if cloned.supernodal.is_none() {
+            let (col_ptrs, max_w) = amalgamate_supernodes(self.n, &self.etree, &self.l_col_ptrs);
+            if let Ok(sn) = build_supernodal_symbolic(
+                self.n,
+                &self.etree,
+                &self.b_col_ptrs,
+                &self.b_entries,
+                &self.l_col_ptrs,
+                &self.l_row_indices,
+                col_ptrs,
+                max_w,
+            ) {
+                cloned.supernodal = Some(Arc::new(sn));
+                cloned.use_supernodal = true;
+            } else {
+                cloned.use_supernodal = false;
+            }
+        } else {
+            cloned.use_supernodal = true;
+        }
+
+        cloned
     }
 
     fn analyze_raw(
         coordinates: CompressedPattern<I>,
         dual_mask: Option<&[bool]>,
         options: CholeskyOptions,
+        supernodal_override: Option<bool>,
         exec: Executor<'_>,
     ) -> Result<Self, SolveError> {
         let major = coordinates.major();
@@ -267,6 +479,11 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 l_col_ptrs: vec![0].into(),
                 l_row_indices: Vec::new().into(),
                 etree_plan: Arc::new(EtreeParallelPlan::empty()),
+                num_supernodes: 0,
+                max_supernode_width: 0,
+                avg_supernode_width: 0.0,
+                use_supernodal: false,
+                supernodal: None,
             });
         }
 
@@ -482,6 +699,34 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             &l_col_ptrs,
         ));
 
+        let (snode_col_ptrs, max_supernode_width) = amalgamate_supernodes(n, &etree, &l_col_ptrs);
+        let num_supernodes = snode_col_ptrs.len().saturating_sub(1);
+        let avg_supernode_width = if num_supernodes > 0 {
+            (n as f64) / (num_supernodes as f64)
+        } else {
+            0.0
+        };
+
+        let use_supernodal = match supernodal_override {
+            Some(forced) => forced,
+            None => n >= MIN_SUPERNODAL_DIM && avg_supernode_width >= MIN_SUPERNODAL_AVG_WIDTH,
+        };
+
+        let supernodal = if use_supernodal {
+            Some(Arc::new(build_supernodal_symbolic(
+                n,
+                &etree,
+                &b_col_ptrs,
+                &b_entries,
+                &l_col_ptrs,
+                &l_row_indices,
+                snode_col_ptrs,
+                max_supernode_width,
+            )?))
+        } else {
+            None
+        };
+
         Ok(Self {
             plan: Arc::new(()),
             mirrors: mirrors.into(),
@@ -498,6 +743,11 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             l_col_ptrs: l_col_ptrs.into(),
             l_row_indices: l_row_indices.into(),
             etree_plan,
+            num_supernodes,
+            max_supernode_width,
+            avg_supernode_width,
+            use_supernodal,
+            supernodal,
         })
     }
 
@@ -577,15 +827,109 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         &self.l_row_indices
     }
 
+    /// Number of amalgamated supernodes over the elimination tree (`0` when `n == 0`).
+    #[inline]
+    pub fn num_supernodes(&self) -> usize {
+        self.num_supernodes
+    }
+
+    /// Whether numeric factorization and solves dispatch to the BLAS-3 supernodal kernel.
+    #[inline]
+    pub fn uses_supernodal(&self) -> bool {
+        self.use_supernodal && self.supernodal.is_some()
+    }
+
+    /// Average number of columns per amalgamated supernode (`0.0` when `n == 0`).
+    #[inline]
+    pub fn avg_supernode_width(&self) -> f64 {
+        self.avg_supernode_width
+    }
+
+    /// Width of the widest amalgamated supernode (`0` when `n == 0`).
+    #[inline]
+    pub fn max_supernode_width(&self) -> usize {
+        self.max_supernode_width
+    }
+
+    /// Total dense column-major panel elements stored across all supernodes (`0` when simplicial).
+    #[inline]
+    pub fn supernode_panel_len(&self) -> usize {
+        self.supernodal_data()
+            .map_or(0, SupernodalSymbolic::total_panel_len)
+    }
+
+    /// Parent of supernode `snode` in the supernode elimination tree (`None` for roots or
+    /// when supernodal metadata is inactive).
+    #[inline]
+    pub fn supernode_parent(&self, snode: usize) -> Option<usize> {
+        let sn = self.supernodal_data()?;
+        let p = *sn.parent.get(snode)?;
+        (p != NONE).then_some(p)
+    }
+
+    #[inline]
+    pub(crate) fn supernodal_data(&self) -> Option<&SupernodalSymbolic> {
+        if self.use_supernodal {
+            self.supernodal.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn snode_kernel_scratch_req<T: KernelScalar>(
+        sn: &SupernodalSymbolic,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        let herk_req =
+            gemmstone_kernels::herk_scratch_req::<T>(sn.max_upd_cols, sn.max_width, exec);
+        let gemm_req = gemmstone_kernels::gemm_scratch_req::<T>(
+            sn.max_panel_rows,
+            sn.max_width,
+            sn.max_upd_cols,
+            exec,
+        );
+        let potrf_req = gemmstone_kernels::potrf::factor_scratch_req::<T>(sn.max_width, exec);
+        let trsm_req = gemmstone_kernels::trsm_scratch_req::<T>(
+            OpSide::Right,
+            sn.max_offdiag_rows,
+            sn.max_width,
+            exec,
+        );
+
+        herk_req.or(gemm_req).or(potrf_req).or(trsm_req)
+    }
+
     /// Exact transient scratch memory required by `SparseCholesky::factor` / `refactor`
     /// and `SparseLdlt::factor` / `refactor` (**zero heap allocations** in `refactor`).
-    pub fn factor_scratch_req<T: KernelScalar>(&self, _exec: Executor<'_>) -> StackReq {
+    pub fn factor_scratch_req<T: KernelScalar>(&self, exec: Executor<'_>) -> StackReq {
         if self.n == 0 {
             return StackReq::EMPTY;
         }
+
+        if let Some(sn) = self.supernodal_data() {
+            let scale_req = StackReq::new_aligned::<T::Real>(self.n, LANE_ALIGN);
+            let rel_map_req = StackReq::new::<usize>(sn.max_panel_rows);
+            let upd_req = StackReq::new_aligned::<T>(sn.max_upd_elems, LANE_ALIGN);
+            let a1_scaled_req = StackReq::new_aligned::<T>(sn.max_upd_a1_elems, LANE_ALIGN);
+
+            let kernel_seq = Self::snode_kernel_scratch_req::<T>(sn, Executor::Seq);
+            let per_lane = rel_map_req.and(upd_req).and(a1_scaled_req).and(kernel_seq);
+
+            let body = if exec.lanes() > 1 {
+                let kernel_par = Self::snode_kernel_scratch_req::<T>(sn, exec);
+                let sep_req = rel_map_req.and(upd_req).and(a1_scaled_req).and(kernel_par);
+                exec.fission_scratch_req(per_lane).or(sep_req)
+            } else {
+                per_lane
+            };
+
+            return scale_req.and(body);
+        }
+
         let y_req = StackReq::new_aligned::<T>(self.n, LANE_ALIGN);
         let scale_req = StackReq::new_aligned::<T::Real>(self.n, LANE_ALIGN);
         let idx_req = StackReq::new::<usize>(self.n);
+
         // y, local_a_scale, flag, reach_tmp, s_stack, col_cursor
         y_req
             .and(scale_req)
@@ -601,11 +945,57 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         self.factor_scratch_req::<T>(exec)
     }
 
+    pub(crate) fn supernodal_solve_tile_scratch_req<T: KernelScalar>(
+        n: usize,
+        sn: &SupernodalSymbolic,
+        bcols: usize,
+    ) -> StackReq {
+        let work_req = StackReq::new_aligned::<T>(n.saturating_mul(bcols), LANE_ALIGN);
+        let tmp_req =
+            StackReq::new_aligned::<T>(sn.max_offdiag_rows.saturating_mul(bcols), LANE_ALIGN);
+        let trsm_req = gemmstone_kernels::trsm_scratch_req::<T>(
+            OpSide::Left,
+            sn.max_width,
+            bcols,
+            Executor::Seq,
+        );
+        let gemm_req = if bcols > 1 {
+            gemmstone_kernels::gemm_scratch_req::<T>(
+                sn.max_offdiag_rows,
+                sn.max_width,
+                bcols,
+                Executor::Seq,
+            )
+            .or(gemmstone_kernels::gemm_scratch_req::<T>(
+                sn.max_width,
+                sn.max_offdiag_rows,
+                bcols,
+                Executor::Seq,
+            ))
+        } else {
+            StackReq::EMPTY
+        };
+
+        work_req.and(tmp_req).and(trsm_req.or(gemm_req))
+    }
+
     /// Exact transient scratch memory required by `solve_in_place` / `solve_vec_in_place`.
     pub fn solve_scratch_req<T: KernelScalar>(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
         if self.n == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
+
+        if let Some(sn) = self.supernodal_data() {
+            let bcols = nrhs.min(SUPERNODAL_SOLVE_RHS_BLK);
+            let per_lane = Self::supernodal_solve_tile_scratch_req::<T>(self.n, sn, bcols);
+
+            if exec.lanes() > 1 && nrhs > SUPERNODAL_SOLVE_RHS_BLK {
+                return exec.fission_scratch_req(per_lane);
+            }
+
+            return per_lane;
+        }
+
         let lanes = if nrhs > 1 {
             exec.lanes().clamp(1, 8)
         } else {
@@ -1105,4 +1495,531 @@ fn compute_permuted_etree_postorder<I: SparseIndex>(
     }
     debug_assert_eq!(post.len(), n);
     post
+}
+
+#[derive(Clone, Copy)]
+struct TempSnode {
+    start: usize,
+    end: usize,
+    nz: usize,
+    trap: usize,
+}
+
+/// Perform bottom-up fundamental and relaxed supernode amalgamation along connected
+/// elimination-tree subtrees.
+///
+/// Only merges a contiguous child supernode `[a..b)` into its parent `[b..c)` when
+/// `etree[b - 1] ∈ [b..c)`, guaranteeing the supernodal inclusion property:
+/// every merged supernode `[a..c)` has off-diagonal row set identically equal to
+/// `struct(L[:, c - 1])`.
+fn amalgamate_supernodes(n: usize, etree: &[usize], l_col_ptrs: &[usize]) -> (Vec<usize>, usize) {
+    if n == 0 {
+        return (vec![0], 0);
+    }
+
+    let total_l_nnz = l_col_ptrs[n];
+    // Preserve exact fundamental supernodes (zero relaxed padding) on 1D chains, trees,
+    // and narrow bandwidth-<=2 circuits where every column averages <= 2 strict-lower entries.
+    let allow_relax = total_l_nnz > n.saturating_mul(2);
+    let mut stack: Vec<TempSnode> = Vec::with_capacity(n);
+
+    for j in 0..n {
+        let h_c = l_col_ptrs[j + 1] - l_col_ptrs[j];
+        let mut cur = TempSnode {
+            start: j,
+            end: j + 1,
+            nz: 1 + h_c,
+            trap: 1 + h_c,
+        };
+
+        while let Some(&top) = stack.last() {
+            debug_assert_eq!(top.end, cur.start);
+            let p_top = etree[top.end - 1];
+            if p_top == NONE || p_top < cur.start || p_top >= cur.end {
+                break;
+            }
+
+            let new_w = cur.end - top.start;
+            if new_w > MAX_SUPERNODE_WIDTH {
+                break;
+            }
+
+            let h_cur = l_col_ptrs[cur.end] - l_col_ptrs[cur.end - 1];
+            let new_trap = new_w * (new_w + 1) / 2 + new_w * h_cur;
+            let new_nz = top.nz + cur.nz;
+            debug_assert!(new_trap >= new_nz);
+            let new_zeros = new_trap - new_nz;
+            let added_zeros = new_trap.saturating_sub(top.trap + cur.trap);
+
+            // Exact fundamental extension (`added_zeros == 0`) always merges up to `MAX_SUPERNODE_WIDTH`.
+            // Relaxed Ashcraft–Grimes / CHOLMOD amalgamation (`nrelax = [4, 16, 48]`,
+            // `zrelax = [0.80, 0.15, 0.05]`) merges connected subtrees when fill density warrants BLAS-3.
+            let allow_merge = added_zeros == 0
+                || (allow_relax
+                    && (new_w <= RELAX_WIDTH_SMALL
+                        || (new_w <= RELAX_WIDTH_MED
+                            && new_zeros.saturating_mul(100) <= new_trap.saturating_mul(80))
+                        || (new_w <= RELAX_WIDTH_LARGE
+                            && new_zeros.saturating_mul(100) <= new_trap.saturating_mul(15))
+                        || new_zeros.saturating_mul(100) <= new_trap.saturating_mul(5)));
+
+            if !allow_merge {
+                break;
+            }
+
+            stack.pop();
+            cur = TempSnode {
+                start: top.start,
+                end: cur.end,
+                nz: new_nz,
+                trap: new_trap,
+            };
+        }
+
+        stack.push(cur);
+    }
+
+    let mut col_ptrs = Vec::with_capacity(stack.len() + 1);
+    col_ptrs.push(0usize);
+    let mut max_w = 0usize;
+
+    for s in &stack {
+        debug_assert_eq!(s.start, *col_ptrs.last().unwrap());
+        let w = s.end - s.start;
+        if w > max_w {
+            max_w = w;
+        }
+        col_ptrs.push(s.end);
+    }
+
+    debug_assert_eq!(*col_ptrs.last().unwrap(), n);
+    (col_ptrs, max_w)
+}
+
+/// Build compressed supernode row structures, panel storage offsets, pre-resolved lower-triangle
+/// input scatter tables, precomputed left-looking descendant update lists, and the parallel
+/// supernode fork-join tree plan.
+#[allow(clippy::too_many_arguments)]
+fn build_supernodal_symbolic<I: SparseIndex>(
+    n: usize,
+    etree: &[usize],
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+    l_col_ptrs: &[usize],
+    l_row_indices: &[I],
+    col_ptrs: Vec<usize>,
+    max_width: usize,
+) -> Result<SupernodalSymbolic, SolveError> {
+    let num_snodes = col_ptrs.len().saturating_sub(1);
+    let mut col_to_snode = vec![0usize; n];
+
+    for s in 0..num_snodes {
+        for slot in &mut col_to_snode[col_ptrs[s]..col_ptrs[s + 1]] {
+            *slot = s;
+        }
+    }
+
+    let mut parent = vec![NONE; num_snodes];
+    for (s, slot) in parent.iter_mut().enumerate() {
+        let last_col = col_ptrs[s + 1] - 1;
+        let p_col = etree[last_col];
+        if p_col != NONE {
+            let p_snode = col_to_snode[p_col];
+            debug_assert!(p_snode > s);
+            *slot = p_snode;
+        }
+    }
+
+    let mut row_ptrs = Vec::with_capacity(num_snodes + 1);
+    let mut rows = Vec::new();
+    let mut val_ptrs = Vec::with_capacity(num_snodes + 1);
+    row_ptrs.push(0usize);
+    val_ptrs.push(0usize);
+
+    let mut total_vals = 0usize;
+    let mut max_panel_rows = 0usize;
+    let mut max_offdiag_rows = 0usize;
+
+    for s in 0..num_snodes {
+        let c0 = col_ptrs[s];
+        let c1 = col_ptrs[s + 1];
+        let w = c1 - c0;
+        let tail_start = l_col_ptrs[c1 - 1];
+        let tail_end = l_col_ptrs[c1];
+        let h = tail_end - tail_start;
+        let m = w + h;
+
+        rows.reserve(m);
+        rows.extend(c0..c1);
+        for &r_i in &l_row_indices[tail_start..tail_end] {
+            rows.push(r_i.to_usize());
+        }
+        row_ptrs.push(rows.len());
+
+        let panel_elems = m.checked_mul(w).ok_or(StructureError::IndexOverflow)?;
+        total_vals = total_vals
+            .checked_add(panel_elems)
+            .ok_or(StructureError::IndexOverflow)?;
+        val_ptrs.push(total_vals);
+
+        if m > max_panel_rows {
+            max_panel_rows = m;
+        }
+        if h > max_offdiag_rows {
+            max_offdiag_rows = h;
+        }
+    }
+
+    // Build pre-resolved lower-triangle input scatter table grouped by owning supernode.
+    let mut lower_counts = vec![0usize; num_snodes];
+    for col in 0..n {
+        for entry in &b_entries[b_col_ptrs[col]..b_col_ptrs[col + 1]] {
+            let c = entry.row.to_usize();
+            lower_counts[col_to_snode[c]] += 1;
+        }
+    }
+
+    let mut lower_ptrs = Vec::with_capacity(num_snodes + 1);
+    lower_ptrs.push(0usize);
+    let mut total_lower = 0usize;
+    for &cnt in &lower_counts {
+        total_lower += cnt;
+        lower_ptrs.push(total_lower);
+    }
+
+    let mut lower_entries = vec![
+        LowerPanelEntry {
+            panel_offset: 0,
+            src_offset: 0,
+            mirror_offset: NONE,
+            conj: false,
+            is_diag: false,
+        };
+        total_lower
+    ];
+    let mut lower_cursor = lower_ptrs[..num_snodes].to_vec();
+
+    for col in 0..n {
+        let r = col;
+        for entry in &b_entries[b_col_ptrs[col]..b_col_ptrs[col + 1]] {
+            let c = entry.row.to_usize();
+            let s = col_to_snode[c];
+            let c0 = col_ptrs[s];
+            let c1 = col_ptrs[s + 1];
+            let w = c1 - c0;
+            let r0 = row_ptrs[s];
+            let r1 = row_ptrs[s + 1];
+            let m = r1 - r0;
+
+            let local_c = c - c0;
+            let local_r = if r < c1 {
+                r - c0
+            } else {
+                let pos = rows[r0 + w..r1]
+                    .binary_search(&r)
+                    .expect("lower input entry must lie in supernode row structure");
+                w + pos
+            };
+
+            let dst = lower_cursor[s];
+            lower_entries[dst] = LowerPanelEntry {
+                panel_offset: local_c * m + local_r,
+                src_offset: entry.src_offset,
+                mirror_offset: entry.mirror_offset,
+                conj: entry.conj,
+                is_diag: r == c,
+            };
+            lower_cursor[s] = dst + 1;
+        }
+    }
+    debug_assert_eq!(lower_cursor, lower_ptrs[1..]);
+
+    // Build precomputed ascending descendant update lists for each target supernode.
+    let mut upd_counts = vec![0usize; num_snodes];
+    for k in 0..num_snodes {
+        let w_k = col_ptrs[k + 1] - col_ptrs[k];
+        let k_rows = &rows[row_ptrs[k]..row_ptrs[k + 1]];
+        let m_k = k_rows.len();
+        let mut p = w_k;
+
+        while p < m_k {
+            let target_s = col_to_snode[k_rows[p]];
+            let target_end = col_ptrs[target_s + 1];
+            while p < m_k && k_rows[p] < target_end {
+                p += 1;
+            }
+            upd_counts[target_s] += 1;
+        }
+    }
+
+    let mut upd_ptrs = Vec::with_capacity(num_snodes + 1);
+    upd_ptrs.push(0usize);
+    let mut total_upds = 0usize;
+    for &cnt in &upd_counts {
+        total_upds += cnt;
+        upd_ptrs.push(total_upds);
+    }
+
+    let mut upd_entries = vec![
+        SupernodeUpdate {
+            src_snode: 0,
+            p_start: 0,
+            p_end: 0,
+        };
+        total_upds
+    ];
+    let mut upd_cursor = upd_ptrs[..num_snodes].to_vec();
+    let mut max_upd_cols = 0usize;
+    let mut max_upd_elems = 0usize;
+    let mut max_upd_a1_elems = 0usize;
+
+    for k in 0..num_snodes {
+        let w_k = col_ptrs[k + 1] - col_ptrs[k];
+        let k_rows = &rows[row_ptrs[k]..row_ptrs[k + 1]];
+        let m_k = k_rows.len();
+        let mut p = w_k;
+
+        while p < m_k {
+            let target_s = col_to_snode[k_rows[p]];
+            let target_end = col_ptrs[target_s + 1];
+            let p_start = p;
+            while p < m_k && k_rows[p] < target_end {
+                p += 1;
+            }
+            let p_end = p;
+            let r_top = p_end - p_start;
+            let r_tot = m_k - p_start;
+
+            if r_top > max_upd_cols {
+                max_upd_cols = r_top;
+            }
+            let upd_elems = r_tot.saturating_mul(r_top);
+            if upd_elems > max_upd_elems {
+                max_upd_elems = upd_elems;
+            }
+            let a1_elems = r_top.saturating_mul(w_k);
+            if a1_elems > max_upd_a1_elems {
+                max_upd_a1_elems = a1_elems;
+            }
+
+            let dst = upd_cursor[target_s];
+            upd_entries[dst] = SupernodeUpdate {
+                src_snode: k,
+                p_start,
+                p_end,
+            };
+            upd_cursor[target_s] = dst + 1;
+        }
+    }
+    debug_assert_eq!(upd_cursor, upd_ptrs[1..]);
+
+    let snode_plan = build_snode_parallel_plan(
+        num_snodes,
+        &parent,
+        &col_ptrs,
+        &val_ptrs,
+        &upd_ptrs,
+        &upd_entries,
+    );
+
+    Ok(SupernodalSymbolic {
+        col_ptrs,
+        parent,
+        row_ptrs,
+        rows,
+        val_ptrs,
+        lower_ptrs,
+        lower_entries,
+        upd_ptrs,
+        upd_entries,
+        max_width,
+        max_panel_rows,
+        max_offdiag_rows,
+        max_upd_cols,
+        max_upd_elems,
+        max_upd_a1_elems,
+        snode_plan,
+    })
+}
+
+/// Build a static binary fork-join plan over disjoint supernode subtrees.
+fn build_snode_parallel_plan(
+    num_snodes: usize,
+    parent: &[usize],
+    col_ptrs: &[usize],
+    val_ptrs: &[usize],
+    upd_ptrs: &[usize],
+    upd_entries: &[SupernodeUpdate],
+) -> SnodeParallelPlan {
+    let mut nodes = Vec::new();
+    if num_snodes == 0 {
+        return SnodeParallelPlan { nodes };
+    }
+
+    build_snode_node(
+        0,
+        num_snodes,
+        0,
+        parent,
+        col_ptrs,
+        val_ptrs,
+        upd_ptrs,
+        upd_entries,
+        &mut nodes,
+    );
+
+    SnodeParallelPlan { nodes }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snode_node(
+    s_start: usize,
+    s_end: usize,
+    depth: usize,
+    parent: &[usize],
+    col_ptrs: &[usize],
+    val_ptrs: &[usize],
+    upd_ptrs: &[usize],
+    upd_entries: &[SupernodeUpdate],
+    nodes: &mut Vec<SnodeTask>,
+) -> usize {
+    let my_idx = nodes.len();
+    nodes.push(SnodeTask::Seq { s_start, s_end });
+
+    let col_start = col_ptrs[s_start];
+    let col_end = col_ptrs[s_end];
+    let col_len = col_end - col_start;
+
+    if depth >= MAX_ETREE_PARALLEL_DEPTH
+        || col_len < 2 * MIN_ETREE_PARALLEL_COLS
+        || s_end - s_start < 2
+    {
+        return my_idx;
+    }
+
+    let min_cols = (col_len / 2).max(2 * MIN_ETREE_PARALLEL_COLS);
+    let s_sep_floor = (s_start..=s_end)
+        .find(|&s| col_ptrs[s] - col_start >= min_cols)
+        .unwrap_or(s_end);
+
+    let mut best_split: Option<(usize, usize)> = None;
+    let mut s_sep = s_end;
+    let mut checked = 0usize;
+
+    while s_sep >= s_sep_floor && checked < 64 {
+        checked += 1;
+        if let Some(s_mid) = find_balanced_snode_cut(s_start, s_sep, parent, col_ptrs, val_ptrs) {
+            best_split = Some((s_mid, s_sep));
+            break;
+        }
+        if s_sep <= s_sep_floor {
+            break;
+        }
+        let step = if checked < 16 {
+            1
+        } else {
+            ((s_sep - s_sep_floor) / 16).max(1)
+        };
+        if s_sep < step {
+            break;
+        }
+        s_sep -= step;
+    }
+
+    let Some((s_mid, s_sep)) = best_split else {
+        return my_idx;
+    };
+
+    // Explicitly verify update-source closure so parallel `split_at_mut` slices are provably
+    // disjoint across `[s_start..s_mid)` and `[s_mid..s_sep)`.
+    for s in s_start..s_mid {
+        for u in &upd_entries[upd_ptrs[s]..upd_ptrs[s + 1]] {
+            if u.src_snode < s_start || u.src_snode >= s {
+                return my_idx;
+            }
+        }
+    }
+    for s in s_mid..s_sep {
+        for u in &upd_entries[upd_ptrs[s]..upd_ptrs[s + 1]] {
+            if u.src_snode < s_mid || u.src_snode >= s {
+                return my_idx;
+            }
+        }
+    }
+
+    let left = build_snode_node(
+        s_start,
+        s_mid,
+        depth + 1,
+        parent,
+        col_ptrs,
+        val_ptrs,
+        upd_ptrs,
+        upd_entries,
+        nodes,
+    );
+    let right = build_snode_node(
+        s_mid,
+        s_sep,
+        depth + 1,
+        parent,
+        col_ptrs,
+        val_ptrs,
+        upd_ptrs,
+        upd_entries,
+        nodes,
+    );
+
+    nodes[my_idx] = SnodeTask::Fork {
+        left,
+        right,
+        s_start,
+        s_mid,
+        s_sep,
+        s_end,
+    };
+
+    my_idx
+}
+
+/// Find the most work-balanced supernode cut `s_mid ∈ (s_start..s_sep)` where no supernode in
+/// `[s_start..s_mid)` has its supernode parent inside `[s_mid..s_sep)`.
+fn find_balanced_snode_cut(
+    s_start: usize,
+    s_sep: usize,
+    parent: &[usize],
+    col_ptrs: &[usize],
+    val_ptrs: &[usize],
+) -> Option<usize> {
+    let c_start = col_ptrs[s_start];
+    let c_sep = col_ptrs[s_sep];
+    let total_work = (val_ptrs[s_sep] - val_ptrs[s_start]) + (c_sep - c_start);
+
+    let mut running_max = s_start;
+    let mut best_mid: Option<usize> = None;
+    let mut best_imbalance = usize::MAX;
+
+    for (s, &p) in parent.iter().enumerate().take(s_sep).skip(s_start) {
+        let target = if p != NONE && p < s_sep { p } else { s };
+        if target > running_max {
+            running_max = target;
+        }
+
+        let s_mid = s + 1;
+        if s_mid < s_sep
+            && col_ptrs[s_mid] - c_start >= MIN_ETREE_PARALLEL_COLS
+            && c_sep - col_ptrs[s_mid] >= MIN_ETREE_PARALLEL_COLS
+            && running_max < s_mid
+        {
+            let left_work = (val_ptrs[s_mid] - val_ptrs[s_start]) + (col_ptrs[s_mid] - c_start);
+            let right_work = total_work.saturating_sub(left_work);
+            let imbalance = left_work.abs_diff(right_work);
+            if imbalance < best_imbalance {
+                best_imbalance = imbalance;
+                best_mid = Some(s_mid);
+            }
+        }
+    }
+
+    best_mid
 }

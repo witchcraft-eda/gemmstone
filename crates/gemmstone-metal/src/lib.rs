@@ -4,7 +4,10 @@
 pub mod batched_dense_lu;
 pub mod kernels;
 
-pub use batched_dense_lu::{BatchedDenseLuReport, BatchedDensePrecision, MetalBatchedDenseLu};
+pub use batched_dense_lu::{
+    BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuReport,
+    BatchedDensePrecision, Complex32Pod, DsComplex2, MetalBatchedDenseLu,
+};
 pub use kernels::{
     AxpbyParams, CsrSpmvParams, MetalCoreKernels, SmoothParams, ValidatedMetalAmgLevel,
     validate_csr_u32,
@@ -19,4 +22,7 @@ pub use amg::{
     MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdSolver,
 };
 #[cfg(feature = "sparse")]
-pub use batched_lu::{BatchedTapedLu, BatchedTapedPrecision, BatchedTapedReport};
+pub use batched_lu::{
+    BatchedTapedComplexPrecision, BatchedTapedComplexReport, BatchedTapedLu,
+    BatchedTapedMultiRhsReport, BatchedTapedPrecision, BatchedTapedReport,
+};

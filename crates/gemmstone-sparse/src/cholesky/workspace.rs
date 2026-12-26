@@ -303,6 +303,12 @@ macro_rules! symmetric_workspace {
                 self.numeric.l_values()
             }
 
+            /// Number of strict lower-triangular nonzeros stored in `L` (`0` when invalid).
+            #[inline]
+            pub fn nnz_l(&self) -> usize {
+                self.numeric.nnz_l()
+            }
+
             /// Estimate the reciprocal condition number using the original matrix 1-norm.
             ///
             /// # Errors
@@ -373,6 +379,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
     pub fn l_diag(&self) -> &[T::Real] {
         self.numeric.l_diag()
     }
+
+    /// Whether this factorization uses the BLAS-3 supernodal kernel.
+    #[inline]
+    pub fn uses_supernodal(&self) -> bool {
+        self.symbolic.uses_supernodal()
+    }
 }
 
 impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
@@ -417,5 +429,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
     /// Number of `2 × 2` Hermitian diagonal pivot blocks in the current factorization.
     pub fn num_2x2_pivots(&self) -> usize {
         self.numeric.num_2x2_pivots()
+    }
+
+    /// Whether the active factorization used the static BLAS-3 supernodal path without dynamic
+    /// `2 × 2` Bunch–Kaufman fallback.
+    #[inline]
+    pub fn uses_supernodal(&self) -> bool {
+        self.numeric.uses_supernodal(&self.symbolic)
     }
 }

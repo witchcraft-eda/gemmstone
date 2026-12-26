@@ -1,13 +1,16 @@
-//! Sparse symmetric and Hermitian solvers with symbolic analysis, numerical
-//! factorization, and allocation-free refactorization and solves.
+//! Sparse symmetric and Hermitian solvers with symbolic analysis, supernodal BLAS-3
+//! numerical factorization, and allocation-free refactorization and solves.
 //!
-//! - [`SparseCholesky`] computes `P A Pᵀ = L Lᴴ` for positive definite matrices.
+//! - [`SparseCholesky`] computes `P A Pᵀ = L Lᴴ` for positive definite matrices,
+//!   automatically dispatching to a BLAS-3 supernodal kernel when supernode amalgamation
+//!   exposes dense fronts (`avg_supernode_width >= 3`, `n >= 16`) and preserving the
+//!   simplicial fast path on small or tree-like graphs.
 //!   A nonpositive pivot produces [`gemmstone_core::NumericError::NotPositiveDefinite`].
 //!   Inconsistent triangles or a non-real diagonal produce [`gemmstone_core::NumericError::NotHermitian`].
 //! - [`SparseLdlt`] computes `P A Pᵀ = L D Lᴴ` with unit lower triangular `L`
 //!   and block-diagonal `D` (`1 × 1` real and `2 × 2` Hermitian Bunch–Kaufman pivots),
 //!   supporting positive-definite, quasi-definite, saddle-point, and general symmetric/Hermitian
-//!   indefinite systems.
+//!   indefinite systems with supernodal static block updates and automatic `2 × 2` fallback.
 
 pub(crate) mod numeric;
 mod workspace;

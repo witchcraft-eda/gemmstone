@@ -96,12 +96,15 @@ pub use lu::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
 };
-pub use qr::{SparseQr, SparseQrWorkspace, SymbolicSparseQr};
+pub use qr::{SparseQr, SparseQrOptions, SparseQrWorkspace, SymbolicSparseQr};
 pub use spmv::{
-    spmm, spmm_with_executor, spmv, spmv_real_complex, spmv_real_complex_with_executor,
-    spmv_with_executor,
+    spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, spmv, spmv_real_complex,
+    spmv_real_complex_with_executor, spmv_with_executor,
 };
-pub use triangular::{sptrsv, sptrsv_with_executor};
+pub use triangular::{
+    SptrsvLevelSchedule, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
+    sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch, sptrsv_with_executor,
+};
 
 #[cfg(test)]
 mod tests;

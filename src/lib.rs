@@ -137,5 +137,8 @@ pub mod sparse {
 pub use sparse::{
     BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, CompressedMat,
     CompressedPattern, CompressedView, Coo, PatternBuilder, PatternValues, SparseCholesky,
-    SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr, SparseQrWorkspace, SymbolicSparseQr, sptrsv,
+    SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace,
+    SptrsvLevelSchedule, SymbolicSparseQr, spmm, spmm_scaled, spmm_scaled_with_executor,
+    spmm_with_executor, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
+    sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch,
 };

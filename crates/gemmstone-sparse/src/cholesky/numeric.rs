@@ -1,16 +1,22 @@
 //! Stages 2–4 (`factor`, zero-allocation `refactor`, and single/multi-RHS `solve_in_place`)
 //! for [`SparseCholesky`] (`P A Pᵀ = L Lᴴ`) and [`SparseLdlt`] (`P A Pᵀ = L D Lᴴ`).
 use crate::cholesky::symbolic::{
-    EtreeTask, NONE, PermutedUpperEntry, SymbolicCholesky, ereach_row, ereach_row_shifted,
+    EtreeTask, LowerPanelEntry, MAX_SUPERNODE_WIDTH, NONE, PermutedUpperEntry,
+    SUPERNODAL_SOLVE_RHS_BLK, SnodeTask, SupernodalSymbolic, SymbolicCholesky, ereach_row,
+    ereach_row_shifted,
 };
 use crate::compressed::CompressedView;
 use crate::index::SparseIndex;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
-use gemmstone_core::{ConjTrans, SolveError};
 use gemmstone_core::{
-    Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixViewMut, MemStack, One, StackReq,
+    Accum, Conj, ConjTrans, Diag, Elementary, Executor, Float, KernelPreference, KernelScalar,
+    LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, One, OpSide, Side, SolveError, StackReq,
     VectorViewMut, Zero,
+};
+use gemmstone_kernels::{
+    GemmBackendPolicy, GemmDispatchOptions, HerkTrans, gemm_conj_with_options, herk_with_options,
+    panel::axpy_contiguous, potrf, trsm,
 };
 use std::sync::Arc;
 
@@ -34,6 +40,88 @@ fn gather_entry_value<T: KernelScalar, I: SparseIndex>(
     } else {
         v0
     }
+}
+
+#[inline]
+fn gather_lower_entry_value<T: KernelScalar>(vals: &[T], entry: &LowerPanelEntry) -> T {
+    let raw = vals[entry.src_offset];
+    let v0 = if entry.conj { raw.conj() } else { raw };
+
+    let b_upper = if entry.mirror_offset != NONE {
+        let m_conj = vals[entry.mirror_offset].conj();
+        if v0 == m_conj {
+            v0
+        } else {
+            let half = T::Real::from_f64(0.5);
+            v0.scale(half) + m_conj.scale(half)
+        }
+    } else {
+        v0
+    };
+
+    if entry.is_diag {
+        b_upper
+    } else {
+        b_upper.conj()
+    }
+}
+
+#[inline]
+fn deterministic_gemm_options(exec: Executor<'_>, allow_intra_par: bool) -> GemmDispatchOptions {
+    // Route `Auto` to per-core SIMD (`ForceVector`) so concurrent subtree lanes never
+    // spill asymmetrically off shared matrix units, preserving bit-identical parity
+    // between `Executor::Seq` and multi-lane schedulers.
+    let backend = match exec.kernel_preference() {
+        KernelPreference::Scalar => GemmBackendPolicy::ForceScalar,
+        KernelPreference::MatrixUnit => GemmBackendPolicy::ForceSme2,
+        KernelPreference::Auto | KernelPreference::Vector => GemmBackendPolicy::ForceVector,
+    };
+
+    GemmDispatchOptions {
+        backend,
+        min_parallel_flops: None,
+        max_parallel_lanes: if allow_intra_par { None } else { Some(1) },
+    }
+}
+
+fn compute_local_a_scale<T: KernelScalar, I: SparseIndex>(
+    vals: &[T],
+    symbolic: &SymbolicCholesky<I>,
+    local_a_scale: &mut [T::Real],
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    if T::IS_REAL {
+        return Ok(());
+    }
+
+    let n = symbolic.nrows();
+    for k in 0..n {
+        if k.is_multiple_of(128) {
+            exec.check_cancelled()?;
+        }
+
+        let b_slice = &symbolic.b_entries[symbolic.b_col_ptrs[k]..symbolic.b_col_ptrs[k + 1]];
+        for entry in b_slice {
+            let row = entry.row.to_usize();
+            let v = gather_entry_value(vals, entry);
+            if row == k {
+                let re_abs = v.real().abs();
+                if re_abs > local_a_scale[k] {
+                    local_a_scale[k] = re_abs;
+                }
+            } else {
+                let mag = v.abs();
+                if mag > local_a_scale[k] {
+                    local_a_scale[k] = mag;
+                }
+                if mag > local_a_scale[row] {
+                    local_a_scale[row] = mag;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +156,7 @@ pub struct SparseCholesky<T: KernelScalar, I: SparseIndex = usize> {
     n: usize,
     l_diag: Vec<T::Real>,
     l_values: Vec<T>,
+    snode_vals: Vec<T>,
     _marker: std::marker::PhantomData<I>,
 }
 
@@ -104,6 +193,7 @@ pub struct SparseLdlt<T: KernelScalar, I: SparseIndex = usize> {
     n: usize,
     d: Vec<T::Real>,
     l_values: Vec<T>,
+    snode_vals: Vec<T>,
     bk: Option<DynamicBkFactor<T>>,
     _marker: std::marker::PhantomData<I>,
 }
@@ -125,6 +215,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
             n: symbolic.nrows(),
             l_diag: vec![T::Real::ZERO; symbolic.nrows()],
             l_values: vec![T::ZERO; symbolic.l_nnz()],
+            snode_vals: vec![T::ZERO; symbolic.supernode_panel_len()],
             _marker: std::marker::PhantomData,
         };
         chol.refactor(mat, symbolic, exec, stack)?;
@@ -155,6 +246,53 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
             }
         }
 
+        let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
+        let eps_imag_scale = T::Real::EPSILON * imag_scale;
+
+        if let Some(sn) = symbolic.supernodal_data() {
+            let (mut local_a_scale, stack) =
+                stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+            compute_local_a_scale(vals, symbolic, &mut local_a_scale, exec)?;
+
+            self.state.valid = false;
+            debug_assert_eq!(self.snode_vals.len(), sn.total_panel_len());
+
+            let ctx = SnodeFactorCtx {
+                vals,
+                symbolic,
+                sn,
+                local_a_scale: &local_a_scale,
+                eps_imag_scale,
+                max_diag_abs: T::Real::ZERO,
+                tiny_pivot_tol: T::Real::ZERO,
+            };
+
+            if exec.lanes() > 1 && sn.snode_plan.has_parallelism() {
+                factor_snode_chol_node(0, 0, 0, &ctx, &mut self.snode_vals, exec, stack)?;
+            } else {
+                factor_snode_chol_range(
+                    0,
+                    sn.num_supernodes(),
+                    0,
+                    &ctx,
+                    &mut self.snode_vals,
+                    exec,
+                    true,
+                    stack,
+                )?;
+            }
+
+            extract_csc_from_supernodes(
+                symbolic,
+                sn,
+                &self.snode_vals,
+                Some(&mut self.l_diag),
+                &mut self.l_values,
+            );
+            self.state.valid = true;
+            return Ok(());
+        }
+
         let (mut y, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let (mut local_a_scale, stack) =
             stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
@@ -163,37 +301,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
         let (mut s_stack, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut col_cursor, _) = stack.make_with::<usize>(n, |j| symbolic.l_col_ptrs[j]);
 
-        let is_complex = !T::IS_REAL;
-        if is_complex {
-            for k in 0..n {
-                if k % 128 == 0 {
-                    exec.check_cancelled()?;
-                }
-                let b_slice =
-                    &symbolic.b_entries[symbolic.b_col_ptrs[k]..symbolic.b_col_ptrs[k + 1]];
-                for entry in b_slice {
-                    let row = entry.row.to_usize();
-                    let v = gather_entry_value(vals, entry);
-                    if row == k {
-                        let re_abs = v.real().abs();
-                        if re_abs > local_a_scale[k] {
-                            local_a_scale[k] = re_abs;
-                        }
-                    } else {
-                        let mag = v.abs();
-                        if mag > local_a_scale[k] {
-                            local_a_scale[k] = mag;
-                        }
-                        if mag > local_a_scale[row] {
-                            local_a_scale[row] = mag;
-                        }
-                    }
-                }
-            }
-        }
-
-        let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
-        let eps_imag_scale = T::Real::EPSILON * imag_scale;
+        compute_local_a_scale(vals, symbolic, &mut local_a_scale, exec)?;
 
         self.state.valid = false;
 
@@ -245,6 +353,12 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
         self.state.valid
     }
 
+    /// Number of strict lower-triangular nonzeros stored in `L` (`0` when invalid).
+    #[inline]
+    pub fn nnz_l(&self) -> usize {
+        self.l_values().len()
+    }
+
     /// Positive real diagonal entries of the Cholesky factor `L`.
     #[inline]
     pub fn l_diag(&self) -> &[T::Real] {
@@ -285,6 +399,18 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                     return Err(SolveError::NonFinite);
                 }
             }
+        }
+
+        if let Some(sn) = symbolic.supernodal_data() {
+            return solve_supernodal_in_place(
+                symbolic,
+                sn,
+                &self.snode_vals,
+                None,
+                rhs,
+                exec,
+                stack,
+            );
         }
 
         // Parallelize multi-RHS column batches across lanes when scratch permits.
@@ -524,6 +650,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
             n: symbolic.nrows(),
             d: vec![T::Real::ZERO; symbolic.nrows()],
             l_values: vec![T::ZERO; symbolic.l_nnz()],
+            snode_vals: vec![T::ZERO; symbolic.supernode_panel_len()],
             bk: None,
             _marker: std::marker::PhantomData,
         };
@@ -563,6 +690,66 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
             return Err(SolveError::singular(symbolic.perm()[0]));
         }
 
+        let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
+        let eps_imag_scale = T::Real::EPSILON * imag_scale;
+        let tiny_pivot_tol = T::Real::EPSILON * T::Real::from_f64(1e4);
+
+        if let Some(sn) = symbolic.supernodal_data() {
+            let (mut local_a_scale, stack) =
+                stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+            compute_local_a_scale(vals, symbolic, &mut local_a_scale, exec)?;
+
+            self.state.valid = false;
+            self.bk = None;
+            debug_assert_eq!(self.snode_vals.len(), sn.total_panel_len());
+
+            let ctx = SnodeFactorCtx {
+                vals,
+                symbolic,
+                sn,
+                local_a_scale: &local_a_scale,
+                eps_imag_scale,
+                max_diag_abs,
+                tiny_pivot_tol,
+            };
+
+            let static_ok = if exec.lanes() > 1 && sn.snode_plan.has_parallelism() {
+                factor_snode_ldlt_node(
+                    0,
+                    0,
+                    0,
+                    &ctx,
+                    &mut self.d,
+                    &mut self.snode_vals,
+                    exec,
+                    stack,
+                )?
+            } else {
+                factor_snode_ldlt_range(
+                    0,
+                    sn.num_supernodes(),
+                    0,
+                    &ctx,
+                    &mut self.d,
+                    &mut self.snode_vals,
+                    exec,
+                    true,
+                    stack,
+                )?
+            };
+
+            if !static_ok {
+                let bk = factor_sparse_bunch_kaufman(vals, symbolic, eps_imag_scale, exec)?;
+                self.bk = Some(bk);
+                self.state.valid = true;
+                return Ok(());
+            }
+
+            extract_csc_from_supernodes(symbolic, sn, &self.snode_vals, None, &mut self.l_values);
+            self.state.valid = true;
+            return Ok(());
+        }
+
         let (mut y, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let (mut local_a_scale, stack) =
             stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
@@ -571,38 +758,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         let (mut s_stack, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut col_cursor, _) = stack.make_with::<usize>(n, |j| symbolic.l_col_ptrs[j]);
 
-        let is_complex = !T::IS_REAL;
-        if is_complex {
-            for k in 0..n {
-                if k % 128 == 0 {
-                    exec.check_cancelled()?;
-                }
-                let b_slice =
-                    &symbolic.b_entries[symbolic.b_col_ptrs[k]..symbolic.b_col_ptrs[k + 1]];
-                for entry in b_slice {
-                    let row = entry.row.to_usize();
-                    let v = gather_entry_value(vals, entry);
-                    if row == k {
-                        let re_abs = v.real().abs();
-                        if re_abs > local_a_scale[k] {
-                            local_a_scale[k] = re_abs;
-                        }
-                    } else {
-                        let mag = v.abs();
-                        if mag > local_a_scale[k] {
-                            local_a_scale[k] = mag;
-                        }
-                        if mag > local_a_scale[row] {
-                            local_a_scale[row] = mag;
-                        }
-                    }
-                }
-            }
-        }
-
-        let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
-        let eps_imag_scale = T::Real::EPSILON * imag_scale;
-        let tiny_pivot_tol = T::Real::EPSILON * T::Real::from_f64(1e4);
+        compute_local_a_scale(vals, symbolic, &mut local_a_scale, exec)?;
 
         self.state.valid = false;
         self.bk = None;
@@ -707,6 +863,18 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
     /// While invalid, factor slices are empty and solves return InvalidFactorization.
     pub fn is_valid(&self) -> bool {
         self.state.valid
+    }
+
+    /// Number of strict lower-triangular nonzeros stored in `L` (`0` when invalid).
+    #[inline]
+    pub fn nnz_l(&self) -> usize {
+        self.l_values().len()
+    }
+
+    /// Whether the active factorization used the static supernodal path without dynamic BK fallback.
+    #[inline]
+    pub fn uses_supernodal(&self, symbolic: &SymbolicCholesky<I>) -> bool {
+        self.is_valid() && self.bk.is_none() && symbolic.uses_supernodal()
     }
 
     /// Returns `true` if the current factorization used `2 × 2` Bunch–Kaufman pivots.
@@ -863,6 +1031,18 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
 
         if let Some(bk) = &self.bk {
             return solve_bk_in_place(bk, n, rhs, exec, stack);
+        }
+
+        if let Some(sn) = symbolic.supernodal_data() {
+            return solve_supernodal_in_place(
+                symbolic,
+                sn,
+                &self.snode_vals,
+                Some(&self.d),
+                rhs,
+                exec,
+                stack,
+            );
         }
 
         // Parallelize multi-RHS column batches across lanes when scratch permits.
@@ -1842,6 +2022,1084 @@ fn factor_chol_node<T: KernelScalar, I: SparseIndex>(
             Ok(())
         }
     }
+}
+
+/// Shared read-only context passed across supernodal factorization tasks and parallel subtrees.
+struct SnodeFactorCtx<'a, T: KernelScalar, I: SparseIndex> {
+    vals: &'a [T],
+    symbolic: &'a SymbolicCholesky<I>,
+    sn: &'a SupernodalSymbolic,
+    local_a_scale: &'a [T::Real],
+    eps_imag_scale: T::Real,
+    max_diag_abs: T::Real,
+    tiny_pivot_tol: T::Real,
+}
+
+/// Map strictly ascending `needle ⊆ haystack` into `offset + position_in_haystack`.
+#[inline]
+fn map_sorted_subset(needle: &[usize], haystack: &[usize], offset: usize, out: &mut [usize]) {
+    if needle.len() == haystack.len() {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = offset + i;
+        }
+        return;
+    }
+
+    let mut pos = 0usize;
+    let use_binary = haystack.len() > needle.len().saturating_mul(8);
+
+    for (dst, &target) in out.iter_mut().zip(needle.iter()) {
+        if use_binary {
+            let rel = haystack[pos..]
+                .binary_search(&target)
+                .expect("supernodal inclusion guarantees target in haystack");
+            pos += rel;
+        } else {
+            while haystack[pos] < target {
+                pos += 1;
+            }
+            debug_assert_eq!(haystack[pos], target);
+        }
+        *dst = offset + pos;
+        pos += 1;
+    }
+}
+
+/// Extract CSC `l_diag` (for Cholesky) and strict-lower `l_values` from packed supernode panels
+/// with zero heap allocations.
+fn extract_csc_from_supernodes<T: KernelScalar, I: SparseIndex>(
+    symbolic: &SymbolicCholesky<I>,
+    sn: &SupernodalSymbolic,
+    snode_vals: &[T],
+    mut l_diag: Option<&mut [T::Real]>,
+    l_values: &mut [T],
+) {
+    let num_snodes = sn.num_supernodes();
+    let l_ptrs = symbolic.l_col_ptrs();
+    let l_rows = symbolic.l_row_indices();
+
+    for s in 0..num_snodes {
+        let c0 = sn.col_ptrs[s];
+        let c1 = sn.col_ptrs[s + 1];
+        let w = c1 - c0;
+        let s_rows = &sn.rows[sn.row_ptrs[s]..sn.row_ptrs[s + 1]];
+        let m = s_rows.len();
+        let panel_s = &snode_vals[sn.val_ptrs[s]..sn.val_ptrs[s + 1]];
+
+        for c in 0..w {
+            let col = c0 + c;
+            let col_slice = &panel_s[c * m..(c + 1) * m];
+
+            if let Some(diag) = l_diag.as_deref_mut() {
+                diag[col] = col_slice[c].real();
+            }
+
+            let l_start = l_ptrs[col];
+            let l_end = l_ptrs[col + 1];
+            let nnz_col = l_end - l_start;
+            if nnz_col == 0 {
+                continue;
+            }
+
+            if nnz_col == m - c - 1 {
+                l_values[l_start..l_end].copy_from_slice(&col_slice[c + 1..m]);
+            } else {
+                let mut r_pos = c + 1;
+                for pos in l_start..l_end {
+                    let target_r = l_rows[pos].to_usize();
+                    while s_rows[r_pos] < target_r {
+                        r_pos += 1;
+                    }
+                    debug_assert_eq!(s_rows[r_pos], target_r);
+                    l_values[pos] = col_slice[r_pos];
+                    r_pos += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Factor a closed contiguous supernode range `[s_start..s_end)` of `SparseCholesky` via BLAS-3
+/// left-looking `herk` + `gemm_conj` + `potrf` + `trsm` with zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn factor_snode_chol_range<T: KernelScalar, I: SparseIndex>(
+    s_start: usize,
+    s_end: usize,
+    base_s: usize,
+    ctx: &SnodeFactorCtx<'_, T, I>,
+    snode_vals: &mut [T],
+    exec: Executor<'_>,
+    allow_intra_par: bool,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let sn = ctx.sn;
+    let val_base = sn.val_ptrs[base_s];
+    let kernel_exec = if allow_intra_par { exec } else { Executor::Seq };
+    let gemm_opts = deterministic_gemm_options(kernel_exec, allow_intra_par);
+
+    let (mut rel_map, stack) = stack.make_with::<usize>(sn.max_panel_rows, |_| 0);
+    let (mut upd_buf, kernel_stack) =
+        stack.make_aligned_with::<T>(sn.max_upd_elems, LANE_ALIGN, |_| T::ZERO);
+
+    for s in s_start..s_end {
+        if s.is_multiple_of(32) {
+            exec.check_cancelled()?;
+        }
+
+        let c0 = sn.col_ptrs[s];
+        let c1 = sn.col_ptrs[s + 1];
+        let w = c1 - c0;
+        let s_rows = &sn.rows[sn.row_ptrs[s]..sn.row_ptrs[s + 1]];
+        let m = s_rows.len();
+        let h = m - w;
+
+        let panel_start = sn.val_ptrs[s] - val_base;
+        let panel_len = sn.val_ptrs[s + 1] - sn.val_ptrs[s];
+        let (prev_vals, cur_and_after) = snode_vals.split_at_mut(panel_start);
+        let panel_s = &mut cur_and_after[..panel_len];
+        panel_s.fill(T::ZERO);
+
+        // 1. Scatter pre-resolved lower-triangle input entries of B = P A P^T into panel_s.
+        for entry in &sn.lower_entries[sn.lower_ptrs[s]..sn.lower_ptrs[s + 1]] {
+            panel_s[entry.panel_offset] = gather_lower_entry_value(ctx.vals, entry);
+        }
+
+        for c in 0..w {
+            let global_k = c0 + c;
+            let b_kk = panel_s[c * m + c];
+            let b_re = b_kk.real();
+            if b_re <= T::Real::ZERO {
+                return Err(SolveError::not_positive_definite(
+                    ctx.symbolic.perm()[global_k],
+                ));
+            }
+            if b_kk.imag() != T::Real::ZERO {
+                let local_scale = ctx.local_a_scale[global_k].max(b_re);
+                let imag_tol = ctx.eps_imag_scale * local_scale;
+                if b_kk.imag().abs() > imag_tol {
+                    return Err(SolveError::NotHermitian);
+                }
+            }
+            panel_s[c * m + c] = T::from_real(b_re);
+        }
+
+        // 2. Apply left-looking Hermitian rank-k updates from all descendant supernodes k < s.
+        for upd in &sn.upd_entries[sn.upd_ptrs[s]..sn.upd_ptrs[s + 1]] {
+            let k = upd.src_snode;
+            let w_k = sn.col_ptrs[k + 1] - sn.col_ptrs[k];
+            let k_rows = &sn.rows[sn.row_ptrs[k]..sn.row_ptrs[k + 1]];
+            let m_k = k_rows.len();
+            let p_start = upd.p_start;
+            let p_end = upd.p_end;
+            let r_top = p_end - p_start;
+            let r_bot = m_k - p_end;
+            let r_tot = m_k - p_start;
+
+            let k_start = sn.val_ptrs[k] - val_base;
+            let k_end = sn.val_ptrs[k + 1] - val_base;
+            let panel_k = &prev_vals[k_start..k_end];
+            let lk_view = MatrixView::from_col_major(panel_k, m_k, w_k)?;
+            let a1 = lk_view.slice(p_start..p_end, 0..w_k)?;
+
+            if r_top == w {
+                {
+                    let panel_view = MatrixViewMut::from_col_major(panel_s, m, w)?;
+                    let (mut l11, mut l21) = panel_view.split_at_rows(w)?;
+
+                    herk_with_options(
+                        Side::Lower,
+                        HerkTrans::NoTrans,
+                        a1,
+                        l11.reborrow(),
+                        Accum::Add,
+                        -T::Real::ONE,
+                        kernel_exec,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+
+                    if r_bot > 0 && r_bot == h {
+                        let a2 = lk_view.slice(p_end..m_k, 0..w_k)?;
+                        gemm_conj_with_options(
+                            a2,
+                            Conj::No,
+                            a1.transpose(),
+                            Conj::Yes,
+                            l21.reborrow(),
+                            Accum::Add,
+                            -T::ONE,
+                            kernel_exec,
+                            gemm_opts,
+                            kernel_stack,
+                        )?;
+                    }
+                }
+
+                if r_bot > 0 && r_bot < h {
+                    let a2 = lk_view.slice(p_end..m_k, 0..w_k)?;
+                    let upd_bot_len = r_bot * w;
+                    let upd_bot_view =
+                        MatrixViewMut::from_col_major(&mut upd_buf[..upd_bot_len], r_bot, w)?;
+                    gemm_conj_with_options(
+                        a2,
+                        Conj::No,
+                        a1.transpose(),
+                        Conj::Yes,
+                        upd_bot_view,
+                        Accum::Replace,
+                        T::ONE,
+                        kernel_exec,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+
+                    map_sorted_subset(&k_rows[p_end..m_k], &s_rows[w..m], w, &mut rel_map[..r_bot]);
+
+                    for j in 0..w {
+                        let dst_col = &mut panel_s[j * m..(j + 1) * m];
+                        let src_col = &upd_buf[j * r_bot..(j + 1) * r_bot];
+                        for (i, &dst_r) in rel_map[..r_bot].iter().enumerate() {
+                            dst_col[dst_r] -= src_col[i];
+                        }
+                    }
+                }
+            } else {
+                let upd_len = r_tot * r_top;
+                {
+                    let upd_view =
+                        MatrixViewMut::from_col_major(&mut upd_buf[..upd_len], r_tot, r_top)?;
+                    let (mut upd_top, mut upd_bot) = upd_view.split_at_rows(r_top)?;
+
+                    herk_with_options(
+                        Side::Lower,
+                        HerkTrans::NoTrans,
+                        a1,
+                        upd_top.reborrow(),
+                        Accum::Replace,
+                        T::Real::ONE,
+                        kernel_exec,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+
+                    if r_bot > 0 {
+                        let a2 = lk_view.slice(p_end..m_k, 0..w_k)?;
+                        gemm_conj_with_options(
+                            a2,
+                            Conj::No,
+                            a1.transpose(),
+                            Conj::Yes,
+                            upd_bot.reborrow(),
+                            Accum::Replace,
+                            T::ONE,
+                            kernel_exec,
+                            gemm_opts,
+                            kernel_stack,
+                        )?;
+                    }
+                }
+
+                for (i, &r_global) in k_rows[p_start..p_end].iter().enumerate() {
+                    rel_map[i] = r_global - c0;
+                }
+                if r_bot > 0 {
+                    map_sorted_subset(
+                        &k_rows[p_end..m_k],
+                        &s_rows[w..m],
+                        w,
+                        &mut rel_map[r_top..r_tot],
+                    );
+                }
+
+                for j in 0..r_top {
+                    let dst_col_idx = rel_map[j];
+                    let dst_col = &mut panel_s[dst_col_idx * m..(dst_col_idx + 1) * m];
+                    let src_col = &upd_buf[j * r_tot..(j + 1) * r_tot];
+
+                    dst_col[dst_col_idx] =
+                        T::from_real(dst_col[dst_col_idx].real() - src_col[j].real());
+
+                    for i in (j + 1)..r_tot {
+                        dst_col[rel_map[i]] -= src_col[i];
+                    }
+                }
+            }
+        }
+
+        // 3. Factor diagonal panel L_11 with potrf and solve off-diagonal panel L_21 with trsm.
+        let panel_view = MatrixViewMut::from_col_major(panel_s, m, w)?;
+        let (mut l11, l21) = panel_view.split_at_rows(w)?;
+
+        potrf::factor_in_place_with_policy(
+            l11.reborrow(),
+            Side::Lower,
+            potrf::HermitianDiagPolicy::ProjectReal,
+            Executor::Seq,
+            kernel_stack,
+        )
+        .map_err(|e| e.map_pivot(|local_i| ctx.symbolic.perm()[c0 + local_i]))?;
+
+        if h > 0 {
+            trsm(
+                OpSide::Right,
+                Side::Lower,
+                Diag::NonUnit,
+                ConjTrans::ConjTrans,
+                l11.as_view(),
+                l21,
+                Executor::Seq,
+                kernel_stack,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Recursively execute the supernode parallel fork-join plan for `SparseCholesky`.
+fn factor_snode_chol_node<T: KernelScalar, I: SparseIndex>(
+    node_idx: usize,
+    base_s: usize,
+    depth: usize,
+    ctx: &SnodeFactorCtx<'_, T, I>,
+    snode_vals: &mut [T],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    match ctx.sn.snode_plan.nodes[node_idx] {
+        SnodeTask::Seq { s_start, s_end } => factor_snode_chol_range(
+            s_start,
+            s_end,
+            base_s,
+            ctx,
+            snode_vals,
+            exec,
+            depth == 0,
+            stack,
+        ),
+        SnodeTask::Fork {
+            left,
+            right,
+            s_start,
+            s_mid,
+            s_sep,
+            s_end,
+        } => {
+            if exec.lanes() <= 1 {
+                return factor_snode_chol_range(
+                    s_start,
+                    s_end,
+                    base_s,
+                    ctx,
+                    snode_vals,
+                    exec,
+                    depth == 0,
+                    stack,
+                );
+            }
+
+            debug_assert_eq!(s_start, base_s);
+            let val_base = ctx.sn.val_ptrs[s_start];
+            let val_mid = ctx.sn.val_ptrs[s_mid] - val_base;
+            let val_sep = ctx.sn.val_ptrs[s_sep] - val_base;
+
+            {
+                let (vals_l, rem) = snode_vals.split_at_mut(val_mid);
+                let (vals_r, _) = rem.split_at_mut(val_sep - val_mid);
+
+                let (res_l, res_r) = exec.join(
+                    stack,
+                    |el, sl| factor_snode_chol_node(left, s_start, depth + 1, ctx, vals_l, el, sl),
+                    |er, sr| factor_snode_chol_node(right, s_mid, depth + 1, ctx, vals_r, er, sr),
+                );
+                res_l?;
+                res_r?;
+            }
+
+            if s_sep < s_end {
+                factor_snode_chol_range(
+                    s_sep,
+                    s_end,
+                    base_s,
+                    ctx,
+                    snode_vals,
+                    exec,
+                    depth == 0,
+                    stack,
+                )?;
+            }
+
+            Ok(())
+        }
+    }
+}
+
+/// Factor a closed contiguous supernode range `[s_start..s_end)` of static `SparseLdlt`
+/// (`L D L^H` with `1 × 1` real pivots), returning `Ok(false)` to request dynamic `2 × 2`
+/// Bunch–Kaufman fallback if any pivot is zero, tiny, or produces unstable growth.
+#[allow(clippy::too_many_arguments)]
+fn factor_snode_ldlt_range<T: KernelScalar, I: SparseIndex>(
+    s_start: usize,
+    s_end: usize,
+    base_s: usize,
+    ctx: &SnodeFactorCtx<'_, T, I>,
+    d: &mut [T::Real],
+    snode_vals: &mut [T],
+    exec: Executor<'_>,
+    allow_intra_par: bool,
+    stack: &mut MemStack,
+) -> Result<bool, SolveError> {
+    let sn = ctx.sn;
+    let col_base = sn.col_ptrs[base_s];
+    let val_base = sn.val_ptrs[base_s];
+    let kernel_exec = if allow_intra_par { exec } else { Executor::Seq };
+    let gemm_opts = deterministic_gemm_options(kernel_exec, allow_intra_par);
+
+    let (mut rel_map, stack) = stack.make_with::<usize>(sn.max_panel_rows, |_| 0);
+    let (mut upd_buf, stack) =
+        stack.make_aligned_with::<T>(sn.max_upd_elems, LANE_ALIGN, |_| T::ZERO);
+    let (mut a1_scaled, kernel_stack) =
+        stack.make_aligned_with::<T>(sn.max_upd_a1_elems, LANE_ALIGN, |_| T::ZERO);
+
+    let inv_sqrt_eps = KernelScalar::div_fast(T::Real::ONE, T::Real::EPSILON.sqrt());
+    let indef_growth_limit = inv_sqrt_eps.min(T::Real::from_f64(1e4));
+    let general_growth_limit = inv_sqrt_eps;
+
+    for s in s_start..s_end {
+        if s.is_multiple_of(32) {
+            exec.check_cancelled()?;
+        }
+
+        let c0 = sn.col_ptrs[s];
+        let c1 = sn.col_ptrs[s + 1];
+        let w = c1 - c0;
+        let s_rows = &sn.rows[sn.row_ptrs[s]..sn.row_ptrs[s + 1]];
+        let m = s_rows.len();
+        let h = m - w;
+
+        let panel_start = sn.val_ptrs[s] - val_base;
+        let panel_len = sn.val_ptrs[s + 1] - sn.val_ptrs[s];
+        let (prev_vals, cur_and_after) = snode_vals.split_at_mut(panel_start);
+        let panel_s = &mut cur_and_after[..panel_len];
+        panel_s.fill(T::ZERO);
+
+        let (prev_d, cur_and_after_d) = d.split_at_mut(c0 - col_base);
+        let d_s = &mut cur_and_after_d[..w];
+
+        // 1. Scatter pre-resolved lower-triangle input entries and validate diagonal Hermiticity.
+        for entry in &sn.lower_entries[sn.lower_ptrs[s]..sn.lower_ptrs[s + 1]] {
+            panel_s[entry.panel_offset] = gather_lower_entry_value(ctx.vals, entry);
+        }
+
+        let mut diag_scale = [T::Real::ZERO; MAX_SUPERNODE_WIDTH];
+        for c in 0..w {
+            let global_k = c0 + c;
+            let b_kk = panel_s[c * m + c];
+            let b_re_abs = b_kk.real().abs();
+            if b_kk.imag() != T::Real::ZERO {
+                let local_scale = ctx.local_a_scale[global_k].max(b_re_abs);
+                let imag_tol = ctx.eps_imag_scale * local_scale;
+                if b_kk.imag().abs() > imag_tol {
+                    return Err(SolveError::NotHermitian);
+                }
+            }
+            panel_s[c * m + c] = T::from_real(b_kk.real());
+            diag_scale[c] = ctx.max_diag_abs.max(b_re_abs);
+        }
+
+        // 2. Apply left-looking indefinite-safe BLAS-3 updates `A_s -= L_k * D_k * L_k^H`.
+        for upd in &sn.upd_entries[sn.upd_ptrs[s]..sn.upd_ptrs[s + 1]] {
+            let k = upd.src_snode;
+            let k_c0 = sn.col_ptrs[k];
+            let w_k = sn.col_ptrs[k + 1] - k_c0;
+            let k_rows = &sn.rows[sn.row_ptrs[k]..sn.row_ptrs[k + 1]];
+            let m_k = k_rows.len();
+            let p_start = upd.p_start;
+            let p_end = upd.p_end;
+            let r_top = p_end - p_start;
+            let r_bot = m_k - p_end;
+            let r_tot = m_k - p_start;
+
+            let panel_k = &prev_vals[sn.val_ptrs[k] - val_base..sn.val_ptrs[k + 1] - val_base];
+            let d_k = &prev_d[k_c0 - col_base..k_c0 + w_k - col_base];
+
+            let a1_len = r_top * w_k;
+            for p in 0..w_k {
+                let dp = d_k[p];
+                let src = &panel_k[p * m_k + p_start..p * m_k + p_end];
+                let dst = &mut a1_scaled[p * r_top..(p + 1) * r_top];
+                for (out, &v) in dst.iter_mut().zip(src.iter()) {
+                    *out = v.scale(dp);
+                }
+            }
+
+            let lk_view = MatrixView::from_col_major(panel_k, m_k, w_k)?;
+            let a_all = lk_view.slice(p_start..m_k, 0..w_k)?;
+            let a1_sc_view = MatrixView::from_col_major(&a1_scaled[..a1_len], r_top, w_k)?;
+
+            if r_top == w && r_tot == m {
+                {
+                    let mut panel_view = MatrixViewMut::from_col_major(panel_s, m, w)?;
+                    gemm_conj_with_options(
+                        a_all,
+                        Conj::No,
+                        a1_sc_view.transpose(),
+                        Conj::Yes,
+                        panel_view.reborrow(),
+                        Accum::Add,
+                        -T::ONE,
+                        kernel_exec,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+                }
+
+                for c in 0..w {
+                    let diag_re = panel_s[c * m + c].real();
+                    if !diag_re.is_finite() {
+                        return Ok(false);
+                    }
+                    diag_scale[c] = diag_scale[c].max(diag_re.abs());
+                    panel_s[c * m + c] = T::from_real(diag_re);
+                }
+            } else {
+                let upd_len = r_tot * r_top;
+                {
+                    let upd_view =
+                        MatrixViewMut::from_col_major(&mut upd_buf[..upd_len], r_tot, r_top)?;
+                    gemm_conj_with_options(
+                        a_all,
+                        Conj::No,
+                        a1_sc_view.transpose(),
+                        Conj::Yes,
+                        upd_view,
+                        Accum::Replace,
+                        T::ONE,
+                        kernel_exec,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+                }
+
+                for (i, &r_global) in k_rows[p_start..p_end].iter().enumerate() {
+                    rel_map[i] = r_global - c0;
+                }
+                if r_bot > 0 {
+                    map_sorted_subset(
+                        &k_rows[p_end..m_k],
+                        &s_rows[w..m],
+                        w,
+                        &mut rel_map[r_top..r_tot],
+                    );
+                }
+
+                for j in 0..r_top {
+                    let dst_col_idx = rel_map[j];
+                    let dst_col = &mut panel_s[dst_col_idx * m..(dst_col_idx + 1) * m];
+                    let src_col = &upd_buf[j * r_tot..(j + 1) * r_tot];
+
+                    let upd_re = src_col[j].real();
+                    let new_diag = dst_col[dst_col_idx].real() - upd_re;
+                    if !new_diag.is_finite() {
+                        return Ok(false);
+                    }
+                    diag_scale[dst_col_idx] = diag_scale[dst_col_idx].max(upd_re.abs());
+                    dst_col[dst_col_idx] = T::from_real(new_diag);
+
+                    for i in (j + 1)..r_tot {
+                        dst_col[rel_map[i]] -= src_col[i];
+                    }
+                }
+            }
+        }
+
+        // 3. Factor diagonal block L_11 * D_11 * L_11^H in place.
+        for j in 0..w {
+            let global_k = c0 + j;
+            let dj = panel_s[j * m + j].real();
+            let has_lower_coupling =
+                ctx.symbolic.l_col_ptrs[global_k + 1] > ctx.symbolic.l_col_ptrs[global_k];
+
+            let unstable_1x1 = !dj.is_finite()
+                || dj == T::Real::ZERO
+                || (has_lower_coupling && dj.abs() <= ctx.tiny_pivot_tol * diag_scale[j]);
+            if unstable_1x1 {
+                return Ok(false);
+            }
+
+            d_s[j] = dj;
+            panel_s[j * m + j] = T::ONE;
+
+            let dj_t = T::from_real(dj);
+            let growth_cap = if dj < T::Real::ZERO {
+                indef_growth_limit
+            } else {
+                general_growth_limit
+            };
+
+            for v in &mut panel_s[j * m + j + 1..j * m + w] {
+                let l_ij = KernelScalar::div_fast(*v, dj_t);
+                if !l_ij.is_finite() || l_ij.abs() > growth_cap {
+                    return Ok(false);
+                }
+                *v = l_ij;
+            }
+
+            let (left_cols, right_cols) = panel_s.split_at_mut((j + 1) * m);
+            let col_j = &left_cols[j * m..(j + 1) * m];
+
+            for c_rel in 0..(w - j - 1) {
+                let col = j + 1 + c_rel;
+                let l_col_j = col_j[col];
+                if l_col_j == T::ZERO {
+                    continue;
+                }
+
+                let dst_col = &mut right_cols[c_rel * m..(c_rel + 1) * m];
+                let upd_re = dj * l_col_j.abs_sq();
+                let new_diag = dst_col[col].real() - upd_re;
+                if !new_diag.is_finite() {
+                    return Ok(false);
+                }
+                diag_scale[col] = diag_scale[col].max(upd_re.abs());
+                dst_col[col] = T::from_real(new_diag);
+
+                if col + 1 < w {
+                    let neg_w_conj = -(l_col_j.scale(dj)).conj();
+                    axpy_contiguous(neg_w_conj, &col_j[col + 1..w], &mut dst_col[col + 1..w])?;
+                }
+            }
+        }
+
+        // 4. Solve off-diagonal panel L_21 * D_11 * L_11^H = A_21 via trsm + D_11^{-1}.
+        if h > 0 {
+            {
+                let panel_view = MatrixViewMut::from_col_major(panel_s, m, w)?;
+                let (l11, l21) = panel_view.split_at_rows(w)?;
+                match trsm(
+                    OpSide::Right,
+                    Side::Lower,
+                    Diag::Unit,
+                    ConjTrans::ConjTrans,
+                    l11.as_view(),
+                    l21,
+                    Executor::Seq,
+                    kernel_stack,
+                ) {
+                    Ok(()) => {}
+                    Err(SolveError::OutOfRange | SolveError::NonFinite) => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+            }
+
+            for (c, &dc) in d_s.iter().enumerate() {
+                let dc_t = T::from_real(dc);
+                let growth_cap = if dc < T::Real::ZERO {
+                    indef_growth_limit
+                } else {
+                    general_growth_limit
+                };
+                let off_col = &mut panel_s[c * m + w..(c + 1) * m];
+                for v in off_col.iter_mut() {
+                    if *v == T::ZERO {
+                        continue;
+                    }
+                    let q = KernelScalar::div_fast(*v, dc_t);
+                    if !q.is_finite() || q.abs() > growth_cap {
+                        return Ok(false);
+                    }
+                    *v = q;
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Recursively execute the supernode parallel fork-join plan for static `SparseLdlt`.
+#[allow(clippy::too_many_arguments)]
+fn factor_snode_ldlt_node<T: KernelScalar, I: SparseIndex>(
+    node_idx: usize,
+    base_s: usize,
+    depth: usize,
+    ctx: &SnodeFactorCtx<'_, T, I>,
+    d: &mut [T::Real],
+    snode_vals: &mut [T],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<bool, SolveError> {
+    match ctx.sn.snode_plan.nodes[node_idx] {
+        SnodeTask::Seq { s_start, s_end } => factor_snode_ldlt_range(
+            s_start,
+            s_end,
+            base_s,
+            ctx,
+            d,
+            snode_vals,
+            exec,
+            depth == 0,
+            stack,
+        ),
+        SnodeTask::Fork {
+            left,
+            right,
+            s_start,
+            s_mid,
+            s_sep,
+            s_end,
+        } => {
+            if exec.lanes() <= 1 {
+                return factor_snode_ldlt_range(
+                    s_start,
+                    s_end,
+                    base_s,
+                    ctx,
+                    d,
+                    snode_vals,
+                    exec,
+                    depth == 0,
+                    stack,
+                );
+            }
+
+            debug_assert_eq!(s_start, base_s);
+            let col_base = ctx.sn.col_ptrs[s_start];
+            let col_mid = ctx.sn.col_ptrs[s_mid] - col_base;
+            let col_sep = ctx.sn.col_ptrs[s_sep] - col_base;
+
+            let val_base = ctx.sn.val_ptrs[s_start];
+            let val_mid = ctx.sn.val_ptrs[s_mid] - val_base;
+            let val_sep = ctx.sn.val_ptrs[s_sep] - val_base;
+
+            {
+                let (d_l, d_rem) = d.split_at_mut(col_mid);
+                let (d_r, _) = d_rem.split_at_mut(col_sep - col_mid);
+
+                let (vals_l, v_rem) = snode_vals.split_at_mut(val_mid);
+                let (vals_r, _) = v_rem.split_at_mut(val_sep - val_mid);
+
+                let (res_l, res_r) = exec.join(
+                    stack,
+                    |el, sl| {
+                        factor_snode_ldlt_node(left, s_start, depth + 1, ctx, d_l, vals_l, el, sl)
+                    },
+                    |er, sr| {
+                        factor_snode_ldlt_node(right, s_mid, depth + 1, ctx, d_r, vals_r, er, sr)
+                    },
+                );
+                let ok_l = res_l?;
+                let ok_r = res_r?;
+                if !ok_l || !ok_r {
+                    return Ok(false);
+                }
+            }
+
+            if s_sep < s_end {
+                return factor_snode_ldlt_range(
+                    s_sep,
+                    s_end,
+                    base_s,
+                    ctx,
+                    d,
+                    snode_vals,
+                    exec,
+                    depth == 0,
+                    stack,
+                );
+            }
+
+            Ok(true)
+        }
+    }
+}
+
+/// Shared BLAS-2/3 supernodal forward/diagonal/backward solve for both `SparseCholesky`
+/// (`d_opt = None`, non-unit `L`) and static `SparseLdlt` (`d_opt = Some(d)`, unit `L`).
+///
+/// Uses deterministic fixed-width `SUPERNODAL_SOLVE_RHS_BLK` column tiles so parallel multi-RHS
+/// solves match `Executor::Seq` bit-for-bit with zero heap allocations.
+fn solve_supernodal_in_place<T: KernelScalar, I: SparseIndex>(
+    symbolic: &SymbolicCholesky<I>,
+    sn: &SupernodalSymbolic,
+    snode_vals: &[T],
+    d_opt: Option<&[T::Real]>,
+    mut rhs: MatrixViewMut<'_, T>,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let n = symbolic.nrows();
+    let nrhs = rhs.ncols();
+
+    if exec.lanes() > 1 && nrhs > SUPERNODAL_SOLVE_RHS_BLK {
+        let per_lane = SymbolicCholesky::<I>::supernodal_solve_tile_scratch_req::<T>(
+            n,
+            sn,
+            SUPERNODAL_SOLVE_RHS_BLK,
+        );
+        if stack.can_hold(exec.fission_scratch_req(per_lane)) {
+            let ntiles = nrhs.div_ceil(SUPERNODAL_SOLVE_RHS_BLK);
+            let mid_col = (ntiles / 2) * SUPERNODAL_SOLVE_RHS_BLK;
+            let (left_rhs, right_rhs) = rhs.reborrow().split_at_columns(mid_col)?;
+            let (res_l, res_r) = exec.join(
+                stack,
+                |el, sl| {
+                    solve_supernodal_in_place(symbolic, sn, snode_vals, d_opt, left_rhs, el, sl)
+                },
+                |er, sr| {
+                    solve_supernodal_in_place(symbolic, sn, snode_vals, d_opt, right_rhs, er, sr)
+                },
+            );
+            res_l?;
+            return res_r;
+        }
+    }
+
+    let blk = nrhs.min(SUPERNODAL_SOLVE_RHS_BLK);
+    let (mut work, stack) = stack.make_aligned_with::<T>(n * blk, LANE_ALIGN, |_| T::ZERO);
+    let (mut tmp, kernel_stack) =
+        stack.make_aligned_with::<T>(sn.max_offdiag_rows * blk, LANE_ALIGN, |_| T::ZERO);
+
+    let perm = symbolic.perm();
+    let num_snodes = sn.num_supernodes();
+    let diag_mode = if d_opt.is_some() {
+        Diag::Unit
+    } else {
+        Diag::NonUnit
+    };
+    let gemm_opts = deterministic_gemm_options(exec, false);
+
+    for col0 in (0..nrhs).step_by(blk) {
+        exec.check_cancelled()?;
+        let bcols = blk.min(nrhs - col0);
+        let work_slice = &mut work[..n * bcols];
+
+        for c in 0..bcols {
+            let dst_col = &mut work_slice[c * n..(c + 1) * n];
+            for (k, &orig) in perm.iter().enumerate() {
+                dst_col[k] = rhs[(orig, col0 + c)];
+            }
+        }
+
+        // 1. Forward solve: L * Z = P * B.
+        for s in 0..num_snodes {
+            if s.is_multiple_of(64) {
+                exec.check_cancelled()?;
+            }
+
+            let c0 = sn.col_ptrs[s];
+            let c1 = sn.col_ptrs[s + 1];
+            let w = c1 - c0;
+            let s_rows = &sn.rows[sn.row_ptrs[s]..sn.row_ptrs[s + 1]];
+            let m = s_rows.len();
+            let h = m - w;
+            let panel_s = &snode_vals[sn.val_ptrs[s]..sn.val_ptrs[s + 1]];
+            let panel_view = MatrixView::from_col_major(panel_s, m, w)?;
+            let (l11, l21) = panel_view.split_at_rows(w)?;
+
+            if bcols == 1 {
+                let x_s = MatrixViewMut::from_col_major(&mut work_slice[c0..c1], w, 1)?;
+                trsm(
+                    OpSide::Left,
+                    Side::Lower,
+                    diag_mode,
+                    ConjTrans::NoTrans,
+                    l11,
+                    x_s,
+                    Executor::Seq,
+                    kernel_stack,
+                )?;
+
+                if h > 0 {
+                    let tmp_h = &mut tmp[..h];
+                    tmp_h.fill(T::ZERO);
+                    for c in 0..w {
+                        let xc = work_slice[c0 + c];
+                        if xc != T::ZERO {
+                            let l21_col = &panel_s[c * m + w..(c + 1) * m];
+                            axpy_contiguous(xc, l21_col, tmp_h)?;
+                        }
+                    }
+                    for (i, &global_r) in s_rows[w..m].iter().enumerate() {
+                        let updated = work_slice[global_r] - tmp_h[i];
+                        if !updated.is_finite() {
+                            return Err(SolveError::OutOfRange);
+                        }
+                        work_slice[global_r] = updated;
+                    }
+                }
+            } else {
+                {
+                    let mut x_s = MatrixViewMut::from_col_major(work_slice, n, bcols)?
+                        .into_slice(c0..c1, 0..bcols)?;
+                    trsm(
+                        OpSide::Left,
+                        Side::Lower,
+                        diag_mode,
+                        ConjTrans::NoTrans,
+                        l11,
+                        x_s.reborrow(),
+                        Executor::Seq,
+                        kernel_stack,
+                    )?;
+
+                    if h > 0 {
+                        let tmp_view =
+                            MatrixViewMut::from_col_major(&mut tmp[..h * bcols], h, bcols)?;
+                        gemm_conj_with_options(
+                            l21,
+                            Conj::No,
+                            x_s.as_view(),
+                            Conj::No,
+                            tmp_view,
+                            Accum::Replace,
+                            T::ONE,
+                            Executor::Seq,
+                            gemm_opts,
+                            kernel_stack,
+                        )?;
+                    }
+                }
+
+                if h > 0 {
+                    for c in 0..bcols {
+                        let dst_col = &mut work_slice[c * n..(c + 1) * n];
+                        let src_col = &tmp[c * h..(c + 1) * h];
+                        for (i, &global_r) in s_rows[w..m].iter().enumerate() {
+                            let updated = dst_col[global_r] - src_col[i];
+                            if !updated.is_finite() {
+                                return Err(SolveError::OutOfRange);
+                            }
+                            dst_col[global_r] = updated;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Diagonal solve: D * Y = Z (SparseLdlt only).
+        if let Some(d) = d_opt {
+            for c in 0..bcols {
+                let col_slice = &mut work_slice[c * n..(c + 1) * n];
+                for (j, &dj) in d.iter().enumerate() {
+                    col_slice[j] =
+                        gemmstone_core::checked_div_field(col_slice[j], T::from_real(dj))?;
+                }
+            }
+        }
+
+        // 3. Backward solve: L^H * U = Z (or Y).
+        for s in (0..num_snodes).rev() {
+            if s.is_multiple_of(64) {
+                exec.check_cancelled()?;
+            }
+
+            let c0 = sn.col_ptrs[s];
+            let c1 = sn.col_ptrs[s + 1];
+            let w = c1 - c0;
+            let s_rows = &sn.rows[sn.row_ptrs[s]..sn.row_ptrs[s + 1]];
+            let m = s_rows.len();
+            let h = m - w;
+            let panel_s = &snode_vals[sn.val_ptrs[s]..sn.val_ptrs[s + 1]];
+            let panel_view = MatrixView::from_col_major(panel_s, m, w)?;
+            let (l11, l21) = panel_view.split_at_rows(w)?;
+
+            if bcols == 1 {
+                if h > 0 {
+                    let tmp_h = &mut tmp[..h];
+                    for (i, &global_r) in s_rows[w..m].iter().enumerate() {
+                        tmp_h[i] = work_slice[global_r];
+                    }
+                    for c in 0..w {
+                        let l21_col = &panel_s[c * m + w..(c + 1) * m];
+                        let mut sum = work_slice[c0 + c];
+                        if T::IS_REAL {
+                            for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
+                                sum = Arithmetic::mul_add(-lv, tv, sum);
+                            }
+                        } else {
+                            for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
+                                sum = Arithmetic::mul_add(-lv.conj(), tv, sum);
+                            }
+                        }
+                        if !sum.is_finite() {
+                            return Err(SolveError::OutOfRange);
+                        }
+                        work_slice[c0 + c] = sum;
+                    }
+                }
+
+                let x_s = MatrixViewMut::from_col_major(&mut work_slice[c0..c1], w, 1)?;
+                trsm(
+                    OpSide::Left,
+                    Side::Lower,
+                    diag_mode,
+                    ConjTrans::ConjTrans,
+                    l11,
+                    x_s,
+                    Executor::Seq,
+                    kernel_stack,
+                )?;
+            } else {
+                if h > 0 {
+                    for c in 0..bcols {
+                        let src_col = &work_slice[c * n..(c + 1) * n];
+                        let dst_col = &mut tmp[c * h..(c + 1) * h];
+                        for (i, &global_r) in s_rows[w..m].iter().enumerate() {
+                            dst_col[i] = src_col[global_r];
+                        }
+                    }
+                }
+
+                let mut x_s = MatrixViewMut::from_col_major(work_slice, n, bcols)?
+                    .into_slice(c0..c1, 0..bcols)?;
+
+                if h > 0 {
+                    let tmp_view = MatrixView::from_col_major(&tmp[..h * bcols], h, bcols)?;
+                    gemm_conj_with_options(
+                        l21.transpose(),
+                        Conj::Yes,
+                        tmp_view,
+                        Conj::No,
+                        x_s.reborrow(),
+                        Accum::Add,
+                        -T::ONE,
+                        Executor::Seq,
+                        gemm_opts,
+                        kernel_stack,
+                    )?;
+
+                    for c in 0..bcols {
+                        for r in 0..w {
+                            if !x_s[(r, c)].is_finite() {
+                                return Err(SolveError::OutOfRange);
+                            }
+                        }
+                    }
+                }
+
+                trsm(
+                    OpSide::Left,
+                    Side::Lower,
+                    diag_mode,
+                    ConjTrans::ConjTrans,
+                    l11,
+                    x_s,
+                    Executor::Seq,
+                    kernel_stack,
+                )?;
+            }
+        }
+
+        for c in 0..bcols {
+            let src_col = &work_slice[c * n..(c + 1) * n];
+            for (k, &orig) in perm.iter().enumerate() {
+                rhs[(orig, col0 + c)] = src_col[k];
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_input<T: KernelScalar, I: SparseIndex>(

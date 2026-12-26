@@ -9,6 +9,8 @@ extern crate std;
 
 pub mod arnoldi;
 mod bicgstab;
+mod block_cg;
+mod block_gmres;
 mod cg;
 pub mod cycle;
 pub mod eig;
@@ -27,10 +29,13 @@ pub use arnoldi::{
     shift_invert_eigenpair, shift_invert_eigenpair_with_inverse,
 };
 pub use bicgstab::BiCgStab;
+pub use block_cg::BlockCg;
+pub use block_gmres::BlockGmres;
 pub use cg::Cg;
 pub use eig::{
     EigenWhich, SparseEigenOptions, SymmetricEigenResult, UnsymmetricEigenResult,
-    implicitly_restarted_arnoldi, thick_restart_lanczos,
+    implicitly_restarted_arnoldi, implicitly_restarted_arnoldi_generalized, thick_restart_lanczos,
+    thick_restart_lanczos_generalized,
 };
 pub use fcg::FlexibleCg;
 pub use fgmres::Fgmres;
@@ -234,6 +239,124 @@ impl<R: KernelReal> IterativeOutcome<R> {
                 last_residual: residual,
                 ..
             } => residual,
+        }
+    }
+}
+
+/// Convergence outcome and per-column diagnostics returned by block Krylov solvers
+/// ([`BlockCg`] and [`BlockGmres`]).
+#[must_use = "check convergence before using the iterate"]
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlockIterativeOutcome<R: KernelReal> {
+    /// Every right-hand side column met its requested stopping tolerance.
+    Converged {
+        /// Iterations executed, zero if the initial guess already satisfied all tolerances.
+        iterations: usize,
+        /// Final residual norm for each right-hand side column.
+        column_residuals: alloc::vec::Vec<R>,
+        /// Total number of linearly dependent or zero block columns deflated across the solve.
+        deflated_columns: usize,
+    },
+    /// At least one right-hand side column stopped before meeting its requested tolerance.
+    NotConverged {
+        /// Condition that stopped the iteration.
+        reason: TerminationReason,
+        /// Iteration count at termination.
+        iterations: usize,
+        /// Most recent residual norm for each right-hand side column, possibly non-finite.
+        column_residuals: alloc::vec::Vec<R>,
+        /// Total number of linearly dependent or zero block columns deflated across the solve.
+        deflated_columns: usize,
+    },
+}
+
+impl<R: KernelReal> BlockIterativeOutcome<R> {
+    /// Require convergence across all columns while retaining diagnostics on failure.
+    ///
+    /// # Errors
+    /// Returns [`NonConvergence`] with the termination reason, iteration count, and maximum
+    /// column residual norm if `self` is [`Self::NotConverged`].
+    #[inline]
+    pub fn ensure_converged(self) -> Result<(), NonConvergence<R>> {
+        let max_res = self.max_residual();
+
+        match self {
+            Self::Converged { .. } => Ok(()),
+            Self::NotConverged {
+                reason, iterations, ..
+            } => Err(NonConvergence {
+                reason,
+                iterations,
+                last_residual: max_res,
+            }),
+        }
+    }
+
+    /// Whether every right-hand side column met its requested tolerance.
+    #[inline]
+    pub fn is_converged(&self) -> bool {
+        matches!(self, Self::Converged { .. })
+    }
+
+    /// Iteration count at termination, including unsuccessful solves.
+    #[inline]
+    pub fn iterations(&self) -> usize {
+        match self {
+            Self::Converged { iterations, .. } | Self::NotConverged { iterations, .. } => {
+                *iterations
+            }
+        }
+    }
+
+    /// Maximum residual norm across all right-hand side columns (`NaN` takes precedence).
+    #[inline]
+    pub fn max_residual(&self) -> R {
+        let mut best = R::ZERO;
+
+        for &res in self.column_residuals() {
+            if res.is_nan() {
+                return res;
+            }
+            if res > best {
+                best = res;
+            }
+        }
+
+        best
+    }
+
+    /// Per-column residual norms reported at termination.
+    #[inline]
+    pub fn column_residuals(&self) -> &[R] {
+        match self {
+            Self::Converged {
+                column_residuals, ..
+            }
+            | Self::NotConverged {
+                column_residuals, ..
+            } => column_residuals.as_slice(),
+        }
+    }
+
+    /// Total number of linearly dependent or zero block columns deflated across the solve.
+    #[inline]
+    pub fn deflated_columns(&self) -> usize {
+        match self {
+            Self::Converged {
+                deflated_columns, ..
+            }
+            | Self::NotConverged {
+                deflated_columns, ..
+            } => *deflated_columns,
+        }
+    }
+
+    /// Termination reason when `self` is [`Self::NotConverged`], or `None` if converged.
+    #[inline]
+    pub fn reason(&self) -> Option<TerminationReason> {
+        match self {
+            Self::Converged { .. } => None,
+            Self::NotConverged { reason, .. } => Some(*reason),
         }
     }
 }
