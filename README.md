@@ -9,7 +9,7 @@ NEON, Metal) and Linux/Windows (AVX2+FMA, AVX-512F, AMD HIP/ROCm).
 
 ```toml
 [dependencies]
-gemmstone = "0.3"
+gemmstone = "0.4"
 ```
 
 Default features enable `std`, `dense`, and `sparse`. Use `full` to enable every

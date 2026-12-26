@@ -3,7 +3,7 @@ members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "AGPL-3.0-or-later"
@@ -20,26 +20,26 @@ items_after_statements = "warn"
 needless_bool = "warn"
 
 [workspace.dependencies]
-cauldrun-core = { version = "0.2.0", default-features = false }
-cauldrun-scheduler = "0.2.0"
-cauldrun-metal = "0.2.0"
-cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
+cauldrun-core = { version = "0.3.0", default-features = false }
+cauldrun-scheduler = "0.3.0"
+cauldrun-metal = "0.3.0"
+cauldrun-hip = "0.3.0"
 broomstick-core = { version = "0.5.0", default-features = false }
 broomstick-sum = { version = "0.5.0", default-features = false }
 broomstick-complex = { version = "0.5.0", default-features = false }
 broomstick-views = { version = "0.5.0", default-features = false }
 broomstick-interval = { version = "0.5.0", default-features = false }
-gemmstone-core = { path = "crates/gemmstone-core", version = "0.3.0", default-features = false }
-gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.3.0", default-features = false }
-gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.3.0" }
-gemmstone-hip = { path = "crates/gemmstone-hip", version = "0.3.0" }
-gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.3.0", default-features = false }
-gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.3.0", default-features = false }
-gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.3.0", default-features = false }
-gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.3.0", default-features = false }
-gemmstone-tensor = { path = "crates/gemmstone-tensor", version = "0.3.0", default-features = false }
-gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.3.0", default-features = false }
-gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.3.0", default-features = false }
+gemmstone-core = { path = "crates/gemmstone-core", version = "0.4.0", default-features = false }
+gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.4.0", default-features = false }
+gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.4.0" }
+gemmstone-hip = { path = "crates/gemmstone-hip", version = "0.4.0" }
+gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.4.0", default-features = false }
+gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.4.0", default-features = false }
+gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.4.0", default-features = false }
+gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.4.0", default-features = false }
+gemmstone-tensor = { path = "crates/gemmstone-tensor", version = "0.4.0", default-features = false }
+gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.4.0", default-features = false }
+gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.4.0", default-features = false }
 dyn-stack = { version = "0.13.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 serde = { version = "1", default-features = false }
