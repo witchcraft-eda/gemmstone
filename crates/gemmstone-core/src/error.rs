@@ -114,6 +114,10 @@ impl From<cauldrun_core::ScratchError> for SolveError {
                 required_bytes,
                 available_bytes,
             },
+            _ => Self::InsufficientScratch {
+                required_bytes: usize::MAX,
+                available_bytes: 0,
+            },
         }
     }
 }
