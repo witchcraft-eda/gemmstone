@@ -24,11 +24,11 @@ cauldrun-core = { version = "0.2.0", default-features = false }
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
 cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
-broomstick-core = { version = "0.4.0", default-features = false }
-broomstick-sum = { version = "0.4.0", default-features = false }
-broomstick-complex = { version = "0.4.0", default-features = false }
-broomstick-views = { version = "0.4.0", default-features = false }
-broomstick-interval = { version = "0.4.0", default-features = false }
+broomstick-core = { version = "0.5.0", default-features = false }
+broomstick-sum = { version = "0.5.0", default-features = false }
+broomstick-complex = { version = "0.5.0", default-features = false }
+broomstick-views = { version = "0.5.0", default-features = false }
+broomstick-interval = { version = "0.5.0", default-features = false }
 gemmstone-core = { path = "crates/gemmstone-core", version = "0.3.0", default-features = false }
 gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.3.0", default-features = false }
 gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.3.0" }

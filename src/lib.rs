@@ -96,7 +96,8 @@ pub mod dense {
 
 #[cfg(feature = "dense")]
 pub use dense::{
-    BatchedLu, Cholesky, CholeskyDowndateOptions, CholeskyOptions, CholeskyWorkspace, ColPivQr,
+    AdaptiveMode, AdaptiveOptions, AdaptiveReport, AdaptiveScalar, AdaptiveSolver, BatchedLu,
+    Cholesky, CholeskyDowndateOptions, CholeskyOptions, CholeskyWorkspace, ColPivQr,
     ComplexSymmetricLdlt, ComplexSymmetricLdltRef, ComplexSymmetricLdltWorkspace, DenseSolve,
     Eigen, ExpmWorkspace, GeneralizedEigen, HermitianDiagPolicy, HermitianEigen, LogmWorkspace, Lq,
     LqWorkspace, Lu, LuOptions, LuWorkspace, MixedCholesky, MixedCholeskyMode,

@@ -23,6 +23,8 @@ pub mod amg;
 #[cfg(feature = "sparse")]
 pub mod batched_lu;
 #[cfg(feature = "sparse")]
+pub mod batched_sparse_lu;
+#[cfg(feature = "sparse")]
 pub use amg::{
     MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdBatchReport,
     MetalSpdSolver,
@@ -32,4 +34,8 @@ pub use batched_lu::{
     BatchedTapedComplexPrecision, BatchedTapedComplexReport, BatchedTapedLu,
     BatchedTapedMultiRhsReport, BatchedTapedPipelinedReport, BatchedTapedPrecision,
     BatchedTapedReport,
+};
+#[cfg(feature = "sparse")]
+pub use batched_sparse_lu::{
+    BatchedSparseLuOptions, BatchedSparseLuReport, BatchedSparsePrecision, MetalBatchedSparseLu,
 };

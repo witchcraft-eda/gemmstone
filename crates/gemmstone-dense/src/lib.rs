@@ -53,6 +53,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod adaptive;
 pub mod batch;
 pub mod cholesky;
 pub mod col_piv_qr;
@@ -82,6 +83,7 @@ pub mod spectral;
 #[cfg(feature = "verified")]
 pub mod verified;
 
+pub use adaptive::{AdaptiveMode, AdaptiveOptions, AdaptiveReport, AdaptiveScalar, AdaptiveSolver};
 pub use batch::{BatchError, BatchedLu};
 pub use cholesky::{
     Cholesky, CholeskyDowndateOptions, CholeskyOptions, CholeskyRef, CholeskyWorkspace,
