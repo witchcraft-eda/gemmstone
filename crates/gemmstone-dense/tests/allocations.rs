@@ -1065,3 +1065,213 @@ fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
         assert!(d > 0.0 && n2 > 0.0 && tr > 0.0 && nf > 0.0 && det.is_finite() && ldet.is_finite());
     });
 }
+
+#[test]
+fn warm_lq_expm_and_pivoted_ldlt_workspaces_zero_heap_allocations() {
+    use gemmstone_dense::{
+        ExpmWorkspace, Lq, LqWorkspace, PivotedLdltWorkspace, SaddleWorkspace, expm_scratch_req,
+    };
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exec = Executor::Seq;
+
+    // 1. Wide `LqWorkspace` (real f64 & complex Complex<f64>) + `solve_min_norm_in_place`.
+    let m = 24usize;
+    let n = 40usize;
+    let nrhs = 3usize;
+    let a_wide_r = Mat::<f64>::from_fn(m, n, |r, c| {
+        if r == c {
+            4.0 + (r as f64) * 0.1
+        } else {
+            (((r * 11 + c * 7) % 17) as f64 - 8.0) * 0.05
+        }
+    });
+    let a_wide_c = Mat::<Complex<f64>>::from_fn(m, n, |r, c| {
+        if r == c {
+            Complex::from_cartesian(4.0 + (r as f64) * 0.1, 0.25)
+        } else {
+            Complex::from_cartesian(
+                (((r * 11 + c * 7) % 17) as f64 - 8.0) * 0.04,
+                (((r * 5 + c * 13) % 13) as f64 - 6.0) * 0.03,
+            )
+        }
+    });
+
+    // 2. `ExpmWorkspace` (real f64 & complex Complex<f64>).
+    let n_exp = 16usize;
+    let a_exp_r = Mat::<f64>::from_fn(n_exp, n_exp, |r, c| {
+        if r == c {
+            -1.2
+        } else {
+            (((r * 7 + c * 3) % 11) as f64 - 5.0) * 0.08
+        }
+    });
+    let a_exp_c = Mat::<Complex<f64>>::from_fn(n_exp, n_exp, |r, c| {
+        if r == c {
+            Complex::from_cartesian(-0.8, 0.5)
+        } else {
+            Complex::from_cartesian(
+                (((r * 7 + c * 3) % 11) as f64 - 5.0) * 0.05,
+                (((r * 5 + c * 9) % 7) as f64 - 3.0) * 0.04,
+            )
+        }
+    });
+    let mut exp_out_r = Mat::<f64>::zeros(n_exp, n_exp);
+    let mut exp_out_c = Mat::<Complex<f64>>::zeros(n_exp, n_exp);
+
+    // 3. `PivotedLdltWorkspace` + `SaddleWorkspace`.
+    let n_primal = 10usize;
+    let n_dual = 5usize;
+    let h = real_spd(n_primal);
+    let j_mat = Mat::<f64>::from_fn(n_dual, n_primal, |r, c| {
+        if c == 2 * r {
+            1.0
+        } else if c == 2 * r + 1 {
+            -0.6
+        } else {
+            0.0
+        }
+    });
+    let sym_indef = Mat::<f64>::from_fn(n_primal, n_primal, |r, c| {
+        if r == c {
+            if r % 2 == 0 { 3.5 } else { -2.5 }
+        } else {
+            (((r + c) % 7) as f64 - 3.0) * 0.1
+        }
+    });
+
+    let req = Lq::<f64>::factor_scratch_req(m, n, exec)
+        .or(Lq::<f64>::solve_scratch_req(m, n, nrhs, exec))
+        .or(Lq::<Complex<f64>>::factor_scratch_req(m, n, exec))
+        .or(Lq::<Complex<f64>>::solve_scratch_req(m, n, nrhs, exec))
+        .or(expm_scratch_req::<f64>(n_exp, exec))
+        .or(expm_scratch_req::<Complex<f64>>(n_exp, exec));
+    let mut buf = MemBuffer::new(req);
+
+    // Construct empty workspaces (zero allocations).
+    let (mut lq_r, mut lq_c, mut exp_r, mut exp_c, mut ldlt_ws, mut saddle_ws) =
+        assert_zero_allocations("empty_lq_expm_ldlt_saddle_workspaces", || {
+            (
+                LqWorkspace::<f64>::new(),
+                LqWorkspace::<Complex<f64>>::new(),
+                ExpmWorkspace::<f64>::new(),
+                ExpmWorkspace::<Complex<f64>>::new(),
+                PivotedLdltWorkspace::new(),
+                SaddleWorkspace::new(),
+            )
+        });
+
+    // Warm up every workspace once.
+    lq_r.factor(a_wide_r.view(), (exec, MemStack::new(&mut buf)))
+        .unwrap();
+    lq_c.factor(a_wide_c.view(), (exec, MemStack::new(&mut buf)))
+        .unwrap();
+    exp_r
+        .compute_into(
+            a_exp_r.view(),
+            exp_out_r.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    exp_c
+        .compute_into(
+            a_exp_c.view(),
+            exp_out_c.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    ldlt_ws
+        .factor(
+            sym_indef.view(),
+            Side::Lower,
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    saddle_ws
+        .factor(
+            h.view(),
+            j_mat.view(),
+            None,
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+
+    let mut rhs_lq_r =
+        Mat::<f64>::from_fn(n, nrhs, |r, c| if r < m { (r + c + 1) as f64 } else { 0.0 });
+    let mut rhs_lq_c = Mat::<Complex<f64>>::from_fn(n, nrhs, |r, c| {
+        if r < m {
+            Complex::from_cartesian((r + c + 1) as f64, -0.5)
+        } else {
+            Complex::from_cartesian(0.0, 0.0)
+        }
+    });
+    let mut rhs_ldlt = Mat::<f64>::from_fn(n_primal, 2, |r, c| (r + c + 1) as f64);
+    let mut rhs_saddle = Mat::<f64>::from_fn(n_primal + n_dual, 2, |r, c| (r + c + 1) as f64);
+
+    assert_zero_allocations("warm_lq_expm_ldlt_saddle_hot_loop", || {
+        for _ in 0..3 {
+            let f_r = lq_r
+                .factor(a_wide_r.view(), (exec, MemStack::new(&mut buf)))
+                .unwrap();
+            for c in 0..nrhs {
+                for r in 0..n {
+                    rhs_lq_r[(r, c)] = if r < m { (r + c + 1) as f64 } else { 0.0 };
+                }
+            }
+            f_r.solve_min_norm_in_place(rhs_lq_r.view_mut(), exec, MemStack::new(&mut buf))
+                .unwrap();
+
+            let f_c = lq_c
+                .factor(a_wide_c.view(), (exec, MemStack::new(&mut buf)))
+                .unwrap();
+            for c in 0..nrhs {
+                for r in 0..n {
+                    rhs_lq_c[(r, c)] = if r < m {
+                        Complex::from_cartesian((r + c + 1) as f64, -0.5)
+                    } else {
+                        Complex::from_cartesian(0.0, 0.0)
+                    };
+                }
+            }
+            f_c.solve_min_norm_in_place(rhs_lq_c.view_mut(), exec, MemStack::new(&mut buf))
+                .unwrap();
+
+            exp_r
+                .compute_into(
+                    a_exp_r.view(),
+                    exp_out_r.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            exp_c
+                .compute_into(
+                    a_exp_c.view(),
+                    exp_out_c.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+
+            let ldlt = ldlt_ws
+                .factor(
+                    sym_indef.view(),
+                    Side::Lower,
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            ldlt.solve_in_place(rhs_ldlt.view_mut()).unwrap();
+
+            let saddle = saddle_ws
+                .factor(
+                    h.view(),
+                    j_mat.view(),
+                    None,
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            saddle.solve_in_place(rhs_saddle.view_mut()).unwrap();
+        }
+    });
+
+    assert!(exp_out_r[(0, 0)].is_finite());
+    assert!(exp_out_c[(0, 0)].re.is_finite());
+}

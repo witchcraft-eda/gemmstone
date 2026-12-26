@@ -17,11 +17,13 @@ use gemmstone_sparse::{
     VectorView, VectorViewMut, amd_order, colamd_order, compressed_norm_1,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 struct Counter;
 static TRACK: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[global_allocator]
 static ALLOCATOR: Counter = Counter;
@@ -64,6 +66,7 @@ fn diode_iv_g(vd: f64, is: f64, vt: f64) -> (f64, f64) {
 
 #[test]
 fn eda_newton_raphson_diode_circuit_zero_heap_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check_repeated_solve();
 
     check_amg_allocations(16);
@@ -982,4 +985,128 @@ fn check_repeated_solve() {
         0,
         "warm StagedLuWorkspace::factor_mutable + solve allocated on heap"
     );
+}
+
+#[test]
+fn supernodal_cholesky_ldlt_and_sparse_qr_zero_heap_allocations() {
+    use gemmstone_sparse::{SparseQrWorkspace, SymbolicSparseQr};
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exec = Executor::Seq;
+
+    // 1. 3D 4x4x4 Laplacian SPD mesh (`n = 64`) that triggers supernodal Cholesky & LDL^T.
+    let (nx, ny, nz) = (4usize, 4usize, 4usize);
+    let n = nx * ny * nz;
+    let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
+    let mut coo = Coo::<f64, u32>::with_capacity(n, n, n * 7);
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let r = idx(x, y, z);
+                coo.push(r, r, 6.25);
+                if x > 0 {
+                    coo.push(r, idx(x - 1, y, z), -1.0);
+                }
+                if x + 1 < nx {
+                    coo.push(r, idx(x + 1, y, z), -1.0);
+                }
+                if y > 0 {
+                    coo.push(r, idx(x, y - 1, z), -1.0);
+                }
+                if y + 1 < ny {
+                    coo.push(r, idx(x, y + 1, z), -1.0);
+                }
+                if z > 0 {
+                    coo.push(r, idx(x, y, z - 1), -1.0);
+                }
+                if z + 1 < nz {
+                    coo.push(r, idx(x, y, z + 1), -1.0);
+                }
+            }
+        }
+    }
+    let (spd_mat, _) = coo.compile_csc().unwrap();
+    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n, exec));
+    let sym = SymbolicCholesky::analyze(
+        spd_mat.pattern(),
+        CholeskyOptions::default(),
+        exec,
+        MemStack::new(&mut abuf),
+    )
+    .unwrap();
+    assert!(
+        sym.uses_supernodal(),
+        "expected supernodal dispatch on 4x4x4 3D mesh (avg_w={:.2})",
+        sym.avg_supernode_width()
+    );
+
+    let req = sym
+        .factor_scratch_req::<f64>(exec)
+        .or(sym.refactor_scratch_req::<f64>(exec))
+        .or(sym.solve_scratch_req::<f64>(1, exec));
+    let mut sbuf = MemBuffer::new(req);
+
+    let mut chol =
+        SparseCholesky::factor(spd_mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)).unwrap();
+    let mut ldlt =
+        SparseLdlt::factor(spd_mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)).unwrap();
+    assert!(chol.uses_supernodal());
+    assert!(ldlt.uses_supernodal());
+
+    // 2. Overdetermined rectangular `30 x 10` matrix for warm `SparseQrWorkspace`.
+    let (m_qr, n_qr) = (30usize, 10usize);
+    let mut qr_coo = Coo::<f64, u32>::with_capacity(m_qr, n_qr, m_qr * 3);
+    for r in 0..m_qr {
+        let c0 = r % n_qr;
+        let c1 = (r + 3) % n_qr;
+        qr_coo.push(r, c0, 3.0 + (r as f64) * 0.1);
+        qr_coo.push(r, c1, -0.75);
+    }
+    let (qr_mat, _) = qr_coo.compile_csc().unwrap();
+    let qr_sym = SymbolicSparseQr::analyze(qr_mat.pattern()).unwrap();
+    let mut qr_ws = SparseQrWorkspace::<f64>::new();
+    qr_ws
+        .factor_with_symbolic(qr_mat.as_view(), &qr_sym)
+        .unwrap();
+
+    let mut rhs = vec![1.0_f64; n];
+
+    ALLOCATIONS.store(0, SeqCst);
+    TRACK.store(true, SeqCst);
+    for _ in 0..3 {
+        chol = chol
+            .refactor(spd_mat.as_view(), exec, MemStack::new(&mut sbuf))
+            .unwrap();
+        rhs.fill(1.0);
+        chol.solve_vec_in_place(
+            VectorViewMut::from_slice(&mut rhs),
+            exec,
+            MemStack::new(&mut sbuf),
+        )
+        .unwrap();
+
+        ldlt = ldlt
+            .refactor(spd_mat.as_view(), exec, MemStack::new(&mut sbuf))
+            .unwrap();
+        rhs.fill(1.0);
+        ldlt.solve_vec_in_place(
+            VectorViewMut::from_slice(&mut rhs),
+            exec,
+            MemStack::new(&mut sbuf),
+        )
+        .unwrap();
+
+        let qr_fac = qr_ws
+            .factor_with_symbolic(qr_mat.as_view(), &qr_sym)
+            .unwrap();
+        assert!(qr_fac.is_full_rank());
+    }
+    TRACK.store(false, SeqCst);
+
+    assert_eq!(
+        ALLOCATIONS.load(SeqCst),
+        0,
+        "supernodal SparseCholesky/SparseLdlt refactor+solve or warm SparseQrWorkspace allocated on heap"
+    );
+    assert!(rhs.iter().all(|v| v.is_finite()));
 }

@@ -1,28 +1,31 @@
 # gemmstone
 
 Pure-Rust dense, sparse, and matrix-free numerical linear algebra with zero-allocation
-reusable workspaces, real and complex (`f32`, `f64`, `Complex32`, `Complex64`) support,
-cooperative cancellation, and hardware-accelerated kernels on Apple Silicon (SME2, NEON,
-Metal) and Linux ARM64/x86_64.
+reusable workspaces, `no_std + alloc` / `wasm32` parity across the core algorithmic stack,
+real and complex (`f32`, `f64`, `Complex32`, `Complex64`) support, cooperative cancellation,
+and hardware-accelerated kernels on Apple Silicon (SME2, NEON, Metal) and Linux ARM64/x86_64
+(AVX2+FMA, AVX-512F).
 
 ```toml
 [dependencies]
 gemmstone = "0.3"
 ```
 
-Default features enable `dense` and `sparse`. Use `full` to enable every
-module (including `fixed` and `metal`). Parallel worker pools, `WorkScheduler`,
+Default features enable `std`, `dense`, and `sparse`. Use `full` to enable every
+module (including `fixed` and `metal`), or disable `default-features` with
+`features = ["alloc", "dense", "iterative", "fixed"]` for `no_std + alloc` and
+`wasm32-unknown-unknown` builds. Parallel worker pools, `WorkScheduler`,
 `Sme2Governor`, and `HardwareArbiter` live in the standalone [`cauldrun`](https://github.com/witchcraft-eda/cauldrun) runtime.
 
 | Feature     | What it provides |
 |:----------- |:---------------- |
-| `fixed`     | Stack-allocated small real & complex (`f32`/`f64`/`Complex32`/`Complex64`) matrices, LU, Cholesky, QR, symmetric eigen, and SVD |
-| `matrix`    | Owned `Mat<T>` / `Col<T>`, block assembly (`hstack`/`vstack`/`from_blocks`/`kron`), norms, and structured views |
-| `kernels`   | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, and POTRF with SME2, ARM64 NEON (`f32`/`f64`/`Complex32`/`Complex64`), and AVX2+FMA microkernels |
-| `dense`     | LU, Cholesky, Bunch–Kaufman LDLᵀ, QR, column-pivoted QR, SVD, Hermitian eigen, Schur + reordering + eigenvectors (`TREVC`/`TRSEN`), QZ + eigenvectors (`TGEVC`), Bartels–Stewart Sylvester/Lyapunov, and mixed-precision iterative refinement |
-| `iterative` | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos, and Krylov–Schur implicitly restarted Arnoldi |
-| `sparse`    | CSC/CSR/COO assembly, pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, `sptrsv`, KLU-style `SparseLu` (BTF + MC64 + AMD/COLAMD/RCM/NestedDissection), `SparseCholesky` (parallel elimination-tree), `SparseLdlt` (automatic 2×2 Bunch–Kaufman pivots), generic reusable `SparseQr<T>`, `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, and AMG |
-| `metal`     | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32` and ~48-bit `DoubleSingle` `ds_float2`), `MetalBatchedDenseLu`, `BatchedTapedLu`, and `MetalSpdSolver` built on `cauldrun-metal` (with transparent CPU fallback) |
+| `fixed`     | Stack-allocated `no_std` small real & complex (`f32`/`f64`/`Complex32`/`Complex64`) matrices, LU, Cholesky, QR, symmetric eigen, and SVD |
+| `matrix`    | Owned `Mat<T>` / `Col<T>`, block assembly (`hstack`/`vstack`/`from_blocks`/`kron`), norms, and structured views (`no_std + alloc`) |
+| `kernels`   | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, POTRF, and SIMD BLAS-1/2 (`panel`) with SME2, ARM64 NEON, and x86_64 AVX2+FMA / AVX-512F microkernels (`no_std + alloc` fallback) |
+| `dense`     | Square & rectangular LU, Cholesky (`HermitianDiagPolicy`), Bunch–Kaufman LDLᵀ, tall & wide QR, Compact-WY LQ, column-pivoted QR, SVD, Hermitian & generalized Hermitian eigen, Schur + reordering (`TRSEN`), QZ + reordering (`TGSEN`) & `deflating_subspace_sep`, `Eigen` / `GeneralizedEigen`, Padé `expm`, Sylvester/Lyapunov, and mixed-precision iterative refinement (`no_std + alloc`) |
+| `iterative` | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, deflated `BlockCg` / `BlockGmres`, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos (+ generalized $M$-orthogonal / shift-invert), and Krylov–Schur implicitly restarted Arnoldi (+ generalized / shift-invert) (`no_std + alloc`) |
+| `sparse`    | CSC/CSR/COO assembly, pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, parallel `SpMM` and DAG level-set `sptrsv_parallel`, KLU-style `SparseLu` (BTF + MC64 + AMD/COLAMD/RCM/NestedDissection), supernodal BLAS-3 `SparseCholesky` & `SparseLdlt` (automatic 2×2 Bunch–Kaufman fallback), blocked Compact-WY frontal `SparseQr<T>` (multi-RHS, `r_factor`, rank detection), `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, and AMG |
+| `metal`     | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32`, `Complex32`, ~48-bit `DoubleSingle` `ds_float2`, and `DoubleSingleComplex` `ds_complex2`), `MetalBatchedDenseLu`, single/multi-RHS `BatchedTapedLu`, and `MetalSpdSolver` built on `cauldrun-metal` (with transparent CPU fallback) |
 
 Add `serde` separately to enable serialization across supported types in enabled modules.
 
@@ -44,19 +47,28 @@ Add `serde` separately to enable serialization across supported types in enabled
   with `Gmres`/`Cg`/`Minres`/`Lsqr`/`Lsmr`, `thick_restart_lanczos`, or
   `implicitly_restarted_arnoldi`.
 
-## Verification and Numerical Guarantees
+## Verification, Proofs, and Numerical Guarantees
 
 - **Safe-Rust core**: `gemmstone`, `gemmstone-core`, `gemmstone-fixed`, `gemmstone-matrix`,
-  `gemmstone-dense`, `gemmstone-krylov`, and `gemmstone-sparse` enforce `#![forbid(unsafe_code)]`.
+  `gemmstone-dense`, `gemmstone-krylov`, and `gemmstone-sparse` enforce `#![forbid(unsafe_code)]`;
+  `unsafe` is strictly quarantined in `gemmstone-kernels` and `gemmstone-metal` with
+  `#![deny(unsafe_op_in_unsafe_fn)]` and documented `// SAFETY:` invariants.
+- **Written mathematical proofs & safety notes**:
+  - [docs/proofs/dense_backward_stability.md](docs/proofs/dense_backward_stability.md) — dense backward stability, Ruiz equilibration, `MixedLu`, `PivotedLdlt`, Compact-WY `Qr`/`Lq`/`ColPivQr`, `Svd`, `Schur`/`Qz` reordering, Padé `expm`, and `rcond_1`.
+  - [docs/proofs/sparse_direct_invariants.md](docs/proofs/sparse_direct_invariants.md) — KLU BTF, MC64 scaling, Gilbert–Peierls reachability, supernodal Cholesky/LDLᵀ amalgamation, frontal `SparseQr`, and `BatchRefactorTape`.
+  - [docs/proofs/krylov_and_spectral_bounds.md](docs/proofs/krylov_and_spectral_bounds.md) — Hermitian inner products, DGKS reorthogonalization, $M$-orthogonal generalized eigenproblems, block deflation, and stopping norms.
+  - [docs/proofs/simd_and_gpu_safety.md](docs/proofs/simd_and_gpu_safety.md) — exhaustive `unsafe` invariant catalog across `gemmstone-kernels` and `gemmstone-metal` (`MetalPod` ABI, SME2 ZA hygiene, `ds_float2`/`ds_complex2` error bounds).
 - **Backward error & conditioning**: direct factorizations target $\mathcal{O}(n \varepsilon)$
   backward error, expose `estimate_rcond_1` (Higham Algorithm 4.1), reject non-finite inputs
   and silent underflow (`SolveError::OutOfRange`), and avoid silently mutating previous valid
   factors on failed refactors.
-- **Continuous verification**: CI runs unit/integration suites across Linux and macOS, Miri on
-  `core`/`fixed`/`matrix`/`krylov`, zero-allocation assertions on hot paths, Apple Silicon
-  Metal validation under `MTL_DEBUG_LAYER=1` and `CAULDRUN_DISABLE_METAL=1`, and scheduled
-  upstream [Netlib BLAS-3, LAPACK 3.12.1, and SuiteSparse](tools/gemmstone-oss-suites/README.md)
-  verification.
+- **Continuous verification**: CI runs unit/integration suites across Linux and macOS, `wasm32`
+  `no_std + alloc` checks, Miri on `core`/`fixed`/`matrix`/`kernels`/`krylov`, zero-allocation
+  assertions across all workspaces, dense-vs-Krylov spectral oracles (`tests/spectral_oracles.rs`),
+  Apple Silicon Metal validation under `MTL_DEBUG_LAYER=1` and `CAULDRUN_DISABLE_METAL=1`,
+  upstream [Netlib BLAS-3, zero-fallback LAPACK 3.12.1 (`LIN` + `EIG`), and SuiteSparse](tools/gemmstone-oss-suites/README.md)
+  conformance suites, and reproducible cross-arch benchmarks in
+  [tools/gemmstone-bench-compare/README.md](tools/gemmstone-bench-compare/README.md).
 
 ## Examples
 
