@@ -17,15 +17,18 @@ pub mod wmma_gmres_ir;
 pub use cauldrun_hip::{
     DS_FLOAT2_HIP_HEADER, HIP_BUFFER_ALIGN, HipArena, HipArenaStats, HipBuffer, HipBufferLease,
     HipCompileOptions, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference,
-    HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer, c64_to_dsc, ds_to_f64, dsc_to_c64,
-    f64_to_ds, hip_disabled_by_env,
+    HipGraph, HipGraphExec, HipKernelArgs, HipPipeline, HipPipelineTelemetry, HipPod,
+    HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, c64_to_dsc, ds_to_f64,
+    dsc_to_c64, f64_to_ds, hip_disabled_by_env,
 };
 
-pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport};
+pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport, HipBatchedDenseWorkspace};
 #[cfg(feature = "sparse")]
 pub use kernels::ValidatedHipAmgLevel;
 pub use kernels::{
-    AxpbyParams, CsrSpmvParams, HipCoreKernels, HipGpuPrecision, SmoothParams, validate_csr_u32,
+    AxpbyParams, CSR_ADAPTIVE_MAX_STREAM_ROWS, CSR_ADAPTIVE_STREAM_NNZ,
+    CSR_ADAPTIVE_VECTOR_THRESHOLD, CsrSpmvParams, HipCoreKernels, HipGpuPrecision, SmoothParams,
+    build_csr_adaptive_blocks, validate_csr_u32,
 };
 
 #[cfg(feature = "sparse")]
@@ -33,7 +36,7 @@ pub use amg::{
     HipAmgAdapter, HipAmgHierarchy, HipAmgLevel, HipAmgPreconditioner, HipCsrMatrix, HipSpdSolver,
 };
 #[cfg(feature = "sparse")]
-pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport};
+pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
 #[cfg(feature = "dense")]
 pub use wmma_gmres_ir::{
     HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport, HipWmmaGmresMode,
