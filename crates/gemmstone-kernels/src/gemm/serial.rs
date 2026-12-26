@@ -152,6 +152,8 @@ pub(super) fn execute_real<A: PackInto<S>, B: PackInto<S>, S: NativeScalar>(
         output,
         A::pack_into,
         B::pack_into,
+        false,
+        false,
         accum,
         alpha,
         backend == GemmBackendPolicy::ForceScalar,

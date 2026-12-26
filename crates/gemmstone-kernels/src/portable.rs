@@ -2,8 +2,9 @@
 //! mixed `f32`/`f64` inputs, `Accum::{Replace, Add}`, general `alpha`, and signed strides.
 //! On `aarch64` (macOS and Linux), executes register-blocked per-core NEON `fmla` microkernels
 //! (`8x4` `f64`, `8x8` `f32`, `4x4` `Complex<f64>`, `8x4` `Complex<f32>`) with NEON panel packing.
-//! On `x86_64`, executes runtime-detected `AVX-512F` (`8x16` `f64`, `16x16` `f32`, `8x8` `c64`,
-//! `8x16` `c32`) and `AVX2 + FMA` (`6x8` `f64`, `8x8` `f32`, `4x4` `c64`, `4x8` `c32`) microkernels.
+//! On `x86_64`, executes runtime-detected `AVX-512F` 24-ZMM (`12x16` `f64`, `12x32` `f32`,
+//! `12x8` `c64`, `12x16` `c32`) and `AVX2 + FMA` (`6x8` `f64`, `8x8` `f32`, `4x4` `c64`,
+//! `4x8` `c32`) microkernels with SIMD panel packing and L1d/L2 cache blocking.
 //! All panel buffers are carved from caller-supplied `&mut MemStack`.
 use crate::{Accum, pack_numeric};
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
@@ -28,18 +29,84 @@ const BLOCK_NC: usize = 128;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const BLOCK_NC: usize = 64;
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usize)> {
+    // Tuned for Zen 5 (`48 KiB L1d`, `1 MiB L2`, `96 MiB L3`):
+    // Every type's `KC x NR` B micro-panel is exactly `32 KiB` (67% of 48 KiB L1d),
+    // `MC x KC` A macro-panel is `<= 384 KiB` (L2-resident), and `KC x NC` B macro-panel
+    // is `512 KiB` so `pa + pb <= 896 KiB < 1 MiB L2`.
+    if TypeId::of::<S>() == TypeId::of::<f64>() {
+        Some((
+            crate::x86::AVX512_F64_MR,
+            crate::x86::AVX512_F64_NR,
+            192,
+            256,
+            256,
+        ))
+    } else if TypeId::of::<S>() == TypeId::of::<f32>() {
+        Some((
+            crate::x86::AVX512_F32_MR,
+            crate::x86::AVX512_F32_NR,
+            240,
+            256,
+            512,
+        ))
+    } else if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+        Some((
+            crate::x86::AVX512_C64_MR,
+            crate::x86::AVX512_C64_NR,
+            96,
+            192,
+            128,
+        ))
+    } else if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+        Some((
+            crate::x86::AVX512_C32_MR,
+            crate::x86::AVX512_C32_NR,
+            192,
+            256,
+            256,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn blis_panel_req<S: KernelScalar>(mc_cap: usize, kc_cap: usize, nc_cap: usize) -> StackReq {
+    let pa = StackReq::new_aligned::<S>(mc_cap * kc_cap, LANE_ALIGN);
+    let pb = StackReq::new_aligned::<S>(kc_cap * nc_cap, LANE_ALIGN);
+    pa.and(pb)
+}
+
 #[inline]
 pub(crate) fn scratch_req<S: KernelScalar>(rows: usize, depth: usize, cols: usize) -> StackReq {
     if rows < 4 || cols < 4 || depth < 8 || (rows <= 8 && cols <= 8 && depth <= 8) {
         return StackReq::EMPTY;
     }
-    panel_req::<S>(BLOCK_KC, BLOCK_NC)
+    let base = panel_req::<S>(BLOCK_KC, BLOCK_NC);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::x86::has_avx512f()
+        && let Some((mr, nr, mc, kc, nc)) = avx512_blocking::<S>()
+    {
+        let for_orient = |m: usize, k: usize, n: usize| {
+            let mc_cap = mc.min(m.next_multiple_of(mr)).max(mr);
+            let kc_cap = kc.min(k).max(1);
+            let nc_cap = nc.min(n.next_multiple_of(nr)).max(nr);
+            blis_panel_req::<S>(mc_cap, kc_cap, nc_cap)
+        };
+        return base
+            .or(for_orient(rows, depth, cols))
+            .or(for_orient(cols, depth, rows));
+    }
+    base
 }
 
 fn panel_req<S: KernelScalar>(kc: usize, nc: usize) -> StackReq {
-    // On `x86_64`, `AVX-512F` uses a `16x16` `f32` microtile (`size_of::<f32>() == 4`).
-    let pa = if cfg!(target_arch = "x86_64") && size_of::<S>() == 4 {
-        StackReq::new_aligned::<[S; 16]>(kc, LANE_ALIGN)
+    let pa = if cfg!(target_arch = "x86_64") {
+        StackReq::new_aligned::<[S; 12]>(kc, LANE_ALIGN)
     } else {
         StackReq::new_aligned::<[S; BLOCK_MR]>(kc, LANE_ALIGN)
     };
@@ -55,6 +122,8 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
     output: MatrixViewMut<'_, S>,
     a: impl Fn(A) -> S + Copy,
     b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
     accum: Accum,
     alpha: S,
     force_scalar: bool,
@@ -70,12 +139,74 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
         }
         return;
     }
+    // Transpose column-major outputs (`rs == 1, cs != 1`) so the hot AVX-512F epilogue
+    // writes contiguous unit-column-stride rows for both row-major and column-major C.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if !force_scalar && output.strides().0 == 1 && output.strides().1 != 1 {
+        multiply_oriented(
+            right.transpose(),
+            left.transpose(),
+            output.into_transpose(),
+            b,
+            a,
+            conj_right,
+            conj_left,
+            accum,
+            alpha,
+            false,
+            stack,
+        );
+        return;
+    }
+
+    multiply_oriented(
+        left,
+        right,
+        output,
+        a,
+        b,
+        conj_left,
+        conj_right,
+        accum,
+        alpha,
+        force_scalar,
+        stack,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn multiply_oriented<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
+    accum: Accum,
+    alpha: S,
+    force_scalar: bool,
+    stack: &mut MemStack,
+) {
     let use_blocked = !(left.nrows() < 4
         || right.ncols() < 4
         || left.ncols() < 8
         || (left.nrows() <= 8 && right.ncols() <= 8 && left.ncols() <= 8));
     if use_blocked {
-        let req = scratch_req::<S>(left.nrows(), left.ncols(), right.ncols());
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if !force_scalar && crate::x86::has_avx512f() {
+            if dispatch_avx512_blis(
+                left, right, output, a, b, conj_left, conj_right, accum, alpha, stack,
+            ) {
+                return;
+            }
+            // Unreachable unless caller passed a tiny stack that cannot even hold a single
+            // minimal micro-panel; fall through to `basic` below.
+            return;
+        }
+
+        let req = panel_req::<S>(BLOCK_KC, BLOCK_NC);
         if stack.can_hold(req) {
             dispatch_blocked::<_, _, _, BLOCK_KC, BLOCK_NC>(
                 left,
@@ -83,6 +214,8 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
                 output,
                 a,
                 b,
+                conj_left,
+                conj_right,
                 accum,
                 alpha,
                 force_scalar,
@@ -99,6 +232,8 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
                 output,
                 a,
                 b,
+                conj_left,
+                conj_right,
                 accum,
                 alpha,
                 force_scalar,
@@ -108,6 +243,342 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
         }
     }
     basic(left, right, output, a, b, accum, alpha);
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
+    accum: Accum,
+    alpha: S,
+    stack: &mut MemStack,
+) -> bool {
+    if TypeId::of::<S>() == TypeId::of::<f64>() {
+        blocked_avx512::<_, _, _, { crate::x86::AVX512_F64_MR }, { crate::x86::AVX512_F64_NR }>(
+            left, right, output, a, b, conj_left, conj_right, accum, alpha, 192, 256, 256, stack,
+        );
+        return true;
+    }
+    if TypeId::of::<S>() == TypeId::of::<f32>() {
+        blocked_avx512::<_, _, _, { crate::x86::AVX512_F32_MR }, { crate::x86::AVX512_F32_NR }>(
+            left, right, output, a, b, conj_left, conj_right, accum, alpha, 240, 256, 512, stack,
+        );
+        return true;
+    }
+    if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+        blocked_avx512::<_, _, _, { crate::x86::AVX512_C64_MR }, { crate::x86::AVX512_C64_NR }>(
+            left, right, output, a, b, conj_left, conj_right, accum, alpha, 96, 192, 128, stack,
+        );
+        return true;
+    }
+    if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+        blocked_avx512::<_, _, _, { crate::x86::AVX512_C32_MR }, { crate::x86::AVX512_C32_NR }>(
+            left, right, output, a, b, conj_left, conj_right, accum, alpha, 192, 256, 256, stack,
+        );
+        return true;
+    }
+    false
+}
+
+/// Five-loop BLIS cache-blocked `AVX-512F` GEMM driver tuned for Zen 5 (`48 KiB L1d`, `1 MiB L2`).
+///
+/// Loop order: `jc (NC)` -> `pc (KC)` -> pack `B` -> `ic (MC)` -> pack `A` -> `jr (NR)` (keeps
+/// `KC x NR` B micro-panel resident in L1d) -> `ir (MR)` (streams L2-resident `A` against L1d `B`,
+/// writing directly into unit-column-stride `C` via fused masked AVX-512F epilogues).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blocked_avx512<
+    A: Copy + 'static,
+    B: Copy + 'static,
+    S: KernelScalar,
+    const MR: usize,
+    const NR: usize,
+>(
+    left: MatrixView<'_, A>,
+    right: MatrixView<'_, B>,
+    mut output: MatrixViewMut<'_, S>,
+    a: impl Fn(A) -> S + Copy,
+    b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
+    accum: Accum,
+    alpha: S,
+    target_mc: usize,
+    target_kc: usize,
+    target_nc: usize,
+    stack: &mut MemStack,
+) {
+    let m = left.nrows();
+    let k = left.ncols();
+    let n = right.ncols();
+
+    // Clamp to problem bounds and dynamically fit caller's stack (zero heap allocations).
+    let mut mc_cap = target_mc.min(m.next_multiple_of(MR)).max(MR);
+    let mut kc_cap = target_kc.min(k).max(1);
+    let mut nc_cap = target_nc.min(n.next_multiple_of(NR)).max(NR);
+
+    if !stack.can_hold(blis_panel_req::<S>(mc_cap, kc_cap, nc_cap)) {
+        // Gracefully scale down for callers supplying a compact fixed stack (e.g. 64 KiB).
+        let candidates = [
+            (mc_cap.min(MR * 4), kc_cap.min(128), nc_cap.min(NR * 4)),
+            (mc_cap.min(MR * 2), kc_cap.min(64), nc_cap.min(NR * 2)),
+            (MR, kc_cap.min(64), NR),
+            (MR, kc_cap.min(32), NR),
+        ];
+        let mut fitted = false;
+        for &(mc_t, kc_t, nc_t) in &candidates {
+            let mc_t = mc_t.max(MR);
+            let kc_t = kc_t.max(1);
+            let nc_t = nc_t.max(NR);
+            if stack.can_hold(blis_panel_req::<S>(mc_t, kc_t, nc_t)) {
+                mc_cap = mc_t;
+                kc_cap = kc_t;
+                nc_cap = nc_t;
+                fitted = true;
+                break;
+            }
+        }
+        if !fitted {
+            basic(left, right, output, a, b, accum, alpha);
+            return;
+        }
+    }
+
+    let (pa_buf, stack) = stack.make_aligned_uninit::<S>(mc_cap * kc_cap, LANE_ALIGN);
+    let (pb_buf, _) = stack.make_aligned_uninit::<S>(kc_cap * nc_cap, LANE_ALIGN);
+
+    let (c_rs, c_cs) = output.strides();
+    let direct_c = c_cs == 1;
+
+    for jc in (0..n).step_by(nc_cap) {
+        let nc = nc_cap.min(n - jc);
+        for pc in (0..k).step_by(kc_cap) {
+            let kc = kc_cap.min(k - pc);
+            let add_output = accum == Accum::Add || pc != 0;
+
+            // Pack B[pc..pc+kc, jc..jc+nc] into contiguous NR-wide micro-panels.
+            for j in (0..nc).step_by(NR) {
+                let start = pb_panel_offset(j, kc);
+                // SAFETY: `nc_cap` is a multiple of `NR` and `pb_buf` holds `kc_cap * nc_cap`
+                // 128-byte-aligned slots; each `[start..start + kc * NR]` is disjoint.
+                let panel = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        pb_buf[start..start + kc * NR]
+                            .as_mut_ptr()
+                            .cast::<MaybeUninit<[S; NR]>>(),
+                        kc,
+                    )
+                };
+                pack_left_fast(
+                    right.transpose(),
+                    jc + j,
+                    pc,
+                    NR.min(nc - j),
+                    kc,
+                    panel,
+                    b,
+                    conj_right,
+                );
+            }
+
+            for ic in (0..m).step_by(mc_cap) {
+                let mc = mc_cap.min(m - ic);
+
+                // Pack A[ic..ic+mc, pc..pc+kc] into L2-resident MR-tall micro-panels.
+                for i in (0..mc).step_by(MR) {
+                    let start = i * kc;
+                    // SAFETY: `mc_cap` is a multiple of `MR` and `pa_buf` holds `mc_cap * kc_cap`
+                    // 128-byte-aligned slots; each `[start..start + kc * MR]` is disjoint.
+                    let panel = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            pa_buf[start..start + kc * MR]
+                                .as_mut_ptr()
+                                .cast::<MaybeUninit<[S; MR]>>(),
+                            kc,
+                        )
+                    };
+                    pack_left_fast(left, ic + i, pc, MR.min(mc - i), kc, panel, a, conj_left);
+                }
+
+                // Loop 2 (`jr`): keep one `kc * NR` (`32 KiB`) B micro-panel hot in Zen 5's
+                // `48 KiB` L1d across all `mc / MR` micro-panels of A.
+                for j in (0..nc).step_by(NR) {
+                    let nr = NR.min(nc - j);
+                    let pb_start = pb_panel_offset(j, kc);
+                    // SAFETY: packing loop above initialized every B micro-panel.
+                    let pb = unsafe {
+                        core::slice::from_raw_parts(
+                            pb_buf.as_ptr().add(pb_start).cast::<[S; NR]>(),
+                            kc,
+                        )
+                    };
+
+                    for i in (0..mc).step_by(MR) {
+                        let mr = MR.min(mc - i);
+                        let pa_start = i * kc;
+                        // SAFETY: packing loop above initialized every A micro-panel.
+                        let pa = unsafe {
+                            core::slice::from_raw_parts(
+                                pa_buf.as_ptr().add(pa_start).cast::<[S; MR]>(),
+                                kc,
+                            )
+                        };
+
+                        if direct_c {
+                            // SAFETY: `ic + i + mr <= m`, `jc + j + nr <= n`, `c_cs == 1`, and
+                            // `output` grants exclusive access to every logical cell.
+                            let c_ptr = unsafe {
+                                output
+                                    .as_mut_ptr()
+                                    .offset(((ic + i) as isize) * c_rs + ((jc + j) as isize))
+                            };
+                            run_avx512_microkernel::<S, MR, NR>(
+                                pa, pb, c_ptr, c_rs, mr, nr, add_output, alpha,
+                            );
+                        } else {
+                            let mut c_tile = [[S::ZERO; NR]; MR];
+                            run_avx512_microkernel::<S, MR, NR>(
+                                pa,
+                                pb,
+                                c_tile.as_mut_ptr().cast::<S>(),
+                                NR as isize,
+                                mr,
+                                nr,
+                                false,
+                                alpha,
+                            );
+                            scatter::tile(&mut output, ic + i, jc + j, &c_tile, mr, nr, add_output);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn run_avx512_microkernel<S: KernelScalar, const MR: usize, const NR: usize>(
+    pa: &[[S; MR]],
+    pb: &[[S; NR]],
+    c_ptr: *mut S,
+    c_rs: isize,
+    mc: usize,
+    nr: usize,
+    add: bool,
+    alpha: S,
+) {
+    let kc = pa.len().min(pb.len());
+    if MR == crate::x86::AVX512_F64_MR
+        && NR == crate::x86::AVX512_F64_NR
+        && TypeId::of::<S>() == TypeId::of::<f64>()
+    {
+        // SAFETY: caller verified `has_avx512f()`, `TypeId` proves `S == f64`, tile dims match,
+        // and `c_ptr` covers `[0..mc, 0..nr]` with unit column stride and row stride `c_rs`.
+        unsafe {
+            let a = *(&alpha as *const S).cast::<f64>();
+            crate::x86::avx512f_12x16_f64(
+                pa.as_ptr().cast::<[f64; crate::x86::AVX512_F64_MR]>(),
+                pb.as_ptr().cast::<[f64; crate::x86::AVX512_F64_NR]>(),
+                kc,
+                c_ptr.cast::<f64>(),
+                c_rs,
+                mc,
+                nr,
+                add,
+                a,
+            );
+        }
+        return;
+    }
+    if MR == crate::x86::AVX512_F32_MR
+        && NR == crate::x86::AVX512_F32_NR
+        && TypeId::of::<S>() == TypeId::of::<f32>()
+    {
+        // SAFETY: caller verified `has_avx512f()`, `TypeId` proves `S == f32`, tile dims match,
+        // and `c_ptr` covers `[0..mc, 0..nr]`.
+        unsafe {
+            let a = *(&alpha as *const S).cast::<f32>();
+            crate::x86::avx512f_12x32_f32(
+                pa.as_ptr().cast::<[f32; crate::x86::AVX512_F32_MR]>(),
+                pb.as_ptr().cast::<[f32; crate::x86::AVX512_F32_NR]>(),
+                kc,
+                c_ptr.cast::<f32>(),
+                c_rs,
+                mc,
+                nr,
+                add,
+                a,
+            );
+        }
+        return;
+    }
+    if MR == crate::x86::AVX512_C64_MR
+        && NR == crate::x86::AVX512_C64_NR
+        && TypeId::of::<S>() == TypeId::of::<Complex<f64>>()
+    {
+        const {
+            assert!(size_of::<Complex<f64>>() == 16);
+            assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+            assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
+        }
+        // SAFETY: caller verified `has_avx512f()`, `Complex<f64>` is `repr(C) [f64; 2]`, and
+        // `c_ptr` covers `[0..mc, 0..nr]` complex elements (`c_rs * 2` `f64` row stride).
+        unsafe {
+            let a = *(&alpha as *const S).cast::<Complex<f64>>();
+            crate::x86::avx512f_12x8_c64(
+                pa.as_ptr().cast::<[f64; crate::x86::AVX512_C64_MR * 2]>(),
+                pb.as_ptr().cast::<[f64; crate::x86::AVX512_C64_NR * 2]>(),
+                kc,
+                c_ptr.cast::<f64>(),
+                c_rs * 2,
+                mc,
+                nr,
+                add,
+                a.re,
+                a.im,
+            );
+        }
+        return;
+    }
+    if MR == crate::x86::AVX512_C32_MR
+        && NR == crate::x86::AVX512_C32_NR
+        && TypeId::of::<S>() == TypeId::of::<Complex<f32>>()
+    {
+        const {
+            assert!(size_of::<Complex<f32>>() == 8);
+            assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+            assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
+        }
+        // SAFETY: caller verified `has_avx512f()`, `Complex<f32>` is `repr(C) [f32; 2]`, and
+        // `c_ptr` covers `[0..mc, 0..nr]` complex elements (`c_rs * 2` `f32` row stride).
+        unsafe {
+            let a = *(&alpha as *const S).cast::<Complex<f32>>();
+            crate::x86::avx512f_12x16_c32(
+                pa.as_ptr().cast::<[f32; crate::x86::AVX512_C32_MR * 2]>(),
+                pb.as_ptr().cast::<[f32; crate::x86::AVX512_C32_NR * 2]>(),
+                kc,
+                c_ptr.cast::<f32>(),
+                c_rs * 2,
+                mc,
+                nr,
+                add,
+                a.re,
+                a.im,
+            );
+        }
+        return;
+    }
+    unreachable!("unsupported AVX-512F microkernel geometry");
 }
 
 #[inline(always)]
@@ -124,95 +595,45 @@ fn dispatch_blocked<
     output: MatrixViewMut<'_, S>,
     a: impl Fn(A) -> S + Copy,
     b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
     accum: Accum,
     alpha: S,
     force_scalar: bool,
     stack: &mut MemStack,
 ) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if !force_scalar {
-        if crate::x86::has_avx512f() {
-            if TypeId::of::<S>() == TypeId::of::<f64>() {
-                blocked::<
-                    _,
-                    _,
-                    _,
-                    { crate::x86::AVX512_F64_MR },
-                    { crate::x86::AVX512_F64_NR },
-                    KC,
-                    NC,
-                >(left, right, output, a, b, accum, alpha, false, stack);
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<f32>() {
-                blocked::<
-                    _,
-                    _,
-                    _,
-                    { crate::x86::AVX512_F32_MR },
-                    { crate::x86::AVX512_F32_NR },
-                    KC,
-                    NC,
-                >(left, right, output, a, b, accum, alpha, false, stack);
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
-                blocked::<
-                    _,
-                    _,
-                    _,
-                    { crate::x86::AVX512_C64_MR },
-                    { crate::x86::AVX512_C64_NR },
-                    KC,
-                    NC,
-                >(left, right, output, a, b, accum, alpha, false, stack);
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
-                blocked::<
-                    _,
-                    _,
-                    _,
-                    { crate::x86::AVX512_C32_MR },
-                    { crate::x86::AVX512_C32_NR },
-                    KC,
-                    NC,
-                >(left, right, output, a, b, accum, alpha, false, stack);
-                return;
-            }
+    if !force_scalar && crate::x86::has_avx2_fma() {
+        if TypeId::of::<S>() == TypeId::of::<f64>() {
+            blocked::<_, _, _, { crate::x86::AVX2_F64_MR }, { crate::x86::AVX2_F64_NR }, KC, NC>(
+                left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
+            );
+            return;
         }
-        if crate::x86::has_avx2_fma() {
-            if TypeId::of::<S>() == TypeId::of::<f64>() {
-                blocked::<_, _, _, { crate::x86::AVX2_F64_MR }, { crate::x86::AVX2_F64_NR }, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
-                );
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<f32>() {
-                blocked::<_, _, _, { crate::x86::AVX2_F32_MR }, { crate::x86::AVX2_F32_NR }, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
-                );
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
-                blocked::<_, _, _, { crate::x86::AVX2_C64_MR }, { crate::x86::AVX2_C64_NR }, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
-                );
-                return;
-            }
-            if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
-                blocked::<_, _, _, { crate::x86::AVX2_C32_MR }, { crate::x86::AVX2_C32_NR }, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
-                );
-                return;
-            }
+        if TypeId::of::<S>() == TypeId::of::<f32>() {
+            blocked::<_, _, _, { crate::x86::AVX2_F32_MR }, { crate::x86::AVX2_F32_NR }, KC, NC>(
+                left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
+            );
+            return;
+        }
+        if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+            blocked::<_, _, _, { crate::x86::AVX2_C64_MR }, { crate::x86::AVX2_C64_NR }, KC, NC>(
+                left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
+            );
+            return;
+        }
+        if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+            blocked::<_, _, _, { crate::x86::AVX2_C32_MR }, { crate::x86::AVX2_C32_NR }, KC, NC>(
+                left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
+            );
+            return;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         let _ = force_scalar;
         blocked::<_, _, _, 4, BLOCK_NR, KC, NC>(
-            left, right, output, a, b, accum, alpha, true, stack,
+            left, right, output, a, b, conj_left, conj_right, accum, alpha, true, stack,
         );
     }
     #[cfg(target_arch = "aarch64")]
@@ -221,25 +642,25 @@ fn dispatch_blocked<
         if !force_scalar {
             if TypeId::of::<S>() == TypeId::of::<f32>() {
                 blocked::<_, _, _, 8, 8, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
+                    left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
                 );
                 return;
             }
             if TypeId::of::<S>() == TypeId::of::<f64>() {
                 blocked::<_, _, _, 8, 4, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
+                    left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
                 );
                 return;
             }
             if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
                 blocked::<_, _, _, 4, 4, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
+                    left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
                 );
                 return;
             }
             if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
                 blocked::<_, _, _, 8, 4, KC, NC>(
-                    left, right, output, a, b, accum, alpha, false, stack,
+                    left, right, output, a, b, conj_left, conj_right, accum, alpha, false, stack,
                 );
                 return;
             }
@@ -250,6 +671,8 @@ fn dispatch_blocked<
             output,
             a,
             b,
+            conj_left,
+            conj_right,
             accum,
             alpha,
             force_scalar,
@@ -264,6 +687,8 @@ fn dispatch_blocked<
             output,
             a,
             b,
+            conj_left,
+            conj_right,
             accum,
             alpha,
             force_scalar,
@@ -337,10 +762,11 @@ pub(crate) const fn pb_panel_offset(j: usize, kc: usize) -> usize {
     j * kc
 }
 
-/// Pack a micro-panel using NEON on `aarch64` (macOS and Linux) whenever the source and target
-/// are identical primitive real scalars (`f32`/`f64`) with non-negative strides, falling back to
-/// generic `pack_numeric::left` for mixed types, complex scalars, or negative strides.
+/// Pack a micro-panel using SIMD (`AVX-512F` / `AVX2` on `x86_64`, `NEON` on `aarch64`)
+/// whenever source and target types match with non-negative unit row or column stride,
+/// falling back to generic `pack_numeric::left` for mixed precisions or general strides.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn pack_left_fast<'a, Q: Copy + 'static, S: KernelScalar, const MR: usize>(
     source: MatrixView<'_, Q>,
     row: usize,
@@ -349,7 +775,122 @@ fn pack_left_fast<'a, Q: Copy + 'static, S: KernelScalar, const MR: usize>(
     inner: usize,
     scratch: &'a mut [MaybeUninit<[S; MR]>],
     map: impl Fn(Q) -> S + Copy,
+    conj: bool,
 ) -> &'a mut [[S; MR]] {
+    let _ = conj;
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if rows > 0
+        && rows <= MR
+        && inner > 0
+        && source.layout().is_non_negative_strides()
+        && TypeId::of::<Q>() == TypeId::of::<S>()
+    {
+        let (rs, cs) = source.strides();
+        let (rs, cs) = (rs as usize, cs as usize);
+        if rs == 1 || cs == 1 {
+            let scratch = &mut scratch[..inner];
+            if crate::x86::has_avx512f() {
+                if TypeId::of::<S>() == TypeId::of::<f64>() {
+                    // SAFETY: `has_avx512f()` checked, `Q == S == f64`, non-negative unit stride,
+                    // view bounds validate every logical cell, and `scratch` is disjoint.
+                    unsafe {
+                        crate::x86::pack_f64_avx512::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f64>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            scratch.as_mut_ptr().cast::<f64>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+                if TypeId::of::<S>() == TypeId::of::<f32>() {
+                    // SAFETY: `has_avx512f()` checked, `Q == S == f32`, non-negative unit stride.
+                    unsafe {
+                        crate::x86::pack_f32_avx512::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f32>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            scratch.as_mut_ptr().cast::<f32>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+                if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
+                    const {
+                        assert!(size_of::<Complex<f64>>() == 16);
+                        assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                        assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
+                    }
+                    // SAFETY: `has_avx512f()` checked, `Q == S == Complex<f64>` is `repr(C) [f64; 2]`.
+                    unsafe {
+                        crate::x86::pack_c64_avx512::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f64>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            conj,
+                            scratch.as_mut_ptr().cast::<f64>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+                if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
+                    const {
+                        assert!(size_of::<Complex<f32>>() == 8);
+                        assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                        assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
+                    }
+                    // SAFETY: `has_avx512f()` checked, `Q == S == Complex<f32>` is `repr(C) [f32; 2]`.
+                    unsafe {
+                        crate::x86::pack_c32_avx512::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f32>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            conj,
+                            scratch.as_mut_ptr().cast::<f32>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+            } else if crate::x86::has_avx2_fma() {
+                if TypeId::of::<S>() == TypeId::of::<f64>() {
+                    // SAFETY: `has_avx2_fma()` checked, `Q == S == f64`, non-negative unit stride.
+                    unsafe {
+                        crate::x86::pack_f64_avx2::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f64>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            scratch.as_mut_ptr().cast::<f64>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+                if TypeId::of::<S>() == TypeId::of::<f32>() {
+                    // SAFETY: `has_avx2_fma()` checked, `Q == S == f32`, non-negative unit stride.
+                    unsafe {
+                        crate::x86::pack_f32_avx2::<MR>(
+                            source.as_ptr().add(row * rs + depth * cs).cast::<f32>(),
+                            rs,
+                            cs,
+                            rows,
+                            inner,
+                            scratch.as_mut_ptr().cast::<f32>(),
+                        );
+                        return core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner);
+                    }
+                }
+            }
+        }
+    }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     if MR.is_multiple_of(4)
         && rows > 0
@@ -415,6 +956,8 @@ fn blocked<
     mut output: MatrixViewMut<'_, S>,
     a: impl Fn(A) -> S + Copy,
     b: impl Fn(B) -> S + Copy,
+    conj_left: bool,
+    conj_right: bool,
     accum: Accum,
     alpha: S,
     force_scalar: bool,
@@ -447,7 +990,16 @@ fn blocked<
                 if force_scalar {
                     pack_numeric::left(right.transpose(), jc + j, pc, NR.min(nc - j), kc, panel, b);
                 } else {
-                    pack_left_fast(right.transpose(), jc + j, pc, NR.min(nc - j), kc, panel, b);
+                    pack_left_fast(
+                        right.transpose(),
+                        jc + j,
+                        pc,
+                        NR.min(nc - j),
+                        kc,
+                        panel,
+                        b,
+                        conj_right,
+                    );
                 }
             }
             for ic in (0..left.nrows()).step_by(MR) {
@@ -455,7 +1007,7 @@ fn blocked<
                 let pa = if force_scalar {
                     pack_numeric::left(left, ic, pc, mc, kc, pa_buf, a)
                 } else {
-                    pack_left_fast(left, ic, pc, mc, kc, pa_buf, a)
+                    pack_left_fast(left, ic, pc, mc, kc, pa_buf, a, conj_left)
                 };
                 for j in (0..nc).step_by(NR) {
                     let nr = NR.min(nc - j);
@@ -556,154 +1108,78 @@ fn accumulate_microtile<S: KernelScalar, const MR: usize, const NR: usize>(
         }
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if !force_scalar {
-        if crate::x86::has_avx512f() {
-            if MR == crate::x86::AVX512_F64_MR
-                && NR == crate::x86::AVX512_F64_NR
-                && TypeId::of::<S>() == TypeId::of::<f64>()
-            {
-                // SAFETY: runtime `has_avx512f()` verified `avx512f`; tile constants and `TypeId`
-                // confirm exact `f64` layout; `pa.len().min(pb.len())` bounds both panels.
-                unsafe {
-                    crate::x86::avx512f_8x16_f64(
-                        pa.as_ptr().cast::<[f64; 8]>(),
-                        pb.as_ptr().cast::<[f64; 16]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f64; 16]; 8]>(),
-                    );
-                }
-                return;
+    if !force_scalar && crate::x86::has_avx2_fma() {
+        if MR == crate::x86::AVX2_F64_MR
+            && NR == crate::x86::AVX2_F64_NR
+            && TypeId::of::<S>() == TypeId::of::<f64>()
+        {
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
+            // `MR == 6`, `NR == 8`, and `TypeId` confirm exact `f64` layout.
+            unsafe {
+                crate::x86::avx2_fma_6x8_f64(
+                    pa.as_ptr().cast::<[f64; 6]>(),
+                    pb.as_ptr().cast::<[f64; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 6]>(),
+                );
             }
-            if MR == crate::x86::AVX512_F32_MR
-                && NR == crate::x86::AVX512_F32_NR
-                && TypeId::of::<S>() == TypeId::of::<f32>()
-            {
-                // SAFETY: runtime `has_avx512f()` verified `avx512f`; tile constants and `TypeId`
-                // confirm exact `f32` layout.
-                unsafe {
-                    crate::x86::avx512f_16x16_f32(
-                        pa.as_ptr().cast::<[f32; 16]>(),
-                        pb.as_ptr().cast::<[f32; 16]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f32; 16]; 16]>(),
-                    );
-                }
-                return;
-            }
-            if MR == crate::x86::AVX512_C64_MR
-                && NR == crate::x86::AVX512_C64_NR
-                && TypeId::of::<S>() == TypeId::of::<Complex<f64>>()
-            {
-                const {
-                    assert!(size_of::<Complex<f64>>() == 16);
-                    assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
-                    assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
-                }
-                // SAFETY: runtime `has_avx512f()` verified `avx512f`; `Complex<f64>` is `repr(C)`.
-                unsafe {
-                    crate::x86::avx512f_8x8_c64(
-                        pa.as_ptr().cast::<[f64; 16]>(),
-                        pb.as_ptr().cast::<[f64; 16]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f64; 16]; 8]>(),
-                    );
-                }
-                return;
-            }
-            if MR == crate::x86::AVX512_C32_MR
-                && NR == crate::x86::AVX512_C32_NR
-                && TypeId::of::<S>() == TypeId::of::<Complex<f32>>()
-            {
-                const {
-                    assert!(size_of::<Complex<f32>>() == 8);
-                    assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
-                    assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
-                }
-                // SAFETY: runtime `has_avx512f()` verified `avx512f`; `Complex<f32>` is `repr(C)`.
-                unsafe {
-                    crate::x86::avx512f_8x16_c32(
-                        pa.as_ptr().cast::<[f32; 16]>(),
-                        pb.as_ptr().cast::<[f32; 32]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f32; 32]; 8]>(),
-                    );
-                }
-                return;
-            }
+            return;
         }
-        if crate::x86::has_avx2_fma() {
-            if MR == crate::x86::AVX2_F64_MR
-                && NR == crate::x86::AVX2_F64_NR
-                && TypeId::of::<S>() == TypeId::of::<f64>()
-            {
-                // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
-                // `MR == 6`, `NR == 8`, and `TypeId` confirm exact `f64` layout.
-                unsafe {
-                    crate::x86::avx2_fma_6x8_f64(
-                        pa.as_ptr().cast::<[f64; 6]>(),
-                        pb.as_ptr().cast::<[f64; 8]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 6]>(),
-                    );
-                }
-                return;
+        if MR == crate::x86::AVX2_F32_MR
+            && NR == crate::x86::AVX2_F32_NR
+            && TypeId::of::<S>() == TypeId::of::<f32>()
+        {
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
+            // `MR == 8`, `NR == 8`, and `TypeId` confirm exact `f32` layout.
+            unsafe {
+                crate::x86::avx2_fma_8x8_f32(
+                    pa.as_ptr().cast::<[f32; 8]>(),
+                    pb.as_ptr().cast::<[f32; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 8]; 8]>(),
+                );
             }
-            if MR == crate::x86::AVX2_F32_MR
-                && NR == crate::x86::AVX2_F32_NR
-                && TypeId::of::<S>() == TypeId::of::<f32>()
-            {
-                // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma` CPU support;
-                // `MR == 8`, `NR == 8`, and `TypeId` confirm exact `f32` layout.
-                unsafe {
-                    crate::x86::avx2_fma_8x8_f32(
-                        pa.as_ptr().cast::<[f32; 8]>(),
-                        pb.as_ptr().cast::<[f32; 8]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f32; 8]; 8]>(),
-                    );
-                }
-                return;
+            return;
+        }
+        if MR == crate::x86::AVX2_C64_MR
+            && NR == crate::x86::AVX2_C64_NR
+            && TypeId::of::<S>() == TypeId::of::<Complex<f64>>()
+        {
+            const {
+                assert!(size_of::<Complex<f64>>() == 16);
+                assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
             }
-            if MR == crate::x86::AVX2_C64_MR
-                && NR == crate::x86::AVX2_C64_NR
-                && TypeId::of::<S>() == TypeId::of::<Complex<f64>>()
-            {
-                const {
-                    assert!(size_of::<Complex<f64>>() == 16);
-                    assert!(core::mem::offset_of!(Complex<f64>, re) == 0);
-                    assert!(core::mem::offset_of!(Complex<f64>, im) == 8);
-                }
-                // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f64>` is `repr(C)`.
-                unsafe {
-                    crate::x86::avx2_fma_4x4_c64(
-                        pa.as_ptr().cast::<[f64; 8]>(),
-                        pb.as_ptr().cast::<[f64; 8]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 4]>(),
-                    );
-                }
-                return;
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f64>` is `repr(C)`.
+            unsafe {
+                crate::x86::avx2_fma_4x4_c64(
+                    pa.as_ptr().cast::<[f64; 8]>(),
+                    pb.as_ptr().cast::<[f64; 8]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f64; 8]; 4]>(),
+                );
             }
-            if MR == crate::x86::AVX2_C32_MR
-                && NR == crate::x86::AVX2_C32_NR
-                && TypeId::of::<S>() == TypeId::of::<Complex<f32>>()
-            {
-                const {
-                    assert!(size_of::<Complex<f32>>() == 8);
-                    assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
-                    assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
-                }
-                // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f32>` is `repr(C)`.
-                unsafe {
-                    crate::x86::avx2_fma_4x8_c32(
-                        pa.as_ptr().cast::<[f32; 8]>(),
-                        pb.as_ptr().cast::<[f32; 16]>(),
-                        pa.len().min(pb.len()),
-                        (c as *mut [[S; NR]; MR]).cast::<[[f32; 16]; 4]>(),
-                    );
-                }
-                return;
+            return;
+        }
+        if MR == crate::x86::AVX2_C32_MR
+            && NR == crate::x86::AVX2_C32_NR
+            && TypeId::of::<S>() == TypeId::of::<Complex<f32>>()
+        {
+            const {
+                assert!(size_of::<Complex<f32>>() == 8);
+                assert!(core::mem::offset_of!(Complex<f32>, re) == 0);
+                assert!(core::mem::offset_of!(Complex<f32>, im) == 4);
             }
+            // SAFETY: runtime `has_avx2_fma()` verified `avx2` + `fma`; `Complex<f32>` is `repr(C)`.
+            unsafe {
+                crate::x86::avx2_fma_4x8_c32(
+                    pa.as_ptr().cast::<[f32; 8]>(),
+                    pb.as_ptr().cast::<[f32; 16]>(),
+                    pa.len().min(pb.len()),
+                    (c as *mut [[S; NR]; MR]).cast::<[[f32; 16]; 4]>(),
+                );
+            }
+            return;
         }
     }
     for (a_row, b_row) in pa.iter().zip(pb) {
@@ -1380,6 +1856,8 @@ mod tests {
                 cv,
                 |v| v as f32,
                 |v| v,
+                false,
+                false,
                 Accum::Replace,
                 1.0,
                 false,
