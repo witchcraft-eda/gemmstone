@@ -5,6 +5,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod lowprec;
 pub mod panel;
 pub mod potrf;
 pub mod trsm;
@@ -25,6 +26,11 @@ pub use gemm::{
 };
 pub use gemmstone_core::{Accum, Side, layout::Conj};
 pub use gemmstone_core::{KernelReal as RealGemmScalar, KernelScalar as GemmScalar};
+pub use lowprec::{
+    LowPrecFormat, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
+    f64_to_bf16_bits, f64_to_f16_bits, gemm_bf16_to_f32, gemm_f16_to_f32, gemm_lowprec_to_f32,
+    sme2_bf16_fmopa_available, sme2_fp16_fmopa_available,
+};
 pub use panel::{axpy, gemv, ger, scal};
 pub use syrk::{
     HerkTrans, SyrkTrans, her2k, her2k_scratch_req, her2k_with_options, herk, herk_scratch_req,

@@ -11,8 +11,8 @@ use gemmstone_core::{Complex, ProductAccumulator, SolveError};
 
 use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
-    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer, ds_to_f64,
-    f64_to_ds,
+    MetalError, MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedBufferLease, SharedMetalArena,
+    SharedMetalBuffer, ds_to_f64, f64_to_ds,
 };
 
 /// `#[repr(C, align(8))]` single-precision complex POD matching MSL `float2` (`x = re`, `y = im`).
@@ -182,6 +182,14 @@ const COMPLEX_IR_MAX_ITERS: usize = 8;
 const COMPLEX_IR_TARGET_BERR: f64 = 1e-14;
 const COMPLEX_IR_TARGET_REL: f64 = 1e-13;
 const COMPLEX_FALLBACK_BERR_TOL: f64 = 1e-12;
+
+const REAL_IR_MAX_ITERS: usize = 8;
+const REAL_IR_TARGET_BERR: f64 = 1e-14;
+const REAL_IR_TARGET_REL: f64 = 1e-13;
+const REAL_FALLBACK_BERR_TOL: f64 = 1e-12;
+
+const AUTO_PIPELINE_MIN_BATCH: usize = 64;
+const AUTO_PIPELINE_CHUNK_SIZE: usize = 32;
 
 const BATCHED_DENSE_LU_MSL_FP32_C32: &str = r#"
 #include <metal_stdlib>
@@ -1003,6 +1011,54 @@ pub struct BatchedDenseComplexLuReport {
     pub used_metal: bool,
     /// Complex precision requested for the batch.
     pub precision: BatchedDenseComplexPrecision,
+}
+
+/// Execution and CPU↔GPU overlap telemetry returned by pipelined [`MetalBatchedDenseLu`]
+/// solves (`factor_and_solve_pipelined_f64` and `factor_and_solve_pipelined_complex64`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchedDensePipelinedReport {
+    /// Total number of batch chunks executed.
+    pub chunks_executed: usize,
+    /// Total asynchronous [`MetalFlight`] submissions issued to the GPU (`0` on CPU fallback).
+    pub gpu_flights_submitted: usize,
+    /// Number of chunks whose CPU `FP64`/`Complex<f64>` iterative refinement overlapped with
+    /// the next chunk's asynchronous GPU flight.
+    pub overlapped_chunks: usize,
+    /// Number of non-singular, finite lanes solved across the entire batch.
+    pub stable_lanes: usize,
+    /// Number of lanes polished with CPU `FP64`/`Complex<f64>` iterative refinement.
+    pub refined_lanes: usize,
+    /// Number of lanes solved via CPU fallback (GPU unavailability or ill-conditioning).
+    pub fallback_lanes: usize,
+    /// Maximum normwise backward error observed across all solved lanes and right-hand sides.
+    pub max_backward_error: f64,
+    /// Total number of singular or non-finite lanes (`ok_lanes[t] == false`).
+    pub total_singular_lanes: usize,
+    /// `true` if Metal GPU async flights executed; `false` on full CPU fallback.
+    pub used_gpu: bool,
+}
+
+struct DenseF32Slot<'a> {
+    a: SharedBufferLease<'a>,
+    piv: SharedBufferLease<'a>,
+    rhs: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
+}
+
+struct DenseDsSlot<'a> {
+    a_hi: SharedBufferLease<'a>,
+    a_lo: SharedBufferLease<'a>,
+    piv: SharedBufferLease<'a>,
+    rhs_hi: SharedBufferLease<'a>,
+    rhs_lo: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
+}
+
+struct DenseComplexSlot<'a> {
+    a: SharedBufferLease<'a>,
+    piv: SharedBufferLease<'a>,
+    rhs: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
 }
 
 struct UploadedDenseGpu {
@@ -2439,7 +2495,32 @@ impl MetalBatchedDenseLu {
         if self.gpu.is_some()
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
-            && let Ok(report) = self.run_host_complex64(
+        {
+            if batch_size >= AUTO_PIPELINE_MIN_BATCH
+                && let Ok(piped) = self.run_pipelined_complex64(
+                    arena,
+                    n,
+                    nrhs,
+                    batch_size,
+                    AUTO_PIPELINE_CHUNK_SIZE,
+                    matrices_row_major,
+                    rhs_col_major,
+                    precision,
+                    min_pivot,
+                    min_pivot_f32,
+                    ok_lanes,
+                )
+            {
+                return Ok(BatchedDenseComplexLuReport {
+                    stable_lanes: piped.stable_lanes,
+                    refined_lanes: piped.refined_lanes,
+                    fallback_lanes: piped.fallback_lanes,
+                    used_metal: piped.used_gpu,
+                    precision,
+                });
+            }
+
+            if let Ok(report) = self.run_host_complex64(
                 arena,
                 n,
                 nrhs,
@@ -2450,9 +2531,9 @@ impl MetalBatchedDenseLu {
                 min_pivot,
                 min_pivot_f32,
                 ok_lanes,
-            )
-        {
-            return Ok(report);
+            ) {
+                return Ok(report);
+            }
         }
 
         let (stable_lanes, refined_lanes) = cpu_batched_dense_lu_complex64(
@@ -2550,7 +2631,7 @@ impl MetalBatchedDenseLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) =
+                let (stable_lanes, refined_lanes, fallback_lanes, _) =
                     polish_and_finalize_complex64_batch(
                         n,
                         nrhs,
@@ -2631,7 +2712,7 @@ impl MetalBatchedDenseLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) =
+                let (stable_lanes, refined_lanes, fallback_lanes, _) =
                     polish_and_finalize_complex64_batch(
                         n,
                         nrhs,
@@ -2665,6 +2746,1263 @@ impl MetalBatchedDenseLu {
                 })
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_f32_async<'a>(
+        &self,
+        a: &'a SharedMetalBuffer,
+        piv: &'a SharedMetalBuffer,
+        rhs: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot, mode)?;
+
+        let nn = n
+            .checked_mul(n)
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "n * n overflow".into(),
+            })?;
+        let need_a = checked_soa_bytes(nn, stride, std::mem::size_of::<f32>())?;
+        let need_piv = checked_soa_bytes(n, stride, std::mem::size_of::<u32>())?;
+        let need_rhs = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            checked_soa_bytes(
+                n.checked_mul(nrhs)
+                    .ok_or_else(|| MetalError::InvalidArgument {
+                        message: "n * nrhs overflow".into(),
+                    })?,
+                stride,
+                std::mem::size_of::<f32>(),
+            )?
+        };
+        let need_status = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if a.logical_bytes() < need_a
+            || piv.logical_bytes() < need_piv
+            || rhs.logical_bytes() < need_rhs
+            || status_out.logical_bytes() < need_status
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required dense LU SoA dimensions".into(),
+            });
+        }
+
+        let params = BatchedDenseLuParams {
+            n: n as u32,
+            nrhs: nrhs as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let tg = gpu.pipes.f32_pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, a),
+            MetalBufferBinding::new(1, piv),
+            MetalBufferBinding::new(2, rhs),
+            MetalBufferBinding::new(3, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(4, &params)];
+
+        // SAFETY: All bound SoA buffers were validated against `(n, nrhs, batch_size, stride)`.
+        // The caller owns these ping-pong slot buffers exclusively and does not read or mutate
+        // them until the returned `MetalFlight<'a>` completes via `wait()`.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(&gpu.pipes.f32_pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_ds_async<'a>(
+        &self,
+        a_hi: &'a SharedMetalBuffer,
+        a_lo: &'a SharedMetalBuffer,
+        piv: &'a SharedMetalBuffer,
+        rhs_hi: &'a SharedMetalBuffer,
+        rhs_lo: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot, mode)?;
+
+        let nn = n
+            .checked_mul(n)
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "n * n overflow".into(),
+            })?;
+        let need_a = checked_soa_bytes(nn, stride, std::mem::size_of::<f32>())?;
+        let need_piv = checked_soa_bytes(n, stride, std::mem::size_of::<u32>())?;
+        let need_rhs = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            checked_soa_bytes(
+                n.checked_mul(nrhs)
+                    .ok_or_else(|| MetalError::InvalidArgument {
+                        message: "n * nrhs overflow".into(),
+                    })?,
+                stride,
+                std::mem::size_of::<f32>(),
+            )?
+        };
+        let need_status = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if a_hi.logical_bytes() < need_a
+            || a_lo.logical_bytes() < need_a
+            || piv.logical_bytes() < need_piv
+            || rhs_hi.logical_bytes() < need_rhs
+            || rhs_lo.logical_bytes() < need_rhs
+            || status_out.logical_bytes() < need_status
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required dense LU DS SoA dimensions"
+                    .into(),
+            });
+        }
+
+        let params = BatchedDenseLuParams {
+            n: n as u32,
+            nrhs: nrhs as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, a_hi),
+            MetalBufferBinding::new(1, a_lo),
+            MetalBufferBinding::new(2, piv),
+            MetalBufferBinding::new(3, rhs_hi),
+            MetalBufferBinding::new(4, rhs_lo),
+            MetalBufferBinding::new(5, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(6, &params)];
+
+        // SAFETY: All bound SoA buffers were validated against `(n, nrhs, batch_size, stride)`.
+        // The caller owns these ping-pong slot buffers exclusively and does not read or mutate
+        // them until the returned `MetalFlight<'a>` completes via `wait()`.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_complex_async<'a>(
+        &self,
+        pipe: &'static MetalPipeline,
+        elem_size: usize,
+        a: &'a SharedMetalBuffer,
+        piv: &'a SharedMetalBuffer,
+        rhs: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot, mode)?;
+
+        let nn = n
+            .checked_mul(n)
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "n * n overflow".into(),
+            })?;
+        let need_a = checked_soa_bytes(nn, stride, elem_size)?;
+        let need_piv = checked_soa_bytes(n, stride, std::mem::size_of::<u32>())?;
+        let need_rhs = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            checked_soa_bytes(
+                n.checked_mul(nrhs)
+                    .ok_or_else(|| MetalError::InvalidArgument {
+                        message: "n * nrhs overflow".into(),
+                    })?,
+                stride,
+                elem_size,
+            )?
+        };
+        let need_status = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if a.logical_bytes() < need_a
+            || piv.logical_bytes() < need_piv
+            || rhs.logical_bytes() < need_rhs
+            || status_out.logical_bytes() < need_status
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required complex dense LU SoA dimensions"
+                    .into(),
+            });
+        }
+
+        let params = BatchedDenseLuParams {
+            n: n as u32,
+            nrhs: nrhs as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let tg = pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, a),
+            MetalBufferBinding::new(1, piv),
+            MetalBufferBinding::new(2, rhs),
+            MetalBufferBinding::new(3, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(4, &params)];
+
+        // SAFETY: All bound SoA buffers were validated against `(n, nrhs, batch_size, stride, elem_size)`.
+        // The caller owns these ping-pong slot buffers exclusively and does not read or mutate
+        // them until the returned `MetalFlight<'a>` completes via `wait()`.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    /// Factor and solve `batch_size` independent `n × n` real `f64` linear systems with `nrhs`
+    /// right-hand sides each using double-buffered ping-pong [`MetalFlight`] CPU↔GPU pipelining.
+    ///
+    /// Splits `batch_size` into chunks of up to `chunk_size` lanes across two disjoint
+    /// Unified-Memory GPU slot sets (`slot 0` and `slot 1`) so asynchronous GPU factorization and
+    /// triangular solve of chunk `k + 1` executes concurrently in flight while the CPU performs
+    /// extended-precision `FP64` residual computation and iterative refinement polish on chunk `k`.
+    /// Falls back transparently to chunked CPU `FP64` LU + iterative refinement when Metal is
+    /// unavailable or disabled (`CAULDRUN_DISABLE_METAL=1`), reporting `used_gpu == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `chunk_size == 0` or `min_pivot` is negative or
+    /// non-finite, [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `matrices_row_major`, `rhs_col_major`, or `ok_lanes`
+    /// length does not match `(n, nrhs, batch_size)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factor_and_solve_pipelined_f64(
+        &self,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        chunk_size: usize,
+        matrices_row_major: &[f64],
+        rhs_col_major: &mut [f64],
+        precision: BatchedDensePrecision,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedDensePipelinedReport, SolveError> {
+        if chunk_size == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "chunk_size",
+                requirement: ">= 1",
+            });
+        }
+
+        validate_host_batch_slices(
+            n,
+            nrhs,
+            batch_size,
+            matrices_row_major.len(),
+            rhs_col_major.len(),
+            ok_lanes.len(),
+            min_pivot,
+        )?;
+
+        if batch_size == 0 || n == 0 {
+            ok_lanes.fill(true);
+            return Ok(BatchedDensePipelinedReport {
+                chunks_executed: 0,
+                gpu_flights_submitted: 0,
+                overlapped_chunks: 0,
+                stable_lanes: batch_size,
+                refined_lanes: 0,
+                fallback_lanes: 0,
+                max_backward_error: 0.0,
+                total_singular_lanes: 0,
+                used_gpu: false,
+            });
+        }
+
+        let min_pivot_f32 = min_pivot as f32;
+
+        if self.gpu.is_some()
+            && min_pivot_f32.is_finite()
+            && let Some(arena) = SharedMetalArena::global()
+            && let Ok(report) = self.run_pipelined_f64(
+                arena,
+                n,
+                nrhs,
+                batch_size,
+                chunk_size,
+                matrices_row_major,
+                rhs_col_major,
+                precision,
+                min_pivot,
+                min_pivot_f32,
+                ok_lanes,
+            )
+        {
+            return Ok(report);
+        }
+
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let (stable_lanes, refined_lanes, max_backward_error) = cpu_batched_dense_lu_f64_refined(
+            n,
+            nrhs,
+            batch_size,
+            matrices_row_major,
+            rhs_col_major,
+            min_pivot,
+            ok_lanes,
+        );
+
+        Ok(BatchedDensePipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted: 0,
+            overlapped_chunks: 0,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes: stable_lanes,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pipelined_f64(
+        &self,
+        arena: &SharedMetalArena,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        chunk_size: usize,
+        matrices_row_major: &[f64],
+        rhs_col_major: &mut [f64],
+        precision: BatchedDensePrecision,
+        min_pivot: f64,
+        min_pivot_f32: f32,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedDensePipelinedReport, MetalError> {
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let max_chunk = chunk_size.min(batch_size);
+        let stride = max_chunk.next_multiple_of(32);
+        let nn = n * n;
+        let nr = n * nrhs;
+        let mode = if nrhs == 0 {
+            MODE_FACTOR_ONLY
+        } else {
+            MODE_FACTOR_AND_SOLVE
+        };
+
+        let chunk_range = |c: usize| -> (usize, usize) {
+            let start = c * chunk_size;
+            let len = (batch_size - start).min(chunk_size);
+            (start, len)
+        };
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_chunks = 0usize;
+        let mut stable_lanes = 0usize;
+        let mut refined_lanes = 0usize;
+        let mut fallback_lanes = 0usize;
+        let mut max_backward_error = 0.0_f64;
+
+        match precision {
+            BatchedDensePrecision::Fp32 => {
+                let alloc_slot = || -> Result<DenseF32Slot<'_>, MetalError> {
+                    Ok(DenseF32Slot {
+                        a: arena.lease::<f32>(nn * stride)?,
+                        piv: arena.lease::<u32>(n * stride)?,
+                        rhs: arena.lease::<f32>((nr * stride).max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_f32 = |slot: &mut DenseF32Slot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[f64]| {
+                    let a_soa = slot.a.as_mut_slice::<f32>(nn * stride);
+                    for t in 0..chunk_len {
+                        let lane = chunk_start + t;
+                        let src = &matrices_row_major[lane * nn..(lane + 1) * nn];
+                        for (idx, &v) in src.iter().enumerate() {
+                            a_soa[idx * stride + t] = v as f32;
+                        }
+                    }
+
+                    if nr > 0 {
+                        let rhs_soa = slot.rhs.as_mut_slice::<f32>(nr * stride);
+                        for t in 0..chunk_len {
+                            let lane = chunk_start + t;
+                            let src = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for (idx, &v) in src.iter().enumerate() {
+                                rhs_soa[idx * stride + t] = v as f32;
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_f32 = |slot: &DenseF32Slot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [f64],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let piv_soa = slot.piv.as_slice::<u32>(n * stride);
+                    let a_soa = slot.a.as_slice::<f32>(nn * stride);
+                    let rhs_soa = if nr > 0 {
+                        slot.rhs.as_slice::<f32>(nr * stride)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = polish_and_finalize_real64_batch(
+                        n,
+                        nrhs,
+                        chunk_len,
+                        stride,
+                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                        min_pivot,
+                        status,
+                        piv_soa,
+                        |t, col, dst| {
+                            let base = col * n;
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = f64::from(rhs_soa[(base + r) * stride + t]);
+                            }
+                        },
+                        |t, dst| {
+                            for (idx, d) in dst.iter_mut().enumerate() {
+                                *d = f64::from(a_soa[idx * stride + t]);
+                            }
+                        },
+                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_f32(&mut slot0, start0, len0, rhs_col_major);
+                let mut flight0 = self.dispatch_f32_async(
+                    &slot0.a,
+                    &slot0.piv,
+                    &slot0.rhs,
+                    &slot0.status,
+                    n,
+                    nrhs,
+                    len0,
+                    stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_f32(&mut slot1, next_start, next_len, rhs_col_major);
+                        let flight1 = self.dispatch_f32_async(
+                            &slot1.a,
+                            &slot1.piv,
+                            &slot1.rhs,
+                            &slot1.status,
+                            n,
+                            nrhs,
+                            next_len,
+                            stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_f32(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_f32(&mut slot0, nn_start, nn_len, rhs_col_major);
+                            flight0 = self.dispatch_f32_async(
+                                &slot0.a,
+                                &slot0.piv,
+                                &slot0.rhs,
+                                &slot0.status,
+                                n,
+                                nrhs,
+                                nn_len,
+                                stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_f32(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_f32(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_f32(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        break;
+                    }
+                }
+            }
+            BatchedDensePrecision::DoubleSingle => {
+                let alloc_slot = || -> Result<DenseDsSlot<'_>, MetalError> {
+                    Ok(DenseDsSlot {
+                        a_hi: arena.lease::<f32>(nn * stride)?,
+                        a_lo: arena.lease::<f32>(nn * stride)?,
+                        piv: arena.lease::<u32>(n * stride)?,
+                        rhs_hi: arena.lease::<f32>((nr * stride).max(1))?,
+                        rhs_lo: arena.lease::<f32>((nr * stride).max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_ds = |slot: &mut DenseDsSlot<'_>,
+                               chunk_start: usize,
+                               chunk_len: usize,
+                               rhs_cur: &[f64]| {
+                    let ahi = slot.a_hi.as_mut_slice::<f32>(nn * stride);
+                    let alo = slot.a_lo.as_mut_slice::<f32>(nn * stride);
+                    for t in 0..chunk_len {
+                        let lane = chunk_start + t;
+                        let src = &matrices_row_major[lane * nn..(lane + 1) * nn];
+                        for (idx, &v) in src.iter().enumerate() {
+                            let [hi, lo] = f64_to_ds(v);
+                            ahi[idx * stride + t] = hi;
+                            alo[idx * stride + t] = lo;
+                        }
+                    }
+
+                    if nr > 0 {
+                        let rhi = slot.rhs_hi.as_mut_slice::<f32>(nr * stride);
+                        let rlo = slot.rhs_lo.as_mut_slice::<f32>(nr * stride);
+                        for t in 0..chunk_len {
+                            let lane = chunk_start + t;
+                            let src = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for (idx, &v) in src.iter().enumerate() {
+                                let [hi, lo] = f64_to_ds(v);
+                                rhi[idx * stride + t] = hi;
+                                rlo[idx * stride + t] = lo;
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_ds = |slot: &DenseDsSlot<'_>,
+                                     chunk_start: usize,
+                                     chunk_len: usize,
+                                     rhs_mut: &mut [f64],
+                                     ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let piv_soa = slot.piv.as_slice::<u32>(n * stride);
+                    let a_hi = slot.a_hi.as_slice::<f32>(nn * stride);
+                    let a_lo = slot.a_lo.as_slice::<f32>(nn * stride);
+                    let r_hi = if nr > 0 {
+                        slot.rhs_hi.as_slice::<f32>(nr * stride)
+                    } else {
+                        &[]
+                    };
+                    let r_lo = if nr > 0 {
+                        slot.rhs_lo.as_slice::<f32>(nr * stride)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = polish_and_finalize_real64_batch(
+                        n,
+                        nrhs,
+                        chunk_len,
+                        stride,
+                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                        min_pivot,
+                        status,
+                        piv_soa,
+                        |t, col, dst| {
+                            let base = col * n;
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                let idx = (base + r) * stride + t;
+                                *d = ds_to_f64([r_hi[idx], r_lo[idx]]);
+                            }
+                        },
+                        |t, dst| {
+                            for (idx, d) in dst.iter_mut().enumerate() {
+                                let off = idx * stride + t;
+                                *d = ds_to_f64([a_hi[off], a_lo[off]]);
+                            }
+                        },
+                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_ds(&mut slot0, start0, len0, rhs_col_major);
+                let mut flight0 = self.dispatch_ds_async(
+                    &slot0.a_hi,
+                    &slot0.a_lo,
+                    &slot0.piv,
+                    &slot0.rhs_hi,
+                    &slot0.rhs_lo,
+                    &slot0.status,
+                    n,
+                    nrhs,
+                    len0,
+                    stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_ds(&mut slot1, next_start, next_len, rhs_col_major);
+                        let flight1 = self.dispatch_ds_async(
+                            &slot1.a_hi,
+                            &slot1.a_lo,
+                            &slot1.piv,
+                            &slot1.rhs_hi,
+                            &slot1.rhs_lo,
+                            &slot1.status,
+                            n,
+                            nrhs,
+                            next_len,
+                            stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_ds(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_ds(&mut slot0, nn_start, nn_len, rhs_col_major);
+                            flight0 = self.dispatch_ds_async(
+                                &slot0.a_hi,
+                                &slot0.a_lo,
+                                &slot0.piv,
+                                &slot0.rhs_hi,
+                                &slot0.rhs_lo,
+                                &slot0.status,
+                                n,
+                                nrhs,
+                                nn_len,
+                                stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_ds(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_ds(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_ds(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(BatchedDensePipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted,
+            overlapped_chunks,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: true,
+        })
+    }
+
+    /// Factor and solve `batch_size` independent `n × n` dense `Complex<f64>` linear systems with
+    /// `nrhs` right-hand sides each using double-buffered ping-pong [`MetalFlight`] CPU↔GPU
+    /// pipelining.
+    ///
+    /// Splits `batch_size` into chunks of up to `chunk_size` lanes across two disjoint
+    /// Unified-Memory GPU slot sets (`slot 0` and `slot 1`) so asynchronous GPU `Complex32` or
+    /// `DoubleSingleComplex` factorization and solve of chunk `k + 1` executes concurrently in
+    /// flight while the CPU performs `Complex<f64>` iterative refinement polish on chunk `k`.
+    /// Falls back transparently to chunked CPU `Complex<f64>` LU + iterative refinement when Metal
+    /// is unavailable or disabled (`CAULDRUN_DISABLE_METAL=1`), reporting `used_gpu == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `chunk_size == 0` or `min_pivot` is negative or
+    /// non-finite, [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `matrices_row_major`, `rhs_col_major`, or `ok_lanes`
+    /// length does not match `(n, nrhs, batch_size)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factor_and_solve_pipelined_complex64(
+        &self,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        chunk_size: usize,
+        matrices_row_major: &[Complex<f64>],
+        rhs_col_major: &mut [Complex<f64>],
+        precision: BatchedDenseComplexPrecision,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedDensePipelinedReport, SolveError> {
+        if chunk_size == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "chunk_size",
+                requirement: ">= 1",
+            });
+        }
+
+        validate_host_batch_slices(
+            n,
+            nrhs,
+            batch_size,
+            matrices_row_major.len(),
+            rhs_col_major.len(),
+            ok_lanes.len(),
+            min_pivot,
+        )?;
+
+        if batch_size == 0 || n == 0 {
+            ok_lanes.fill(true);
+            return Ok(BatchedDensePipelinedReport {
+                chunks_executed: 0,
+                gpu_flights_submitted: 0,
+                overlapped_chunks: 0,
+                stable_lanes: batch_size,
+                refined_lanes: 0,
+                fallback_lanes: 0,
+                max_backward_error: 0.0,
+                total_singular_lanes: 0,
+                used_gpu: false,
+            });
+        }
+
+        let min_pivot_f32 = min_pivot as f32;
+
+        if self.gpu.is_some()
+            && min_pivot_f32.is_finite()
+            && let Some(arena) = SharedMetalArena::global()
+            && let Ok(report) = self.run_pipelined_complex64(
+                arena,
+                n,
+                nrhs,
+                batch_size,
+                chunk_size,
+                matrices_row_major,
+                rhs_col_major,
+                precision,
+                min_pivot,
+                min_pivot_f32,
+                ok_lanes,
+            )
+        {
+            return Ok(report);
+        }
+
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let (stable_lanes, refined_lanes, max_backward_error) =
+            cpu_batched_dense_lu_complex64_with_berr(
+                n,
+                nrhs,
+                batch_size,
+                matrices_row_major,
+                rhs_col_major,
+                min_pivot,
+                ok_lanes,
+            );
+
+        Ok(BatchedDensePipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted: 0,
+            overlapped_chunks: 0,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes: stable_lanes,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pipelined_complex64(
+        &self,
+        arena: &SharedMetalArena,
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        chunk_size: usize,
+        matrices_row_major: &[Complex<f64>],
+        rhs_col_major: &mut [Complex<f64>],
+        precision: BatchedDenseComplexPrecision,
+        min_pivot: f64,
+        min_pivot_f32: f32,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedDensePipelinedReport, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let max_chunk = chunk_size.min(batch_size);
+        let stride = max_chunk.next_multiple_of(32);
+        let nn = n * n;
+        let nr = n * nrhs;
+        let mode = if nrhs == 0 {
+            MODE_FACTOR_ONLY
+        } else {
+            MODE_FACTOR_AND_SOLVE
+        };
+
+        let chunk_range = |c: usize| -> (usize, usize) {
+            let start = c * chunk_size;
+            let len = (batch_size - start).min(chunk_size);
+            (start, len)
+        };
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_chunks = 0usize;
+        let mut stable_lanes = 0usize;
+        let mut refined_lanes = 0usize;
+        let mut fallback_lanes = 0usize;
+        let mut max_backward_error = 0.0_f64;
+
+        match precision {
+            BatchedDenseComplexPrecision::Complex32 => {
+                let pipe: &'static MetalPipeline = &gpu.pipes.c32_pipe;
+                let elem_size = std::mem::size_of::<Complex32Pod>();
+
+                let alloc_slot = || -> Result<DenseComplexSlot<'_>, MetalError> {
+                    Ok(DenseComplexSlot {
+                        a: arena.lease::<Complex32Pod>(nn * stride)?,
+                        piv: arena.lease::<u32>(n * stride)?,
+                        rhs: arena.lease::<Complex32Pod>((nr * stride).max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_c32 = |slot: &mut DenseComplexSlot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[Complex<f64>]| {
+                    let a_soa = slot.a.as_mut_slice::<Complex32Pod>(nn * stride);
+                    for t in 0..chunk_len {
+                        let lane = chunk_start + t;
+                        let src = &matrices_row_major[lane * nn..(lane + 1) * nn];
+                        for (idx, &v) in src.iter().enumerate() {
+                            a_soa[idx * stride + t] = Complex32Pod::from_complex64(v);
+                        }
+                    }
+
+                    if nr > 0 {
+                        let rhs_soa = slot.rhs.as_mut_slice::<Complex32Pod>(nr * stride);
+                        for t in 0..chunk_len {
+                            let lane = chunk_start + t;
+                            let src = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for (idx, &v) in src.iter().enumerate() {
+                                rhs_soa[idx * stride + t] = Complex32Pod::from_complex64(v);
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_c32 = |slot: &DenseComplexSlot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [Complex<f64>],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let piv_soa = slot.piv.as_slice::<u32>(n * stride);
+                    let a_soa = slot.a.as_slice::<Complex32Pod>(nn * stride);
+                    let rhs_soa = if nr > 0 {
+                        slot.rhs.as_slice::<Complex32Pod>(nr * stride)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = polish_and_finalize_complex64_batch(
+                        n,
+                        nrhs,
+                        chunk_len,
+                        stride,
+                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                        min_pivot,
+                        status,
+                        piv_soa,
+                        |t, col, dst| {
+                            let base = col * n;
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = rhs_soa[(base + r) * stride + t].to_complex64();
+                            }
+                        },
+                        |t, dst| {
+                            for (idx, d) in dst.iter_mut().enumerate() {
+                                *d = a_soa[idx * stride + t].to_complex64();
+                            }
+                        },
+                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_c32(&mut slot0, start0, len0, rhs_col_major);
+                let mut flight0 = self.dispatch_complex_async(
+                    pipe,
+                    elem_size,
+                    &slot0.a,
+                    &slot0.piv,
+                    &slot0.rhs,
+                    &slot0.status,
+                    n,
+                    nrhs,
+                    len0,
+                    stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_c32(&mut slot1, next_start, next_len, rhs_col_major);
+                        let flight1 = self.dispatch_complex_async(
+                            pipe,
+                            elem_size,
+                            &slot1.a,
+                            &slot1.piv,
+                            &slot1.rhs,
+                            &slot1.status,
+                            n,
+                            nrhs,
+                            next_len,
+                            stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_c32(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_c32(&mut slot0, nn_start, nn_len, rhs_col_major);
+                            flight0 = self.dispatch_complex_async(
+                                pipe,
+                                elem_size,
+                                &slot0.a,
+                                &slot0.piv,
+                                &slot0.rhs,
+                                &slot0.status,
+                                n,
+                                nrhs,
+                                nn_len,
+                                stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_c32(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_c32(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_c32(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        break;
+                    }
+                }
+            }
+            BatchedDenseComplexPrecision::DoubleSingleComplex => {
+                let pipe: &'static MetalPipeline = &gpu.pipes.dsc_pipe;
+                let elem_size = std::mem::size_of::<DsComplex2>();
+
+                let alloc_slot = || -> Result<DenseComplexSlot<'_>, MetalError> {
+                    Ok(DenseComplexSlot {
+                        a: arena.lease::<DsComplex2>(nn * stride)?,
+                        piv: arena.lease::<u32>(n * stride)?,
+                        rhs: arena.lease::<DsComplex2>((nr * stride).max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_dsc = |slot: &mut DenseComplexSlot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[Complex<f64>]| {
+                    let a_soa = slot.a.as_mut_slice::<DsComplex2>(nn * stride);
+                    for t in 0..chunk_len {
+                        let lane = chunk_start + t;
+                        let src = &matrices_row_major[lane * nn..(lane + 1) * nn];
+                        for (idx, &v) in src.iter().enumerate() {
+                            a_soa[idx * stride + t] = DsComplex2::from_complex64(v);
+                        }
+                    }
+
+                    if nr > 0 {
+                        let rhs_soa = slot.rhs.as_mut_slice::<DsComplex2>(nr * stride);
+                        for t in 0..chunk_len {
+                            let lane = chunk_start + t;
+                            let src = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for (idx, &v) in src.iter().enumerate() {
+                                rhs_soa[idx * stride + t] = DsComplex2::from_complex64(v);
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_dsc = |slot: &DenseComplexSlot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [Complex<f64>],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let piv_soa = slot.piv.as_slice::<u32>(n * stride);
+                    let a_soa = slot.a.as_slice::<DsComplex2>(nn * stride);
+                    let rhs_soa = if nr > 0 {
+                        slot.rhs.as_slice::<DsComplex2>(nr * stride)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = polish_and_finalize_complex64_batch(
+                        n,
+                        nrhs,
+                        chunk_len,
+                        stride,
+                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                        min_pivot,
+                        status,
+                        piv_soa,
+                        |t, col, dst| {
+                            let base = col * n;
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = rhs_soa[(base + r) * stride + t].to_complex64();
+                            }
+                        },
+                        |t, dst| {
+                            for (idx, d) in dst.iter_mut().enumerate() {
+                                *d = a_soa[idx * stride + t].to_complex64();
+                            }
+                        },
+                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_dsc(&mut slot0, start0, len0, rhs_col_major);
+                let mut flight0 = self.dispatch_complex_async(
+                    pipe,
+                    elem_size,
+                    &slot0.a,
+                    &slot0.piv,
+                    &slot0.rhs,
+                    &slot0.status,
+                    n,
+                    nrhs,
+                    len0,
+                    stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_dsc(&mut slot1, next_start, next_len, rhs_col_major);
+                        let flight1 = self.dispatch_complex_async(
+                            pipe,
+                            elem_size,
+                            &slot1.a,
+                            &slot1.piv,
+                            &slot1.rhs,
+                            &slot1.status,
+                            n,
+                            nrhs,
+                            next_len,
+                            stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_dsc(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_dsc(&mut slot0, nn_start, nn_len, rhs_col_major);
+                            flight0 = self.dispatch_complex_async(
+                                pipe,
+                                elem_size,
+                                &slot0.a,
+                                &slot0.piv,
+                                &slot0.rhs,
+                                &slot0.status,
+                                n,
+                                nrhs,
+                                nn_len,
+                                stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_dsc(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_dsc(&slot1, next_start, next_len, rhs_col_major, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_dsc(&slot0, cur_start, cur_len, rhs_col_major, ok_lanes);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(BatchedDensePipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted,
+            overlapped_chunks,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: true,
+        })
     }
 }
 
@@ -3166,17 +4504,18 @@ fn cpu_dense_lu_lane_complex64(
     dx_vec: &mut [Complex<f64>],
     x_cand: &mut [Complex<f64>],
     r_cand: &mut [Complex<f64>],
-) -> (bool, bool) {
+) -> (bool, bool, f64) {
     if !cpu_dense_lu_factor_complex64(n, a_orig, lu_work, piv_work, min_pivot) {
-        return (false, false);
+        return (false, false, 0.0);
     }
 
     if nrhs == 0 {
-        return (true, false);
+        return (true, false, 0.0);
     }
 
     let a_inf = dense_complex_norm_inf(n, a_orig);
     let mut refined = false;
+    let mut lane_max_berr = 0.0_f64;
 
     for col in 0..nrhs {
         let b = &b_orig[col * n..(col + 1) * n];
@@ -3184,13 +4523,13 @@ fn cpu_dense_lu_lane_complex64(
         x.copy_from_slice(b);
 
         if !solve_dense_complex_from_lu(n, lu_work, piv_work, x, min_pivot) {
-            return (false, false);
+            return (false, false, 0.0);
         }
 
         let (mut r_inf, mut berr, mut rel_res) =
             compute_dense_complex_residual(n, a_orig, a_inf, b, x, r_vec);
         if !r_inf.is_finite() || !berr.is_finite() {
-            return (false, false);
+            return (false, false, 0.0);
         }
 
         if berr > COMPLEX_IR_TARGET_BERR || rel_res > COMPLEX_IR_TARGET_REL {
@@ -3235,9 +4574,13 @@ fn cpu_dense_lu_lane_complex64(
                 }
             }
         }
+
+        if berr > lane_max_berr {
+            lane_max_berr = berr;
+        }
     }
 
-    (true, refined)
+    (true, refined, lane_max_berr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3254,7 +4597,7 @@ fn polish_and_finalize_complex64_batch(
     read_rhs: impl Fn(usize, usize, &mut [Complex<f64>]),
     read_lu: impl Fn(usize, &mut [Complex<f64>]),
     ok_lanes: &mut [bool],
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, f64) {
     let nn = n * n;
     let nr = n * nrhs;
 
@@ -3269,6 +4612,7 @@ fn polish_and_finalize_complex64_batch(
     let mut stable_lanes = 0usize;
     let mut refined_lanes = 0usize;
     let mut fallback_lanes = 0usize;
+    let mut max_berr = 0.0_f64;
 
     for (t, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
         let a_orig = &matrices_row_major[t * nn..(t + 1) * nn];
@@ -3285,6 +4629,7 @@ fn polish_and_finalize_complex64_batch(
             let mut lu_loaded = false;
             let mut lane_refined = false;
             let mut lane_ok = true;
+            let mut lane_berr = 0.0_f64;
 
             for col in 0..nrhs {
                 let b = &b_orig[col * n..(col + 1) * n];
@@ -3370,6 +4715,10 @@ fn polish_and_finalize_complex64_batch(
                     lane_ok = false;
                     break;
                 }
+
+                if berr > lane_berr {
+                    lane_berr = berr;
+                }
             }
 
             if lane_ok {
@@ -3378,12 +4727,15 @@ fn polish_and_finalize_complex64_batch(
                 if lane_refined {
                     refined_lanes += 1;
                 }
+                if lane_berr > max_berr {
+                    max_berr = lane_berr;
+                }
                 rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
                 continue;
             }
         }
 
-        let (cpu_ok, cpu_refined) = cpu_dense_lu_lane_complex64(
+        let (cpu_ok, cpu_refined, cpu_berr) = cpu_dense_lu_lane_complex64(
             n,
             nrhs,
             a_orig,
@@ -3405,13 +4757,547 @@ fn polish_and_finalize_complex64_batch(
             if cpu_refined {
                 refined_lanes += 1;
             }
+            if cpu_berr > max_berr {
+                max_berr = cpu_berr;
+            }
             if nr > 0 {
                 rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
             }
         }
     }
 
-    (stable_lanes, refined_lanes, fallback_lanes)
+    (stable_lanes, refined_lanes, fallback_lanes, max_berr)
+}
+
+fn dense_real_norm_inf(n: usize, a_row_major: &[f64]) -> f64 {
+    let mut norm = 0.0_f64;
+
+    for r in 0..n {
+        let row = &a_row_major[r * n..(r + 1) * n];
+        let mut row_sum = 0.0_f64;
+        for &v in row {
+            row_sum += v.abs();
+        }
+        if row_sum > norm {
+            norm = row_sum;
+        }
+    }
+
+    norm
+}
+
+fn compute_dense_real_residual(
+    n: usize,
+    a_row_major: &[f64],
+    a_inf: f64,
+    b: &[f64],
+    x: &[f64],
+    r_out: &mut [f64],
+) -> (f64, f64, f64) {
+    let mut r_inf = 0.0_f64;
+    let mut b_inf = 0.0_f64;
+    let mut x_inf = 0.0_f64;
+
+    for &xj in x {
+        let m = xj.abs();
+        if m > x_inf {
+            x_inf = m;
+        }
+    }
+
+    for &bi in b {
+        let bm = bi.abs();
+        if bm > b_inf {
+            b_inf = bm;
+        }
+    }
+
+    let safe_fast = a_inf.is_finite()
+        && x_inf.is_finite()
+        && b_inf.is_finite()
+        && a_inf <= 1e100
+        && x_inf <= 1e100
+        && b_inf <= 1e200
+        && (a_inf == 0.0 || a_inf >= 1e-100)
+        && (x_inf == 0.0 || x_inf >= 1e-100);
+
+    for i in 0..n {
+        let bi = b[i];
+        let row = &a_row_major[i * n..(i + 1) * n];
+
+        let ri = if safe_fast {
+            let mut sum = bi;
+            for (&aij, &xj) in row.iter().zip(x.iter()) {
+                sum = (-aij).mul_add(xj, sum);
+            }
+            sum
+        } else {
+            let mut acc = ProductAccumulator::<f64>::new();
+            acc.add_term(bi);
+            for (&aij, &xj) in row.iter().zip(x.iter()) {
+                acc.sub_product(aij, xj);
+            }
+            acc.rounded()
+        };
+
+        r_out[i] = ri;
+
+        let rm = ri.abs();
+        if !rm.is_finite() {
+            return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        }
+        if rm > r_inf {
+            r_inf = rm;
+        }
+    }
+
+    if r_inf == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let denom = a_inf.mul_add(x_inf, b_inf);
+    let berr = if denom > 0.0 && denom.is_finite() {
+        r_inf / denom
+    } else {
+        f64::INFINITY
+    };
+    let rel_res = if b_inf > 0.0 { r_inf / b_inf } else { r_inf };
+
+    (r_inf, berr, rel_res)
+}
+
+fn solve_dense_real_from_lu(
+    n: usize,
+    lu: &[f64],
+    piv: &[usize],
+    rhs: &mut [f64],
+    min_pivot: f64,
+) -> bool {
+    for (k, &pr) in piv.iter().enumerate().take(n) {
+        if pr >= n {
+            return false;
+        }
+        if pr != k {
+            rhs.swap(k, pr);
+        }
+    }
+
+    for r in 1..n {
+        let mut sum = rhs[r];
+        for c in 0..r {
+            sum = (-lu[r * n + c]).mul_add(rhs[c], sum);
+        }
+        rhs[r] = sum;
+    }
+
+    for k in (0..n).rev() {
+        let mut sum = rhs[k];
+        for c in (k + 1)..n {
+            sum = (-lu[k * n + c]).mul_add(rhs[c], sum);
+        }
+        let diag = lu[k * n + k];
+        if !diag.is_finite() || diag == 0.0 || diag.abs() < min_pivot {
+            return false;
+        }
+        let xk = sum / diag;
+        if !xk.is_finite() {
+            return false;
+        }
+        rhs[k] = xk;
+    }
+
+    true
+}
+
+fn cpu_dense_lu_factor_real64(
+    n: usize,
+    a_orig: &[f64],
+    lu_out: &mut [f64],
+    piv_out: &mut [usize],
+    min_pivot: f64,
+) -> bool {
+    lu_out.copy_from_slice(a_orig);
+
+    for k in 0..n {
+        let mut pr = k;
+        let v0 = lu_out[k * n + k];
+        if !v0.is_finite() {
+            return false;
+        }
+        let mut max_abs = v0.abs();
+
+        for r in (k + 1)..n {
+            let vc = lu_out[r * n + k];
+            if !vc.is_finite() {
+                return false;
+            }
+            let cand = vc.abs();
+            if cand > max_abs {
+                max_abs = cand;
+                pr = r;
+            }
+        }
+
+        if max_abs == 0.0 || max_abs < min_pivot {
+            return false;
+        }
+
+        piv_out[k] = pr;
+
+        if pr != k {
+            for c in 0..n {
+                lu_out.swap(k * n + c, pr * n + c);
+            }
+        }
+
+        let inv = 1.0_f64 / lu_out[k * n + k];
+        if !inv.is_finite() {
+            return false;
+        }
+
+        for r in (k + 1)..n {
+            let l_rk = lu_out[r * n + k] * inv;
+            if !l_rk.is_finite() {
+                return false;
+            }
+            lu_out[r * n + k] = l_rk;
+
+            for c in (k + 1)..n {
+                lu_out[r * n + c] = (-l_rk).mul_add(lu_out[k * n + c], lu_out[r * n + c]);
+            }
+        }
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_dense_lu_lane_real64(
+    n: usize,
+    nrhs: usize,
+    a_orig: &[f64],
+    b_orig: &[f64],
+    min_pivot: f64,
+    lu_work: &mut [f64],
+    piv_work: &mut [usize],
+    x_work: &mut [f64],
+    r_vec: &mut [f64],
+    dx_vec: &mut [f64],
+    x_cand: &mut [f64],
+    r_cand: &mut [f64],
+) -> (bool, bool, f64) {
+    if !cpu_dense_lu_factor_real64(n, a_orig, lu_work, piv_work, min_pivot) {
+        return (false, false, 0.0);
+    }
+
+    if nrhs == 0 {
+        return (true, false, 0.0);
+    }
+
+    let a_inf = dense_real_norm_inf(n, a_orig);
+    let mut refined = false;
+    let mut lane_max_berr = 0.0_f64;
+
+    for col in 0..nrhs {
+        let b = &b_orig[col * n..(col + 1) * n];
+        let x = &mut x_work[col * n..(col + 1) * n];
+        x.copy_from_slice(b);
+
+        if !solve_dense_real_from_lu(n, lu_work, piv_work, x, min_pivot) {
+            return (false, false, 0.0);
+        }
+
+        let (mut r_inf, mut berr, mut rel_res) =
+            compute_dense_real_residual(n, a_orig, a_inf, b, x, r_vec);
+        if !r_inf.is_finite() || !berr.is_finite() {
+            return (false, false, 0.0);
+        }
+
+        if berr > REAL_IR_TARGET_BERR || rel_res > REAL_IR_TARGET_REL {
+            for iter in 0..REAL_IR_MAX_ITERS {
+                dx_vec.copy_from_slice(r_vec);
+                if !solve_dense_real_from_lu(n, lu_work, piv_work, dx_vec, min_pivot) {
+                    break;
+                }
+
+                let mut finite = true;
+                for i in 0..n {
+                    let v = x[i] + dx_vec[i];
+                    if !v.is_finite() {
+                        finite = false;
+                        break;
+                    }
+                    x_cand[i] = v;
+                }
+                if !finite {
+                    break;
+                }
+
+                let (r_inf_new, berr_new, rel_res_new) =
+                    compute_dense_real_residual(n, a_orig, a_inf, b, x_cand, r_cand);
+                if r_inf_new < r_inf && berr_new.is_finite() {
+                    let prev_r_inf = r_inf;
+                    x.copy_from_slice(x_cand);
+                    r_vec.copy_from_slice(r_cand);
+                    r_inf = r_inf_new;
+                    berr = berr_new;
+                    rel_res = rel_res_new;
+                    refined = true;
+
+                    if berr <= REAL_IR_TARGET_BERR && rel_res <= REAL_IR_TARGET_REL {
+                        break;
+                    }
+                    if iter >= 2 && r_inf > 0.5 * prev_r_inf {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if berr > lane_max_berr {
+            lane_max_berr = berr;
+        }
+    }
+
+    (true, refined, lane_max_berr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn polish_and_finalize_real64_batch(
+    n: usize,
+    nrhs: usize,
+    batch_size: usize,
+    stride: usize,
+    matrices_row_major: &[f64],
+    rhs_col_major: &mut [f64],
+    min_pivot: f64,
+    status: &[u32],
+    piv_soa: &[u32],
+    read_rhs: impl Fn(usize, usize, &mut [f64]),
+    read_lu: impl Fn(usize, &mut [f64]),
+    ok_lanes: &mut [bool],
+) -> (usize, usize, usize, f64) {
+    let nn = n * n;
+    let nr = n * nrhs;
+
+    let mut lu_lane = vec![0.0_f64; nn];
+    let mut piv_lane = vec![0usize; n];
+    let mut x_lane = vec![0.0_f64; nr];
+    let mut r_vec = vec![0.0_f64; n];
+    let mut dx_vec = vec![0.0_f64; n];
+    let mut x_cand = vec![0.0_f64; n];
+    let mut r_cand = vec![0.0_f64; n];
+
+    let mut stable_lanes = 0usize;
+    let mut refined_lanes = 0usize;
+    let mut fallback_lanes = 0usize;
+    let mut max_berr = 0.0_f64;
+
+    for (t, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
+        let a_orig = &matrices_row_major[t * nn..(t + 1) * nn];
+        let b_orig = &rhs_col_major[t * nr..(t + 1) * nr];
+
+        if status[t] == 1 {
+            if nrhs == 0 {
+                *ok_slot = true;
+                stable_lanes += 1;
+                continue;
+            }
+
+            let a_inf = dense_real_norm_inf(n, a_orig);
+            let mut lu_loaded = false;
+            let mut lane_refined = false;
+            let mut lane_ok = true;
+            let mut lane_berr = 0.0_f64;
+
+            for col in 0..nrhs {
+                let b = &b_orig[col * n..(col + 1) * n];
+                let x = &mut x_lane[col * n..(col + 1) * n];
+                read_rhs(t, col, x);
+
+                if !x.iter().all(|v| v.is_finite()) {
+                    lane_ok = false;
+                    break;
+                }
+
+                let (mut r_inf, mut berr, mut rel_res) =
+                    compute_dense_real_residual(n, a_orig, a_inf, b, x, &mut r_vec);
+                if !r_inf.is_finite() || !berr.is_finite() {
+                    lane_ok = false;
+                    break;
+                }
+
+                if berr > REAL_IR_TARGET_BERR || rel_res > REAL_IR_TARGET_REL {
+                    if !lu_loaded {
+                        read_lu(t, &mut lu_lane);
+                        for (k, slot) in piv_lane.iter_mut().enumerate() {
+                            *slot = piv_soa[k * stride + t] as usize;
+                        }
+                        lu_loaded = true;
+                    }
+
+                    for iter in 0..REAL_IR_MAX_ITERS {
+                        dx_vec.copy_from_slice(&r_vec);
+                        if !solve_dense_real_from_lu(n, &lu_lane, &piv_lane, &mut dx_vec, min_pivot)
+                        {
+                            break;
+                        }
+
+                        let mut finite = true;
+                        for i in 0..n {
+                            let v = x[i] + dx_vec[i];
+                            if !v.is_finite() {
+                                finite = false;
+                                break;
+                            }
+                            x_cand[i] = v;
+                        }
+                        if !finite {
+                            break;
+                        }
+
+                        let (r_inf_new, berr_new, rel_res_new) =
+                            compute_dense_real_residual(n, a_orig, a_inf, b, &x_cand, &mut r_cand);
+                        if r_inf_new < r_inf && berr_new.is_finite() {
+                            let prev_r_inf = r_inf;
+                            x.copy_from_slice(&x_cand);
+                            r_vec.copy_from_slice(&r_cand);
+                            r_inf = r_inf_new;
+                            berr = berr_new;
+                            rel_res = rel_res_new;
+                            lane_refined = true;
+
+                            if berr <= REAL_IR_TARGET_BERR && rel_res <= REAL_IR_TARGET_REL {
+                                break;
+                            }
+                            if iter >= 2 && r_inf > 0.5 * prev_r_inf {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if berr > REAL_FALLBACK_BERR_TOL || rel_res > REAL_FALLBACK_BERR_TOL {
+                    lane_ok = false;
+                    break;
+                }
+
+                if berr > lane_berr {
+                    lane_berr = berr;
+                }
+            }
+
+            if lane_ok {
+                *ok_slot = true;
+                stable_lanes += 1;
+                if lane_refined {
+                    refined_lanes += 1;
+                }
+                if lane_berr > max_berr {
+                    max_berr = lane_berr;
+                }
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+                continue;
+            }
+        }
+
+        let (cpu_ok, cpu_refined, cpu_berr) = cpu_dense_lu_lane_real64(
+            n,
+            nrhs,
+            a_orig,
+            b_orig,
+            min_pivot,
+            &mut lu_lane,
+            &mut piv_lane,
+            &mut x_lane,
+            &mut r_vec,
+            &mut dx_vec,
+            &mut x_cand,
+            &mut r_cand,
+        );
+
+        *ok_slot = cpu_ok;
+        if cpu_ok {
+            stable_lanes += 1;
+            fallback_lanes += 1;
+            if cpu_refined {
+                refined_lanes += 1;
+            }
+            if cpu_berr > max_berr {
+                max_berr = cpu_berr;
+            }
+            if nr > 0 {
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+            }
+        }
+    }
+
+    (stable_lanes, refined_lanes, fallback_lanes, max_berr)
+}
+
+fn cpu_batched_dense_lu_f64_refined(
+    n: usize,
+    nrhs: usize,
+    batch_size: usize,
+    matrices: &[f64],
+    rhs: &mut [f64],
+    min_pivot: f64,
+    ok_lanes: &mut [bool],
+) -> (usize, usize, f64) {
+    let nn = n * n;
+    let nr = n * nrhs;
+
+    let mut lu_work = vec![0.0_f64; nn];
+    let mut piv_work = vec![0usize; n];
+    let mut x_work = vec![0.0_f64; nr];
+    let mut r_vec = vec![0.0_f64; n];
+    let mut dx_vec = vec![0.0_f64; n];
+    let mut x_cand = vec![0.0_f64; n];
+    let mut r_cand = vec![0.0_f64; n];
+
+    let mut stable = 0usize;
+    let mut refined = 0usize;
+    let mut max_berr = 0.0_f64;
+
+    for (t, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
+        let a_orig = &matrices[t * nn..(t + 1) * nn];
+        let b_orig = &rhs[t * nr..(t + 1) * nr];
+
+        let (ok, lane_refined, lane_berr) = cpu_dense_lu_lane_real64(
+            n,
+            nrhs,
+            a_orig,
+            b_orig,
+            min_pivot,
+            &mut lu_work,
+            &mut piv_work,
+            &mut x_work,
+            &mut r_vec,
+            &mut dx_vec,
+            &mut x_cand,
+            &mut r_cand,
+        );
+
+        *ok_slot = ok;
+        if ok {
+            stable += 1;
+            if lane_refined {
+                refined += 1;
+            }
+            if lane_berr > max_berr {
+                max_berr = lane_berr;
+            }
+            if nr > 0 {
+                rhs[t * nr..(t + 1) * nr].copy_from_slice(&x_work);
+            }
+        }
+    }
+
+    (stable, refined, max_berr)
 }
 
 fn cpu_batched_dense_lu_complex32(
@@ -3563,6 +5449,21 @@ fn cpu_batched_dense_lu_complex64(
     min_pivot: f64,
     ok_lanes: &mut [bool],
 ) -> (usize, usize) {
+    let (stable, refined, _) = cpu_batched_dense_lu_complex64_with_berr(
+        n, nrhs, batch_size, matrices, rhs, min_pivot, ok_lanes,
+    );
+    (stable, refined)
+}
+
+fn cpu_batched_dense_lu_complex64_with_berr(
+    n: usize,
+    nrhs: usize,
+    batch_size: usize,
+    matrices: &[Complex<f64>],
+    rhs: &mut [Complex<f64>],
+    min_pivot: f64,
+    ok_lanes: &mut [bool],
+) -> (usize, usize, f64) {
     let nn = n * n;
     let nr = n * nrhs;
 
@@ -3576,12 +5477,13 @@ fn cpu_batched_dense_lu_complex64(
 
     let mut stable = 0usize;
     let mut refined = 0usize;
+    let mut max_berr = 0.0_f64;
 
     for (t, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
         let a_orig = &matrices[t * nn..(t + 1) * nn];
         let b_orig = &rhs[t * nr..(t + 1) * nr];
 
-        let (ok, lane_refined) = cpu_dense_lu_lane_complex64(
+        let (ok, lane_refined, lane_berr) = cpu_dense_lu_lane_complex64(
             n,
             nrhs,
             a_orig,
@@ -3602,11 +5504,14 @@ fn cpu_batched_dense_lu_complex64(
             if lane_refined {
                 refined += 1;
             }
+            if lane_berr > max_berr {
+                max_berr = lane_berr;
+            }
             if nr > 0 {
                 rhs[t * nr..(t + 1) * nr].copy_from_slice(&x_work);
             }
         }
     }
 
-    (stable, refined)
+    (stable, refined, max_berr)
 }

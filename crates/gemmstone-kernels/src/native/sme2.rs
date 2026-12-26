@@ -2,6 +2,8 @@
 //! and naked AArch64 streaming-mode assembly microkernels.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use crate::Accum;
+use gemmstone_core::{MatrixView, MatrixViewMut};
 use std::sync::OnceLock;
 
 /// ABI shared with `sme_f32.s` / `sme_f64.s` when flag bit 3 is set. The source
@@ -37,6 +39,8 @@ struct Features {
     single: bool,
     double: bool,
     sme2: bool,
+    fp16: bool,
+    bf16: bool,
 }
 
 static FEATURES: OnceLock<Features> = OnceLock::new();
@@ -69,17 +73,34 @@ fn flag(name: &core::ffi::CStr) -> bool {
     }
 }
 
-pub(in crate::native) fn available(double: bool) -> bool {
-    let f = FEATURES.get_or_init(|| Features {
+fn features() -> &'static Features {
+    FEATURES.get_or_init(|| Features {
         single: flag(c"hw.optional.arm.FEAT_SME"),
         double: flag(c"hw.optional.arm.FEAT_SME_F64F64"),
         sme2: flag(c"hw.optional.arm.FEAT_SME2"),
-    });
+        fp16: flag(c"hw.optional.arm.FEAT_FP16"),
+        bf16: flag(c"hw.optional.arm.FEAT_BF16"),
+    })
+}
+
+pub(in crate::native) fn available(double: bool) -> bool {
+    let f = features();
     f.single && (!double || f.double)
 }
 
 pub(in crate::native) fn sme2_available() -> bool {
-    available(true) && FEATURES.get().expect("initialized features").sme2
+    let f = features();
+    f.single && f.double && f.sme2
+}
+
+pub(in crate::native) fn fp16_fmopa_available() -> bool {
+    let f = features();
+    f.single && f.sme2 && f.fp16
+}
+
+pub(in crate::native) fn bf16_fmopa_available() -> bool {
+    let f = features();
+    f.single && f.sme2 && f.bf16
 }
 
 // SAFETY: base C ABI, d8-d15/SP restored, x18/callee GPRs untouched.
@@ -191,6 +212,362 @@ pub(in crate::native) unsafe extern "C" fn f64_scatter(
     accumulate: usize,
 ) -> u32 {
     core::arch::naked_asm!(include_str!("sme2/scatter_f64.s"), options(raw));
+}
+
+// SAFETY: base AArch64 C ABI, restores d8-d15, x19-x24, and SP; leaves x18 untouched.
+// Checks SVL=512 and inactive SM/ZA/TPIDR2 before touching state or memory, returning 0
+// cleanly if SME state is active/dormant or SVL != 512.
+// Caller supplies ceil(rows/32) initialized packed A panels and ceil(cols/32) initialized
+// packed B panels (each k_pairs * 64 u16 elements, 128 bytes per k-pair), plus a writable
+// row-contiguous (`col_stride == 1`) rows-by-cols f32 C buffer with stride `c_row_bytes`
+// (initialized logical cells required when `accumulate != 0`).
+#[unsafe(naked)]
+pub(in crate::native) unsafe extern "C" fn f16_f32_kernel(
+    a_packed: *const u16,
+    b_packed: *const u16,
+    c: *mut f32,
+    k_pairs: usize,
+    cols: usize,
+    c_row_bytes: usize,
+    rows: usize,
+    accumulate: usize,
+    alpha: f32,
+) -> u32 {
+    core::arch::naked_asm!(include_str!("sme2/sme_f16_f32.s"), options(raw));
+}
+
+// SAFETY: identical ABI, state-guard, and buffer contract as `f16_f32_kernel`, operating on
+// `bf16` input bit patterns via 2-way widening `bfmopa`.
+#[unsafe(naked)]
+pub(in crate::native) unsafe extern "C" fn bf16_f32_kernel(
+    a_packed: *const u16,
+    b_packed: *const u16,
+    c: *mut f32,
+    k_pairs: usize,
+    cols: usize,
+    c_row_bytes: usize,
+    rows: usize,
+    accumulate: usize,
+    alpha: f32,
+) -> u32 {
+    core::arch::naked_asm!(include_str!("sme2/sme_bf16_f32.s"), options(raw));
+}
+
+#[repr(C, align(64))]
+struct AlignedU16<const N: usize>([u16; N]);
+
+#[repr(C, align(64))]
+struct AlignedTileF32([[f32; 32]; 32]);
+
+const LOWPREC_MB_PANELS: usize = 2;
+const LOWPREC_NB_PANELS: usize = 2;
+const LOWPREC_KC_PAIRS: usize = 64;
+const LOWPREC_KC: usize = LOWPREC_KC_PAIRS * 2;
+const LOWPREC_MC: usize = LOWPREC_MB_PANELS * 32;
+const LOWPREC_NC: usize = LOWPREC_NB_PANELS * 32;
+
+fn pack_lowprec_a_panels(
+    a_bits: MatrixView<'_, u16>,
+    ic: usize,
+    pc: usize,
+    mc: usize,
+    kc: usize,
+    pa: &mut [u16],
+) {
+    let k_pairs = kc.div_ceil(2);
+    let row_panels = mc.div_ceil(32);
+
+    for rp in 0..row_panels {
+        let r_base = ic + rp * 32;
+        let mr = (mc - rp * 32).min(32);
+        let panel_base = rp * k_pairs * 64;
+
+        for kp in 0..k_pairs {
+            let k0 = pc + 2 * kp;
+            let has_k1 = 2 * kp + 1 < kc;
+            let k1 = k0 + 1;
+            let dst = panel_base + kp * 64;
+
+            for r in 0..mr {
+                pa[dst + 2 * r] = a_bits[(r_base + r, k0)];
+                pa[dst + 2 * r + 1] = if has_k1 { a_bits[(r_base + r, k1)] } else { 0 };
+            }
+
+            if mr < 32 {
+                pa[dst + 2 * mr..dst + 64].fill(0);
+            }
+        }
+    }
+}
+
+fn pack_lowprec_b_panels(
+    b_bits: MatrixView<'_, u16>,
+    pc: usize,
+    jc: usize,
+    kc: usize,
+    nc: usize,
+    pb: &mut [u16],
+) {
+    let k_pairs = kc.div_ceil(2);
+    let col_panels = nc.div_ceil(32);
+
+    for cp in 0..col_panels {
+        let c_base = jc + cp * 32;
+        let nr = (nc - cp * 32).min(32);
+        let panel_base = cp * k_pairs * 64;
+
+        for kp in 0..k_pairs {
+            let k0 = pc + 2 * kp;
+            let has_k1 = 2 * kp + 1 < kc;
+            let k1 = k0 + 1;
+            let dst = panel_base + kp * 64;
+
+            for j in 0..nr {
+                pb[dst + 2 * j] = b_bits[(k0, c_base + j)];
+                pb[dst + 2 * j + 1] = if has_k1 { b_bits[(k1, c_base + j)] } else { 0 };
+            }
+
+            if nr < 32 {
+                pb[dst + 2 * nr..dst + 64].fill(0);
+            }
+        }
+    }
+}
+
+type LowPrecKernelFn = unsafe extern "C" fn(
+    *const u16,
+    *const u16,
+    *mut f32,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    f32,
+) -> u32;
+
+fn run_lowprec_direct(
+    kernel: LowPrecKernelFn,
+    is_bf16: bool,
+    a_bits: MatrixView<'_, u16>,
+    b_bits: MatrixView<'_, u16>,
+    mut c: MatrixViewMut<'_, f32>,
+    accum: Accum,
+    alpha: f32,
+) -> bool {
+    let (m, k) = a_bits.shape();
+    let n = b_bits.ncols();
+    let c_rs = c.strides().0 as usize;
+
+    let Some(c_row_bytes) = c_rs.checked_mul(core::mem::size_of::<f32>()) else {
+        return false;
+    };
+
+    let mut pa = AlignedU16([0u16; LOWPREC_MB_PANELS * LOWPREC_KC_PAIRS * 64]);
+    let mut pb = AlignedU16([0u16; LOWPREC_NB_PANELS * LOWPREC_KC_PAIRS * 64]);
+    let mut wrote_output = false;
+
+    for pc in (0..k).step_by(LOWPREC_KC) {
+        let kc = LOWPREC_KC.min(k - pc);
+        let k_pairs = kc.div_ceil(2);
+        let block_accum = if accum == Accum::Add || pc != 0 {
+            Accum::Add
+        } else {
+            Accum::Replace
+        };
+
+        for jc in (0..n).step_by(LOWPREC_NC) {
+            let nc = LOWPREC_NC.min(n - jc);
+            pack_lowprec_b_panels(b_bits, pc, jc, kc, nc, &mut pb.0);
+
+            for ic in (0..m).step_by(LOWPREC_MC) {
+                let mc = LOWPREC_MC.min(m - ic);
+                pack_lowprec_a_panels(a_bits, ic, pc, mc, kc, &mut pa.0);
+
+                // SAFETY: `c` has unit column stride and non-negative row stride `c_rs`, so
+                // `(ic, jc)` lies inside `c` and `mc × nc` logical elements are exclusively
+                // writable. `pa` and `pb` hold initialized `ceil(mc/32)` and `ceil(nc/32)`
+                // panels of `k_pairs * 64` u16 elements each.
+                let ok = unsafe {
+                    kernel(
+                        pa.0.as_ptr(),
+                        pb.0.as_ptr(),
+                        c.as_mut_ptr().add(ic * c_rs + jc),
+                        k_pairs,
+                        nc,
+                        c_row_bytes,
+                        mc,
+                        usize::from(block_accum == Accum::Add),
+                        alpha,
+                    )
+                };
+
+                if ok == 0 {
+                    if !wrote_output {
+                        return false;
+                    }
+
+                    crate::lowprec::subblock_portable(
+                        is_bf16,
+                        a_bits,
+                        b_bits,
+                        c.reborrow(),
+                        ic,
+                        jc,
+                        pc,
+                        mc,
+                        nc,
+                        kc,
+                        block_accum,
+                        alpha,
+                    );
+                }
+
+                wrote_output = true;
+            }
+        }
+    }
+
+    true
+}
+
+fn run_lowprec_strided(
+    kernel: LowPrecKernelFn,
+    is_bf16: bool,
+    a_bits: MatrixView<'_, u16>,
+    b_bits: MatrixView<'_, u16>,
+    mut c: MatrixViewMut<'_, f32>,
+    accum: Accum,
+    alpha: f32,
+) -> bool {
+    let (m, k) = a_bits.shape();
+    let n = b_bits.ncols();
+
+    let mut pa = AlignedU16([0u16; LOWPREC_KC_PAIRS * 64]);
+    let mut pb = AlignedU16([0u16; LOWPREC_KC_PAIRS * 64]);
+    let mut tile = AlignedTileF32([[0.0_f32; 32]; 32]);
+    let mut wrote_output = false;
+
+    for ic in (0..m).step_by(32) {
+        let mc = (m - ic).min(32);
+
+        for jc in (0..n).step_by(32) {
+            let nc = (n - jc).min(32);
+
+            for pc in (0..k).step_by(LOWPREC_KC) {
+                let kc = LOWPREC_KC.min(k - pc);
+                let k_pairs = kc.div_ceil(2);
+                pack_lowprec_a_panels(a_bits, ic, pc, mc, kc, &mut pa.0);
+                pack_lowprec_b_panels(b_bits, pc, jc, kc, nc, &mut pb.0);
+
+                // SAFETY: `tile.0` is a 64-byte-aligned contiguous 32x32 f32 buffer (`row_bytes = 128`),
+                // and `pa`/`pb` contain one initialized 32-lane panel of `k_pairs * 64` u16 elements.
+                let ok = unsafe {
+                    kernel(
+                        pa.0.as_ptr(),
+                        pb.0.as_ptr(),
+                        tile.0.as_mut_ptr().cast::<f32>(),
+                        k_pairs,
+                        nc,
+                        128,
+                        mc,
+                        usize::from(pc != 0),
+                        1.0_f32,
+                    )
+                };
+
+                if ok == 0 {
+                    if !wrote_output && pc == 0 {
+                        return false;
+                    }
+
+                    let mut tile_view =
+                        MatrixViewMut::from_row_major(tile.0.as_flattened_mut(), 32, 32)
+                            .expect("32x32 tile layout");
+                    let tile_sub = tile_view.slice_mut(0..mc, 0..nc).expect("subtile bounds");
+
+                    crate::lowprec::subblock_portable(
+                        is_bf16,
+                        a_bits,
+                        b_bits,
+                        tile_sub,
+                        ic,
+                        jc,
+                        pc,
+                        mc,
+                        nc,
+                        kc,
+                        if pc == 0 { Accum::Replace } else { Accum::Add },
+                        1.0_f32,
+                    );
+                }
+            }
+
+            for r in 0..mc {
+                for j in 0..nc {
+                    let val = alpha * tile.0[r][j];
+
+                    match accum {
+                        Accum::Replace => c[(ic + r, jc + j)] = val,
+                        Accum::Add => c[(ic + r, jc + j)] += val,
+                    }
+                }
+            }
+
+            wrote_output = true;
+        }
+    }
+
+    true
+}
+
+/// Safe entry point dispatching FP16/BF16 widening GEMM to Apple Silicon SME2 `FMOPA`/`BFMOPA`.
+/// Returns `true` if the SME2 kernel completed the product, or `false` if unavailable or declined.
+pub(in crate::native) fn lowprec_gemm_sme2(
+    is_bf16: bool,
+    a_bits: MatrixView<'_, u16>,
+    b_bits: MatrixView<'_, u16>,
+    c: MatrixViewMut<'_, f32>,
+    accum: Accum,
+    alpha: f32,
+) -> bool {
+    if !alpha.is_finite() {
+        return false;
+    }
+
+    let available = if is_bf16 {
+        bf16_fmopa_available()
+    } else {
+        fp16_fmopa_available()
+    };
+
+    if !available {
+        return false;
+    }
+
+    let kernel: LowPrecKernelFn = if is_bf16 {
+        bf16_f32_kernel
+    } else {
+        f16_f32_kernel
+    };
+
+    let (c_rs, c_cs) = c.strides();
+
+    if c_cs == 1 && c_rs >= 0 {
+        run_lowprec_direct(kernel, is_bf16, a_bits, b_bits, c, accum, alpha)
+    } else if c_rs == 1 && c_cs >= 0 {
+        run_lowprec_direct(
+            kernel,
+            is_bf16,
+            b_bits.transpose(),
+            a_bits.transpose(),
+            c.into_transpose(),
+            accum,
+            alpha,
+        )
+    } else {
+        run_lowprec_strided(kernel, is_bf16, a_bits, b_bits, c, accum, alpha)
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +1244,239 @@ mod tests {
             unsafe { super::f32_kernel(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), 1, 32, 128, 32, 2) },
             1
         );
+    }
+
+    #[test]
+    fn f16_and_bf16_sme2_kernels_respect_canaries_tails_and_live_za_guard() {
+        // SAFETY: preserves d8-d15 across f16_f32_kernel and confirms they are untouched.
+        #[unsafe(naked)]
+        unsafe extern "C" fn preserve_regs_f16(
+            a: *const u16,
+            b: *const u16,
+            c: *mut f32,
+            k_pairs: usize,
+        ) -> u32 {
+            core::arch::naked_asm!(
+                "sub sp, sp, #80",
+                "str x30, [sp]",
+                "stp d8, d9, [sp, #16]",
+                "stp d10, d11, [sp, #32]",
+                "stp d12, d13, [sp, #48]",
+                "stp d14, d15, [sp, #64]",
+                "fmov d8, #1.0",
+                "fmov d9, #2.0",
+                "fmov d10, #3.0",
+                "fmov d11, #4.0",
+                "fmov d12, #5.0",
+                "fmov d13, #6.0",
+                "fmov d14, #7.0",
+                "fmov d15, #8.0",
+                "mov x4, #32",
+                "mov x5, #128",
+                "mov x6, #32",
+                "mov x7, #0",
+                "fmov s0, #2.0",
+                "bl {kernel}",
+                "cbz w0, 7f",
+                "fmov d0, #1.0", "fcmp d8, d0", "b.ne 7f",
+                "fmov d0, #2.0", "fcmp d9, d0", "b.ne 7f",
+                "fmov d0, #3.0", "fcmp d10, d0", "b.ne 7f",
+                "fmov d0, #4.0", "fcmp d11, d0", "b.ne 7f",
+                "fmov d0, #5.0", "fcmp d12, d0", "b.ne 7f",
+                "fmov d0, #6.0", "fcmp d13, d0", "b.ne 7f",
+                "fmov d0, #7.0", "fcmp d14, d0", "b.ne 7f",
+                "fmov d0, #8.0", "fcmp d15, d0", "b.ne 7f",
+                "mov w0, #1",
+                "b 8f",
+                "7:",
+                "mov w0, #0",
+                "8:",
+                "ldp d8, d9, [sp, #16]",
+                "ldp d10, d11, [sp, #32]",
+                "ldp d12, d13, [sp, #48]",
+                "ldp d14, d15, [sp, #64]",
+                "ldr x30, [sp]",
+                "add sp, sp, #80",
+                "ret",
+                kernel = sym super::f16_f32_kernel,
+            );
+        }
+
+        // SAFETY: enters ZA-only state around the kernel call to confirm immediate decline.
+        #[unsafe(naked)]
+        unsafe extern "C" fn reject_live_za_f16(
+            a: *const u16,
+            b: *const u16,
+            c: *mut f32,
+            k_pairs: usize,
+        ) -> u32 {
+            core::arch::naked_asm!(
+                ".arch_extension sme",
+                "str x30, [sp, #-16]!",
+                "smstart za",
+                "mov x4, #32",
+                "mov x5, #128",
+                "mov x6, #32",
+                "mov x7, #0",
+                "fmov s0, #1.0",
+                "bl {kernel}",
+                "smstop za",
+                "ldr x30, [sp], #16",
+                "ret",
+                kernel = sym super::f16_f32_kernel,
+            );
+        }
+
+        // SAFETY: enters ZA-only state around the kernel call to confirm immediate decline.
+        #[unsafe(naked)]
+        unsafe extern "C" fn reject_live_za_bf16(
+            a: *const u16,
+            b: *const u16,
+            c: *mut f32,
+            k_pairs: usize,
+        ) -> u32 {
+            core::arch::naked_asm!(
+                ".arch_extension sme",
+                "str x30, [sp, #-16]!",
+                "smstart za",
+                "mov x4, #32",
+                "mov x5, #128",
+                "mov x6, #32",
+                "mov x7, #0",
+                "fmov s0, #1.0",
+                "bl {kernel}",
+                "smstop za",
+                "ldr x30, [sp], #16",
+                "ret",
+                kernel = sym super::bf16_f32_kernel,
+            );
+        }
+
+        for is_bf16 in [false, true] {
+            let avail = if is_bf16 {
+                super::bf16_fmopa_available()
+            } else {
+                super::fp16_fmopa_available()
+            };
+
+            if !avail {
+                continue;
+            }
+
+            let one_bits = if is_bf16 {
+                crate::lowprec::f32_to_bf16_bits(1.0)
+            } else {
+                crate::lowprec::f32_to_f16_bits(1.0)
+            };
+
+            // Live ZA guard + register preservation test
+            let a_unit = [one_bits; 64];
+            let b_unit = [one_bits; 64];
+            let mut c_guard = vec![777.0_f32; 32 * 32];
+            if !is_bf16 {
+                // SAFETY: valid depth-1 panels and writable 32x32 tile.
+                let ok_regs = unsafe {
+                    preserve_regs_f16(a_unit.as_ptr(), b_unit.as_ptr(), c_guard.as_mut_ptr(), 1)
+                };
+                assert_eq!(ok_regs, 1, "f16_f32_kernel must preserve d8-d15");
+                assert!(c_guard.iter().all(|&v| v == 4.0));
+                c_guard.fill(777.0);
+            }
+            // SAFETY: valid depth-1 panels and writable 32x32 tile.
+            let ok = unsafe {
+                if is_bf16 {
+                    reject_live_za_bf16(a_unit.as_ptr(), b_unit.as_ptr(), c_guard.as_mut_ptr(), 1)
+                } else {
+                    reject_live_za_f16(a_unit.as_ptr(), b_unit.as_ptr(), c_guard.as_mut_ptr(), 1)
+                }
+            };
+            assert_eq!(ok, 0, "live ZA state must decline without touching C");
+            assert!(c_guard.iter().all(|&v| v == 777.0));
+
+            // Masked tail + canary test over edge shapes (including m <= 16, m > 16, n <= 16, n > 16, odd k)
+            let encode = if is_bf16 {
+                crate::lowprec::f32_to_bf16_bits
+            } else {
+                crate::lowprec::f32_to_f16_bits
+            };
+            let decode = if is_bf16 {
+                crate::lowprec::bf16_bits_to_f32
+            } else {
+                crate::lowprec::f16_bits_to_f32
+            };
+            let kernel: super::LowPrecKernelFn = if is_bf16 {
+                super::bf16_f32_kernel
+            } else {
+                super::f16_f32_kernel
+            };
+
+            for m in [1usize, 7, 16, 17, 31, 32, 33] {
+                for n in [1usize, 15, 16, 17, 31, 32, 33] {
+                    for k in [1usize, 2, 3, 19] {
+                        let a_raw: Vec<u16> = (0..m * k)
+                            .map(|i| encode((((i * 7 + 1) % 15) as f32 - 7.0) * 0.25))
+                            .collect();
+                        let b_raw: Vec<u16> = (0..k * n)
+                            .map(|i| encode((((i * 5 + 3) % 13) as f32 - 6.0) * 0.25))
+                            .collect();
+                        let a_view = super::MatrixView::from_row_major(&a_raw, m, k).unwrap();
+                        let b_view = super::MatrixView::from_row_major(&b_raw, k, n).unwrap();
+
+                        let k_pairs = k.div_ceil(2);
+                        let mut pa = vec![0u16; m.div_ceil(32) * k_pairs * 64];
+                        let mut pb = vec![0u16; n.div_ceil(32) * k_pairs * 64];
+                        super::pack_lowprec_a_panels(a_view, 0, 0, m, k, &mut pa);
+                        super::pack_lowprec_b_panels(b_view, 0, 0, k, n, &mut pb);
+
+                        let ld = n + 5;
+                        let canary = 123456.0_f32;
+                        let mut c_buf = vec![canary; m * ld + 2];
+
+                        for (accum, alpha) in [(0usize, 1.0_f32), (1usize, -1.5_f32)] {
+                            // SAFETY: pa/pb hold complete initialized panels; c_buf[1..] holds
+                            // m rows with stride ld >= n, surrounded by canaries.
+                            let status = unsafe {
+                                kernel(
+                                    pa.as_ptr(),
+                                    pb.as_ptr(),
+                                    c_buf[1..].as_mut_ptr(),
+                                    k_pairs,
+                                    n,
+                                    ld * core::mem::size_of::<f32>(),
+                                    m,
+                                    accum,
+                                    alpha,
+                                )
+                            };
+                            assert_eq!(status, 1);
+
+                            for (idx, &actual) in c_buf.iter().enumerate() {
+                                let logical = idx > 0 && idx - 1 < m * ld && (idx - 1) % ld < n;
+                                if logical {
+                                    let r = (idx - 1) / ld;
+                                    let j = (idx - 1) % ld;
+                                    let dot: f32 = (0..k)
+                                        .map(|p| {
+                                            decode(a_raw[r * k + p]) * decode(b_raw[p * n + j])
+                                        })
+                                        .sum();
+                                    let expected =
+                                        if accum == 0 { dot } else { dot + (-1.5 * dot) };
+                                    assert!(
+                                        (actual - expected).abs() < 1e-4,
+                                        "is_bf16={is_bf16} m={m} n={n} k={k} accum={accum} ({r},{j}): actual={actual} expected={expected}"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        actual, canary,
+                                        "canary corrupted at idx={idx} (m={m} n={n} ld={ld})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

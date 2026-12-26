@@ -1,6 +1,9 @@
 //! Round-trip and adversarial structural-invariant serde tests for `gemmstone-dense`.
 #![cfg(feature = "serde")]
-use gemmstone_dense::{Col, Complex, Mat, MixedLuOptions, MixedSolveMode, SvdJob, col, mat};
+use gemmstone_dense::{
+    Col, Complex, Mat, MixedCholeskyMode, MixedCholeskyOptions, MixedFactorPrecision,
+    MixedLuOptions, MixedSolveMode, SvdJob, col, mat,
+};
 
 #[test]
 fn dense_serde_roundtrip_real_complex_empty_padded_resized_and_options() {
@@ -116,9 +119,10 @@ fn dense_serde_roundtrip_real_complex_empty_padded_resized_and_options() {
 
     // 4. Options & enums
     let opts = MixedLuOptions {
+        factor_precision: MixedFactorPrecision::Fp16,
         ruiz_sweeps: 6,
         max_ir_steps: 3,
-        max_fgmres_steps: 8,
+        max_fgmres_steps: 24,
         force_mixed: true,
         backward_tol: Some(0.0009765625),
     };
@@ -126,13 +130,59 @@ fn dense_serde_roundtrip_real_complex_empty_padded_resized_and_options() {
         serde_json::from_str::<MixedLuOptions>(&serde_json::to_string(&opts).unwrap()).unwrap(),
         opts
     );
+
+    let chol_opts = MixedCholeskyOptions {
+        factor_precision: MixedFactorPrecision::Bf16,
+        max_ir_steps: 4,
+        max_fgmres_steps: 24,
+        force_mixed: true,
+        backward_tol: Some(0.0009765625),
+    };
+    assert_eq!(
+        serde_json::from_str::<MixedCholeskyOptions>(&serde_json::to_string(&chol_opts).unwrap())
+            .unwrap(),
+        chol_opts
+    );
+
+    for prec in [
+        MixedFactorPrecision::Fp32,
+        MixedFactorPrecision::Fp16,
+        MixedFactorPrecision::Bf16,
+    ] {
+        assert_eq!(
+            serde_json::from_str::<MixedFactorPrecision>(&serde_json::to_string(&prec).unwrap())
+                .unwrap(),
+            prec
+        );
+    }
+
     for mode in [
         MixedSolveMode::Fp32IterativeRefinement,
         MixedSolveMode::Fp32FgmresIr,
+        MixedSolveMode::Fp16IterativeRefinement,
+        MixedSolveMode::Fp16FgmresIr,
+        MixedSolveMode::Bf16IterativeRefinement,
+        MixedSolveMode::Bf16FgmresIr,
         MixedSolveMode::Fp64Direct,
     ] {
         assert_eq!(
             serde_json::from_str::<MixedSolveMode>(&serde_json::to_string(&mode).unwrap()).unwrap(),
+            mode
+        );
+    }
+
+    for mode in [
+        MixedCholeskyMode::Fp32IterativeRefinement,
+        MixedCholeskyMode::Fp32FgmresIr,
+        MixedCholeskyMode::Fp16IterativeRefinement,
+        MixedCholeskyMode::Fp16FgmresIr,
+        MixedCholeskyMode::Bf16IterativeRefinement,
+        MixedCholeskyMode::Bf16FgmresIr,
+        MixedCholeskyMode::Fp64Direct,
+    ] {
+        assert_eq!(
+            serde_json::from_str::<MixedCholeskyMode>(&serde_json::to_string(&mode).unwrap())
+                .unwrap(),
             mode
         );
     }

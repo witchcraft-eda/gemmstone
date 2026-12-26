@@ -95,10 +95,12 @@ pub mod dense {
 pub use dense::{
     BatchedLu, Cholesky, CholeskyOptions, CholeskyWorkspace, ColPivQr, DenseSolve, Eigen,
     ExpmWorkspace, GeneralizedEigen, HermitianDiagPolicy, HermitianEigen, LogmWorkspace, Lq,
-    LqWorkspace, Lu, LuOptions, LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr,
-    SaddleWorkspace, Schur, SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual,
-    dare_residual, expm, logm, powm, powm_int, signm, solve_care, solve_dare, solve_lyapunov,
-    solve_sylvester, sqrtm,
+    LqWorkspace, Lu, LuOptions, LuWorkspace, MixedCholesky, MixedCholeskyMode,
+    MixedCholeskyOptions, MixedCholeskyRef, MixedCholeskyReport, MixedCholeskyWorkspace,
+    MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedSolveMode,
+    MixedSolveReport, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
+    SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual, dare_residual, expm, logm, powm,
+    powm_int, signm, solve_care, solve_dare, solve_lyapunov, solve_sylvester, sqrtm,
 };
 
 #[cfg(feature = "lowrank")]

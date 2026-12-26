@@ -10,8 +10,9 @@
 //! All embedded MSL uses explicit `metal::` prefixes and zero C++ headers so `rust_only` stays `2/2` green.
 use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
-    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer,
+    MetalError, MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer,
 };
+use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 const CORE_KERNELS_MSL_BODY: &str = r#"
@@ -510,6 +511,191 @@ impl ValidatedMetalAmgLevel {
         }
         dst.copy_from_slice(self.x_buf.as_slice::<f32>(self.n_fine));
         Ok(())
+    }
+}
+
+struct MetalAmgLevelScratch {
+    n_fine: usize,
+    rhs_buf: SharedMetalBuffer,
+    x_buf: SharedMetalBuffer,
+    x_tmp_buf: SharedMetalBuffer,
+    res_buf: SharedMetalBuffer,
+}
+
+/// Disjoint Unified-Memory V-cycle scratch slot enabling double-buffered ping-pong
+/// [`MetalFlight`] execution across two concurrent AMG V-cycles sharing one immutable hierarchy.
+pub struct MetalAmgSlot {
+    level_scratch: Vec<MetalAmgLevelScratch>,
+    coarse_rhs_buf: SharedMetalBuffer,
+    coarse_x_buf: SharedMetalBuffer,
+    coarse_n: usize,
+}
+
+impl MetalAmgSlot {
+    /// Allocate a disjoint V-cycle working-buffer slot matching `levels`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, or [`MetalError`] if
+    /// Unified-Memory shared buffer allocation fails.
+    pub fn allocate(
+        ctx: &MetalContext,
+        levels: &[ValidatedMetalAmgLevel],
+    ) -> Result<Self, MetalError> {
+        if levels.is_empty() {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG slot requires at least one level".into(),
+            });
+        }
+
+        let mut level_scratch = Vec::with_capacity(levels.len());
+        for lvl in levels {
+            let n_fine = lvl.n_fine;
+            level_scratch.push(MetalAmgLevelScratch {
+                n_fine,
+                rhs_buf: ctx.alloc_shared::<f32>(n_fine)?,
+                x_buf: ctx.alloc_shared::<f32>(n_fine)?,
+                x_tmp_buf: ctx.alloc_shared::<f32>(n_fine)?,
+                res_buf: ctx.alloc_shared::<f32>(n_fine)?,
+            });
+        }
+
+        let coarse_n = levels.last().unwrap().n_coarse;
+        let coarse_rhs_buf = ctx.alloc_shared::<f32>(coarse_n.max(1))?;
+        let coarse_x_buf = ctx.alloc_shared::<f32>(coarse_n.max(1))?;
+
+        Ok(Self {
+            level_scratch,
+            coarse_rhs_buf,
+            coarse_x_buf,
+            coarse_n,
+        })
+    }
+
+    /// Dimension of the finest grid in this slot.
+    #[inline]
+    pub fn n_fine(&self) -> usize {
+        self.level_scratch[0].n_fine
+    }
+
+    /// Dimension of the coarse CPU cutoff grid in this slot.
+    #[inline]
+    pub fn coarse_n(&self) -> usize {
+        self.coarse_n
+    }
+
+    /// Write `src` (`self.n_fine()` elements) into the finest level's Unified-Memory RHS buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `src.len() != self.n_fine()`.
+    pub fn write_rhs(&mut self, src: &[f32]) -> Result<(), MetalError> {
+        let n = self.n_fine();
+        if src.len() != n {
+            return Err(invalid_buffer());
+        }
+        self.level_scratch[0]
+            .rhs_buf
+            .as_mut_slice::<f32>(n)
+            .copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Borrow the finest level's Unified-Memory RHS buffer mutably for zero-copy host writes.
+    #[inline]
+    pub fn rhs_mut_slice(&mut self) -> &mut [f32] {
+        let n = self.n_fine();
+        self.level_scratch[0].rhs_buf.as_mut_slice::<f32>(n)
+    }
+
+    /// Copy the finest level's Unified-Memory solution buffer into `dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `dst.len() != self.n_fine()`.
+    pub fn read_x(&self, dst: &mut [f32]) -> Result<(), MetalError> {
+        let n = self.n_fine();
+        if dst.len() != n {
+            return Err(invalid_buffer());
+        }
+        dst.copy_from_slice(self.level_scratch[0].x_buf.as_slice::<f32>(n));
+        Ok(())
+    }
+
+    /// Borrow the finest level's Unified-Memory solution buffer for zero-copy host reads.
+    #[inline]
+    pub fn x_slice(&self) -> &[f32] {
+        let n = self.n_fine();
+        self.level_scratch[0].x_buf.as_slice::<f32>(n)
+    }
+
+    /// Borrow the restricted coarse RHS vector directly from Unified Memory after downward pass.
+    #[inline]
+    pub fn coarse_rhs_slice(&self) -> &[f32] {
+        self.coarse_rhs_buf.as_slice::<f32>(self.coarse_n)
+    }
+
+    /// Borrow the coarse solution vector mutably directly in Unified Memory before upward pass.
+    #[inline]
+    pub fn coarse_x_mut_slice(&mut self) -> &mut [f32] {
+        self.coarse_x_buf.as_mut_slice::<f32>(self.coarse_n)
+    }
+
+    /// Borrow both coarse Unified-Memory buffers (`coarse_rhs`, `coarse_x`) disjointly without copying.
+    #[inline]
+    pub fn coarse_slices_mut(&mut self) -> (&[f32], &mut [f32]) {
+        let nc = self.coarse_n;
+        (
+            self.coarse_rhs_buf.as_slice::<f32>(nc),
+            self.coarse_x_buf.as_mut_slice::<f32>(nc),
+        )
+    }
+}
+
+/// Prepared multi-pass AMG downward or upward V-cycle ready for asynchronous [`MetalFlight`]
+/// submission via [`Self::dispatch_async`].
+///
+/// Holds an exclusive borrow on its [`MetalAmgSlot`] and shared borrows on the validated
+/// hierarchy levels until dropped, preventing CPU/GPU aliasing across overlapping flights.
+pub struct MetalAmgAsyncBatch<'a> {
+    ctx: &'static MetalContext,
+    bufs: Vec<[MetalBufferBinding<'a>; 7]>,
+    buf_lens: Vec<usize>,
+    bytes: Vec<MetalBytesBinding<'a>>,
+    meta: Vec<(&'static MetalPipeline, usize)>,
+    _slot_guard: PhantomData<&'a mut MetalAmgSlot>,
+}
+
+impl MetalAmgAsyncBatch<'_> {
+    /// Commit all prepared AMG passes asynchronously into one `MTLCommandBuffer`, returning a
+    /// [`MetalFlight`] that exclusively borrows this batch until [`MetalFlight::wait`] or drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if dispatch validation fails, or
+    /// [`MetalError::ExecutionFailed`] if asynchronous command buffer submission fails.
+    pub fn dispatch_async(&mut self) -> Result<MetalFlight<'_>, MetalError> {
+        let mut specs = Vec::with_capacity(self.meta.len());
+        for idx in 0..self.meta.len() {
+            let (pipe, threads) = self.meta[idx];
+            let tg = pipe.recommended_1d_threadgroup(threads);
+            specs.push(MetalDispatchSpec {
+                pipeline: pipe,
+                buffers: &self.bufs[idx][..self.buf_lens[idx]],
+                bytes: &self.bytes[idx..idx + 1],
+                threadgroup_mem: &[],
+                dispatch_by_threadgroups: false,
+                grid: MtlSize::new_1d(threads),
+                threadgroup: MtlSize::new_1d(tg),
+                memory_barrier: idx > 0,
+            });
+        }
+
+        // SAFETY: `prepare_amg_*_vcycle_async` validated all level dimensions against `slot`,
+        // `ValidatedMetalAmgLevel::upload` validated all CSR/aggregate indices, all operator
+        // buffers are read-only, and `&mut self` (plus `_slot_guard`) enforces exclusive access
+        // to every GPU-written buffer in `slot` until the returned `MetalFlight` completes.
+        unsafe { self.ctx.dispatch_batch_async(&specs) }
     }
 }
 
@@ -1060,6 +1246,240 @@ impl MetalCoreKernels {
         // consecutive dimensions and `coarse_x_buf` size are checked above, and `&mut levels`
         // guarantees exclusive access to every written level buffer.
         unsafe { ctx.execute_batch(&specs) }
+    }
+
+    /// Prepare an asynchronous downward AMG V-cycle across immutable `levels` writing exclusively
+    /// into disjoint `slot` buffers.
+    ///
+    /// Call [`MetalAmgAsyncBatch::dispatch_async`] on the returned batch to obtain a
+    /// [`MetalFlight`] that can run concurrently alongside CPU work or a second [`MetalAmgSlot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, `slot` dimensions do not
+    /// match `levels`, or parameter slice lengths differ from `levels.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_amg_downward_vcycle_async<'a>(
+        &'static self,
+        ctx: &'static MetalContext,
+        levels: &'a [ValidatedMetalAmgLevel],
+        slot: &'a mut MetalAmgSlot,
+        smooth_params_0: &'a [SmoothParams],
+        smooth_params_1: &'a [SmoothParams],
+        n_fine_u32: &'a [u32],
+        n_coarse_u32: &'a [u32],
+    ) -> Result<MetalAmgAsyncBatch<'a>, MetalError> {
+        let num_g = levels.len();
+        if num_g == 0 {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG downward V-cycle requires at least one level".into(),
+            });
+        }
+        if slot.level_scratch.len() != num_g
+            || smooth_params_0.len() != num_g
+            || smooth_params_1.len() != num_g
+            || n_fine_u32.len() != num_g
+            || n_coarse_u32.len() != num_g
+        {
+            return Err(invalid_buffer());
+        }
+
+        for l in 0..num_g {
+            if slot.level_scratch[l].n_fine != levels[l].n_fine {
+                return Err(invalid_buffer());
+            }
+            if l + 1 < num_g && levels[l].n_coarse != levels[l + 1].n_fine {
+                return Err(invalid_buffer());
+            }
+        }
+        if slot.coarse_n != levels[num_g - 1].n_coarse {
+            return Err(invalid_buffer());
+        }
+
+        let slot_ref: &'a MetalAmgSlot = &*slot;
+        let mut down_bufs: Vec<[MetalBufferBinding<'a>; 7]> = Vec::with_capacity(num_g * 4);
+        let mut down_buf_lens: Vec<usize> = Vec::with_capacity(num_g * 4);
+        let mut down_bytes: Vec<MetalBytesBinding<'a>> = Vec::with_capacity(num_g * 4);
+        let mut down_meta: Vec<(&'static MetalPipeline, usize)> = Vec::with_capacity(num_g * 4);
+
+        for l in 0..num_g {
+            let lvl = &levels[l];
+            let sc = &slot_ref.level_scratch[l];
+            let next_rhs = if l + 1 < num_g {
+                &slot_ref.level_scratch[l + 1].rhs_buf
+            } else {
+                &slot_ref.coarse_rhs_buf
+            };
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.inv_diag),
+                MetalBufferBinding::new(1, &sc.rhs_buf),
+                MetalBufferBinding::new(2, &sc.x_tmp_buf),
+                MetalBufferBinding::new(2, &sc.x_tmp_buf),
+                MetalBufferBinding::new(2, &sc.x_tmp_buf),
+                MetalBufferBinding::new(2, &sc.x_tmp_buf),
+                MetalBufferBinding::new(2, &sc.x_tmp_buf),
+            ]);
+            down_buf_lens.push(3);
+            down_bytes.push(MetalBytesBinding::from_pod(3, &smooth_params_0[l]));
+            down_meta.push((&self.amg_first_smooth_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &sc.rhs_buf),
+                MetalBufferBinding::new(5, &sc.x_tmp_buf),
+                MetalBufferBinding::new(6, &sc.x_buf),
+            ]);
+            down_buf_lens.push(7);
+            down_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_1[l]));
+            down_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &sc.x_buf),
+                MetalBufferBinding::new(4, &sc.rhs_buf),
+                MetalBufferBinding::new(5, &sc.res_buf),
+                MetalBufferBinding::new(5, &sc.res_buf),
+            ]);
+            down_buf_lens.push(6);
+            down_bytes.push(MetalBytesBinding::from_pod(6, &n_fine_u32[l]));
+            down_meta.push((&self.csr_residual_f32, lvl.n_fine));
+
+            down_bufs.push([
+                MetalBufferBinding::new(0, &lvl.agg_ptr),
+                MetalBufferBinding::new(1, &lvl.agg_members),
+                MetalBufferBinding::new(2, &sc.res_buf),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+                MetalBufferBinding::new(3, next_rhs),
+            ]);
+            down_buf_lens.push(4);
+            down_bytes.push(MetalBytesBinding::from_pod(4, &n_coarse_u32[l]));
+            down_meta.push((&self.amg_restrict_f32, lvl.n_coarse));
+        }
+
+        Ok(MetalAmgAsyncBatch {
+            ctx,
+            bufs: down_bufs,
+            buf_lens: down_buf_lens,
+            bytes: down_bytes,
+            meta: down_meta,
+            _slot_guard: PhantomData,
+        })
+    }
+
+    /// Prepare an asynchronous upward AMG V-cycle across immutable `levels` writing exclusively
+    /// into disjoint `slot` buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `levels` is empty, `slot` dimensions do not
+    /// match `levels`, or parameter slice lengths differ from `levels.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_amg_upward_vcycle_async<'a>(
+        &'static self,
+        ctx: &'static MetalContext,
+        levels: &'a [ValidatedMetalAmgLevel],
+        slot: &'a mut MetalAmgSlot,
+        smooth_params_0: &'a [SmoothParams],
+        smooth_params_1: &'a [SmoothParams],
+        n_fine_u32: &'a [u32],
+    ) -> Result<MetalAmgAsyncBatch<'a>, MetalError> {
+        let num_g = levels.len();
+        if num_g == 0 {
+            return Err(MetalError::InvalidArgument {
+                message: "AMG upward V-cycle requires at least one level".into(),
+            });
+        }
+        if slot.level_scratch.len() != num_g
+            || smooth_params_0.len() != num_g
+            || smooth_params_1.len() != num_g
+            || n_fine_u32.len() != num_g
+        {
+            return Err(invalid_buffer());
+        }
+
+        for l in 0..num_g {
+            if slot.level_scratch[l].n_fine != levels[l].n_fine {
+                return Err(invalid_buffer());
+            }
+            if l + 1 < num_g && levels[l].n_coarse != levels[l + 1].n_fine {
+                return Err(invalid_buffer());
+            }
+        }
+        if slot.coarse_n != levels[num_g - 1].n_coarse {
+            return Err(invalid_buffer());
+        }
+
+        let slot_ref: &'a MetalAmgSlot = &*slot;
+        let mut up_bufs: Vec<[MetalBufferBinding<'a>; 7]> = Vec::with_capacity(num_g * 3);
+        let mut up_buf_lens: Vec<usize> = Vec::with_capacity(num_g * 3);
+        let mut up_bytes: Vec<MetalBytesBinding<'a>> = Vec::with_capacity(num_g * 3);
+        let mut up_meta: Vec<(&'static MetalPipeline, usize)> = Vec::with_capacity(num_g * 3);
+
+        for l in (0..num_g).rev() {
+            let lvl = &levels[l];
+            let sc = &slot_ref.level_scratch[l];
+            let cx = if l + 1 < num_g {
+                &slot_ref.level_scratch[l + 1].x_buf
+            } else {
+                &slot_ref.coarse_x_buf
+            };
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.agg_of),
+                MetalBufferBinding::new(1, cx),
+                MetalBufferBinding::new(2, &sc.x_buf),
+                MetalBufferBinding::new(2, &sc.x_buf),
+                MetalBufferBinding::new(2, &sc.x_buf),
+                MetalBufferBinding::new(2, &sc.x_buf),
+                MetalBufferBinding::new(2, &sc.x_buf),
+            ]);
+            up_buf_lens.push(3);
+            up_bytes.push(MetalBytesBinding::from_pod(3, &n_fine_u32[l]));
+            up_meta.push((&self.amg_prolong_add_f32, lvl.n_fine));
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &sc.rhs_buf),
+                MetalBufferBinding::new(5, &sc.x_buf),
+                MetalBufferBinding::new(6, &sc.x_tmp_buf),
+            ]);
+            up_buf_lens.push(7);
+            up_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_1[l]));
+            up_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+
+            up_bufs.push([
+                MetalBufferBinding::new(0, &lvl.row_ptr),
+                MetalBufferBinding::new(1, &lvl.col_idx),
+                MetalBufferBinding::new(2, &lvl.values),
+                MetalBufferBinding::new(3, &lvl.inv_diag),
+                MetalBufferBinding::new(4, &sc.rhs_buf),
+                MetalBufferBinding::new(5, &sc.x_tmp_buf),
+                MetalBufferBinding::new(6, &sc.x_buf),
+            ]);
+            up_buf_lens.push(7);
+            up_bytes.push(MetalBytesBinding::from_pod(7, &smooth_params_0[l]));
+            up_meta.push((&self.jacobi_chebyshev_smooth_f32, lvl.n_fine));
+        }
+
+        Ok(MetalAmgAsyncBatch {
+            ctx,
+            bufs: up_bufs,
+            buf_lens: up_buf_lens,
+            bytes: up_bytes,
+            meta: up_meta,
+            _slot_guard: PhantomData,
+        })
     }
 }
 

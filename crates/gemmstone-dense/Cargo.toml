@@ -49,6 +49,10 @@ serde = { workspace = true, optional = true, features = ["derive"] }
 name = "mixed_lu"
 required-features = ["mixed-lu"]
 
+[[test]]
+name = "mixed_lowprec_ir"
+required-features = ["mixed-lu"]
+
 [dev-dependencies]
 cauldrun-scheduler.workspace = true
 serde_json.workspace = true

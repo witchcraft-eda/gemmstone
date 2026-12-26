@@ -486,7 +486,12 @@ unsafe fn mixed_gesv_impl<T: MixedPrecisionScalar>(
             }
             match report.mode {
                 MixedSolveMode::Fp64Direct => used_fp64 = true,
-                MixedSolveMode::Fp32IterativeRefinement | MixedSolveMode::Fp32FgmresIr => {
+                MixedSolveMode::Fp32IterativeRefinement
+                | MixedSolveMode::Fp32FgmresIr
+                | MixedSolveMode::Fp16IterativeRefinement
+                | MixedSolveMode::Fp16FgmresIr
+                | MixedSolveMode::Bf16IterativeRefinement
+                | MixedSolveMode::Bf16FgmresIr => {
                     let it = (report.ir_iterations + report.fgmres_iterations) as i32;
                     max_iter = max_iter.max(it.max(1));
                 }

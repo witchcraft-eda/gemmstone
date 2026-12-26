@@ -127,6 +127,25 @@ impl<T: KernelScalar> Cholesky<T> {
         Ok(())
     }
 
+    /// Populate an `n × n` Cholesky factorization via a custom in-crate routine (such as
+    /// low-precision `FP16`/`BF16` blocked Cholesky), reusing internal matrix storage.
+    #[cfg(feature = "mixed-lu")]
+    pub(crate) fn factor_custom_into<F>(
+        &mut self,
+        n: usize,
+        side: Side,
+        factor_fn: F,
+    ) -> Result<(), SolveError>
+    where
+        F: FnOnce(MatrixViewMut<'_, T>) -> Result<(), SolveError>,
+    {
+        self.factors.try_resize_zeros(n, n)?;
+        factor_fn(self.factors.view_mut())?;
+        self.side = side;
+
+        Ok(())
+    }
+
     /// Factorize the selected triangle (`side`) of `mat` in place with **zero heap allocations**.
     ///
     /// Only the triangle specified by `side` is read and modified; the opposite triangle is untouched.

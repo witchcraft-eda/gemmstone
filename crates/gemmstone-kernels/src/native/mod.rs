@@ -59,6 +59,77 @@ mod cached;
 ))]
 mod traversal;
 
+pub(crate) fn fp16_fmopa_available() -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    {
+        sme::fp16_fmopa_available()
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )))]
+    {
+        false
+    }
+}
+
+pub(crate) fn bf16_fmopa_available() -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    {
+        sme::bf16_fmopa_available()
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )))]
+    {
+        false
+    }
+}
+
+pub(crate) fn lowprec_gemm_sme2(
+    is_bf16: bool,
+    a_bits: MatrixView<'_, u16>,
+    b_bits: MatrixView<'_, u16>,
+    c: MatrixViewMut<'_, f32>,
+    accum: Accum,
+    alpha: f32,
+) -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    {
+        sme::lowprec_gemm_sme2(is_bf16, a_bits, b_bits, c, accum, alpha)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )))]
+    {
+        let _ = (is_bf16, a_bits, b_bits, c, accum, alpha);
+        false
+    }
+}
+
 #[cfg(any(
     test,
     all(

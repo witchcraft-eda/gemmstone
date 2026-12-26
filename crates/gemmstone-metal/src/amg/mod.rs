@@ -26,7 +26,8 @@ use gemmstone_sparse::{
 mod hierarchy;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
 
-use crate::{MetalCoreKernels, validate_csr_u32};
+pub use crate::{MetalAmgAsyncBatch, MetalAmgSlot as MetalAmgVcycleSlot};
+use crate::{MetalAmgSlot, MetalCoreKernels, validate_csr_u32};
 use cauldrun_metal::{
     MetalContext, MetalError, SharedMetalArena, SharedMetalBuffer, metal_disabled_by_env,
 };
@@ -423,10 +424,355 @@ impl Preconditioner<f32> for MetalAmgAdapter<'_> {
 
 struct MetalAmgState<'a, I: SparseIndex> {
     mat: CompressedView<'a, f64, I>,
+    single_triangle: bool,
     inv_sqrt: Vec<f64>,
     amg: MetalAmgPreconditioner,
     workspace: MixedPcgWorkspace,
     options: SpdSolverOptions,
+}
+
+/// Execution and CPU↔GPU overlap telemetry returned by [`MetalSpdSolver::solve_batch_pipelined`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetalSpdBatchReport {
+    /// Concrete SPD method executed across the batch.
+    pub method: SpdMethod,
+    /// Number of right-hand sides solved.
+    pub nrhs: usize,
+    /// Number of right-hand sides that converged to the configured tolerance.
+    pub converged_rhs: usize,
+    /// Total Flexible PCG / solver iterations summed across all right-hand sides.
+    pub total_iterations: usize,
+    /// Maximum iterations performed by any single right-hand side.
+    pub max_iterations: usize,
+    /// Maximum final relative residual across all right-hand sides.
+    pub max_relative_residual: f64,
+    /// Total asynchronous [`cauldrun_metal::MetalFlight`] submissions issued (`0` on CPU fallback).
+    pub gpu_flights_submitted: usize,
+    /// Number of GPU AMG V-cycle flights overlapped with CPU coarse solves or `FP64` Flexible PCG
+    /// SpMV / dot-product / vector updates on the companion right-hand side.
+    pub overlapped_flights: usize,
+    /// `true` when Metal GPU async AMG flights executed; `false` on CPU fallback.
+    pub used_gpu: bool,
+}
+
+fn detect_single_triangle<I: SparseIndex>(mat: CompressedView<'_, f64, I>) -> bool {
+    let n = mat.nrows();
+    let mut has_lower = false;
+    let mut has_upper = false;
+
+    match mat.major() {
+        Major::Row => {
+            for r in 0..n {
+                let (cols, _) = mat.lane(r);
+                for &c_i in cols {
+                    let c = c_i.to_usize();
+                    if r > c {
+                        has_lower = true;
+                    } else if r < c {
+                        has_upper = true;
+                    }
+                    if has_lower && has_upper {
+                        return false;
+                    }
+                }
+            }
+        }
+        Major::Col => {
+            for c in 0..n {
+                let (rows, _) = mat.lane(c);
+                for &r_i in rows {
+                    let r = r_i.to_usize();
+                    if r > c {
+                        has_lower = true;
+                    } else if r < c {
+                        has_upper = true;
+                    }
+                    if has_lower && has_upper {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    has_lower ^ has_upper
+}
+
+fn spmv_spd_f64<I: SparseIndex>(
+    mat: CompressedView<'_, f64, I>,
+    single_triangle: bool,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    let n = mat.nrows();
+    if !single_triangle {
+        match mat.major() {
+            Major::Row => {
+                for (r, y_r) in y.iter_mut().enumerate().take(n) {
+                    let (cols, vals) = mat.lane(r);
+                    let mut acc = 0.0_f64;
+                    for (&c_i, &v) in cols.iter().zip(vals) {
+                        acc = v.mul_add(x[c_i.to_usize()], acc);
+                    }
+                    *y_r = acc;
+                }
+            }
+            Major::Col => {
+                y.fill(0.0);
+                for (c, &xc) in x.iter().enumerate().take(n) {
+                    let (rows, vals) = mat.lane(c);
+                    for (&r_i, &v) in rows.iter().zip(vals) {
+                        let r = r_i.to_usize();
+                        y[r] = v.mul_add(xc, y[r]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    y.fill(0.0);
+    match mat.major() {
+        Major::Row => {
+            for r in 0..n {
+                let xr = x[r];
+                let (cols, vals) = mat.lane(r);
+                let mut acc = 0.0_f64;
+                for (&c_i, &v) in cols.iter().zip(vals) {
+                    let c = c_i.to_usize();
+                    acc = v.mul_add(x[c], acc);
+                    if c != r {
+                        y[c] = v.mul_add(xr, y[c]);
+                    }
+                }
+                y[r] += acc;
+            }
+        }
+        Major::Col => {
+            for c in 0..n {
+                let xc = x[c];
+                let (rows, vals) = mat.lane(c);
+                let mut acc = 0.0_f64;
+                for (&r_i, &v) in rows.iter().zip(vals) {
+                    let r = r_i.to_usize();
+                    acc = v.mul_add(x[r], acc);
+                    if r != c {
+                        y[r] = v.mul_add(xc, y[r]);
+                    }
+                }
+                y[c] += acc;
+            }
+        }
+    }
+}
+
+fn vec_norm_f64(v: &[f64], use_linf: bool) -> f64 {
+    if use_linf {
+        v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
+    } else {
+        let mut scale = 0.0_f64;
+        let mut sumsq = 1.0_f64;
+        for &x in v {
+            let ax = x.abs();
+            if ax == 0.0 {
+                continue;
+            }
+            if !ax.is_finite() {
+                return f64::INFINITY;
+            }
+            if ax > scale {
+                let ratio = scale / ax;
+                sumsq = 1.0 + sumsq * ratio * ratio;
+                scale = ax;
+            } else {
+                let ratio = ax / scale;
+                sumsq += ratio * ratio;
+            }
+        }
+        scale * sumsq.sqrt()
+    }
+}
+
+#[inline]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc = x.mul_add(y, acc);
+    }
+    acc
+}
+
+fn pack_equilibrated_rhs_into_slot(
+    slot: &mut MetalAmgSlot,
+    r: &[f64],
+    inv_sqrt: &[f64],
+) -> Option<f64> {
+    let mut s_max = 0.0_f64;
+    for (&ri, &si) in r.iter().zip(inv_sqrt.iter()) {
+        let a = (ri * si).abs();
+        if !a.is_finite() {
+            return None;
+        }
+        if a > s_max {
+            s_max = a;
+        }
+    }
+
+    if s_max == 0.0 {
+        return Some(0.0);
+    }
+
+    let inv_s_max = 1.0 / s_max;
+    let dst = slot.rhs_mut_slice();
+    for ((d, &ri), &si) in dst.iter_mut().zip(r.iter()).zip(inv_sqrt.iter()) {
+        let scaled = ((ri * si) * inv_s_max) as f32;
+        if !scaled.is_finite() {
+            return None;
+        }
+        *d = scaled;
+    }
+
+    Some(s_max)
+}
+
+struct PcgBatchWork {
+    r_all: Vec<f64>,
+    p_all: Vec<f64>,
+    ap_all: Vec<f64>,
+    z_work: Vec<f64>,
+    ax_work: Vec<f64>,
+    b_norms: Vec<f64>,
+    tols: Vec<f64>,
+    p_ap: Vec<f64>,
+    has_prev: Vec<bool>,
+    converged: Vec<bool>,
+    stopped: Vec<bool>,
+    iters: Vec<usize>,
+    final_rel_res: Vec<f64>,
+}
+
+impl PcgBatchWork {
+    #[allow(clippy::too_many_arguments)]
+    fn finish_step<I: SparseIndex>(
+        &mut self,
+        mat: CompressedView<'_, f64, I>,
+        single_triangle: bool,
+        inv_sqrt: &[f64],
+        rhs_batch: &[f64],
+        x_batch: &mut [f64],
+        use_linf: bool,
+        exec: Executor<'_>,
+        k: usize,
+        slot: &MetalAmgSlot,
+        s_max: f64,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let n = mat.nrows();
+
+        let b_k = &rhs_batch[k * n..(k + 1) * n];
+        let x_k = &mut x_batch[k * n..(k + 1) * n];
+        let r_k = &mut self.r_all[k * n..(k + 1) * n];
+        let p_k = &mut self.p_all[k * n..(k + 1) * n];
+        let ap_k = &mut self.ap_all[k * n..(k + 1) * n];
+
+        if s_max == 0.0 {
+            self.converged[k] = true;
+            self.final_rel_res[k] = 0.0;
+            return Ok(());
+        }
+
+        let z32 = slot.x_slice();
+        for i in 0..n {
+            let zi = f64::from(z32[i]) * s_max * inv_sqrt[i];
+            if !zi.is_finite() {
+                self.stopped[k] = true;
+                return Ok(());
+            }
+            self.z_work[i] = zi;
+        }
+
+        if self.has_prev[k] {
+            let ap_z = dot_f64(ap_k, &self.z_work);
+            let beta = -ap_z / self.p_ap[k];
+            if beta.is_finite() {
+                for i in 0..n {
+                    p_k[i] = beta.mul_add(p_k[i], self.z_work[i]);
+                }
+            } else {
+                p_k.copy_from_slice(&self.z_work);
+            }
+        } else {
+            p_k.copy_from_slice(&self.z_work);
+        }
+
+        spmv_spd_f64(mat, single_triangle, p_k, ap_k);
+        let mut pr = dot_f64(p_k, r_k);
+        let mut pap = dot_f64(p_k, ap_k);
+
+        if (!pap.is_finite() || pap <= 0.0 || !pr.is_finite()) && self.has_prev[k] {
+            p_k.copy_from_slice(&self.z_work);
+            spmv_spd_f64(mat, single_triangle, p_k, ap_k);
+            pr = dot_f64(p_k, r_k);
+            pap = dot_f64(p_k, ap_k);
+        }
+
+        if !pap.is_finite() || pap <= 0.0 || !pr.is_finite() {
+            self.stopped[k] = true;
+            return Ok(());
+        }
+
+        let alpha = pr / pap;
+        if !alpha.is_finite() {
+            self.stopped[k] = true;
+            return Ok(());
+        }
+
+        for i in 0..n {
+            x_k[i] = alpha.mul_add(p_k[i], x_k[i]);
+        }
+
+        self.iters[k] += 1;
+        self.p_ap[k] = pap;
+        self.has_prev[k] = true;
+
+        let refreshed = self.iters[k].is_multiple_of(16);
+        if refreshed {
+            spmv_spd_f64(mat, single_triangle, x_k, &mut self.ax_work);
+            for i in 0..n {
+                r_k[i] = b_k[i] - self.ax_work[i];
+            }
+        } else {
+            for i in 0..n {
+                r_k[i] = (-alpha).mul_add(ap_k[i], r_k[i]);
+            }
+        }
+
+        let mut r_norm = vec_norm_f64(r_k, use_linf);
+        if !r_norm.is_finite() {
+            self.stopped[k] = true;
+            return Ok(());
+        }
+
+        if r_norm <= self.tols[k] && !refreshed {
+            spmv_spd_f64(mat, single_triangle, x_k, &mut self.ax_work);
+            for i in 0..n {
+                r_k[i] = b_k[i] - self.ax_work[i];
+            }
+            r_norm = vec_norm_f64(r_k, use_linf);
+        }
+
+        self.final_rel_res[k] = if self.b_norms[k] > 0.0 {
+            r_norm / self.b_norms[k]
+        } else {
+            r_norm
+        };
+
+        if r_norm <= self.tols[k] {
+            self.converged[k] = true;
+        }
+
+        Ok(())
+    }
 }
 
 enum MetalSpdBackend<'a, I: SparseIndex> {
@@ -500,6 +846,7 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
 
         if wants_metal {
             let (csr32, inv_sqrt) = equilibrate_spd_fp32(mat)?;
+            let single_triangle = detect_single_triangle(mat);
             let level_cutoff =
                 MetalAmgPreconditioner::DEFAULT_GPU_MIN_LEVEL_NODES.min(metal_min_rows.max(1));
             let amg = MetalAmgPreconditioner::build_with_options(
@@ -511,6 +858,7 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
                 dim,
                 backend: MetalSpdBackend::MetalAmg(Box::new(MetalAmgState {
                     mat,
+                    single_triangle,
                     inv_sqrt,
                     amg,
                     workspace: MixedPcgWorkspace::default(),
@@ -583,6 +931,7 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
             MetalSpdBackend::MetalAmg(state) => {
                 let MetalAmgState {
                     mat,
+                    single_triangle: _,
                     inv_sqrt,
                     amg,
                     workspace,
@@ -665,5 +1014,522 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
         let mut x = vec![0.0_f64; self.dim];
         let report = self.solve_slices(rhs, &mut x)?;
         Ok((x, report))
+    }
+
+    /// Solve a batch of `nrhs` right-hand sides `A X = B` in place using double-buffered
+    /// [`cauldrun_metal::MetalFlight`] CPU↔GPU pipelining when Metal AMG is active.
+    ///
+    /// `rhs_batch` and `x_batch` are laid out contiguously as `nrhs` vectors of length
+    /// `self.dim()` (`rhs_batch[k * n..(k + 1) * n]`, `x_batch[k * n..(k + 1) * n]`). Each
+    /// Flexible PCG sweep pairs active right-hand sides across two disjoint [`MetalAmgSlot`]
+    /// buffers so asynchronous GPU downward/upward AMG V-cycles on RHS `k + 1` overlap directly
+    /// with CPU coarse-grid Cholesky solves and CPU `FP64` SpMV / dot-product / vector updates on
+    /// RHS `k`. Falls back seamlessly to CPU solves when Metal is disabled
+    /// (`CAULDRUN_DISABLE_METAL=1`) or below the GPU cutoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::OutOfRange`] on dimension overflow,
+    /// [`SolveError::DimensionMismatch`] if `rhs_batch.len()` or `x_batch.len()` does not equal
+    /// `nrhs * self.dim()`, or propagates [`SolveError`] from the active backend.
+    pub fn solve_batch_pipelined(
+        &mut self,
+        rhs_batch: &[f64],
+        x_batch: &mut [f64],
+        nrhs: usize,
+    ) -> Result<MetalSpdBatchReport, SolveError> {
+        self.solve_batch_pipelined_with_executor(rhs_batch, x_batch, nrhs, Executor::Seq)
+    }
+
+    /// Executor-aware counterpart of [`Self::solve_batch_pipelined`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::OutOfRange`] on
+    /// dimension overflow, [`SolveError::DimensionMismatch`] if slice lengths do not match
+    /// `nrhs * self.dim()`, or propagates [`SolveError`] from the active backend.
+    pub fn solve_batch_pipelined_with_executor(
+        &mut self,
+        rhs_batch: &[f64],
+        x_batch: &mut [f64],
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> Result<MetalSpdBatchReport, SolveError> {
+        exec.check_cancelled()?;
+        let n = self.dim;
+        let expected = nrhs.checked_mul(n).ok_or(SolveError::OutOfRange)?;
+        if rhs_batch.len() != expected {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected, 1),
+                actual: (rhs_batch.len(), 1),
+            });
+        }
+        if x_batch.len() != expected {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected, 1),
+                actual: (x_batch.len(), 1),
+            });
+        }
+
+        if nrhs == 0 || n == 0 {
+            return Ok(MetalSpdBatchReport {
+                method: self.method(),
+                nrhs,
+                converged_rhs: nrhs,
+                total_iterations: 0,
+                max_iterations: 0,
+                max_relative_residual: 0.0,
+                gpu_flights_submitted: 0,
+                overlapped_flights: 0,
+                used_gpu: false,
+            });
+        }
+
+        if let MetalSpdBackend::MetalAmg(state) = &mut self.backend
+            && state.amg.gpu.is_some()
+        {
+            return Self::solve_batch_pipelined_metal(state, rhs_batch, x_batch, nrhs, exec);
+        }
+
+        // Seamless CPU fallback (CAULDRUN_DISABLE_METAL=1, below GPU cutoff, or direct Cholesky).
+        let method = self.method();
+        let mut converged_rhs = 0usize;
+        let mut total_iterations = 0usize;
+        let mut max_iterations = 0usize;
+        let mut max_relative_residual = 0.0_f64;
+
+        for k in 0..nrhs {
+            exec.check_cancelled()?;
+            let b_k = &rhs_batch[k * n..(k + 1) * n];
+            let x_k = &mut x_batch[k * n..(k + 1) * n];
+            let rep = self.solve_with_executor(
+                VectorView::from_slice(b_k),
+                VectorViewMut::from_slice(x_k),
+                exec,
+            )?;
+
+            if rep.is_converged() {
+                converged_rhs += 1;
+            }
+            let iters = rep.iterations();
+            total_iterations += iters;
+            if iters > max_iterations {
+                max_iterations = iters;
+            }
+            if let Some(res) = rep.residual() {
+                let b_norm = vec_norm_f64(b_k, false);
+                let rel = if b_norm > 0.0 { res / b_norm } else { res };
+                if rel > max_relative_residual {
+                    max_relative_residual = rel;
+                }
+            }
+        }
+
+        Ok(MetalSpdBatchReport {
+            method,
+            nrhs,
+            converged_rhs,
+            total_iterations,
+            max_iterations,
+            max_relative_residual,
+            gpu_flights_submitted: 0,
+            overlapped_flights: 0,
+            used_gpu: false,
+        })
+    }
+
+    fn solve_batch_pipelined_metal(
+        state: &mut MetalAmgState<'_, I>,
+        rhs_batch: &[f64],
+        x_batch: &mut [f64],
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> Result<MetalSpdBatchReport, SolveError> {
+        let n = state.mat.nrows();
+        let mat = state.mat;
+        let single_triangle = state.single_triangle;
+        let inv_sqrt = &state.inv_sqrt;
+        let max_iters = state.options.iterative.max_iterations;
+        let rtol = state.options.iterative.rtol;
+        let atol = state.options.iterative.atol;
+        let use_linf = format!("{:?}", state.options.iterative.norm) == "LInf";
+
+        let Some(hier) = state.amg.gpu.as_ref() else {
+            return Err(SolveError::UnsupportedOperation);
+        };
+        let num_g = hier.num_levels();
+
+        let (mut slot0, mut slot1) = match (hier.alloc_slot(), hier.alloc_slot()) {
+            (Ok(s0), Ok(s1)) => (s0, s1),
+            _ => {
+                // Fall back to sequential GPU/CPU solve if slot allocation fails.
+                let mut converged_rhs = 0usize;
+                let mut total_iterations = 0usize;
+                let mut max_iterations_seen = 0usize;
+                let mut max_relative_residual = 0.0_f64;
+
+                for k in 0..nrhs {
+                    exec.check_cancelled()?;
+                    let b_k = &rhs_batch[k * n..(k + 1) * n];
+                    let x_k = &mut x_batch[k * n..(k + 1) * n];
+                    let mut precond_err: Option<SolveError> = None;
+                    let outcome = state.workspace.solve_with_fp32_precond_and_executor(
+                        mat,
+                        inv_sqrt,
+                        VectorView::from_slice(b_k),
+                        VectorViewMut::from_slice(x_k),
+                        state.options.iterative,
+                        exec,
+                        |r32, z32| {
+                            if precond_err.is_some() {
+                                z32.fill(f32::NAN);
+                                return;
+                            }
+                            if let Err(err) = state.amg.try_apply_with_executor(r32, z32, exec) {
+                                precond_err = Some(err);
+                                z32.fill(f32::NAN);
+                            }
+                        },
+                    )?;
+                    if let Some(err) = precond_err {
+                        return Err(err);
+                    }
+                    if outcome.is_converged() {
+                        converged_rhs += 1;
+                    }
+                    let iters = outcome.iterations();
+                    total_iterations += iters;
+                    max_iterations_seen = max_iterations_seen.max(iters);
+                    let b_norm = vec_norm_f64(b_k, use_linf);
+                    let rel = if b_norm > 0.0 {
+                        outcome.residual() / b_norm
+                    } else {
+                        outcome.residual()
+                    };
+                    max_relative_residual = max_relative_residual.max(rel);
+                }
+
+                return Ok(MetalSpdBatchReport {
+                    method: SpdMethod::MixedPcgAmg,
+                    nrhs,
+                    converged_rhs,
+                    total_iterations,
+                    max_iterations: max_iterations_seen,
+                    max_relative_residual,
+                    gpu_flights_submitted: 0,
+                    overlapped_flights: 0,
+                    used_gpu: state.amg.is_using_metal(),
+                });
+            }
+        };
+
+        // Per-RHS Flexible PCG (`FCG(1)`) state vectors.
+        let mut work = PcgBatchWork {
+            r_all: vec![0.0_f64; nrhs * n],
+            p_all: vec![0.0_f64; nrhs * n],
+            ap_all: vec![0.0_f64; nrhs * n],
+            z_work: vec![0.0_f64; n],
+            ax_work: vec![0.0_f64; n],
+            b_norms: vec![0.0_f64; nrhs],
+            tols: vec![0.0_f64; nrhs],
+            p_ap: vec![0.0_f64; nrhs],
+            has_prev: vec![false; nrhs],
+            converged: vec![false; nrhs],
+            stopped: vec![false; nrhs],
+            iters: vec![0usize; nrhs],
+            final_rel_res: vec![0.0_f64; nrhs],
+        };
+
+        for k in 0..nrhs {
+            exec.check_cancelled()?;
+            let b_k = &rhs_batch[k * n..(k + 1) * n];
+            let x_k = &x_batch[k * n..(k + 1) * n];
+            let r_k = &mut work.r_all[k * n..(k + 1) * n];
+
+            let b_norm = vec_norm_f64(b_k, use_linf);
+            work.b_norms[k] = b_norm;
+            work.tols[k] = atol.max(rtol * b_norm);
+
+            spmv_spd_f64(mat, single_triangle, x_k, &mut work.ax_work);
+            for i in 0..n {
+                r_k[i] = b_k[i] - work.ax_work[i];
+            }
+
+            let r_norm = vec_norm_f64(r_k, use_linf);
+            work.final_rel_res[k] = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
+            if !r_norm.is_finite() {
+                work.stopped[k] = true;
+            } else if r_norm <= work.tols[k] {
+                work.converged[k] = true;
+            }
+        }
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_flights = 0usize;
+        let mut vcycles_executed = 0usize;
+        let mut active = Vec::with_capacity(nrhs);
+
+        let cpu_amg = &state.amg.cpu_amg;
+        let cpu_scratch = &mut state.amg.cpu_scratch;
+
+        for _sweep in 0..max_iters {
+            exec.check_cancelled()?;
+            active.clear();
+            for k in 0..nrhs {
+                if !work.converged[k] && !work.stopped[k] {
+                    active.push(k);
+                }
+            }
+
+            if active.is_empty() {
+                break;
+            }
+
+            let mut pos = 0usize;
+            while pos + 1 < active.len() {
+                let k0 = active[pos];
+                let k1 = active[pos + 1];
+
+                let Some(s0) = pack_equilibrated_rhs_into_slot(
+                    &mut slot0,
+                    &work.r_all[k0 * n..(k0 + 1) * n],
+                    inv_sqrt,
+                ) else {
+                    work.stopped[k0] = true;
+                    pos += 1;
+                    continue;
+                };
+
+                let Some(s1) = pack_equilibrated_rhs_into_slot(
+                    &mut slot1,
+                    &work.r_all[k1 * n..(k1 + 1) * n],
+                    inv_sqrt,
+                ) else {
+                    work.stopped[k1] = true;
+                    // Run k0 alone on this slot.
+                    let mut down0_batch = hier
+                        .prepare_downward_async(&mut slot0)
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    let down0 = down0_batch
+                        .dispatch_async()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    gpu_flights_submitted += 1;
+                    down0
+                        .wait()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    drop(down0_batch);
+
+                    {
+                        let (c_rhs, c_x) = slot0.coarse_slices_mut();
+                        cpu_amg.solve_from_level(num_g, c_rhs, c_x, (exec, &mut *cpu_scratch))?;
+                    }
+
+                    let mut up0_batch = hier
+                        .prepare_upward_async(&mut slot0)
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    let up0 = up0_batch
+                        .dispatch_async()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    gpu_flights_submitted += 1;
+                    up0.wait()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    drop(up0_batch);
+
+                    vcycles_executed += 1;
+                    work.finish_step(
+                        mat,
+                        single_triangle,
+                        inv_sqrt,
+                        rhs_batch,
+                        x_batch,
+                        use_linf,
+                        exec,
+                        k0,
+                        &slot0,
+                        s0,
+                    )?;
+                    pos += 2;
+                    continue;
+                };
+
+                // 1. Submit downward V-cycle flights for both RHS `k0` (`slot0`) and `k1` (`slot1`).
+                let mut down0_batch = hier
+                    .prepare_downward_async(&mut slot0)
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let down0 = down0_batch
+                    .dispatch_async()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                gpu_flights_submitted += 1;
+
+                let mut down1_batch = hier
+                    .prepare_downward_async(&mut slot1)
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let down1 = down1_batch
+                    .dispatch_async()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                gpu_flights_submitted += 1;
+
+                // 2. Wait for `down0` and run CPU coarse Cholesky on `slot0` WHILE `down1` runs on GPU.
+                down0
+                    .wait()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                drop(down0_batch);
+
+                {
+                    let (c_rhs, c_x) = slot0.coarse_slices_mut();
+                    cpu_amg.solve_from_level(num_g, c_rhs, c_x, (exec, &mut *cpu_scratch))?;
+                }
+                overlapped_flights += 1;
+
+                // 3. Launch `up0` (`slot0`) on GPU before waiting for `down1`.
+                let mut up0_batch = hier
+                    .prepare_upward_async(&mut slot0)
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let up0 = up0_batch
+                    .dispatch_async()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                gpu_flights_submitted += 1;
+
+                // 4. Wait for `down1` and run CPU coarse Cholesky on `slot1` WHILE `up0` runs on GPU.
+                down1
+                    .wait()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                drop(down1_batch);
+
+                {
+                    let (c_rhs, c_x) = slot1.coarse_slices_mut();
+                    cpu_amg.solve_from_level(num_g, c_rhs, c_x, (exec, &mut *cpu_scratch))?;
+                }
+                overlapped_flights += 1;
+
+                // 5. Launch `up1` (`slot1`) on GPU before waiting for `up0`.
+                let mut up1_batch = hier
+                    .prepare_upward_async(&mut slot1)
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let up1 = up1_batch
+                    .dispatch_async()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                gpu_flights_submitted += 1;
+
+                // 6. Wait for `up0` and run CPU FP64 Flexible PCG SpMV + dots + axpy on `k0`
+                //    CONCURRENTLY WHILE `up1` executes on GPU.
+                up0.wait()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                drop(up0_batch);
+                work.finish_step(
+                    mat,
+                    single_triangle,
+                    inv_sqrt,
+                    rhs_batch,
+                    x_batch,
+                    use_linf,
+                    exec,
+                    k0,
+                    &slot0,
+                    s0,
+                )?;
+                overlapped_flights += 1;
+
+                // 7. Wait for `up1` and run CPU FP64 Flexible PCG update on `k1`.
+                up1.wait()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                drop(up1_batch);
+                work.finish_step(
+                    mat,
+                    single_triangle,
+                    inv_sqrt,
+                    rhs_batch,
+                    x_batch,
+                    use_linf,
+                    exec,
+                    k1,
+                    &slot1,
+                    s1,
+                )?;
+
+                vcycles_executed += 2;
+                pos += 2;
+            }
+
+            if pos < active.len() {
+                let k = active[pos];
+                if let Some(s0) = pack_equilibrated_rhs_into_slot(
+                    &mut slot0,
+                    &work.r_all[k * n..(k + 1) * n],
+                    inv_sqrt,
+                ) {
+                    let mut down0_batch = hier
+                        .prepare_downward_async(&mut slot0)
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    let down0 = down0_batch
+                        .dispatch_async()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    gpu_flights_submitted += 1;
+                    down0
+                        .wait()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    drop(down0_batch);
+
+                    {
+                        let (c_rhs, c_x) = slot0.coarse_slices_mut();
+                        cpu_amg.solve_from_level(num_g, c_rhs, c_x, (exec, &mut *cpu_scratch))?;
+                    }
+
+                    let mut up0_batch = hier
+                        .prepare_upward_async(&mut slot0)
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    let up0 = up0_batch
+                        .dispatch_async()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    gpu_flights_submitted += 1;
+                    up0.wait()
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                    drop(up0_batch);
+
+                    vcycles_executed += 1;
+                    work.finish_step(
+                        mat,
+                        single_triangle,
+                        inv_sqrt,
+                        rhs_batch,
+                        x_batch,
+                        use_linf,
+                        exec,
+                        k,
+                        &slot0,
+                        s0,
+                    )?;
+                } else {
+                    work.stopped[k] = true;
+                }
+            }
+        }
+
+        state.amg.gpu_vcycles_executed += vcycles_executed;
+
+        let converged_rhs = work.converged.iter().filter(|&&c| c).count();
+        let total_iterations: usize = work.iters.iter().sum();
+        let max_iterations_seen = work.iters.iter().copied().max().unwrap_or(0);
+        let max_relative_residual = work
+            .final_rel_res
+            .iter()
+            .copied()
+            .fold(0.0_f64, |acc, v| if v.is_nan() { v } else { acc.max(v) });
+
+        Ok(MetalSpdBatchReport {
+            method: SpdMethod::MixedPcgAmg,
+            nrhs,
+            converged_rhs,
+            total_iterations,
+            max_iterations: max_iterations_seen,
+            max_relative_residual,
+            gpu_flights_submitted,
+            overlapped_flights,
+            used_gpu: gpu_flights_submitted > 0,
+        })
     }
 }

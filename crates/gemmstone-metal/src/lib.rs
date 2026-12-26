@@ -2,15 +2,20 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod batched_dense_lu;
+pub mod frontal;
 pub mod kernels;
 
 pub use batched_dense_lu::{
     BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuReport,
-    BatchedDensePrecision, Complex32Pod, DsComplex2, MetalBatchedDenseLu,
+    BatchedDensePipelinedReport, BatchedDensePrecision, Complex32Pod, DsComplex2,
+    MetalBatchedDenseLu,
+};
+pub use frontal::{
+    MetalFrontalOffload, MetalFrontalOptions, MetalFrontalPrecision, MetalFrontalStats,
 };
 pub use kernels::{
-    AxpbyParams, CsrSpmvParams, MetalCoreKernels, SmoothParams, ValidatedMetalAmgLevel,
-    validate_csr_u32,
+    AxpbyParams, CsrSpmvParams, MetalAmgAsyncBatch, MetalAmgSlot, MetalCoreKernels, SmoothParams,
+    ValidatedMetalAmgLevel, validate_csr_u32,
 };
 
 #[cfg(feature = "sparse")]
@@ -19,10 +24,12 @@ pub mod amg;
 pub mod batched_lu;
 #[cfg(feature = "sparse")]
 pub use amg::{
-    MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdSolver,
+    MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdBatchReport,
+    MetalSpdSolver,
 };
 #[cfg(feature = "sparse")]
 pub use batched_lu::{
     BatchedTapedComplexPrecision, BatchedTapedComplexReport, BatchedTapedLu,
-    BatchedTapedMultiRhsReport, BatchedTapedPrecision, BatchedTapedReport,
+    BatchedTapedMultiRhsReport, BatchedTapedPipelinedReport, BatchedTapedPrecision,
+    BatchedTapedReport,
 };

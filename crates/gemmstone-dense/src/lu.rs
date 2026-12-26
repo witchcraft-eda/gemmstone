@@ -358,6 +358,48 @@ impl<T: KernelScalar> Lu<T> {
         Ok(())
     }
 
+    /// Populate an unequilibrated square `n × n` LU factorization via a custom in-crate routine
+    /// (such as low-precision `FP16`/`BF16` blocked LU), reusing internal buffers and finalizing
+    /// cached diagonal reciprocals `1 / U[j, j]`.
+    #[cfg(feature = "mixed-lu")]
+    pub(crate) fn factor_custom_into<F>(&mut self, n: usize, factor_fn: F) -> Result<(), SolveError>
+    where
+        F: FnOnce(MatrixViewMut<'_, T>, &mut [usize]) -> Result<(), SolveError>,
+    {
+        self.factors.try_resize_zeros(n, n)?;
+        crate::owned::reserve(&mut self.row_perm, n)?;
+        self.row_perm.clear();
+        self.row_perm.resize(n, 0);
+
+        for (i, slot) in self.row_perm.iter_mut().enumerate() {
+            *slot = i;
+        }
+
+        crate::owned::reserve(&mut self.u_inv_diag, n)?;
+        self.u_inv_diag.clear();
+        self.u_inv_diag.resize(n, T::ZERO);
+        self.is_equilibrated = false;
+
+        factor_fn(self.factors.view_mut(), &mut self.row_perm)?;
+
+        for j in 0..n {
+            let diag = self.factors[(j, j)];
+
+            if !diag.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+
+            if diag == T::ZERO {
+                return Err(SolveError::singular(j));
+            }
+
+            let inv = KernelScalar::div_fast(T::ONE, diag);
+            self.u_inv_diag[j] = safe_inv_diag_from(diag, inv);
+        }
+
+        Ok(())
+    }
+
     /// Factorize `mat` (`m × n`) in place directly on a caller-owned strided view with **zero heap
     /// allocations**.
     ///

@@ -11,8 +11,8 @@ use gemmstone_sparse::{BatchRefactorTape, TapeDivOp, TapeFmaOp, TapeTriOp};
 
 use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
-    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer, ds_to_f64,
-    f64_to_ds,
+    MetalError, MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedBufferLease, SharedMetalArena,
+    SharedMetalBuffer, ds_to_f64, f64_to_ds,
 };
 
 use crate::batched_dense_lu::{Complex32Pod, DsComplex2};
@@ -112,6 +112,9 @@ const TAPED_IR_MAX_ITERS: usize = 8;
 const TAPED_IR_TARGET_BERR: f64 = 1e-14;
 const TAPED_IR_TARGET_REL: f64 = 1e-13;
 const TAPED_FALLBACK_BERR_TOL: f64 = 1e-12;
+
+const TAPED_AUTO_PIPELINE_MIN_BATCH: usize = 64;
+const TAPED_AUTO_PIPELINE_CHUNK_SIZE: usize = 32;
 
 const BATCHED_LU_MSL_FP32_C32: &str = r#"
 #include <metal_stdlib>
@@ -829,6 +832,53 @@ pub struct BatchedTapedComplexReport {
     pub used_metal: bool,
     /// Complex precision requested for the batch.
     pub precision: BatchedTapedComplexPrecision,
+}
+
+/// Execution and CPU↔GPU overlap telemetry returned by pipelined [`BatchedTapedLu`] solves
+/// (`factor_and_solve_pipelined_f64` and `factor_and_solve_pipelined_complex64`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchedTapedPipelinedReport {
+    /// Total number of batch chunks executed.
+    pub chunks_executed: usize,
+    /// Total asynchronous [`MetalFlight`] submissions issued to the GPU (`0` on CPU fallback).
+    pub gpu_flights_submitted: usize,
+    /// Number of chunks whose CPU `FP64`/`Complex<f64>` iterative refinement overlapped with
+    /// the next chunk's asynchronous GPU flight.
+    pub overlapped_chunks: usize,
+    /// Number of non-singular, finite lanes solved across the entire batch.
+    pub stable_lanes: usize,
+    /// Number of lanes polished with CPU `FP64`/`Complex<f64>` iterative refinement.
+    pub refined_lanes: usize,
+    /// Number of lanes solved via CPU fallback (GPU unavailability or ill-conditioning).
+    pub fallback_lanes: usize,
+    /// Number of right-hand sides solved per system.
+    pub nrhs: usize,
+    /// Maximum normwise backward error observed across all solved lanes and right-hand sides.
+    pub max_backward_error: f64,
+    /// Total number of singular or non-finite lanes (`ok_lanes[lane] == false`).
+    pub total_singular_lanes: usize,
+    /// `true` when Metal GPU async flights executed; `false` on full CPU fallback.
+    pub used_gpu: bool,
+}
+
+struct TapedF32Slot<'a> {
+    slots: SharedBufferLease<'a>,
+    rhs: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
+}
+
+struct TapedDsSlot<'a> {
+    slots_hi: SharedBufferLease<'a>,
+    slots_lo: SharedBufferLease<'a>,
+    rhs_hi: SharedBufferLease<'a>,
+    rhs_lo: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
+}
+
+struct TapedComplexSlot<'a> {
+    slots: SharedBufferLease<'a>,
+    rhs: SharedBufferLease<'a>,
+    status: SharedBufferLease<'a>,
 }
 
 struct UploadedMetalTape {
@@ -1984,7 +2034,33 @@ impl BatchedTapedLu {
         if self.gpu.is_some()
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
-            && let Ok(report) = self.run_host_multi_rhs_real(
+        {
+            if batch_size >= TAPED_AUTO_PIPELINE_MIN_BATCH
+                && let Ok(piped) = self.run_pipelined_real64(
+                    arena,
+                    slots,
+                    rhs_batch,
+                    batch_size,
+                    stride,
+                    nrhs,
+                    TAPED_AUTO_PIPELINE_CHUNK_SIZE,
+                    precision,
+                    min_pivot,
+                    min_pivot_f32,
+                    ok_lanes,
+                )
+            {
+                return Ok(BatchedTapedMultiRhsReport {
+                    stable_lanes: piped.stable_lanes,
+                    refined_lanes: piped.refined_lanes,
+                    fallback_lanes: piped.fallback_lanes,
+                    nrhs,
+                    used_metal: piped.used_gpu,
+                    precision,
+                });
+            }
+
+            if let Ok(report) = self.run_host_multi_rhs_real(
                 arena,
                 slots,
                 rhs_batch,
@@ -1995,12 +2071,12 @@ impl BatchedTapedLu {
                 min_pivot,
                 min_pivot_f32,
                 ok_lanes,
-            )
-        {
-            return Ok(report);
+            ) {
+                return Ok(report);
+            }
         }
 
-        let (stable_lanes, refined_lanes) = self.cpu_solve_batch_multi_rhs_real(
+        let (stable_lanes, refined_lanes, _) = self.cpu_solve_batch_multi_rhs_real(
             slots, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
         );
 
@@ -2011,6 +2087,114 @@ impl BatchedTapedLu {
             nrhs,
             used_metal: false,
             precision,
+        })
+    }
+
+    /// Factor and solve `batch_size` real sparse systems with `nrhs` right-hand sides per system
+    /// using double-buffered ping-pong [`MetalFlight`] CPU↔GPU pipelining.
+    ///
+    /// Splits `batch_size` into chunks of up to `chunk_size` lanes across two disjoint
+    /// Unified-Memory GPU slot sets (`slot 0` and `slot 1`) so asynchronous GPU `Fp32` or
+    /// `DoubleSingle` refactorization and triangular solve of chunk `k + 1` executes concurrently
+    /// in flight while the CPU performs extended-precision `FP64` residual computation and
+    /// iterative refinement polish on chunk `k`. Falls back seamlessly to CPU `FP64` execution
+    /// when Metal is unavailable or disabled (`CAULDRUN_DISABLE_METAL=1`), reporting
+    /// `used_gpu == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `chunk_size == 0` or `min_pivot` is negative or
+    /// non-finite, [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `ok_lanes.len() < batch_size`,
+    /// `slots.len() < tape.num_slots() * stride`, or
+    /// `rhs_batch.len() != batch_size * nrhs * tape.nrows()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factor_and_solve_pipelined_f64(
+        &self,
+        slots: &[f64],
+        rhs_batch: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+        nrhs: usize,
+        chunk_size: usize,
+        precision: BatchedTapedPrecision,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedTapedPipelinedReport, SolveError> {
+        if chunk_size == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "chunk_size",
+                requirement: ">= 1",
+            });
+        }
+
+        self.validate_multi_rhs_host_args(
+            slots.len(),
+            rhs_batch.len(),
+            batch_size,
+            stride,
+            nrhs,
+            min_pivot,
+            ok_lanes.len(),
+        )?;
+
+        let n = self.tape.nrows();
+
+        if batch_size == 0 || n == 0 {
+            ok_lanes[..batch_size].fill(true);
+            return Ok(BatchedTapedPipelinedReport {
+                chunks_executed: 0,
+                gpu_flights_submitted: 0,
+                overlapped_chunks: 0,
+                stable_lanes: batch_size,
+                refined_lanes: 0,
+                fallback_lanes: 0,
+                nrhs,
+                max_backward_error: 0.0,
+                total_singular_lanes: 0,
+                used_gpu: false,
+            });
+        }
+
+        let min_pivot_f32 = min_pivot as f32;
+
+        if self.gpu.is_some()
+            && min_pivot_f32.is_finite()
+            && let Some(arena) = SharedMetalArena::global()
+            && let Ok(report) = self.run_pipelined_real64(
+                arena,
+                slots,
+                rhs_batch,
+                batch_size,
+                stride,
+                nrhs,
+                chunk_size,
+                precision,
+                min_pivot,
+                min_pivot_f32,
+                ok_lanes,
+            )
+        {
+            return Ok(report);
+        }
+
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let (stable_lanes, refined_lanes, max_backward_error) = self
+            .cpu_solve_batch_multi_rhs_real(
+                slots, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+            );
+
+        Ok(BatchedTapedPipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted: 0,
+            overlapped_chunks: 0,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes: stable_lanes,
+            nrhs,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: false,
         })
     }
 
@@ -2107,7 +2291,34 @@ impl BatchedTapedLu {
         if self.gpu.is_some()
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
-            && let Ok(report) = self.run_host_multi_rhs_complex(
+        {
+            if batch_size >= TAPED_AUTO_PIPELINE_MIN_BATCH
+                && let Ok(piped) = self.run_pipelined_complex64(
+                    arena,
+                    slots_re,
+                    slots_im,
+                    rhs_batch,
+                    batch_size,
+                    stride,
+                    nrhs,
+                    TAPED_AUTO_PIPELINE_CHUNK_SIZE,
+                    precision,
+                    min_pivot,
+                    min_pivot_f32,
+                    ok_lanes,
+                )
+            {
+                return Ok(BatchedTapedComplexReport {
+                    stable_lanes: piped.stable_lanes,
+                    refined_lanes: piped.refined_lanes,
+                    fallback_lanes: piped.fallback_lanes,
+                    nrhs,
+                    used_metal: piped.used_gpu,
+                    precision,
+                });
+            }
+
+            if let Ok(report) = self.run_host_multi_rhs_complex(
                 arena,
                 slots_re,
                 slots_im,
@@ -2119,12 +2330,12 @@ impl BatchedTapedLu {
                 min_pivot,
                 min_pivot_f32,
                 ok_lanes,
-            )
-        {
-            return Ok(report);
+            ) {
+                return Ok(report);
+            }
         }
 
-        let (stable_lanes, refined_lanes) = self.cpu_solve_batch_multi_rhs_complex(
+        let (stable_lanes, refined_lanes, _) = self.cpu_solve_batch_multi_rhs_complex(
             slots_re, slots_im, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
         );
 
@@ -2135,6 +2346,116 @@ impl BatchedTapedLu {
             nrhs,
             used_metal: false,
             precision,
+        })
+    }
+
+    /// Factor and solve `batch_size` complex sparse systems with `nrhs` right-hand sides per
+    /// system using double-buffered ping-pong [`MetalFlight`] CPU↔GPU pipelining.
+    ///
+    /// Splits `batch_size` into chunks of up to `chunk_size` lanes across two disjoint
+    /// Unified-Memory GPU slot sets (`slot 0` and `slot 1`) so asynchronous GPU `Complex32` or
+    /// `DoubleSingleComplex` refactorization and triangular solve of chunk `k + 1` executes
+    /// concurrently in flight while the CPU performs extended-precision `Complex<f64>` residual
+    /// computation and iterative refinement polish on chunk `k`. Falls back seamlessly to CPU
+    /// `Complex<f64>` execution when Metal is unavailable or disabled
+    /// (`CAULDRUN_DISABLE_METAL=1`), reporting `used_gpu == false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `chunk_size == 0` or `min_pivot` is negative or
+    /// non-finite, [`SolveError::OutOfRange`] on dimension multiplication overflow, or
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `ok_lanes.len() < batch_size`,
+    /// `slots_re`/`slots_im` is shorter than `tape.num_slots() * stride`, or
+    /// `rhs_batch.len() != batch_size * nrhs * tape.nrows()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factor_and_solve_pipelined_complex64(
+        &self,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_batch: &mut [Complex<f64>],
+        batch_size: usize,
+        stride: usize,
+        nrhs: usize,
+        chunk_size: usize,
+        precision: BatchedTapedComplexPrecision,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedTapedPipelinedReport, SolveError> {
+        if chunk_size == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "chunk_size",
+                requirement: ">= 1",
+            });
+        }
+
+        self.validate_multi_rhs_host_args(
+            slots_re.len().min(slots_im.len()),
+            rhs_batch.len(),
+            batch_size,
+            stride,
+            nrhs,
+            min_pivot,
+            ok_lanes.len(),
+        )?;
+
+        let n = self.tape.nrows();
+
+        if batch_size == 0 || n == 0 {
+            ok_lanes[..batch_size].fill(true);
+            return Ok(BatchedTapedPipelinedReport {
+                chunks_executed: 0,
+                gpu_flights_submitted: 0,
+                overlapped_chunks: 0,
+                stable_lanes: batch_size,
+                refined_lanes: 0,
+                fallback_lanes: 0,
+                nrhs,
+                max_backward_error: 0.0,
+                total_singular_lanes: 0,
+                used_gpu: false,
+            });
+        }
+
+        let min_pivot_f32 = min_pivot as f32;
+
+        if self.gpu.is_some()
+            && min_pivot_f32.is_finite()
+            && let Some(arena) = SharedMetalArena::global()
+            && let Ok(report) = self.run_pipelined_complex64(
+                arena,
+                slots_re,
+                slots_im,
+                rhs_batch,
+                batch_size,
+                stride,
+                nrhs,
+                chunk_size,
+                precision,
+                min_pivot,
+                min_pivot_f32,
+                ok_lanes,
+            )
+        {
+            return Ok(report);
+        }
+
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let (stable_lanes, refined_lanes, max_backward_error) = self
+            .cpu_solve_batch_multi_rhs_complex(
+                slots_re, slots_im, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+            );
+
+        Ok(BatchedTapedPipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted: 0,
+            overlapped_chunks: 0,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes: stable_lanes,
+            nrhs,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: false,
         })
     }
 
@@ -2383,10 +2704,11 @@ impl BatchedTapedLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) = self
-                    .polish_and_finalize_multi_rhs_real(
+                let (stable_lanes, refined_lanes, fallback_lanes, _) = self
+                    .polish_and_finalize_multi_rhs_real_range(
                         slots,
                         rhs_batch,
+                        0,
                         batch_size,
                         stride,
                         nrhs,
@@ -2481,10 +2803,11 @@ impl BatchedTapedLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) = self
-                    .polish_and_finalize_multi_rhs_real(
+                let (stable_lanes, refined_lanes, fallback_lanes, _) = self
+                    .polish_and_finalize_multi_rhs_real_range(
                         slots,
                         rhs_batch,
+                        0,
                         batch_size,
                         stride,
                         nrhs,
@@ -2518,11 +2841,1074 @@ impl BatchedTapedLu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn polish_and_finalize_multi_rhs_real(
+    fn dispatch_buffers_f32_async<'a>(
+        &'a self,
+        slots_hi: &'a SharedMetalBuffer,
+        rhs_hi: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_gpu_batch_args(&self.tape, nrhs, batch_size, stride, min_pivot)?;
+
+        let need_slots_bytes = self
+            .tape
+            .num_slots()
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "slots buffer size overflow".into(),
+            })?;
+        let need_rhs_bytes = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            self.tape
+                .nrows()
+                .checked_mul(nrhs)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .ok_or_else(|| MetalError::InvalidArgument {
+                    message: "rhs buffer size overflow".into(),
+                })?
+        };
+        let need_status_bytes = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if slots_hi.logical_bytes() < need_slots_bytes
+            || rhs_hi.logical_bytes() < need_rhs_bytes
+            || status_out.logical_bytes() < need_status_bytes
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required SoA batch dimensions".into(),
+            });
+        }
+
+        let params = BatchedLuParams {
+            n: self.tape.nrows() as u32,
+            num_slots: self.tape.num_slots() as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            num_fwd_ops: self.tape.fwd_ops().len() as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            nrhs: nrhs as u32,
+        };
+        let tg = gpu.pipes.f32_pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, &gpu.diag_slots),
+            MetalBufferBinding::new(1, &gpu.div_ptr),
+            MetalBufferBinding::new(2, &gpu.div_ops),
+            MetalBufferBinding::new(3, &gpu.fma_ptr),
+            MetalBufferBinding::new(4, &gpu.fma_ops),
+            MetalBufferBinding::new(5, &gpu.fwd_ops),
+            MetalBufferBinding::new(6, &gpu.back_ptr),
+            MetalBufferBinding::new(7, &gpu.back_ops),
+            MetalBufferBinding::new(8, slots_hi),
+            MetalBufferBinding::new(9, rhs_hi),
+            MetalBufferBinding::new(10, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(11, &params)];
+
+        // SAFETY: Uploaded tape bytecode buffers are read-only and verified in-bounds by
+        // `BatchRefactorTape`. Working buffers were capacity-validated above, and the caller
+        // owns this ping-pong slot exclusively and waits for the returned `MetalFlight<'a>` before
+        // reading or reusing the slot.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(&gpu.pipes.f32_pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_buffers_ds_async<'a>(
+        &'a self,
+        slots_hi: &'a SharedMetalBuffer,
+        slots_lo: &'a SharedMetalBuffer,
+        rhs_hi: &'a SharedMetalBuffer,
+        rhs_lo: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_gpu_batch_args(&self.tape, nrhs, batch_size, stride, min_pivot)?;
+
+        let need_slots_bytes = self
+            .tape
+            .num_slots()
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "slots buffer size overflow".into(),
+            })?;
+        let need_rhs_bytes = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            self.tape
+                .nrows()
+                .checked_mul(nrhs)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+                .ok_or_else(|| MetalError::InvalidArgument {
+                    message: "rhs buffer size overflow".into(),
+                })?
+        };
+        let need_status_bytes = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if slots_hi.logical_bytes() < need_slots_bytes
+            || slots_lo.logical_bytes() < need_slots_bytes
+            || rhs_hi.logical_bytes() < need_rhs_bytes
+            || rhs_lo.logical_bytes() < need_rhs_bytes
+            || status_out.logical_bytes() < need_status_bytes
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required SoA batch dimensions".into(),
+            });
+        }
+
+        let params = BatchedLuParams {
+            n: self.tape.nrows() as u32,
+            num_slots: self.tape.num_slots() as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            num_fwd_ops: self.tape.fwd_ops().len() as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            nrhs: nrhs as u32,
+        };
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, &gpu.diag_slots),
+            MetalBufferBinding::new(1, &gpu.div_ptr),
+            MetalBufferBinding::new(2, &gpu.div_ops),
+            MetalBufferBinding::new(3, &gpu.fma_ptr),
+            MetalBufferBinding::new(4, &gpu.fma_ops),
+            MetalBufferBinding::new(5, &gpu.fwd_ops),
+            MetalBufferBinding::new(6, &gpu.back_ptr),
+            MetalBufferBinding::new(7, &gpu.back_ops),
+            MetalBufferBinding::new(8, slots_hi),
+            MetalBufferBinding::new(9, slots_lo),
+            MetalBufferBinding::new(10, rhs_hi),
+            MetalBufferBinding::new(11, rhs_lo),
+            MetalBufferBinding::new(12, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(13, &params)];
+
+        // SAFETY: Uploaded tape bytecode buffers are read-only and verified in-bounds by
+        // `BatchRefactorTape`. Working buffers were capacity-validated above, and the caller
+        // owns this ping-pong slot exclusively and waits for the returned `MetalFlight<'a>` before
+        // reading or reusing the slot.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_buffers_complex_async<'a>(
+        &'a self,
+        pipe: &'static MetalPipeline,
+        elem_size: usize,
+        slots: &'a SharedMetalBuffer,
+        rhs: &'a SharedMetalBuffer,
+        status_out: &'a SharedMetalBuffer,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Result<MetalFlight<'a>, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        validate_gpu_batch_args(&self.tape, nrhs, batch_size, stride, min_pivot)?;
+
+        let need_slots_bytes = self
+            .tape
+            .num_slots()
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(elem_size))
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "complex slots buffer size overflow".into(),
+            })?;
+        let need_rhs_bytes = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+            0
+        } else {
+            self.tape
+                .nrows()
+                .checked_mul(nrhs)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_mul(elem_size))
+                .ok_or_else(|| MetalError::InvalidArgument {
+                    message: "complex rhs buffer size overflow".into(),
+                })?
+        };
+        let need_status_bytes = batch_size
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| MetalError::InvalidArgument {
+                message: "status buffer size overflow".into(),
+            })?;
+
+        if slots.logical_bytes() < need_slots_bytes
+            || rhs.logical_bytes() < need_rhs_bytes
+            || status_out.logical_bytes() < need_status_bytes
+        {
+            return Err(MetalError::InvalidArgument {
+                message: "SharedMetalBuffer smaller than required complex SoA batch dimensions"
+                    .into(),
+            });
+        }
+
+        let params = BatchedLuParams {
+            n: self.tape.nrows() as u32,
+            num_slots: self.tape.num_slots() as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            num_fwd_ops: self.tape.fwd_ops().len() as u32,
+            min_pivot_f32: min_pivot,
+            mode,
+            nrhs: nrhs as u32,
+        };
+        let tg = pipe.recommended_1d_threadgroup(batch_size);
+        let buffers = [
+            MetalBufferBinding::new(0, &gpu.diag_slots),
+            MetalBufferBinding::new(1, &gpu.div_ptr),
+            MetalBufferBinding::new(2, &gpu.div_ops),
+            MetalBufferBinding::new(3, &gpu.fma_ptr),
+            MetalBufferBinding::new(4, &gpu.fma_ops),
+            MetalBufferBinding::new(5, &gpu.fwd_ops),
+            MetalBufferBinding::new(6, &gpu.back_ptr),
+            MetalBufferBinding::new(7, &gpu.back_ops),
+            MetalBufferBinding::new(8, slots),
+            MetalBufferBinding::new(9, rhs),
+            MetalBufferBinding::new(10, status_out),
+        ];
+        let bytes = [MetalBytesBinding::from_pod(11, &params)];
+
+        // SAFETY: Uploaded tape bytecode buffers are read-only and verified in-bounds by
+        // `BatchRefactorTape`. Working buffers were capacity-validated above, and the caller
+        // owns this ping-pong slot exclusively and waits for the returned `MetalFlight<'a>` before
+        // reading or reusing the slot.
+        unsafe {
+            gpu.ctx
+                .dispatch_1d_async(pipe, &buffers, &bytes, batch_size, tg)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pipelined_real64(
+        &self,
+        arena: &SharedMetalArena,
+        slots: &[f64],
+        rhs_batch: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+        nrhs: usize,
+        chunk_size: usize,
+        precision: BatchedTapedPrecision,
+        min_pivot: f64,
+        min_pivot_f32: f32,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedTapedPipelinedReport, MetalError> {
+        let n = self.tape.nrows();
+        let num_slots = self.tape.num_slots();
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let max_chunk = chunk_size.min(batch_size);
+        let gpu_stride = max_chunk.next_multiple_of(32);
+        let nr = n * nrhs;
+        let total_slots = num_slots * gpu_stride;
+        let total_rhs = nr * gpu_stride;
+        let row_perm = self.tape.row_perm();
+        let mode = if nrhs == 0 {
+            MODE_FACTOR_ONLY
+        } else {
+            MODE_FACTOR_AND_SOLVE
+        };
+
+        let chunk_range = |c: usize| -> (usize, usize) {
+            let start = c * chunk_size;
+            let len = (batch_size - start).min(chunk_size);
+            (start, len)
+        };
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_chunks = 0usize;
+        let mut stable_lanes = 0usize;
+        let mut refined_lanes = 0usize;
+        let mut fallback_lanes = 0usize;
+        let mut max_backward_error = 0.0_f64;
+
+        match precision {
+            BatchedTapedPrecision::Fp32 => {
+                let alloc_slot = || -> Result<TapedF32Slot<'_>, MetalError> {
+                    Ok(TapedF32Slot {
+                        slots: arena.lease::<f32>(total_slots.max(1))?,
+                        rhs: arena.lease::<f32>(total_rhs.max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_f32 = |slot: &mut TapedF32Slot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[f64]| {
+                    let dst = slot.slots.as_mut_slice::<f32>(total_slots);
+                    for s in 0..num_slots {
+                        let src_row =
+                            &slots[s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let dst_row = &mut dst[s * gpu_stride..s * gpu_stride + chunk_len];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = v as f32;
+                        }
+                    }
+
+                    if nr > 0 {
+                        let dst = slot.rhs.as_mut_slice::<f32>(total_rhs);
+                        for local in 0..chunk_len {
+                            let lane = chunk_start + local;
+                            let lane_b = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for col in 0..nrhs {
+                                let col_b = &lane_b[col * n..(col + 1) * n];
+                                for (piv_r, &orig_r) in row_perm.iter().enumerate() {
+                                    dst[(col * n + piv_r) * gpu_stride + local] =
+                                        col_b[orig_r as usize] as f32;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_f32 = |slot: &TapedF32Slot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [f64],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let s_soa = slot.slots.as_slice::<f32>(total_slots);
+                    let r_soa = if nr > 0 {
+                        slot.rhs.as_slice::<f32>(total_rhs)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_real_range(
+                        slots,
+                        rhs_mut,
+                        chunk_start,
+                        chunk_len,
+                        stride,
+                        nrhs,
+                        min_pivot,
+                        status,
+                        |local, col, dst| {
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = f64::from(r_soa[(col * n + r) * gpu_stride + local]);
+                            }
+                        },
+                        |local, dst| {
+                            for (s, d) in dst.iter_mut().enumerate() {
+                                *d = f64::from(s_soa[s * gpu_stride + local]);
+                            }
+                        },
+                        ok_mut,
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_f32(&mut slot0, start0, len0, rhs_batch);
+                let mut flight0 = self.dispatch_buffers_f32_async(
+                    &slot0.slots,
+                    &slot0.rhs,
+                    &slot0.status,
+                    nrhs,
+                    len0,
+                    gpu_stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_f32(&mut slot1, next_start, next_len, rhs_batch);
+                        let flight1 = self.dispatch_buffers_f32_async(
+                            &slot1.slots,
+                            &slot1.rhs,
+                            &slot1.status,
+                            nrhs,
+                            next_len,
+                            gpu_stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_f32(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_f32(&mut slot0, nn_start, nn_len, rhs_batch);
+                            flight0 = self.dispatch_buffers_f32_async(
+                                &slot0.slots,
+                                &slot0.rhs,
+                                &slot0.status,
+                                nrhs,
+                                nn_len,
+                                gpu_stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_f32(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_f32(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_f32(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        break;
+                    }
+                }
+            }
+            BatchedTapedPrecision::DoubleSingle => {
+                let alloc_slot = || -> Result<TapedDsSlot<'_>, MetalError> {
+                    Ok(TapedDsSlot {
+                        slots_hi: arena.lease::<f32>(total_slots.max(1))?,
+                        slots_lo: arena.lease::<f32>(total_slots.max(1))?,
+                        rhs_hi: arena.lease::<f32>(total_rhs.max(1))?,
+                        rhs_lo: arena.lease::<f32>(total_rhs.max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_ds = |slot: &mut TapedDsSlot<'_>,
+                               chunk_start: usize,
+                               chunk_len: usize,
+                               rhs_cur: &[f64]| {
+                    let d_hi = slot.slots_hi.as_mut_slice::<f32>(total_slots);
+                    let d_lo = slot.slots_lo.as_mut_slice::<f32>(total_slots);
+                    for s in 0..num_slots {
+                        let src_row =
+                            &slots[s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let hi_row = &mut d_hi[s * gpu_stride..s * gpu_stride + chunk_len];
+                        let lo_row = &mut d_lo[s * gpu_stride..s * gpu_stride + chunk_len];
+                        for local in 0..chunk_len {
+                            let [h, l] = f64_to_ds(src_row[local]);
+                            hi_row[local] = h;
+                            lo_row[local] = l;
+                        }
+                    }
+
+                    if nr > 0 {
+                        let d_hi = slot.rhs_hi.as_mut_slice::<f32>(total_rhs);
+                        let d_lo = slot.rhs_lo.as_mut_slice::<f32>(total_rhs);
+                        for local in 0..chunk_len {
+                            let lane = chunk_start + local;
+                            let lane_b = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for col in 0..nrhs {
+                                let col_b = &lane_b[col * n..(col + 1) * n];
+                                for (piv_r, &orig_r) in row_perm.iter().enumerate() {
+                                    let idx = (col * n + piv_r) * gpu_stride + local;
+                                    let [h, l] = f64_to_ds(col_b[orig_r as usize]);
+                                    d_hi[idx] = h;
+                                    d_lo[idx] = l;
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_ds = |slot: &TapedDsSlot<'_>,
+                                     chunk_start: usize,
+                                     chunk_len: usize,
+                                     rhs_mut: &mut [f64],
+                                     ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let s_hi_s = slot.slots_hi.as_slice::<f32>(total_slots);
+                    let s_lo_s = slot.slots_lo.as_slice::<f32>(total_slots);
+                    let r_hi_s = if nr > 0 {
+                        slot.rhs_hi.as_slice::<f32>(total_rhs)
+                    } else {
+                        &[]
+                    };
+                    let r_lo_s = if nr > 0 {
+                        slot.rhs_lo.as_slice::<f32>(total_rhs)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_real_range(
+                        slots,
+                        rhs_mut,
+                        chunk_start,
+                        chunk_len,
+                        stride,
+                        nrhs,
+                        min_pivot,
+                        status,
+                        |local, col, dst| {
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                let idx = (col * n + r) * gpu_stride + local;
+                                *d = ds_to_f64([r_hi_s[idx], r_lo_s[idx]]);
+                            }
+                        },
+                        |local, dst| {
+                            for (s, d) in dst.iter_mut().enumerate() {
+                                let idx = s * gpu_stride + local;
+                                *d = ds_to_f64([s_hi_s[idx], s_lo_s[idx]]);
+                            }
+                        },
+                        ok_mut,
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_ds(&mut slot0, start0, len0, rhs_batch);
+                let mut flight0 = self.dispatch_buffers_ds_async(
+                    &slot0.slots_hi,
+                    &slot0.slots_lo,
+                    &slot0.rhs_hi,
+                    &slot0.rhs_lo,
+                    &slot0.status,
+                    nrhs,
+                    len0,
+                    gpu_stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_ds(&mut slot1, next_start, next_len, rhs_batch);
+                        let flight1 = self.dispatch_buffers_ds_async(
+                            &slot1.slots_hi,
+                            &slot1.slots_lo,
+                            &slot1.rhs_hi,
+                            &slot1.rhs_lo,
+                            &slot1.status,
+                            nrhs,
+                            next_len,
+                            gpu_stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_ds(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_ds(&mut slot0, nn_start, nn_len, rhs_batch);
+                            flight0 = self.dispatch_buffers_ds_async(
+                                &slot0.slots_hi,
+                                &slot0.slots_lo,
+                                &slot0.rhs_hi,
+                                &slot0.rhs_lo,
+                                &slot0.status,
+                                nrhs,
+                                nn_len,
+                                gpu_stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_ds(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_ds(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_ds(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(BatchedTapedPipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted,
+            overlapped_chunks,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes,
+            nrhs,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pipelined_complex64(
+        &self,
+        arena: &SharedMetalArena,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_batch: &mut [Complex<f64>],
+        batch_size: usize,
+        stride: usize,
+        nrhs: usize,
+        chunk_size: usize,
+        precision: BatchedTapedComplexPrecision,
+        min_pivot: f64,
+        min_pivot_f32: f32,
+        ok_lanes: &mut [bool],
+    ) -> Result<BatchedTapedPipelinedReport, MetalError> {
+        let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let n = self.tape.nrows();
+        let num_slots = self.tape.num_slots();
+        let num_chunks = batch_size.div_ceil(chunk_size);
+        let max_chunk = chunk_size.min(batch_size);
+        let gpu_stride = max_chunk.next_multiple_of(32);
+        let nr = n * nrhs;
+        let total_slots = num_slots * gpu_stride;
+        let total_rhs = nr * gpu_stride;
+        let row_perm = self.tape.row_perm();
+        let mode = if nrhs == 0 {
+            MODE_FACTOR_ONLY
+        } else {
+            MODE_FACTOR_AND_SOLVE
+        };
+
+        let chunk_range = |c: usize| -> (usize, usize) {
+            let start = c * chunk_size;
+            let len = (batch_size - start).min(chunk_size);
+            (start, len)
+        };
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_chunks = 0usize;
+        let mut stable_lanes = 0usize;
+        let mut refined_lanes = 0usize;
+        let mut fallback_lanes = 0usize;
+        let mut max_backward_error = 0.0_f64;
+
+        match precision {
+            BatchedTapedComplexPrecision::Complex32 => {
+                let pipe: &'static MetalPipeline = &gpu.pipes.c32_pipe;
+                let elem_size = std::mem::size_of::<Complex32Pod>();
+
+                let alloc_slot = || -> Result<TapedComplexSlot<'_>, MetalError> {
+                    Ok(TapedComplexSlot {
+                        slots: arena.lease::<Complex32Pod>(total_slots.max(1))?,
+                        rhs: arena.lease::<Complex32Pod>(total_rhs.max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_c32 = |slot: &mut TapedComplexSlot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[Complex<f64>]| {
+                    let dst = slot.slots.as_mut_slice::<Complex32Pod>(total_slots);
+                    for s in 0..num_slots {
+                        let re_row = &slots_re
+                            [s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let im_row = &slots_im
+                            [s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let dst_row = &mut dst[s * gpu_stride..s * gpu_stride + chunk_len];
+                        for local in 0..chunk_len {
+                            dst_row[local] =
+                                Complex32Pod::new(re_row[local] as f32, im_row[local] as f32);
+                        }
+                    }
+
+                    if nr > 0 {
+                        let dst = slot.rhs.as_mut_slice::<Complex32Pod>(total_rhs);
+                        for local in 0..chunk_len {
+                            let lane = chunk_start + local;
+                            let lane_b = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for col in 0..nrhs {
+                                let col_b = &lane_b[col * n..(col + 1) * n];
+                                for (piv_r, &orig_r) in row_perm.iter().enumerate() {
+                                    dst[(col * n + piv_r) * gpu_stride + local] =
+                                        Complex32Pod::from_complex64(col_b[orig_r as usize]);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_c32 = |slot: &TapedComplexSlot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [Complex<f64>],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let s_soa = slot.slots.as_slice::<Complex32Pod>(total_slots);
+                    let r_soa = if nr > 0 {
+                        slot.rhs.as_slice::<Complex32Pod>(total_rhs)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_complex_range(
+                        slots_re,
+                        slots_im,
+                        rhs_mut,
+                        chunk_start,
+                        chunk_len,
+                        stride,
+                        nrhs,
+                        min_pivot,
+                        status,
+                        |local, col, dst| {
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = r_soa[(col * n + r) * gpu_stride + local].to_complex64();
+                            }
+                        },
+                        |local, dst_re, dst_im| {
+                            for s in 0..num_slots {
+                                let v = s_soa[s * gpu_stride + local].to_complex64();
+                                dst_re[s] = v.re;
+                                dst_im[s] = v.im;
+                            }
+                        },
+                        ok_mut,
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_c32(&mut slot0, start0, len0, rhs_batch);
+                let mut flight0 = self.dispatch_buffers_complex_async(
+                    pipe,
+                    elem_size,
+                    &slot0.slots,
+                    &slot0.rhs,
+                    &slot0.status,
+                    nrhs,
+                    len0,
+                    gpu_stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_c32(&mut slot1, next_start, next_len, rhs_batch);
+                        let flight1 = self.dispatch_buffers_complex_async(
+                            pipe,
+                            elem_size,
+                            &slot1.slots,
+                            &slot1.rhs,
+                            &slot1.status,
+                            nrhs,
+                            next_len,
+                            gpu_stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_c32(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_c32(&mut slot0, nn_start, nn_len, rhs_batch);
+                            flight0 = self.dispatch_buffers_complex_async(
+                                pipe,
+                                elem_size,
+                                &slot0.slots,
+                                &slot0.rhs,
+                                &slot0.status,
+                                nrhs,
+                                nn_len,
+                                gpu_stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_c32(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_c32(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_c32(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        break;
+                    }
+                }
+            }
+            BatchedTapedComplexPrecision::DoubleSingleComplex => {
+                let pipe: &'static MetalPipeline = &gpu.pipes.dsc_pipe;
+                let elem_size = std::mem::size_of::<DsComplex2>();
+
+                let alloc_slot = || -> Result<TapedComplexSlot<'_>, MetalError> {
+                    Ok(TapedComplexSlot {
+                        slots: arena.lease::<DsComplex2>(total_slots.max(1))?,
+                        rhs: arena.lease::<DsComplex2>(total_rhs.max(1))?,
+                        status: arena.lease::<u32>(max_chunk)?,
+                    })
+                };
+
+                let mut slot0 = alloc_slot()?;
+                let mut slot1 = alloc_slot()?;
+
+                let pack_dsc = |slot: &mut TapedComplexSlot<'_>,
+                                chunk_start: usize,
+                                chunk_len: usize,
+                                rhs_cur: &[Complex<f64>]| {
+                    let dst = slot.slots.as_mut_slice::<DsComplex2>(total_slots);
+                    for s in 0..num_slots {
+                        let re_row = &slots_re
+                            [s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let im_row = &slots_im
+                            [s * stride + chunk_start..s * stride + chunk_start + chunk_len];
+                        let dst_row = &mut dst[s * gpu_stride..s * gpu_stride + chunk_len];
+                        for local in 0..chunk_len {
+                            dst_row[local] =
+                                DsComplex2::new(f64_to_ds(re_row[local]), f64_to_ds(im_row[local]));
+                        }
+                    }
+
+                    if nr > 0 {
+                        let dst = slot.rhs.as_mut_slice::<DsComplex2>(total_rhs);
+                        for local in 0..chunk_len {
+                            let lane = chunk_start + local;
+                            let lane_b = &rhs_cur[lane * nr..(lane + 1) * nr];
+                            for col in 0..nrhs {
+                                let col_b = &lane_b[col * n..(col + 1) * n];
+                                for (piv_r, &orig_r) in row_perm.iter().enumerate() {
+                                    dst[(col * n + piv_r) * gpu_stride + local] =
+                                        DsComplex2::from_complex64(col_b[orig_r as usize]);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let mut refine_dsc = |slot: &TapedComplexSlot<'_>,
+                                      chunk_start: usize,
+                                      chunk_len: usize,
+                                      rhs_mut: &mut [Complex<f64>],
+                                      ok_mut: &mut [bool]| {
+                    let status = slot.status.as_slice::<u32>(chunk_len);
+                    let s_soa = slot.slots.as_slice::<DsComplex2>(total_slots);
+                    let r_soa = if nr > 0 {
+                        slot.rhs.as_slice::<DsComplex2>(total_rhs)
+                    } else {
+                        &[]
+                    };
+
+                    let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_complex_range(
+                        slots_re,
+                        slots_im,
+                        rhs_mut,
+                        chunk_start,
+                        chunk_len,
+                        stride,
+                        nrhs,
+                        min_pivot,
+                        status,
+                        |local, col, dst| {
+                            for (r, d) in dst.iter_mut().enumerate() {
+                                *d = r_soa[(col * n + r) * gpu_stride + local].to_complex64();
+                            }
+                        },
+                        |local, dst_re, dst_im| {
+                            for s in 0..num_slots {
+                                let v = s_soa[s * gpu_stride + local].to_complex64();
+                                dst_re[s] = v.re;
+                                dst_im[s] = v.im;
+                            }
+                        },
+                        ok_mut,
+                    );
+
+                    stable_lanes += st;
+                    refined_lanes += rf;
+                    fallback_lanes += fb;
+                    if berr > max_backward_error {
+                        max_backward_error = berr;
+                    }
+                };
+
+                let (start0, len0) = chunk_range(0);
+                pack_dsc(&mut slot0, start0, len0, rhs_batch);
+                let mut flight0 = self.dispatch_buffers_complex_async(
+                    pipe,
+                    elem_size,
+                    &slot0.slots,
+                    &slot0.rhs,
+                    &slot0.status,
+                    nrhs,
+                    len0,
+                    gpu_stride,
+                    min_pivot_f32,
+                    mode,
+                )?;
+                gpu_flights_submitted += 1;
+
+                let mut cur_chunk = 0usize;
+                loop {
+                    let (cur_start, cur_len) = chunk_range(cur_chunk);
+                    let next_chunk = cur_chunk + 1;
+
+                    if next_chunk < num_chunks {
+                        let (next_start, next_len) = chunk_range(next_chunk);
+                        pack_dsc(&mut slot1, next_start, next_len, rhs_batch);
+                        let flight1 = self.dispatch_buffers_complex_async(
+                            pipe,
+                            elem_size,
+                            &slot1.slots,
+                            &slot1.rhs,
+                            &slot1.status,
+                            nrhs,
+                            next_len,
+                            gpu_stride,
+                            min_pivot_f32,
+                            mode,
+                        )?;
+                        gpu_flights_submitted += 1;
+
+                        flight0.wait()?;
+                        refine_dsc(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        overlapped_chunks += 1;
+
+                        let next_next = next_chunk + 1;
+                        if next_next < num_chunks {
+                            let (nn_start, nn_len) = chunk_range(next_next);
+                            pack_dsc(&mut slot0, nn_start, nn_len, rhs_batch);
+                            flight0 = self.dispatch_buffers_complex_async(
+                                pipe,
+                                elem_size,
+                                &slot0.slots,
+                                &slot0.rhs,
+                                &slot0.status,
+                                nrhs,
+                                nn_len,
+                                gpu_stride,
+                                min_pivot_f32,
+                                mode,
+                            )?;
+                            gpu_flights_submitted += 1;
+
+                            flight1.wait()?;
+                            refine_dsc(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            overlapped_chunks += 1;
+                            cur_chunk = next_next;
+                        } else {
+                            flight1.wait()?;
+                            refine_dsc(&slot1, next_start, next_len, rhs_batch, ok_lanes);
+                            break;
+                        }
+                    } else {
+                        flight0.wait()?;
+                        refine_dsc(&slot0, cur_start, cur_len, rhs_batch, ok_lanes);
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(BatchedTapedPipelinedReport {
+            chunks_executed: num_chunks,
+            gpu_flights_submitted,
+            overlapped_chunks,
+            stable_lanes,
+            refined_lanes,
+            fallback_lanes,
+            nrhs,
+            max_backward_error,
+            total_singular_lanes: batch_size - stable_lanes,
+            used_gpu: true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn polish_and_finalize_multi_rhs_real_range(
         &self,
         slots_orig: &[f64],
         rhs_batch: &mut [f64],
-        batch_size: usize,
+        lane_offset: usize,
+        chunk_len: usize,
         stride: usize,
         nrhs: usize,
         min_pivot: f64,
@@ -2530,7 +3916,7 @@ impl BatchedTapedLu {
         read_rhs: impl Fn(usize, usize, &mut [f64]),
         read_lu: impl Fn(usize, &mut [f64]),
         ok_lanes: &mut [bool],
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize, usize, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
@@ -2548,9 +3934,13 @@ impl BatchedTapedLu {
         let mut stable_lanes = 0usize;
         let mut refined_lanes = 0usize;
         let mut fallback_lanes = 0usize;
+        let mut max_berr = 0.0_f64;
 
-        for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            if status[lane] == 1 {
+        for (local, &st) in status.iter().enumerate().take(chunk_len) {
+            let lane = lane_offset + local;
+            let ok_slot = &mut ok_lanes[lane];
+
+            if st == 1 {
                 if nrhs == 0 {
                     *ok_slot = true;
                     stable_lanes += 1;
@@ -2561,6 +3951,7 @@ impl BatchedTapedLu {
                 let mut lu_loaded = false;
                 let mut lane_refined = false;
                 let mut lane_ok = true;
+                let mut lane_berr = 0.0_f64;
 
                 for col in 0..nrhs {
                     let col_b = &rhs_batch[lane * nr + col * n..lane * nr + (col + 1) * n];
@@ -2569,7 +3960,7 @@ impl BatchedTapedLu {
                     }
 
                     let z = &mut z_lane[col * n..(col + 1) * n];
-                    read_rhs(lane, col, z);
+                    read_rhs(local, col, z);
 
                     if !z.iter().all(|v| v.is_finite()) {
                         lane_ok = false;
@@ -2586,7 +3977,7 @@ impl BatchedTapedLu {
 
                     if berr > TAPED_IR_TARGET_BERR || rel_res > TAPED_IR_TARGET_REL {
                         if !lu_loaded {
-                            read_lu(lane, &mut lu_lane);
+                            read_lu(local, &mut lu_lane);
                             lu_loaded = true;
                         }
 
@@ -2648,6 +4039,10 @@ impl BatchedTapedLu {
                         lane_ok = false;
                         break;
                     }
+
+                    if berr > lane_berr {
+                        lane_berr = berr;
+                    }
                 }
 
                 if lane_ok {
@@ -2655,6 +4050,9 @@ impl BatchedTapedLu {
                     stable_lanes += 1;
                     if lane_refined {
                         refined_lanes += 1;
+                    }
+                    if lane_berr > max_berr {
+                        max_berr = lane_berr;
                     }
                     let dst_lane = &mut rhs_batch[lane * nr..(lane + 1) * nr];
                     for col in 0..nrhs {
@@ -2668,7 +4066,7 @@ impl BatchedTapedLu {
                 }
             }
 
-            let (cpu_ok, cpu_refined) = self.cpu_solve_lane_multi_rhs_real(
+            let (cpu_ok, cpu_refined, cpu_berr) = self.cpu_solve_lane_multi_rhs_real(
                 slots_orig,
                 stride,
                 lane,
@@ -2691,10 +4089,13 @@ impl BatchedTapedLu {
                 if cpu_refined {
                     refined_lanes += 1;
                 }
+                if cpu_berr > max_berr {
+                    max_berr = cpu_berr;
+                }
             }
         }
 
-        (stable_lanes, refined_lanes, fallback_lanes)
+        (stable_lanes, refined_lanes, fallback_lanes, max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2713,7 +4114,7 @@ impl BatchedTapedLu {
         dx_vec: &mut [f64],
         z_cand: &mut [f64],
         r_cand: &mut [f64],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let row_perm = self.tape.row_perm();
@@ -2724,15 +4125,16 @@ impl BatchedTapedLu {
         }
 
         if !self.tape.factor_single(lu_lane, min_pivot).unwrap_or(false) {
-            return (false, false);
+            return (false, false, 0.0);
         }
 
         if nrhs == 0 {
-            return (true, false);
+            return (true, false, 0.0);
         }
 
         let m_inf = self.taped_real_norm_inf(slots_orig, stride, lane);
         let mut refined = false;
+        let mut lane_max_berr = 0.0_f64;
 
         for col in 0..nrhs {
             let col_b = &lane_rhs[col * n..(col + 1) * n];
@@ -2748,13 +4150,13 @@ impl BatchedTapedLu {
                 .solve_pivoted_single(lu_lane, z, min_pivot)
                 .unwrap_or(false)
             {
-                return (false, false);
+                return (false, false, 0.0);
             }
 
             let (mut r_inf, mut berr, mut rel_res) =
                 self.compute_taped_real_residual(slots_orig, stride, lane, m_inf, b_piv, z, r_vec);
             if !r_inf.is_finite() || !berr.is_finite() {
-                return (false, false);
+                return (false, false, 0.0);
             }
 
             if berr > TAPED_IR_TARGET_BERR || rel_res > TAPED_IR_TARGET_REL {
@@ -2804,6 +4206,10 @@ impl BatchedTapedLu {
                     }
                 }
             }
+
+            if berr > lane_max_berr {
+                lane_max_berr = berr;
+            }
         }
 
         for col in 0..nrhs {
@@ -2814,7 +4220,7 @@ impl BatchedTapedLu {
             }
         }
 
-        (true, refined)
+        (true, refined, lane_max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2827,7 +4233,7 @@ impl BatchedTapedLu {
         nrhs: usize,
         min_pivot: f64,
         ok_lanes: &mut [bool],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
@@ -2842,9 +4248,10 @@ impl BatchedTapedLu {
 
         let mut stable = 0usize;
         let mut refined = 0usize;
+        let mut max_berr = 0.0_f64;
 
         for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            let (ok, lane_refined) = self.cpu_solve_lane_multi_rhs_real(
+            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_real(
                 slots_orig,
                 stride,
                 lane,
@@ -2866,10 +4273,13 @@ impl BatchedTapedLu {
                 if lane_refined {
                     refined += 1;
                 }
+                if lane_berr > max_berr {
+                    max_berr = lane_berr;
+                }
             }
         }
 
-        (stable, refined)
+        (stable, refined, max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2956,11 +4366,12 @@ impl BatchedTapedLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) = self
-                    .polish_and_finalize_multi_rhs_complex(
+                let (stable_lanes, refined_lanes, fallback_lanes, _) = self
+                    .polish_and_finalize_multi_rhs_complex_range(
                         slots_re,
                         slots_im,
                         rhs_batch,
+                        0,
                         batch_size,
                         stride,
                         nrhs,
@@ -3044,11 +4455,12 @@ impl BatchedTapedLu {
                     &[]
                 };
 
-                let (stable_lanes, refined_lanes, fallback_lanes) = self
-                    .polish_and_finalize_multi_rhs_complex(
+                let (stable_lanes, refined_lanes, fallback_lanes, _) = self
+                    .polish_and_finalize_multi_rhs_complex_range(
                         slots_re,
                         slots_im,
                         rhs_batch,
+                        0,
                         batch_size,
                         stride,
                         nrhs,
@@ -3082,12 +4494,13 @@ impl BatchedTapedLu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn polish_and_finalize_multi_rhs_complex(
+    fn polish_and_finalize_multi_rhs_complex_range(
         &self,
         slots_re_orig: &[f64],
         slots_im_orig: &[f64],
         rhs_batch: &mut [Complex<f64>],
-        batch_size: usize,
+        lane_offset: usize,
+        chunk_len: usize,
         stride: usize,
         nrhs: usize,
         min_pivot: f64,
@@ -3095,7 +4508,7 @@ impl BatchedTapedLu {
         read_rhs: impl Fn(usize, usize, &mut [Complex<f64>]),
         read_lu: impl Fn(usize, &mut [f64], &mut [f64]),
         ok_lanes: &mut [bool],
-    ) -> (usize, usize, usize) {
+    ) -> (usize, usize, usize, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
@@ -3115,9 +4528,13 @@ impl BatchedTapedLu {
         let mut stable_lanes = 0usize;
         let mut refined_lanes = 0usize;
         let mut fallback_lanes = 0usize;
+        let mut max_berr = 0.0_f64;
 
-        for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            if status[lane] == 1 {
+        for (local, &st) in status.iter().enumerate().take(chunk_len) {
+            let lane = lane_offset + local;
+            let ok_slot = &mut ok_lanes[lane];
+
+            if st == 1 {
                 if nrhs == 0 {
                     *ok_slot = true;
                     stable_lanes += 1;
@@ -3128,6 +4545,7 @@ impl BatchedTapedLu {
                 let mut lu_loaded = false;
                 let mut lane_refined = false;
                 let mut lane_ok = true;
+                let mut lane_berr = 0.0_f64;
 
                 for col in 0..nrhs {
                     let col_b = &rhs_batch[lane * nr + col * n..lane * nr + (col + 1) * n];
@@ -3136,7 +4554,7 @@ impl BatchedTapedLu {
                     }
 
                     let z = &mut z_lane[col * n..(col + 1) * n];
-                    read_rhs(lane, col, z);
+                    read_rhs(local, col, z);
 
                     if !z.iter().all(Complex::is_finite) {
                         lane_ok = false;
@@ -3160,7 +4578,7 @@ impl BatchedTapedLu {
 
                     if berr > TAPED_IR_TARGET_BERR || rel_res > TAPED_IR_TARGET_REL {
                         if !lu_loaded {
-                            read_lu(lane, &mut lu_re, &mut lu_im);
+                            read_lu(local, &mut lu_re, &mut lu_im);
                             lu_loaded = true;
                         }
 
@@ -3236,6 +4654,10 @@ impl BatchedTapedLu {
                         lane_ok = false;
                         break;
                     }
+
+                    if berr > lane_berr {
+                        lane_berr = berr;
+                    }
                 }
 
                 if lane_ok {
@@ -3243,6 +4665,9 @@ impl BatchedTapedLu {
                     stable_lanes += 1;
                     if lane_refined {
                         refined_lanes += 1;
+                    }
+                    if lane_berr > max_berr {
+                        max_berr = lane_berr;
                     }
                     let dst_lane = &mut rhs_batch[lane * nr..(lane + 1) * nr];
                     for col in 0..nrhs {
@@ -3256,7 +4681,7 @@ impl BatchedTapedLu {
                 }
             }
 
-            let (cpu_ok, cpu_refined) = self.cpu_solve_lane_multi_rhs_complex(
+            let (cpu_ok, cpu_refined, cpu_berr) = self.cpu_solve_lane_multi_rhs_complex(
                 slots_re_orig,
                 slots_im_orig,
                 stride,
@@ -3282,10 +4707,13 @@ impl BatchedTapedLu {
                 if cpu_refined {
                     refined_lanes += 1;
                 }
+                if cpu_berr > max_berr {
+                    max_berr = cpu_berr;
+                }
             }
         }
 
-        (stable_lanes, refined_lanes, fallback_lanes)
+        (stable_lanes, refined_lanes, fallback_lanes, max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3307,7 +4735,7 @@ impl BatchedTapedLu {
         dx_im: &mut [f64],
         z_cand: &mut [Complex<f64>],
         r_cand: &mut [Complex<f64>],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let row_perm = self.tape.row_perm();
@@ -3324,15 +4752,16 @@ impl BatchedTapedLu {
             .factor_soa_complex(lu_re, lu_im, 1, 1, min_pivot, &mut fac_ok)
             .unwrap_or(0);
         if fac_cnt != 1 || !fac_ok[0] {
-            return (false, false);
+            return (false, false, 0.0);
         }
 
         if nrhs == 0 {
-            return (true, false);
+            return (true, false, 0.0);
         }
 
         let m_inf = self.taped_complex_norm_inf(slots_re_orig, slots_im_orig, stride, lane);
         let mut refined = false;
+        let mut lane_max_berr = 0.0_f64;
 
         for col in 0..nrhs {
             let col_b = &lane_rhs[col * n..(col + 1) * n];
@@ -3358,7 +4787,7 @@ impl BatchedTapedLu {
                 )
                 .unwrap_or(0);
             if solve_cnt != 1 || !solve_ok[0] {
-                return (false, false);
+                return (false, false, 0.0);
             }
 
             let z = &mut z_lane[col * n..(col + 1) * n];
@@ -3377,7 +4806,7 @@ impl BatchedTapedLu {
                 r_vec,
             );
             if !r_inf.is_finite() || !berr.is_finite() {
-                return (false, false);
+                return (false, false, 0.0);
             }
 
             if berr > TAPED_IR_TARGET_BERR || rel_res > TAPED_IR_TARGET_REL {
@@ -3440,6 +4869,10 @@ impl BatchedTapedLu {
                     }
                 }
             }
+
+            if berr > lane_max_berr {
+                lane_max_berr = berr;
+            }
         }
 
         for col in 0..nrhs {
@@ -3450,7 +4883,7 @@ impl BatchedTapedLu {
             }
         }
 
-        (true, refined)
+        (true, refined, lane_max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3464,7 +4897,7 @@ impl BatchedTapedLu {
         nrhs: usize,
         min_pivot: f64,
         ok_lanes: &mut [bool],
-    ) -> (usize, usize) {
+    ) -> (usize, usize, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
@@ -3481,9 +4914,10 @@ impl BatchedTapedLu {
 
         let mut stable = 0usize;
         let mut refined = 0usize;
+        let mut max_berr = 0.0_f64;
 
         for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            let (ok, lane_refined) = self.cpu_solve_lane_multi_rhs_complex(
+            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_complex(
                 slots_re_orig,
                 slots_im_orig,
                 stride,
@@ -3508,10 +4942,13 @@ impl BatchedTapedLu {
                 if lane_refined {
                     refined += 1;
                 }
+                if lane_berr > max_berr {
+                    max_berr = lane_berr;
+                }
             }
         }
 
-        (stable, refined)
+        (stable, refined, max_berr)
     }
 
     #[allow(clippy::too_many_arguments)]

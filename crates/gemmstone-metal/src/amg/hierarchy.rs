@@ -1,5 +1,8 @@
 //! Validated, zero-`unsafe` Unified-Memory GPU buffers and batched AMG V-cycle hierarchy.
-use crate::{MetalCoreKernels, ValidatedMetalAmgLevel, validate_csr_u32};
+use crate::{
+    MetalAmgAsyncBatch, MetalAmgSlot, MetalCoreKernels, SmoothParams, ValidatedMetalAmgLevel,
+    validate_csr_u32,
+};
 use cauldrun_metal::{MetalContext, MetalError, SharedMetalBuffer};
 use gemmstone_core::SolveError;
 
@@ -27,6 +30,10 @@ pub struct MetalAmgHierarchy {
     /// Per-level degree-2 Chebyshev smoother weights `(omega_0, omega_1)` calibrated to each
     /// level's estimated spectral radius `lambda_max(D^{-1} A)`.
     level_omegas: Vec<(f32, f32)>,
+    smooth_params_0: Vec<SmoothParams>,
+    smooth_params_1: Vec<SmoothParams>,
+    n_fine_u32: Vec<u32>,
+    n_coarse_u32: Vec<u32>,
     /// Unified-Memory RHS/X buffers for the CPU coarse cutoff level (`lvl == gpu_levels.len()`).
     coarse_rhs_buf: SharedMetalBuffer,
     coarse_x_buf: SharedMetalBuffer,
@@ -248,6 +255,28 @@ impl MetalAmgHierarchy {
         if gpu_levels.is_empty() {
             return Err(MetalError::Unavailable);
         }
+
+        let mut smooth_params_0 = Vec::with_capacity(gpu_levels.len());
+        let mut smooth_params_1 = Vec::with_capacity(gpu_levels.len());
+        let mut n_fine_u32 = Vec::with_capacity(gpu_levels.len());
+        let mut n_coarse_u32 = Vec::with_capacity(gpu_levels.len());
+        for (lvl, &(omega_0, omega_1)) in gpu_levels.iter().zip(level_omegas.iter()) {
+            smooth_params_0.push(SmoothParams {
+                n: lvl.n_fine() as u32,
+                omega: omega_0,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            smooth_params_1.push(SmoothParams {
+                n: lvl.n_fine() as u32,
+                omega: omega_1,
+                _pad0: 0,
+                _pad1: 0,
+            });
+            n_fine_u32.push(lvl.n_fine() as u32);
+            n_coarse_u32.push(lvl.n_coarse() as u32);
+        }
+
         let coarse_n = gpu_levels.last().unwrap().n_coarse();
         let coarse_rhs_buf = ctx.alloc_shared::<f32>(coarse_n.max(1))?;
         let coarse_x_buf = ctx.alloc_shared::<f32>(coarse_n.max(1))?;
@@ -256,10 +285,204 @@ impl MetalAmgHierarchy {
             kernels,
             gpu_levels,
             level_omegas,
+            smooth_params_0,
+            smooth_params_1,
+            n_fine_u32,
+            n_coarse_u32,
             coarse_rhs_buf,
             coarse_x_buf,
             coarse_n,
         })
+    }
+
+    /// Finest grid dimension `n` uploaded to the GPU hierarchy.
+    #[inline]
+    pub fn n_fine(&self) -> usize {
+        self.gpu_levels[0].n_fine()
+    }
+
+    /// Allocate a disjoint Unified-Memory V-cycle scratch slot for double-buffered ping-pong
+    /// asynchronous [`cauldrun_metal::MetalFlight`] execution against this immutable hierarchy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError`] if Unified-Memory shared buffer allocation fails.
+    pub fn alloc_slot(&self) -> Result<MetalAmgSlot, MetalError> {
+        MetalAmgSlot::allocate(self.ctx, &self.gpu_levels)
+    }
+
+    /// Prepare an asynchronous downward V-cycle pass writing exclusively into `slot`.
+    ///
+    /// Call [`MetalAmgAsyncBatch::dispatch_async`] on the returned batch to launch the GPU
+    /// [`cauldrun_metal::MetalFlight`] without blocking CPU execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `slot` dimensions do not match this hierarchy.
+    pub fn prepare_downward_async<'a>(
+        &'a self,
+        slot: &'a mut MetalAmgSlot,
+    ) -> Result<MetalAmgAsyncBatch<'a>, MetalError> {
+        self.kernels.prepare_amg_downward_vcycle_async(
+            self.ctx,
+            &self.gpu_levels,
+            slot,
+            &self.smooth_params_0,
+            &self.smooth_params_1,
+            &self.n_fine_u32,
+            &self.n_coarse_u32,
+        )
+    }
+
+    /// Prepare an asynchronous upward V-cycle pass writing exclusively into `slot`.
+    ///
+    /// Call [`MetalAmgAsyncBatch::dispatch_async`] on the returned batch to launch the GPU
+    /// [`cauldrun_metal::MetalFlight`] without blocking CPU execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `slot` dimensions do not match this hierarchy.
+    pub fn prepare_upward_async<'a>(
+        &'a self,
+        slot: &'a mut MetalAmgSlot,
+    ) -> Result<MetalAmgAsyncBatch<'a>, MetalError> {
+        self.kernels.prepare_amg_upward_vcycle_async(
+            self.ctx,
+            &self.gpu_levels,
+            slot,
+            &self.smooth_params_0,
+            &self.smooth_params_1,
+            &self.n_fine_u32,
+        )
+    }
+
+    /// Apply `nrhs` AMG V-cycles across contiguous `rhs_batch` (`nrhs * n_fine`) into `z_batch`
+    /// using double-buffered ping-pong [`cauldrun_metal::MetalFlight`] submissions, overlapping
+    /// GPU downward/upward passes on slot `k + 1` with CPU coarse solves on slot `k`.
+    ///
+    /// Returns `Ok(Ok((gpu_flights_submitted, overlapped_flights)))` on success, or
+    /// `Ok(Err(solve_err))` if `solve_coarse` returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetalError::InvalidArgument`] if `rhs_batch` or `z_batch` does not match
+    /// `nrhs * n_fine`, or [`MetalError`] if slot allocation or GPU command execution fails.
+    pub fn apply_batch_pipelined(
+        &self,
+        rhs_batch: &[f32],
+        z_batch: &mut [f32],
+        nrhs: usize,
+        mut solve_coarse: impl FnMut(usize, &[f32], &mut [f32]) -> Result<(), SolveError>,
+    ) -> Result<Result<(usize, usize), SolveError>, MetalError> {
+        let n0 = self.n_fine();
+        let expected = nrhs.checked_mul(n0).ok_or_else(invalid_hierarchy_buffer)?;
+        if rhs_batch.len() != expected || z_batch.len() != expected {
+            return Err(MetalError::InvalidArgument {
+                message: format!(
+                    "AMG batch vector length mismatch: expected {expected}, got rhs={}, z={}",
+                    rhs_batch.len(),
+                    z_batch.len()
+                ),
+            });
+        }
+
+        if nrhs == 0 {
+            return Ok(Ok((0, 0)));
+        }
+
+        let num_g = self.gpu_levels.len();
+        let mut slot0 = self.alloc_slot()?;
+        let mut slot1 = self.alloc_slot()?;
+
+        let mut gpu_flights_submitted = 0usize;
+        let mut overlapped_flights = 0usize;
+
+        let mut idx = 0usize;
+        while idx + 1 < nrhs {
+            slot0.write_rhs(&rhs_batch[idx * n0..(idx + 1) * n0])?;
+            slot1.write_rhs(&rhs_batch[(idx + 1) * n0..(idx + 2) * n0])?;
+
+            let mut down0_batch = self.prepare_downward_async(&mut slot0)?;
+            let down0 = down0_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+
+            let mut down1_batch = self.prepare_downward_async(&mut slot1)?;
+            let down1 = down1_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+
+            down0.wait()?;
+            drop(down0_batch);
+
+            // Solve coarse grid for `idx` on CPU while `down1` executes on GPU.
+            let coarse0_res = {
+                let (coarse_rhs, coarse_x) = slot0.coarse_slices_mut();
+                solve_coarse(num_g, coarse_rhs, coarse_x)
+            };
+            if let Err(err) = coarse0_res {
+                return Ok(Err(err));
+            }
+            overlapped_flights += 1;
+
+            let mut up0_batch = self.prepare_upward_async(&mut slot0)?;
+            let up0 = up0_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+
+            down1.wait()?;
+            drop(down1_batch);
+
+            // Solve coarse grid for `idx + 1` on CPU while `up0` executes on GPU.
+            let coarse1_res = {
+                let (coarse_rhs, coarse_x) = slot1.coarse_slices_mut();
+                solve_coarse(num_g, coarse_rhs, coarse_x)
+            };
+            if let Err(err) = coarse1_res {
+                return Ok(Err(err));
+            }
+            overlapped_flights += 1;
+
+            let mut up1_batch = self.prepare_upward_async(&mut slot1)?;
+            let up1 = up1_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+
+            up0.wait()?;
+            drop(up0_batch);
+            slot0.read_x(&mut z_batch[idx * n0..(idx + 1) * n0])?;
+            overlapped_flights += 1;
+
+            up1.wait()?;
+            drop(up1_batch);
+            slot1.read_x(&mut z_batch[(idx + 1) * n0..(idx + 2) * n0])?;
+
+            idx += 2;
+        }
+
+        if idx < nrhs {
+            slot0.write_rhs(&rhs_batch[idx * n0..(idx + 1) * n0])?;
+
+            let mut down0_batch = self.prepare_downward_async(&mut slot0)?;
+            let down0 = down0_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+            down0.wait()?;
+            drop(down0_batch);
+
+            let coarse_res = {
+                let (coarse_rhs, coarse_x) = slot0.coarse_slices_mut();
+                solve_coarse(num_g, coarse_rhs, coarse_x)
+            };
+            if let Err(err) = coarse_res {
+                return Ok(Err(err));
+            }
+
+            let mut up0_batch = self.prepare_upward_async(&mut slot0)?;
+            let up0 = up0_batch.dispatch_async()?;
+            gpu_flights_submitted += 1;
+            up0.wait()?;
+            drop(up0_batch);
+
+            slot0.read_x(&mut z_batch[idx * n0..(idx + 1) * n0])?;
+        }
+
+        Ok(Ok((gpu_flights_submitted, overlapped_flights)))
     }
 
     /// Execute a V-cycle, lending only the disjoint coarse vectors to the CPU solver.

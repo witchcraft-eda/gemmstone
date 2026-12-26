@@ -67,6 +67,8 @@ pub mod lq;
 pub mod lu;
 pub mod matfun;
 #[cfg(feature = "mixed-lu")]
+pub mod mixed_cholesky;
+#[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
 mod owned;
 pub mod qr;
@@ -111,9 +113,14 @@ pub use matfun::{
     signm_into, signm_scratch_req, sqrtm, sqrtm_into, sqrtm_scratch_req,
 };
 #[cfg(feature = "mixed-lu")]
+pub use mixed_cholesky::{
+    MixedCholesky, MixedCholeskyMode, MixedCholeskyOptions, MixedCholeskyRef, MixedCholeskyReport,
+    MixedCholeskyWorkspace,
+};
+#[cfg(feature = "mixed-lu")]
 pub use mixed_lu::{
-    MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedPrecisionScalar, MixedSolveMode,
-    MixedSolveReport,
+    MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace,
+    MixedPrecisionScalar, MixedSolveMode, MixedSolveReport,
 };
 pub use qr::{Qr, QrRef, QrWorkspace, solve_least_squares_raw};
 pub use qz::{

@@ -1,27 +1,76 @@
-//! Ruiz-equilibrated mixed-precision dense LU solver (`FP64`-outer / `FP32`-inner).
+//! Ruiz-equilibrated mixed-precision dense LU solver (`FP64`-outer / `FP32`・`FP16`・`BF16`-inner).
 //!
-//! Solves `A * x = b` for `f64` and `Complex<f64>` by:
+//! Solves `A * x = b` for `f64` and `Complex<f64>` using Carson–Higham 3-precision GMRES-IR:
 //! 1. Multi-pass damped (`sqrt`) Ruiz row/column equilibration `A_hat = D_r^{-1} A D_c^{-1}` via
-//!    [`Equilibration`] in full `FP64` so extreme MNA dynamic range (`1e-12 .. 1e2`) maps safely
-//!    into `[-1, 1]` without `fp32` underflow.
-//! 2. Demoting `A_hat -> A_32` (`f32` / `Complex<f32>`) and factoring via `SME2 f32` [`Lu`].
-//! 3. Performing `FP64` iterative refinement (up to `4` steps) with `ProductAccumulator` backward error.
-//! 4. Automatically escalating to `FP64` right-preconditioned Flexible GMRES (`GMRES-IR`, up to `8`
-//!    steps via [`FlexibleArnoldiCycle`]) for high-condition-number matrices (`kappa ~ 1e6..1e10`),
-//!    and falling back transparently to full `FP64` [`Lu`] if `fp32` cannot reach `<= 64 * n * f64::EPSILON`.
+//!    [`Equilibration`] in full `FP64` so extreme dynamic range (`1e-12 .. 1e2`) maps safely into
+//!    `[-1, 1]` without low-precision underflow.
+//! 2. Optional global safe scaling `theta` (Higham–Pranesh–Zounon 2019) and blocked factorization
+//!    in the configured [`MixedFactorPrecision`]:
+//!    - [`MixedFactorPrecision::Fp32`]: full `SME2 f32` [`Lu`].
+//!    - [`MixedFactorPrecision::Fp16`] / [`MixedFactorPrecision::Bf16`]: blocked LU with `FP32`
+//!      pivoted panels and trailing Schur updates `A_22 -= L_21 U_12` offloaded to
+//!      [`gemmstone_kernels::gemm_lowprec_to_f32`] (live Apple Silicon SME2 `FMOPA`/`BFMOPA`).
+//! 3. `FP64` iterative refinement with compensated [`ProductAccumulator`] residuals, escalating
+//!    automatically to `FP64` right-preconditioned Flexible GMRES (`GMRES-IR` via
+//!    [`FlexibleArnoldiCycle`]), and falling back transparently to full `FP64` [`Lu`] if extreme
+//!    conditioning prevents certifying `backward_error <= 64 * n * f64::EPSILON`.
 use crate::equilibrate::{Equilibration, RUIZ_MAX_SWEEPS};
-use crate::error::{ConjTrans, SolveError};
+use crate::error::{ConjTrans, Diag, OpSide, Side, SolveError};
 use crate::lu::Lu;
 use crate::mat::Mat;
 use crate::refine::componentwise_backward_error;
+use crate::trsm::{trsm, trsm_scratch_req};
 use alloc::vec::Vec;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::scaled::ProductAccumulator;
 use gemmstone_core::{
-    Complex, Executor, KernelScalar, LANE_ALIGN, MatrixView, MemStack, StackReq, VectorView,
-    VectorViewMut, Zero,
+    Complex, Executor, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq,
+    VectorView, VectorViewMut, Zero,
+};
+use gemmstone_kernels::{
+    Accum, LowPrecFormat, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
+    f64_to_bf16_bits, f64_to_f16_bits, gemm_lowprec_to_f32,
 };
 use gemmstone_krylov::cycle::FlexibleArnoldiCycle;
+
+const LOWPREC_TILE: usize = 128;
+const FP16_MAX: f64 = 65_504.0;
+const FP16_SAFE_THETA_MAX: f64 = 0.1 * FP16_MAX;
+const DEFAULT_SCRATCH_FGMRES_STEPS: usize = 24;
+
+/// Inner factorization precision for mixed-precision dense solvers ([`MixedLu`] and
+/// [`crate::MixedCholesky`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MixedFactorPrecision {
+    /// IEEE-754 single precision (`binary32`, unit roundoff `2^-24`).
+    #[default]
+    Fp32,
+    /// IEEE-754 half precision (`binary16`, unit roundoff `2^-11`).
+    Fp16,
+    /// Brain floating-point (`bfloat16`, unit roundoff `2^-8`).
+    Bf16,
+}
+
+impl MixedFactorPrecision {
+    #[inline]
+    pub(crate) const fn lowprec_format(self) -> Option<LowPrecFormat> {
+        match self {
+            Self::Fp32 => None,
+            Self::Fp16 => Some(LowPrecFormat::Fp16),
+            Self::Bf16 => Some(LowPrecFormat::Bf16),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn unit_roundoff(self) -> f64 {
+        match self {
+            Self::Fp32 => 5.960_464_477_539_063e-8, // 2^-24
+            Self::Fp16 => 4.882_812_5e-4,           // 2^-11
+            Self::Bf16 => 3.906_25e-3,              // 2^-8
+        }
+    }
+}
 
 /// Which numerical path completed a [`MixedLu`] solve.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -31,21 +80,54 @@ pub enum MixedSolveMode {
     Fp32IterativeRefinement,
     /// Equilibrated `FP32` factor + `FP64` right-preconditioned `FGMRES` (`GMRES-IR`) converged.
     Fp32FgmresIr,
-    /// Matrix was small (`< AccelPolicy` cutoff) or ill-conditioned beyond `fp32`; solved in `FP64`.
+    /// Equilibrated `FP16` factor + `FP64` iterative refinement reached full `FP64` accuracy.
+    Fp16IterativeRefinement,
+    /// Equilibrated `FP16` factor + `FP64` right-preconditioned `FGMRES` (`GMRES-IR`) converged.
+    Fp16FgmresIr,
+    /// Equilibrated `BF16` factor + `FP64` iterative refinement reached full `FP64` accuracy.
+    Bf16IterativeRefinement,
+    /// Equilibrated `BF16` factor + `FP64` right-preconditioned `FGMRES` (`GMRES-IR`) converged.
+    Bf16FgmresIr,
+    /// Matrix was small (`< AccelPolicy` cutoff) or ill-conditioned beyond the factor precision;
+    /// solved in `FP64`.
     Fp64Direct,
 }
 
-/// Configuration for [`MixedLu::solve_equilibrated_with_options`].
+impl MixedSolveMode {
+    #[inline]
+    const fn for_ir(precision: MixedFactorPrecision) -> Self {
+        match precision {
+            MixedFactorPrecision::Fp32 => Self::Fp32IterativeRefinement,
+            MixedFactorPrecision::Fp16 => Self::Fp16IterativeRefinement,
+            MixedFactorPrecision::Bf16 => Self::Bf16IterativeRefinement,
+        }
+    }
+
+    #[inline]
+    const fn for_fgmres(precision: MixedFactorPrecision) -> Self {
+        match precision {
+            MixedFactorPrecision::Fp32 => Self::Fp32FgmresIr,
+            MixedFactorPrecision::Fp16 => Self::Fp16FgmresIr,
+            MixedFactorPrecision::Bf16 => Self::Bf16FgmresIr,
+        }
+    }
+}
+
+/// Configuration for [`MixedLu::factor_with_options`] and
+/// [`MixedLu::solve_equilibrated_with_options`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MixedLuOptions {
+    /// Precision used for the inner LU factorization (`Fp32` by default, or `Fp16`/`Bf16`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub factor_precision: MixedFactorPrecision,
     /// Maximum multi-pass Ruiz equilibration sweeps (typically `4–6`).
     pub ruiz_sweeps: usize,
     /// Maximum classic `FP64` iterative refinement steps before escalating to `GMRES-IR`.
     pub max_ir_steps: usize,
     /// Maximum right-preconditioned `FGMRES` steps (`GMRES-IR`) before `FP64` fallback.
     pub max_fgmres_steps: usize,
-    /// When `true`, bypass `AccelPolicy` minimum-dimension cutoffs and always run the `FP32` path
+    /// When `true`, bypass `AccelPolicy` minimum-dimension cutoffs and always run the mixed path
     /// (useful for testing and benchmarking small matrices).
     pub force_mixed: bool,
     /// Override the componentwise backward-error limit (default `64 * n * f64::EPSILON`).
@@ -56,6 +138,7 @@ pub struct MixedLuOptions {
 impl Default for MixedLuOptions {
     fn default() -> Self {
         Self {
+            factor_precision: MixedFactorPrecision::Fp32,
             ruiz_sweeps: 5,
             max_ir_steps: 4,
             max_fgmres_steps: 8,
@@ -66,6 +149,56 @@ impl Default for MixedLuOptions {
 }
 
 impl MixedLuOptions {
+    /// Select the inner factorization precision (`Fp32`, `Fp16`, or `Bf16`).
+    ///
+    /// When selecting `Fp16` or `Bf16` while `max_fgmres_steps` is at the `Fp32` default (`8`),
+    /// this increases `max_fgmres_steps` to `24` so Carson–Higham 3-precision GMRES-IR has
+    /// sufficient Krylov steps on moderately conditioned systems.
+    #[inline]
+    pub const fn factor_precision(mut self, precision: MixedFactorPrecision) -> Self {
+        if !matches!(precision, MixedFactorPrecision::Fp32) && self.max_fgmres_steps == 8 {
+            self.max_fgmres_steps = 24;
+        }
+
+        self.factor_precision = precision;
+        self
+    }
+
+    /// Set the maximum number of Ruiz equilibration sweeps.
+    #[inline]
+    pub const fn ruiz_sweeps(mut self, sweeps: usize) -> Self {
+        self.ruiz_sweeps = sweeps;
+        self
+    }
+
+    /// Set the maximum number of classical iterative refinement steps.
+    #[inline]
+    pub const fn max_ir_steps(mut self, steps: usize) -> Self {
+        self.max_ir_steps = steps;
+        self
+    }
+
+    /// Set the maximum number of right-preconditioned FGMRES (`GMRES-IR`) steps.
+    #[inline]
+    pub const fn max_fgmres_steps(mut self, steps: usize) -> Self {
+        self.max_fgmres_steps = steps;
+        self
+    }
+
+    /// Force the mixed-precision path even below automatic dimension thresholds.
+    #[inline]
+    pub const fn force_mixed(mut self, force: bool) -> Self {
+        self.force_mixed = force;
+        self
+    }
+
+    /// Override the componentwise backward-error stopping tolerance.
+    #[inline]
+    pub const fn backward_tol(mut self, tol: f64) -> Self {
+        self.backward_tol = Some(tol);
+        self
+    }
+
     fn validate_solve(&self, n: usize, rhs_len: usize, sol_len: usize) -> Result<f64, SolveError> {
         for len in [rhs_len, sol_len] {
             if len != n {
@@ -75,6 +208,7 @@ impl MixedLuOptions {
                 });
             }
         }
+
         if let Some(tol) = self.backward_tol
             && (!tol.is_finite() || tol < 0.0)
         {
@@ -83,6 +217,7 @@ impl MixedLuOptions {
                 requirement: "finite and nonnegative",
             });
         }
+
         Ok(self.backward_tol.unwrap_or(64.0 * n as f64 * f64::EPSILON))
     }
 }
@@ -159,6 +294,429 @@ impl MixedPrecisionScalar for Complex<f64> {
     }
 }
 
+#[inline]
+pub(crate) const fn lowprec_block_size(n: usize) -> usize {
+    if n >= 256 { 64 } else { 32 }
+}
+
+#[inline]
+pub(crate) const fn encode_f32_lowprec(v: f32, format: LowPrecFormat) -> u16 {
+    match format {
+        LowPrecFormat::Fp16 => f32_to_f16_bits(v),
+        LowPrecFormat::Bf16 => f32_to_bf16_bits(v),
+    }
+}
+
+#[inline]
+pub(crate) const fn decode_lowprec_f32(bits: u16, format: LowPrecFormat) -> f32 {
+    match format {
+        LowPrecFormat::Fp16 => f16_bits_to_f32(bits),
+        LowPrecFormat::Bf16 => bf16_bits_to_f32(bits),
+    }
+}
+
+#[inline]
+pub(crate) const fn encode_f64_lowprec(v: f64, format: LowPrecFormat) -> u16 {
+    match format {
+        LowPrecFormat::Fp16 => f64_to_f16_bits(v),
+        LowPrecFormat::Bf16 => f64_to_bf16_bits(v),
+    }
+}
+
+#[inline]
+pub(crate) fn demote_scaled_lowprec<T: MixedPrecisionScalar>(
+    v: T,
+    scale: f64,
+    format: LowPrecFormat,
+) -> Result<T::Inner, SolveError> {
+    let re_bits = encode_f64_lowprec(v.real() * scale, format);
+    let re_q = decode_lowprec_f32(re_bits, format);
+
+    if !re_q.is_finite() {
+        return Err(SolveError::OutOfRange);
+    }
+
+    if T::IS_REAL {
+        Ok(T::Inner::from_real(re_q))
+    } else {
+        let im_bits = encode_f64_lowprec(v.imag() * scale, format);
+        let im_q = decode_lowprec_f32(im_bits, format);
+
+        if !im_q.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+
+        Ok(T::Inner::from_real_imag(re_q, im_q))
+    }
+}
+
+fn lowprec_lu_factor_scratch_req<T: MixedPrecisionScalar>(
+    n: usize,
+    exec: Executor<'_>,
+) -> StackReq {
+    let nb = lowprec_block_size(n);
+
+    if n <= nb {
+        return StackReq::EMPTY;
+    }
+
+    let rem = n - nb;
+    let pivots_req = StackReq::new::<usize>(nb);
+    let trsm_req = trsm_scratch_req::<T::Inner>(OpSide::Left, nb, rem, exec);
+    let tile = rem.min(LOWPREC_TILE);
+    let panel_elems = rem.saturating_mul(nb);
+    let tile_elems = tile.saturating_mul(tile);
+
+    let gemm_req = if T::IS_REAL {
+        StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
+            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
+    } else {
+        StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
+            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
+            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
+    };
+
+    pivots_req.and(trsm_req.or(gemm_req))
+}
+
+/// Unblocked partial-pivoting LU panel factorization in `FP32` for `panel` (`m × kb`, `m >= kb`).
+fn lowprec_lu_panel_fp32<S: KernelScalar<Real = f32>>(
+    mut panel: MatrixViewMut<'_, S>,
+    row_perm: &mut [usize],
+    mut local_pivs: Option<&mut [usize]>,
+) -> Result<(), SolveError> {
+    let (m, kb) = panel.shape();
+
+    for j in 0..kb {
+        let mut piv_row = j;
+        let mut piv_abs = 0.0_f32;
+
+        for r in j..m {
+            let v = panel[(r, j)];
+
+            if !v.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+
+            let a = v.abs();
+
+            if a > piv_abs {
+                piv_abs = a;
+                piv_row = r;
+            }
+        }
+
+        if piv_abs == 0.0_f32 {
+            return Err(SolveError::singular(j));
+        }
+
+        if let Some(pivs) = local_pivs.as_deref_mut() {
+            pivs[j] = piv_row;
+        }
+
+        if piv_row != j {
+            row_perm.swap(j, piv_row);
+
+            for c in 0..kb {
+                let tmp = panel[(j, c)];
+                panel[(j, c)] = panel[(piv_row, c)];
+                panel[(piv_row, c)] = tmp;
+            }
+        }
+
+        let diag = panel[(j, j)];
+
+        for r in (j + 1)..m {
+            let mult = KernelScalar::div_fast(panel[(r, j)], diag);
+
+            if !mult.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+
+            panel[(r, j)] = mult;
+        }
+
+        for c in (j + 1)..kb {
+            let u_jc = panel[(j, c)];
+
+            if u_jc == S::ZERO {
+                continue;
+            }
+
+            for r in (j + 1)..m {
+                let updated = Arithmetic::mul_add(-panel[(r, j)], u_jc, panel[(r, c)]);
+
+                if !updated.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                panel[(r, c)] = updated;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Quantize `l21` (`rem × kb`) and `u12` (`kb × rem`) into `format` bits (writing quantized
+/// values back into `l21`/`u12` for factor consistency) and execute `a22 -= l21 * u12` via
+/// [`gemm_lowprec_to_f32`] (live Apple Silicon SME2 `FMOPA`/`BFMOPA`).
+fn lowprec_lu_schur_update<T: MixedPrecisionScalar>(
+    format: LowPrecFormat,
+    mut l21: MatrixViewMut<'_, T::Inner>,
+    mut u12: MatrixViewMut<'_, T::Inner>,
+    mut a22: MatrixViewMut<'_, T::Inner>,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let (rem, kb) = l21.shape();
+    let tile = rem.min(LOWPREC_TILE);
+
+    if T::IS_REAL {
+        let (mut l_bits, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+        let (mut u_bits, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+        let (mut c_tile, _) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
+
+        for i in 0..rem {
+            for k in 0..kb {
+                let bits = encode_f32_lowprec(l21[(i, k)].real(), format);
+                let q = decode_lowprec_f32(bits, format);
+
+                if !q.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                l_bits[i * kb + k] = bits;
+                l21[(i, k)] = T::Inner::from_real(q);
+            }
+        }
+
+        for k in 0..kb {
+            for j in 0..rem {
+                let bits = encode_f32_lowprec(u12[(k, j)].real(), format);
+                let q = decode_lowprec_f32(bits, format);
+
+                if !q.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                u_bits[k * rem + j] = bits;
+                u12[(k, j)] = T::Inner::from_real(q);
+            }
+        }
+
+        let l_view = MatrixView::from_row_major(&l_bits, rem, kb)?;
+        let u_view = MatrixView::from_row_major(&u_bits, kb, rem)?;
+
+        for bi in (0..rem).step_by(tile) {
+            let bm = tile.min(rem - bi);
+            let l_sub = l_view.slice(bi..bi + bm, 0..kb)?;
+
+            for bj in (0..rem).step_by(tile) {
+                let bn = tile.min(rem - bj);
+                let u_sub = u_view.slice(0..kb, bj..bj + bn)?;
+                let c_view = MatrixViewMut::from_row_major(&mut c_tile[..bm * bn], bm, bn)?;
+
+                gemm_lowprec_to_f32(format, l_sub, u_sub, c_view, Accum::Replace, -1.0_f32, exec)?;
+
+                for i in 0..bm {
+                    for j in 0..bn {
+                        let updated =
+                            a22[(bi + i, bj + j)] + T::Inner::from_real(c_tile[i * bn + j]);
+
+                        if !updated.is_finite() {
+                            return Err(SolveError::OutOfRange);
+                        }
+
+                        a22[(bi + i, bj + j)] = updated;
+                    }
+                }
+            }
+        }
+    } else {
+        let (mut l_re, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+        let (mut l_im, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+        let (mut u_re, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+        let (mut u_im, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+        let (mut c_re, stack) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
+        let (mut c_im, _) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
+
+        for i in 0..rem {
+            for k in 0..kb {
+                let v = l21[(i, k)];
+                let rb = encode_f32_lowprec(v.real(), format);
+                let ib = encode_f32_lowprec(v.imag(), format);
+                let rq = decode_lowprec_f32(rb, format);
+                let iq = decode_lowprec_f32(ib, format);
+
+                if !rq.is_finite() || !iq.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                l_re[i * kb + k] = rb;
+                l_im[i * kb + k] = ib;
+                l21[(i, k)] = T::Inner::from_real_imag(rq, iq);
+            }
+        }
+
+        for k in 0..kb {
+            for j in 0..rem {
+                let v = u12[(k, j)];
+                let rb = encode_f32_lowprec(v.real(), format);
+                let ib = encode_f32_lowprec(v.imag(), format);
+                let rq = decode_lowprec_f32(rb, format);
+                let iq = decode_lowprec_f32(ib, format);
+
+                if !rq.is_finite() || !iq.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                u_re[k * rem + j] = rb;
+                u_im[k * rem + j] = ib;
+                u12[(k, j)] = T::Inner::from_real_imag(rq, iq);
+            }
+        }
+
+        let lr_view = MatrixView::from_row_major(&l_re, rem, kb)?;
+        let li_view = MatrixView::from_row_major(&l_im, rem, kb)?;
+        let ur_view = MatrixView::from_row_major(&u_re, kb, rem)?;
+        let ui_view = MatrixView::from_row_major(&u_im, kb, rem)?;
+
+        for bi in (0..rem).step_by(tile) {
+            let bm = tile.min(rem - bi);
+            let lr_sub = lr_view.slice(bi..bi + bm, 0..kb)?;
+            let li_sub = li_view.slice(bi..bi + bm, 0..kb)?;
+
+            for bj in (0..rem).step_by(tile) {
+                let bn = tile.min(rem - bj);
+                let ur_sub = ur_view.slice(0..kb, bj..bj + bn)?;
+                let ui_sub = ui_view.slice(0..kb, bj..bj + bn)?;
+
+                // C_re = -(L_re * U_re - L_im * U_im)
+                let mut cr = MatrixViewMut::from_row_major(&mut c_re[..bm * bn], bm, bn)?;
+                gemm_lowprec_to_f32(
+                    format,
+                    lr_sub,
+                    ur_sub,
+                    cr.reborrow(),
+                    Accum::Replace,
+                    -1.0_f32,
+                    exec,
+                )?;
+                gemm_lowprec_to_f32(format, li_sub, ui_sub, cr, Accum::Add, 1.0_f32, exec)?;
+
+                // C_im = -(L_re * U_im + L_im * U_re)
+                let mut ci = MatrixViewMut::from_row_major(&mut c_im[..bm * bn], bm, bn)?;
+                gemm_lowprec_to_f32(
+                    format,
+                    lr_sub,
+                    ui_sub,
+                    ci.reborrow(),
+                    Accum::Replace,
+                    -1.0_f32,
+                    exec,
+                )?;
+                gemm_lowprec_to_f32(format, li_sub, ur_sub, ci, Accum::Add, -1.0_f32, exec)?;
+
+                for i in 0..bm {
+                    for j in 0..bn {
+                        let delta = T::Inner::from_real_imag(c_re[i * bn + j], c_im[i * bn + j]);
+                        let updated = a22[(bi + i, bj + j)] + delta;
+
+                        if !updated.is_finite() {
+                            return Err(SolveError::OutOfRange);
+                        }
+
+                        a22[(bi + i, bj + j)] = updated;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Higham–Pranesh–Zounon (2019) blocked low-precision LU factorization using `FP32` panels and
+/// `FP16`/`BF16` SME2-accelerated Schur complement updates.
+fn factor_lowprec_lu_blocked<T: MixedPrecisionScalar>(
+    format: LowPrecFormat,
+    mut mat: MatrixViewMut<'_, T::Inner>,
+    row_perm: &mut [usize],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let n = mat.nrows();
+
+    if n == 0 {
+        return Ok(());
+    }
+
+    let nb = lowprec_block_size(n);
+
+    if n <= nb {
+        return lowprec_lu_panel_fp32(mat, row_perm, None);
+    }
+
+    let (mut panel_pivs, stack) = stack.make_with::<usize>(nb, |_| 0);
+
+    for step in (0..n).step_by(nb) {
+        exec.check_cancelled()?;
+        let kb = nb.min(n - step);
+
+        // 1. Panel factorization A[step..n, step..step+kb] in FP32 with partial pivoting.
+        {
+            let panel = mat.slice_mut(step..n, step..step + kb)?;
+            lowprec_lu_panel_fp32(panel, &mut row_perm[step..n], Some(&mut panel_pivs[..kb]))
+                .map_err(|e| e.map_pivot(|j| step + j))?;
+        }
+
+        // 2. Apply panel row swaps to left columns `0..step` and trailing columns `step+kb..n`.
+        for c in (0..step).chain((step + kb)..n) {
+            for (j, &piv_rel) in panel_pivs[..kb].iter().enumerate() {
+                if piv_rel != j {
+                    let r1 = step + j;
+                    let r2 = step + piv_rel;
+                    let tmp = mat[(r1, c)];
+                    mat[(r1, c)] = mat[(r2, c)];
+                    mat[(r2, c)] = tmp;
+                }
+            }
+        }
+
+        // 3. Solve L_11 * U_12 = A_12 and update trailing Schur complement A_22 -= L_21 * U_12.
+        if step + kb < n {
+            let (_, mut active) = mat.reborrow().split_at_rows(step)?;
+            let (mut top_strip, mut bot_strip) = active.reborrow().split_at_rows(kb)?;
+            let (_, mut top_cols) = top_strip.reborrow().split_at_columns(step)?;
+            let (l11_mut, mut u12) = top_cols.reborrow().split_at_columns(kb)?;
+            let l11 = l11_mut.as_view();
+
+            let (_, mut bot_cols) = bot_strip.reborrow().split_at_columns(step)?;
+            let (l21, a22) = bot_cols.reborrow().split_at_columns(kb)?;
+
+            trsm(
+                OpSide::Left,
+                Side::Lower,
+                Diag::Unit,
+                ConjTrans::NoTrans,
+                l11,
+                u12.reborrow(),
+                exec,
+                stack,
+            )?;
+
+            lowprec_lu_schur_update::<T>(format, l21, u12, a22, exec, stack)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Equilibrate `a` via shared damped `sqrt`-Ruiz [`Equilibration`] into `work64` and demote to `a32`.
 fn equilibrate_and_demote_into<T: MixedPrecisionScalar>(
     a: MatrixView<'_, T>,
@@ -170,9 +728,11 @@ fn equilibrate_and_demote_into<T: MixedPrecisionScalar>(
     col_nz: &mut Vec<bool>,
 ) -> Result<bool, SolveError> {
     let (n, ncols) = a.shape();
+
     if n != ncols {
         return Err(SolveError::NonSquare);
     }
+
     if n == 0 {
         eq.row_scales.clear();
         eq.col_scales.clear();
@@ -196,28 +756,34 @@ fn equilibrate_and_demote_into<T: MixedPrecisionScalar>(
         for j in 0..n {
             let orig = work64[(i, j)];
             let dem = orig.demote();
+
             if !dem.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
+
             if orig != T::ZERO && dem == T::Inner::ZERO {
                 had_underflow = true;
             }
+
             if dem != T::Inner::ZERO {
                 row_nz[i] = true;
                 col_nz[j] = true;
             }
+
             a32[(i, j)] = dem;
         }
     }
+
     if had_underflow && (row_nz.iter().any(|&nz| !nz) || col_nz.iter().any(|&nz| !nz)) {
         return Err(SolveError::OutOfRange);
     }
+
     Ok(had_underflow)
 }
 
 /// Accumulate `- (a * x) / dr` into `acc` without intermediate overflow or underflow.
 #[inline]
-fn sub_scaled_row_product<T: MixedPrecisionScalar>(
+pub(crate) fn sub_scaled_row_product<T: MixedPrecisionScalar>(
     acc: &mut ProductAccumulator<T>,
     aij: T,
     xj: T,
@@ -226,17 +792,22 @@ fn sub_scaled_row_product<T: MixedPrecisionScalar>(
     if aij == T::ZERO || xj == T::ZERO {
         return;
     }
+
     let dr_t = T::from_real(dr);
     let a_dr = KernelScalar::div_fast(aij, dr_t);
+
     if a_dr.is_finite() && a_dr.abs() >= f64::MIN_POSITIVE {
         acc.sub_product(a_dr, xj);
         return;
     }
+
     let x_dr = KernelScalar::div_fast(xj, dr_t);
+
     if x_dr.is_finite() && x_dr.abs() >= f64::MIN_POSITIVE {
         acc.sub_product(aij, x_dr);
         return;
     }
+
     let s = T::from_real(gemmstone_core::Elementary::sqrt(dr));
     acc.sub_product(
         KernelScalar::div_fast(aij, s),
@@ -246,7 +817,7 @@ fn sub_scaled_row_product<T: MixedPrecisionScalar>(
 
 /// Accumulate `+ (a * x) / dr` into `acc` without intermediate overflow or underflow.
 #[inline]
-fn add_scaled_row_product<T: MixedPrecisionScalar>(
+pub(crate) fn add_scaled_row_product<T: MixedPrecisionScalar>(
     acc: &mut ProductAccumulator<T>,
     aij: T,
     xj: T,
@@ -255,17 +826,22 @@ fn add_scaled_row_product<T: MixedPrecisionScalar>(
     if aij == T::ZERO || xj == T::ZERO {
         return;
     }
+
     let dr_t = T::from_real(dr);
     let a_dr = KernelScalar::div_fast(aij, dr_t);
+
     if a_dr.is_finite() && a_dr.abs() >= f64::MIN_POSITIVE {
         acc.add_product(a_dr, xj);
         return;
     }
+
     let x_dr = KernelScalar::div_fast(xj, dr_t);
+
     if x_dr.is_finite() && x_dr.abs() >= f64::MIN_POSITIVE {
         acc.add_product(aij, x_dr);
         return;
     }
+
     let s = T::from_real(gemmstone_core::Elementary::sqrt(dr));
     acc.add_product(
         KernelScalar::div_fast(aij, s),
@@ -285,38 +861,50 @@ fn compute_equilibrated_residual_fp64<T: MixedPrecisionScalar>(
 ) -> Result<f64, SolveError> {
     let n = x.len();
     let mut max_eq = 0.0_f64;
+
     for (i, slot) in r_eq_out.iter_mut().enumerate().take(n) {
         let dr = eq.row_scales[i];
         let mut acc = ProductAccumulator::<T>::new();
+
         if b[i] != T::ZERO {
             let b_dr = KernelScalar::div_fast(b[i], T::from_real(dr));
+
             if !b_dr.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
+
             acc.add_term(b_dr);
         }
+
         for (j, &xj) in x.iter().enumerate().take(n) {
             sub_scaled_row_product(&mut acc, a[(i, j)], xj, dr);
         }
+
         let val = acc.rounded();
+
         if !val.is_finite() {
             return Err(SolveError::OutOfRange);
         }
+
         let av = val.abs();
+
         if av > max_eq {
             max_eq = av;
         }
+
         *slot = val;
     }
+
     Ok(max_eq)
 }
 
-/// Apply equilibrated `FP32` LU solve `z = D_c^{-1} (L_{32} U_{32})^{-1} P r_eq` into `z_out`
-/// where `r_eq = D_r^{-1} r` has already been scaled into equilibrated residual space.
+/// Apply equilibrated low-precision LU solve `z = factor_scale * D_c^{-1} (L U)^{-1} P r_eq` into
+/// `z_out` where `r_eq = D_r^{-1} r` has already been scaled into equilibrated residual space.
 #[allow(clippy::too_many_arguments)]
-fn apply_fp32_precond<T: MixedPrecisionScalar>(
+fn apply_lu32_precond<T: MixedPrecisionScalar>(
     lu32: &Lu<T::Inner>,
     eq: &Equilibration<f64>,
+    factor_scale: f64,
     r_eq: &[T],
     z_out: &mut [T],
     work32: &mut [T::Inner],
@@ -324,31 +912,35 @@ fn apply_fp32_precond<T: MixedPrecisionScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let mut r_eq_scale = 0.0_f64;
+
     for &ri in r_eq {
         if !ri.is_finite() {
             return Err(SolveError::OutOfRange);
         }
+
         let a = ri.abs();
+
         if a > r_eq_scale {
             r_eq_scale = a;
         }
     }
+
     if !r_eq_scale.is_finite() {
         return Err(SolveError::OutOfRange);
     }
 
-    // A roundoff-sized residual in one row can dwarf the entire right-hand
-    // side of another. Split only when a single scale would push a nonzero
-    // row below the normal FP32 range. Linearity lets us add the solutions.
+    // Split only when a single scale would push a nonzero row below normal FP32 range.
     z_out.fill(T::ZERO);
+
     while r_eq_scale > 0.0 {
         let min = r_eq_scale * f64::from(f32::MIN_POSITIVE);
         let scale_t = T::from_real(r_eq_scale);
         let mut next_scale = 0.0_f64;
+
         for (slot, &ri) in work32.iter_mut().zip(r_eq) {
             let magnitude = ri.abs();
             *slot = if magnitude > r_eq_scale {
-                T::Inner::ZERO // Already solved at a larger scale.
+                T::Inner::ZERO
             } else if magnitude < min {
                 next_scale = next_scale.max(magnitude);
                 T::Inner::ZERO
@@ -356,61 +948,86 @@ fn apply_fp32_precond<T: MixedPrecisionScalar>(
                 KernelScalar::div_fast(ri, scale_t).demote()
             };
         }
+
         lu32.solve_vec_in_place(
             VectorViewMut::from_slice(work32),
             ConjTrans::NoTrans,
             exec,
             &mut *stack,
         )?;
-        accumulate_solution(eq, work32, r_eq_scale, z_out)?;
+        accumulate_scaled_solution(&eq.col_scales, work32, r_eq_scale, factor_scale, z_out)?;
         r_eq_scale = next_scale;
     }
+
     Ok(())
 }
 
-fn accumulate_solution<T: MixedPrecisionScalar>(
-    eq: &Equilibration<f64>,
+pub(crate) fn accumulate_scaled_solution<T: MixedPrecisionScalar>(
+    col_scales: &[f64],
     work32: &[T::Inner],
     r_eq_scale: f64,
+    factor_scale: f64,
     z_out: &mut [T],
 ) -> Result<(), SolveError> {
     for j in 0..work32.len() {
-        if work32[j] != T::Inner::ZERO {
-            let p = T::promote(work32[j]);
-            let dc = eq.col_scales[j];
-            let dc_t = T::from_real(dc);
-            let s1 = p.scale(r_eq_scale);
-            let v = if s1.is_finite() && s1.abs() >= f64::MIN_POSITIVE {
-                KernelScalar::div_fast(s1, dc_t)
-            } else {
-                let s2 = KernelScalar::div_fast(p, dc_t);
-                if s2.is_finite() && s2.abs() >= f64::MIN_POSITIVE {
-                    s2.scale(r_eq_scale)
-                } else {
-                    let ratio = r_eq_scale / dc;
-                    if !ratio.is_finite() {
-                        return Err(SolveError::OutOfRange);
-                    }
-                    p.scale(ratio)
-                }
-            };
-            z_out[j] += v;
-            if !z_out[j].is_finite() {
+        if work32[j] == T::Inner::ZERO {
+            continue;
+        }
+
+        let promoted = T::promote(work32[j]);
+        let p = if factor_scale == 1.0 {
+            promoted
+        } else {
+            let scaled = promoted.scale(factor_scale);
+
+            if !scaled.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
+
+            scaled
+        };
+
+        let dc = col_scales[j];
+        let dc_t = T::from_real(dc);
+        let s1 = p.scale(r_eq_scale);
+
+        let v = if s1.is_finite() && s1.abs() >= f64::MIN_POSITIVE {
+            KernelScalar::div_fast(s1, dc_t)
+        } else {
+            let s2 = KernelScalar::div_fast(p, dc_t);
+
+            if s2.is_finite() && s2.abs() >= f64::MIN_POSITIVE {
+                s2.scale(r_eq_scale)
+            } else {
+                let ratio = r_eq_scale / dc;
+
+                if !ratio.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                p.scale(ratio)
+            }
+        };
+
+        z_out[j] += v;
+
+        if !z_out[j].is_finite() {
+            return Err(SolveError::OutOfRange);
         }
     }
+
     Ok(())
 }
 
-const DEFAULT_SCRATCH_FGMRES_STEPS: usize = 16;
-
-/// Reusable Ruiz-equilibrated `FP32` LU factorization paired with `FP64` refinement / `GMRES-IR`.
+/// Reusable Ruiz-equilibrated low-precision (`FP32`, `FP16`, or `BF16`) LU factorization paired
+/// with `FP64` iterative refinement and Carson–Higham 3-precision `GMRES-IR`.
 ///
 /// Reuse storage through [`MixedLuWorkspace`].
 #[derive(Clone, Debug)]
 pub struct MixedLu<T: MixedPrecisionScalar> {
     n: usize,
+    factor_precision: MixedFactorPrecision,
+    factor_scale: f64,
     equilibration: Equilibration<f64>,
     lu32: Lu<T::Inner>,
     work64: Mat<T>,
@@ -426,6 +1043,8 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     pub(crate) const fn empty() -> Self {
         Self {
             n: 0,
+            factor_precision: MixedFactorPrecision::Fp32,
+            factor_scale: 1.0,
             equilibration: Equilibration::empty(),
             lu32: Lu::empty(),
             work64: Mat::empty(),
@@ -435,14 +1054,31 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         }
     }
 
-    /// Scratch memory required only for [`MixedLu::factor`] and [`MixedLuWorkspace::factor`].
+    /// Scratch memory required only for [`MixedLu::factor`] and [`MixedLuWorkspace::factor`]
+    /// using default (`FP32`) precision.
     pub fn factor_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
         Lu::<T::Inner>::factor_scratch_req(n, exec)
     }
 
+    /// Scratch memory required for [`MixedLu::factor_with_options`] and
+    /// [`MixedLuWorkspace::factor_with_options`].
+    pub fn factor_scratch_req_with_options(
+        n: usize,
+        options: MixedLuOptions,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        match options.factor_precision {
+            MixedFactorPrecision::Fp32 => Lu::<T::Inner>::factor_scratch_req(n, exec),
+            MixedFactorPrecision::Fp16 | MixedFactorPrecision::Bf16 => {
+                lowprec_lu_factor_scratch_req::<T>(n, exec)
+            }
+        }
+    }
+
     /// Scratch memory required for [`MixedLu::factor`], [`MixedLuWorkspace::factor`],
     /// [`MixedLu::solve_with_original`], or [`MixedLu::solve_equilibrated`]
-    /// (covers default options and up to `16` FGMRES steps with zero heap allocation).
+    /// (covers default options, low-precision factorization scratch, and up to `24` FGMRES steps
+    /// with zero heap allocation).
     pub fn scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
         let defaults = MixedLuOptions::default();
         Self::scratch_req_with_options(
@@ -453,6 +1089,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             },
             exec,
         )
+        .or(lowprec_lu_factor_scratch_req::<T>(n, exec))
     }
 
     /// Size the shared workspace for factorization, refinement and direct fallback.
@@ -461,7 +1098,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         options: MixedLuOptions,
         exec: Executor<'_>,
     ) -> StackReq {
-        Lu::<T::Inner>::factor_scratch_req(n, exec)
+        Self::factor_scratch_req_with_options(n, options, exec)
             .or(Self::solve_scratch_req(n, options, exec))
             .or(Self::fallback_req(n, exec))
     }
@@ -478,6 +1115,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         if n == 0 {
             return StackReq::EMPTY;
         }
+
         let lu32_solve_req = Lu::<T::Inner>::solve_scratch_req_for(n, 1, exec);
         let v = StackReq::new_aligned::<T>(n, LANE_ALIGN);
         let ir_req = v
@@ -486,10 +1124,12 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             .and(v)
             .and(StackReq::new_aligned::<T::Inner>(n, LANE_ALIGN));
         let fgmres_req = FlexibleArnoldiCycle::<T>::scratch_req(n, options.max_fgmres_steps);
+
         ir_req.and(fgmres_req).and(lu32_solve_req)
     }
 
-    /// One-shot mixed-precision factorization with the default Ruiz sweep budget (`5`).
+    /// One-shot mixed-precision factorization with the default `FP32` precision and Ruiz sweep
+    /// budget (`5`).
     ///
     /// # Errors
     /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, demotion underflows
@@ -515,57 +1155,191 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
+        Self::factor_with_options(
+            a,
+            MixedLuOptions {
+                ruiz_sweeps,
+                ..MixedLuOptions::default()
+            },
+            exec,
+            scratch,
+        )
+    }
+
+    /// Equilibrate `a` in `FP64` via multi-pass Ruiz scaling and factor `A_hat` in the precision
+    /// specified by `options.factor_precision` (`Fp32`, `Fp16`, or `Bf16`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, low-precision scaling
+    /// or demotion overflows/underflows into singularity ([`SolveError::OutOfRange`]), scratch is
+    /// insufficient, allocation fails, or execution is cancelled.
+    pub fn factor_with_options<'s>(
+        a: MatrixView<'_, T>,
+        options: MixedLuOptions,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
+
         if a.nrows() != a.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(Self::factor_scratch_req(a.nrows(), exec))?;
+        let stack = scratch.try_as_stack(Self::factor_scratch_req_with_options(
+            a.nrows(),
+            options,
+            exec,
+        ))?;
         let mut mixed = Self::empty();
-        mixed.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
+        mixed.factor_into_with_options(a, options, exec, &mut *stack)?;
+
         Ok(mixed)
     }
 
-    /// Equilibrate `a` and factor in `FP32` into `self`, reusing all owned equilibration and
-    /// `FP32` factor buffers with **zero heap allocations** on warm calls.
-    ///
-    pub(crate) fn factor_into(
+    /// Equilibrate `a` and factor in `options.factor_precision` into `self`, reusing all owned
+    /// equilibration and factor buffers with **zero heap allocations** on warm calls.
+    pub(crate) fn factor_into_with_options(
         &mut self,
         a: MatrixView<'_, T>,
-        ruiz_sweeps: usize,
+        options: MixedLuOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         if a.nrows() != a.ncols() {
             return Err(SolveError::NonSquare);
         }
+
         let n = a.nrows();
-        let had_underflow = equilibrate_and_demote_into(
-            a,
-            ruiz_sweeps,
-            &mut self.equilibration,
-            &mut self.work64,
-            &mut self.a32,
-            &mut self.row_nz,
-            &mut self.col_nz,
-        )?;
-        match self.lu32.factor_with_pivot_tol_into(
-            self.a32.view(),
-            false,
-            Some(0.0),
-            exec,
-            &mut *stack,
-        ) {
-            Ok(()) => {}
-            Err(SolveError::Numeric(gemmstone_core::NumericError::Singular { .. }))
-                if had_underflow =>
-            {
-                return Err(SolveError::OutOfRange);
+
+        match options.factor_precision {
+            MixedFactorPrecision::Fp32 => {
+                let had_underflow = equilibrate_and_demote_into(
+                    a,
+                    options.ruiz_sweeps,
+                    &mut self.equilibration,
+                    &mut self.work64,
+                    &mut self.a32,
+                    &mut self.row_nz,
+                    &mut self.col_nz,
+                )?;
+
+                match self.lu32.factor_with_pivot_tol_into(
+                    self.a32.view(),
+                    false,
+                    Some(0.0),
+                    exec,
+                    &mut *stack,
+                ) {
+                    Ok(()) => {}
+                    Err(SolveError::Numeric(gemmstone_core::NumericError::Singular { .. }))
+                        if had_underflow =>
+                    {
+                        return Err(SolveError::OutOfRange);
+                    }
+                    Err(e) => return Err(e),
+                }
+
+                self.n = n;
+                self.factor_precision = MixedFactorPrecision::Fp32;
+                self.factor_scale = 1.0;
+
+                Ok(())
             }
-            Err(e) => return Err(e),
+            MixedFactorPrecision::Fp16 | MixedFactorPrecision::Bf16 => {
+                let format = options
+                    .factor_precision
+                    .lowprec_format()
+                    .expect("lowprec format");
+
+                if n == 0 {
+                    self.equilibration.row_scales.clear();
+                    self.equilibration.col_scales.clear();
+                    self.lu32.factor_custom_into(0, |_, _| Ok(()))?;
+                    self.n = 0;
+                    self.factor_precision = options.factor_precision;
+                    self.factor_scale = 1.0;
+
+                    return Ok(());
+                }
+
+                self.work64.try_resize_and_copy_from(a)?;
+                let max_sweeps = options.ruiz_sweeps.min(RUIZ_MAX_SWEEPS);
+                let _had_underflow = self
+                    .equilibration
+                    .compute_and_apply_tracked_reuse(self.work64.view_mut(), max_sweeps)?;
+
+                let mut max_abs = 0.0_f64;
+
+                for i in 0..n {
+                    for j in 0..n {
+                        let v = self.work64[(i, j)];
+
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+
+                        let av = v.abs();
+
+                        if av > max_abs {
+                            max_abs = av;
+                        }
+                    }
+                }
+
+                if max_abs == 0.0 {
+                    return Err(SolveError::singular(0));
+                }
+
+                // Higham–Pranesh–Zounon (2019) global safe scaling:
+                // FP16 starts at theta_max = 0.1 * 65504 and backs off on growth overflow;
+                // BF16 has full FP32 exponent range so theta_max = 1.0 is already safe.
+                let theta_candidates: &[f64] = match options.factor_precision {
+                    MixedFactorPrecision::Fp16 => &[FP16_SAFE_THETA_MAX, 64.0, 1.0],
+                    MixedFactorPrecision::Bf16 => &[1.0],
+                    MixedFactorPrecision::Fp32 => unreachable!(),
+                };
+
+                let mut last_err = SolveError::OutOfRange;
+
+                for &theta_max in theta_candidates {
+                    let scale = theta_max / max_abs;
+
+                    if !scale.is_finite() || scale == 0.0 {
+                        last_err = SolveError::OutOfRange;
+                        continue;
+                    }
+
+                    let work64_view = self.work64.view();
+                    let attempt = self.lu32.factor_custom_into(n, |mut factors, row_perm| {
+                        for j in 0..n {
+                            for i in 0..n {
+                                factors[(i, j)] =
+                                    demote_scaled_lowprec(work64_view[(i, j)], scale, format)?;
+                            }
+                        }
+
+                        factor_lowprec_lu_blocked::<T>(format, factors, row_perm, exec, stack)
+                    });
+
+                    match attempt {
+                        Ok(()) => {
+                            self.n = n;
+                            self.factor_precision = options.factor_precision;
+                            self.factor_scale = scale;
+
+                            return Ok(());
+                        }
+                        Err(SolveError::Numeric(gemmstone_core::NumericError::OutOfRange)) => {
+                            last_err = SolveError::OutOfRange;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                Err(last_err)
+            }
         }
-        self.n = n;
-        Ok(())
     }
 
     /// Order of the last successfully factored matrix.
@@ -574,15 +1348,22 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         self.n
     }
 
+    /// Inner factorization precision used to build this [`MixedLu`] preconditioner.
+    #[inline]
+    pub fn factor_precision(&self) -> MixedFactorPrecision {
+        self.factor_precision
+    }
+
     /// Double-precision row and column divisors applied before demotion.
     #[inline]
     pub fn equilibration(&self) -> &Equilibration<f64> {
         &self.equilibration
     }
 
-    /// Solve `A * x = b` using this equilibrated `FP32` factorization + `FP64` iterative refinement
-    /// and automatic `GMRES-IR` escalation (`FP64` right-preconditioned FGMRES via [`FlexibleArnoldiCycle`]).
-    /// Supply [`Self::solve_scratch_req`] to avoid a temporary allocation.
+    /// Solve `A * x = b` using this equilibrated low-precision factorization + `FP64` iterative
+    /// refinement and automatic `GMRES-IR` escalation (`FP64` right-preconditioned FGMRES via
+    /// [`FlexibleArnoldiCycle`]). Supply [`Self::solve_scratch_req`] to avoid a temporary
+    /// allocation.
     ///
     /// # Errors
     /// Returns [`SolveError`] if `original`, `rhs`, or `sol` dimensions mismatch, `options` are
@@ -599,18 +1380,21 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     ) -> Result<MixedSolveReport, SolveError> {
         exec.check_cancelled()?;
         let n = self.n;
+
         if original.shape() != (n, n) {
             return Err(SolveError::DimensionMismatch {
                 expected: (n, n),
                 actual: original.shape(),
             });
         }
+
         let target_tol = options.validate_solve(n, rhs.len(), sol.len())?;
         let mut scratch = scratch.into();
         let stack = scratch.try_as_stack(Self::solve_scratch_req(self.n, options, exec))?;
+
         if n == 0 {
             return Ok(MixedSolveReport {
-                mode: MixedSolveMode::Fp32IterativeRefinement,
+                mode: MixedSolveMode::for_ir(self.factor_precision),
                 ir_iterations: 0,
                 fgmres_iterations: 0,
                 backward_error: 0.0,
@@ -625,7 +1409,6 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         }
 
         let ir_stop_tol = target_tol.min(8.0 * f64::EPSILON);
-
         let ws_stack = stack;
 
         let (mut x, ws_stack) = ws_stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
@@ -641,15 +1424,18 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             } else {
                 KernelScalar::div_fast(rhs[i], T::from_real(self.equilibration.row_scales[i]))
             };
+
             if !ri.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
+
             r_eq[i] = ri;
         }
 
-        apply_fp32_precond(
+        apply_lu32_precond(
             &self.lu32,
             &self.equilibration,
+            self.factor_scale,
             &r_eq,
             &mut x,
             &mut work32,
@@ -662,9 +1448,11 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         // Stage 1: Classic FP64 iterative refinement
         for step in 1..=options.max_ir_steps {
             exec.check_cancelled()?;
+
             if omega <= ir_stop_tol {
                 break;
             }
+
             let prev_r_eq = compute_equilibrated_residual_fp64(
                 original,
                 rhs,
@@ -672,28 +1460,34 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                 &self.equilibration,
                 &mut r_eq,
             )?;
-            apply_fp32_precond(
+            apply_lu32_precond(
                 &self.lu32,
                 &self.equilibration,
+                self.factor_scale,
                 &r_eq,
                 &mut delta,
                 &mut work32,
                 exec,
                 ws_stack,
             )?;
+
             for j in 0..n {
                 cand[j] = x[j] + delta[j];
             }
+
             let cand_omega =
                 componentwise_backward_error(original, rhs, VectorView::from_slice(&cand))?;
+
             if cand_omega < omega {
                 let improved_ratio = cand_omega / omega.max(f64::MIN_POSITIVE);
                 x.copy_from_slice(&cand);
                 omega = cand_omega;
                 ir_iters = step;
+
                 if omega <= ir_stop_tol {
                     break;
                 }
+
                 if improved_ratio > 0.5 {
                     let next_r_eq = compute_equilibrated_residual_fp64(
                         original,
@@ -702,6 +1496,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                         &self.equilibration,
                         &mut r_eq,
                     )?;
+
                     if !(next_r_eq.is_finite() && next_r_eq < 0.1 * prev_r_eq) {
                         break;
                     }
@@ -714,6 +1509,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                     &self.equilibration,
                     &mut r_eq,
                 )?;
+
                 if next_r_eq.is_finite() && next_r_eq < 0.1 * prev_r_eq {
                     x.copy_from_slice(&cand);
                     ir_iters = step;
@@ -729,8 +1525,9 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             for j in 0..n {
                 sol[j] = x[j];
             }
+
             return Ok(MixedSolveReport {
-                mode: MixedSolveMode::Fp32IterativeRefinement,
+                mode: MixedSolveMode::for_ir(self.factor_precision),
                 ir_iterations: ir_iters,
                 fgmres_iterations: 0,
                 backward_error: omega,
@@ -738,96 +1535,140 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             });
         }
 
-        // Stage 2: FP64 right-preconditioned Flexible GMRES (`GMRES-IR`, Carson & Higham 2018)
+        // Stage 2: Carson–Higham 3-precision right-preconditioned FGMRES (`GMRES-IR`).
+        // If the initial low-precision solve overshot (omega > 1), reset to x = 0 before GMRES.
         let mut fgmres_iters = 0usize;
+
         if options.max_fgmres_steps > 0 {
-            compute_equilibrated_residual_fp64(original, rhs, &x, &self.equilibration, &mut r_eq)?;
-            FlexibleArnoldiCycle::with(
-                n,
-                options.max_fgmres_steps,
-                &r_eq,
-                ws_stack,
-                |cycle_opt, sub_stack| -> Result<(), SolveError> {
-                    let Some(cycle) = cycle_opt else {
-                        return Ok(());
-                    };
-                    let beta = cycle.beta();
+            if !omega.is_finite() || omega > 1.0 {
+                x.fill(T::ZERO);
+                omega = componentwise_backward_error(original, rhs, VectorView::from_slice(&x))?;
+            }
 
-                    loop {
-                        exec.check_cancelled()?;
-                        let result = cycle.advance(|vj, zj, w| {
-                            apply_fp32_precond(
-                                &self.lu32,
-                                &self.equilibration,
-                                vj,
-                                zj,
-                                &mut work32,
-                                exec,
-                                sub_stack,
-                            )?;
+            while fgmres_iters < options.max_fgmres_steps && omega > target_tol {
+                let remaining = options.max_fgmres_steps - fgmres_iters;
+                let prev_omega = omega;
+                compute_equilibrated_residual_fp64(
+                    original,
+                    rhs,
+                    &x,
+                    &self.equilibration,
+                    &mut r_eq,
+                )?;
 
-                            for (i, w_slot) in w.iter_mut().enumerate() {
-                                let dr = self.equilibration.row_scales[i];
-                                let mut acc = ProductAccumulator::<T>::new();
-                                for (col, &z_col) in zj.iter().enumerate() {
-                                    add_scaled_row_product(&mut acc, original[(i, col)], z_col, dr);
-                                }
-                                *w_slot = acc.rounded();
-                            }
-                            Ok(())
-                        });
+                let mut cycle_steps = 0usize;
 
-                        let step = match result {
-                            Ok(Some(step)) => step,
-                            Err(SolveError::Cancelled) => return Err(SolveError::Cancelled),
-                            Ok(None) | Err(_) => break,
+                FlexibleArnoldiCycle::with(
+                    n,
+                    remaining,
+                    &r_eq,
+                    ws_stack,
+                    |cycle_opt, sub_stack| -> Result<(), SolveError> {
+                        let Some(cycle) = cycle_opt else {
+                            return Ok(());
                         };
-                        fgmres_iters = cycle.steps_done();
-                        if step.happy_breakdown {
-                            break;
+                        let beta = cycle.beta();
+
+                        loop {
+                            exec.check_cancelled()?;
+                            let result = cycle.advance(|vj, zj, w| {
+                                apply_lu32_precond(
+                                    &self.lu32,
+                                    &self.equilibration,
+                                    self.factor_scale,
+                                    vj,
+                                    zj,
+                                    &mut work32,
+                                    exec,
+                                    sub_stack,
+                                )?;
+
+                                for (i, w_slot) in w.iter_mut().enumerate() {
+                                    let dr = self.equilibration.row_scales[i];
+                                    let mut acc = ProductAccumulator::<T>::new();
+
+                                    for (col, &z_col) in zj.iter().enumerate() {
+                                        add_scaled_row_product(
+                                            &mut acc,
+                                            original[(i, col)],
+                                            z_col,
+                                            dr,
+                                        );
+                                    }
+
+                                    *w_slot = acc.rounded();
+                                }
+
+                                Ok(())
+                            });
+
+                            let step = match result {
+                                Ok(Some(step)) => step,
+                                Err(SolveError::Cancelled) => return Err(SolveError::Cancelled),
+                                Ok(None) | Err(_) => break,
+                            };
+
+                            cycle_steps = cycle.steps_done();
+
+                            if step.happy_breakdown {
+                                break;
+                            }
+
+                            if step.est_residual <= target_tol * beta * 0.25
+                                && cycle.write_candidate(&x, &mut cand).is_ok()
+                                && let Ok(co) = componentwise_backward_error(
+                                    original,
+                                    rhs,
+                                    VectorView::from_slice(&cand),
+                                )
+                                && co <= target_tol
+                            {
+                                break;
+                            }
+
+                            if step.est_residual <= 1e-12 * beta {
+                                break;
+                            }
                         }
 
-                        if step.est_residual <= target_tol * beta * 0.25
+                        if cycle.steps_done() > 0
                             && cycle.write_candidate(&x, &mut cand).is_ok()
-                            && let Ok(co) = componentwise_backward_error(
+                            && let Ok(cand_omega) = componentwise_backward_error(
                                 original,
                                 rhs,
                                 VectorView::from_slice(&cand),
                             )
-                            && co <= target_tol
+                            && cand_omega < omega
                         {
-                            break;
+                            x.copy_from_slice(&cand);
+                            omega = cand_omega;
                         }
-                    }
 
-                    if cycle.steps_done() > 0
-                        && cycle.write_candidate(&x, &mut cand).is_ok()
-                        && let Ok(cand_omega) = componentwise_backward_error(
-                            original,
-                            rhs,
-                            VectorView::from_slice(&cand),
-                        )
-                        && cand_omega < omega
-                    {
-                        x.copy_from_slice(&cand);
-                        omega = cand_omega;
-                    }
-                    Ok(())
-                },
-            )??;
+                        Ok(())
+                    },
+                )??;
+
+                fgmres_iters += cycle_steps;
+
+                if cycle_steps == 0 || omega <= target_tol || omega >= 0.5 * prev_omega {
+                    break;
+                }
+            }
         }
 
         if !omega.is_finite() || omega > target_tol {
             return Err(SolveError::Inaccurate);
         }
+
         for j in 0..n {
             sol[j] = x[j];
         }
+
         Ok(MixedSolveReport {
             mode: if fgmres_iters > 0 {
-                MixedSolveMode::Fp32FgmresIr
+                MixedSolveMode::for_fgmres(self.factor_precision)
             } else {
-                MixedSolveMode::Fp32IterativeRefinement
+                MixedSolveMode::for_ir(self.factor_precision)
             },
             ir_iterations: ir_iters,
             fgmres_iterations: fgmres_iters,
@@ -853,7 +1694,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         Self::solve_equilibrated_with_options(a, rhs, sol, MixedLuOptions::default(), exec, scratch)
     }
 
-    /// Configurable one-shot Ruiz-equilibrated mixed-precision solve.
+    /// Configurable one-shot Ruiz-equilibrated mixed-precision solve (`Fp32`, `Fp16`, or `Bf16`).
     ///
     /// # Errors
     /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, `rhs` or `sol` length
@@ -869,13 +1710,16 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
     ) -> Result<MixedSolveReport, SolveError> {
         exec.check_cancelled()?;
         let (n, ncols) = a.shape();
+
         if n != ncols {
             return Err(SolveError::NonSquare);
         }
+
         let target_tol = options.validate_solve(n, rhs.len(), sol.len())?;
         let mut scratch = scratch.into();
         let stack =
             scratch.try_as_stack(Self::scratch_req_with_options(a.nrows(), options, exec))?;
+
         if n == 0 {
             return Ok(MixedSolveReport {
                 mode: MixedSolveMode::Fp64Direct,
@@ -886,11 +1730,14 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
             });
         }
 
-        let try_mixed = options.force_mixed || n >= T::default_min_dim(exec);
+        let try_mixed = options.force_mixed
+            || options.factor_precision != MixedFactorPrecision::Fp32
+            || n >= T::default_min_dim(exec);
 
         if try_mixed {
             let work_stack = &mut *stack;
-            if let Ok(mixed) = Self::factor(a, options.ruiz_sweeps, exec, &mut *work_stack)
+
+            if let Ok(mixed) = Self::factor_with_options(a, options, exec, &mut *work_stack)
                 && let Ok(report) = mixed.solve_with_original(
                     a,
                     rhs,
@@ -906,22 +1753,26 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         }
 
         exec.check_cancelled()?;
-        // Guaranteed full-FP64 fallback (equilibrated Lu<T> + iterative refinement)
 
+        // Guaranteed full-FP64 fallback (equilibrated Lu<T> + iterative refinement).
         let lu64 = Lu::<T>::factor_with_scratch(
             a,
             crate::LuOptions::default().pivot_tolerance(0.0),
             exec,
             &mut *stack,
         )?;
+
         for i in 0..n {
             sol[i] = rhs[i];
         }
+
         lu64.solve_vec_in_place(sol.reborrow(), ConjTrans::NoTrans, exec, &mut *stack)?;
         let ref_rep = lu64.refine_in_place(a, rhs, sol.reborrow(), 3, exec, &mut *stack)?;
+
         if !ref_rep.final_backward_error.is_finite() || ref_rep.final_backward_error > target_tol {
             return Err(SolveError::Inaccurate);
         }
+
         Ok(MixedSolveReport {
             mode: MixedSolveMode::Fp64Direct,
             ir_iterations: ref_rep.iterations,
@@ -937,6 +1788,7 @@ pub struct MixedLuWorkspace<T: MixedPrecisionScalar> {
     factor: MixedLu<T>,
     valid: bool,
 }
+
 /// A factor borrowed until the next mutable use of the workspace.
 pub type MixedLuRef<'a, T> = &'a MixedLu<T>;
 
@@ -945,6 +1797,7 @@ impl<T: MixedPrecisionScalar> Default for MixedLuWorkspace<T> {
         Self::new()
     }
 }
+
 impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
     /// Create storage without allocating.
     pub const fn new() -> Self {
@@ -960,7 +1813,7 @@ impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
         self.valid.then_some(&self.factor)
     }
 
-    /// Reuse storage and check scratch before any buffers are overwritten.
+    /// Reuse storage and check scratch before any buffers are overwritten (default `FP32` factor).
     ///
     /// # Errors
     /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, demotion underflows
@@ -972,15 +1825,45 @@ impl<T: MixedPrecisionScalar> MixedLuWorkspace<T> {
         ruiz_sweeps: usize,
         ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<MixedLuRef<'_, T>, SolveError> {
+        self.factor_with_options(
+            a,
+            MixedLuOptions {
+                ruiz_sweeps,
+                ..MixedLuOptions::default()
+            },
+            ctx,
+        )
+    }
+
+    /// Reuse storage and factor `a` under explicit [`MixedLuOptions`] (`Fp32`, `Fp16`, or `Bf16`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `a` is non-square, non-finite, or singular, low-precision scaling
+    /// or demotion overflows/underflows into singularity ([`SolveError::OutOfRange`]), scratch is
+    /// insufficient, allocation fails, or execution is cancelled.
+    pub fn factor_with_options<'c>(
+        &mut self,
+        a: MatrixView<'_, T>,
+        options: MixedLuOptions,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
+    ) -> Result<MixedLuRef<'_, T>, SolveError> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
+
         if a.nrows() != a.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let stack = scratch.try_as_stack(MixedLu::<T>::factor_scratch_req(a.nrows(), exec))?;
+
+        let stack = scratch.try_as_stack(MixedLu::<T>::factor_scratch_req_with_options(
+            a.nrows(),
+            options,
+            exec,
+        ))?;
         self.valid = false;
-        self.factor.factor_into(a, ruiz_sweeps, exec, &mut *stack)?;
+        self.factor
+            .factor_into_with_options(a, options, exec, &mut *stack)?;
         self.valid = true;
+
         Ok(&self.factor)
     }
 }
@@ -991,7 +1874,6 @@ mod tests {
 
     #[test]
     fn equilibrate_respects_caller_ruiz_sweeps_instead_of_forcing_max() {
-        // Skewed non-equilibrated matrix whose row/column scales still evolve after 1 sweep.
         let a = Mat::from_row_major_vec(
             3,
             3,
@@ -1033,7 +1915,6 @@ mod tests {
         )
         .unwrap();
 
-        // Previously `sweeps.max(RUIZ_MAX_SWEEPS)` forced 10 sweeps even when `sweeps == 1`.
         assert_ne!(
             eq1.row_scales, eq10.row_scales,
             "ruiz_sweeps=1 must stop after 1 sweep rather than running RUIZ_MAX_SWEEPS"
