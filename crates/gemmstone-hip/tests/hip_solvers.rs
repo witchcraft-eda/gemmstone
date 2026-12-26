@@ -1,0 +1,637 @@
+//! Live AMD HIP GPU (`gfx1201`) and `CAULDRUN_DISABLE_HIP=1` verification suite for
+//! `gemmstone-hip`: batched dense LU (real & complex), batched taped sparse LU (real & complex),
+//! overlapped Zen 5 `FP64` polish, CSR/AMG/SPD solver, and RDNA 4 `FP16`/`BF16` WMMA GMRES-IR.
+
+use gemmstone_core::Complex64;
+use gemmstone_dense::componentwise_backward_error;
+use gemmstone_hip::{
+    HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedTapedLu, HipContext, HipCoreKernels,
+    HipCsrMatrix, HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr,
+    HipWmmaGmresIrOptions, HipWmmaPrecision, hip_disabled_by_env,
+};
+use gemmstone_matrix::Mat;
+use gemmstone_sparse::{
+    BatchRefactorTape, CompressedMat, Coo, SpdMethod, SpdSolverOptions, equilibrate_spd_fp32,
+};
+
+fn lcg_next(state: &mut u64) -> f64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1);
+    (((*state >> 11) as f64) / ((1u64 << 53) as f64)) * 2.0 - 1.0
+}
+
+fn build_2d_poisson_csr(nx: usize, ny: usize) -> CompressedMat<f64, u32> {
+    let n = nx * ny;
+    let mut coo = Coo::<f64, u32>::new(n, n);
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let row = iy * nx + ix;
+            coo.push(row, row, 4.0);
+            if ix > 0 {
+                coo.push(row, row - 1, -1.0);
+            }
+            if ix + 1 < nx {
+                coo.push(row, row + 1, -1.0);
+            }
+            if iy > 0 {
+                coo.push(row, row - nx, -1.0);
+            }
+            if iy + 1 < ny {
+                coo.push(row, row + nx, -1.0);
+            }
+        }
+    }
+    coo.compile_csr().expect("poisson csr").0
+}
+
+#[test]
+fn hip_batched_dense_lu_real_and_complex_with_overlapped_fp64_polish() {
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let n = 20usize;
+    let batch = 160usize; // > 2 * chunk_size (64) to exercise double-buffered HipFlight overlap!
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+
+    // Build diagonally boosted real matrices & RHS
+    let mut mats_r = vec![0.0_f64; batch * n * n];
+    let mut rhs_r = vec![0.0_f64; batch * n];
+    for b in 0..batch {
+        for r in 0..n {
+            for c in 0..n {
+                let mut v = lcg_next(&mut seed);
+                if r == c {
+                    v += 8.0 + (b as f64) * 0.01;
+                }
+                mats_r[b * n * n + r * n + c] = v;
+            }
+            rhs_r[b * n + r] = lcg_next(&mut seed);
+        }
+    }
+
+    for prec in [
+        HipGpuPrecision::Fp32,
+        HipGpuPrecision::Auto,
+        HipGpuPrecision::Fp64,
+    ] {
+        let solver = HipBatchedDenseLu::new(prec)
+            .with_chunk_size(48)
+            .with_polish_steps(3);
+        let mut x = rhs_r.clone();
+        let mut ok = vec![false; batch];
+        let rep = solver
+            .solve_real_batch(n, &mats_r, &mut x, &mut ok)
+            .expect("real batched dense LU");
+        assert_eq!(rep.solved, batch);
+        assert!(ok.iter().all(|&v| v));
+        assert_eq!(rep.used_hip, hip_active);
+        assert!(
+            rep.max_backward_error <= 64.0 * (n as f64) * f64::EPSILON,
+            "real batched dense LU prec={prec:?}: max_berr={:.3e}",
+            rep.max_backward_error
+        );
+    }
+
+    // Complex batch
+    let mut mats_c = vec![Complex64::new(0.0, 0.0); batch * n * n];
+    let mut rhs_c = vec![Complex64::new(0.0, 0.0); batch * n];
+    for b in 0..batch {
+        for r in 0..n {
+            for c in 0..n {
+                let mut re = lcg_next(&mut seed);
+                let im = lcg_next(&mut seed);
+                if r == c {
+                    re += 8.5 + (b as f64) * 0.01;
+                }
+                mats_c[b * n * n + r * n + c] = Complex64::new(re, im);
+            }
+            rhs_c[b * n + r] = Complex64::new(lcg_next(&mut seed), lcg_next(&mut seed));
+        }
+    }
+
+    for prec in [HipGpuPrecision::Fp32, HipGpuPrecision::DoubleSingle] {
+        let solver = HipBatchedDenseLu::new(prec)
+            .with_chunk_size(48)
+            .with_polish_steps(3);
+        let mut x = rhs_c.clone();
+        let mut ok = vec![false; batch];
+        let rep = solver
+            .solve_complex_batch(n, &mats_c, &mut x, &mut ok)
+            .expect("complex batched dense LU");
+        assert_eq!(rep.solved, batch);
+        assert!(ok.iter().all(|&v| v));
+        assert_eq!(rep.used_hip, hip_active);
+        assert!(
+            rep.max_backward_error <= 64.0 * (n as f64) * f64::EPSILON,
+            "complex batched dense LU prec={prec:?}: max_berr={:.3e}",
+            rep.max_backward_error
+        );
+    }
+}
+
+#[test]
+fn hip_batched_taped_lu_real_and_complex_parity_and_polish() {
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let csr = build_2d_poisson_csr(6, 6); // 36-node sparse SPD/MNA mesh
+    let tape = BatchRefactorTape::compile_from_sparse(csr.as_view()).expect("compile tape");
+    let taped_gpu = HipBatchedTapedLu::new(tape.clone());
+    assert_eq!(taped_gpu.is_using_hip(), hip_active);
+
+    let n = tape.nrows();
+    let num_slots = tape.num_slots();
+    let batch = 320usize; // > 256 chunk size -> exercises double-buffered HipFlight overlap
+    let stride = batch;
+    let mut seed = 0x55AA_33CC_7788_1122u64;
+
+    // Extract nominal slot values by building SoA directly from the tape's CSR structure
+    let row_ptr = tape.slot_row_ptr();
+    let col_idx = tape.slot_col_idx();
+    let mut slots_base = vec![0.0_f64; num_slots * stride];
+    let mut rhs_base = vec![0.0_f64; n * stride];
+    for r in 0..n {
+        for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+            let c = col_idx[s] as usize;
+            let base_val = if r == c { 6.0 } else { -0.45 };
+            for lane in 0..batch {
+                let jitter = 0.08 * lcg_next(&mut seed);
+                slots_base[s * stride + lane] = base_val + jitter;
+            }
+        }
+        for lane in 0..batch {
+            rhs_base[r * stride + lane] = lcg_next(&mut seed);
+        }
+    }
+
+    // CPU reference
+    let mut cpu_slots = slots_base.clone();
+    let mut cpu_rhs = rhs_base.clone();
+    let mut cpu_ok = vec![false; batch];
+    let cpu_stable = tape
+        .factor_and_solve_pivoted_soa(
+            &mut cpu_slots,
+            &mut cpu_rhs,
+            batch,
+            stride,
+            1e-18,
+            &mut cpu_ok,
+        )
+        .expect("cpu taped lu");
+    assert_eq!(cpu_stable, batch);
+
+    // 1. Real GPU DoubleSingle (unpolished < 1e-11 vs CPU) & Fp32/DoubleSingle with Zen 5 FP64 polish
+    for &(prec, polish) in &[
+        (HipGpuPrecision::DoubleSingle, 0usize),
+        (HipGpuPrecision::Fp32, 3usize),
+        (HipGpuPrecision::Auto, 2usize),
+        (HipGpuPrecision::Fp64, 1usize),
+    ] {
+        let mut s = slots_base.clone();
+        let mut r = rhs_base.clone();
+        let mut ok = vec![false; batch];
+        let rep = taped_gpu
+            .factor_and_solve_pivoted_f64(
+                &mut s, &mut r, batch, stride, prec, 1e-18, polish, &mut ok,
+            )
+            .expect("hip taped real");
+        assert_eq!(rep.stable_lanes, batch);
+        assert_eq!(rep.used_hip, hip_active);
+        let max_diff = r
+            .iter()
+            .zip(cpu_rhs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let tol = if polish > 0 { 1e-12 } else { 1e-10 };
+        assert!(
+            max_diff < tol,
+            "taped real prec={prec:?} polish={polish}: max_diff={max_diff:.3e}"
+        );
+        if hip_active && polish > 0 {
+            let berr = rep.max_backward_error.unwrap();
+            assert!(berr < 1e-13, "taped real polish berr={berr:.3e}");
+        }
+    }
+
+    // 2. Complex GPU taped LU (`DoubleSingle` & `Fp32` + Zen 5 `Complex64` polish)
+    let mut c_slots_base = vec![Complex64::new(0.0, 0.0); num_slots * stride];
+    let mut c_rhs_base = vec![Complex64::new(0.0, 0.0); n * stride];
+    for i in 0..slots_base.len() {
+        c_slots_base[i] = Complex64::new(slots_base[i], 0.15 * lcg_next(&mut seed));
+    }
+    for i in 0..rhs_base.len() {
+        c_rhs_base[i] = Complex64::new(rhs_base[i], lcg_next(&mut seed));
+    }
+    for &(prec, polish) in &[
+        (HipGpuPrecision::Fp32, 3usize),
+        (HipGpuPrecision::DoubleSingle, 2usize),
+    ] {
+        let mut cs = c_slots_base.clone();
+        let mut cr = c_rhs_base.clone();
+        let mut ok = vec![false; batch];
+        let rep = taped_gpu
+            .factor_and_solve_pivoted_c64(
+                &mut cs, &mut cr, batch, stride, prec, 1e-18, polish, &mut ok,
+            )
+            .expect("hip taped complex");
+        assert_eq!(rep.stable_lanes, batch);
+        assert_eq!(rep.used_hip, hip_active);
+        if hip_active {
+            let berr = rep.max_backward_error.unwrap();
+            assert!(
+                berr < 1e-13,
+                "taped complex prec={prec:?} polish={polish}: berr={berr:.3e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hip_core_kernels_csr_amg_and_spd_solver() {
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let csr64 = build_2d_poisson_csr(64, 64); // 4096 unknowns
+    let n = csr64.nrows();
+    let mut seed = 0xCAFE_BABE_1020_3040u64;
+    let rhs64: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+
+    if hip_active {
+        let ctx = HipContext::global().unwrap();
+        let kernels = HipCoreKernels::global().unwrap();
+        let flight = ctx.create_flight().unwrap();
+
+        // Verify dot_reduce_f32 and run_axpby_f32
+        let a_h: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.25).collect();
+        let b_h: Vec<f32> = (0..n).map(|i| ((i % 13) as f32 - 6.0) * 0.3).collect();
+        let dev_a = ctx.upload_device(&a_h).unwrap();
+        let mut dev_b = ctx.upload_device(&b_h).unwrap();
+        let dot_gpu = kernels
+            .run_dot_f32(ctx, &flight, &dev_a, &dev_b, n)
+            .unwrap();
+        let dot_cpu: f64 = a_h
+            .iter()
+            .zip(&b_h)
+            .map(|(&x, &y)| f64::from(x) * f64::from(y))
+            .sum();
+        assert!((dot_gpu - dot_cpu).abs() / dot_cpu.abs().max(1.0) < 1e-5);
+
+        kernels
+            .run_axpby_f32(&flight, &dev_a, &mut dev_b, n, 2.5, -1.5)
+            .unwrap();
+        let mut b_out = vec![0.0_f32; n];
+        dev_b.copy_to_host(&mut b_out).unwrap();
+        for i in 0..n {
+            let expected = 2.5 * a_h[i] - 1.5 * b_h[i];
+            assert!((b_out[i] - expected).abs() < 1e-4);
+        }
+
+        // Verify HipCsrMatrix SpMV
+        let (csr32, _) = equilibrate_spd_fp32(csr64.as_view()).unwrap();
+        let hip_csr = HipCsrMatrix::from_csr(csr32.as_view()).unwrap();
+        let mut y_gpu = vec![0.0_f32; n];
+        hip_csr.spmv_slices(&a_h, &mut y_gpu, 1.0, 0.0).unwrap();
+        let rp = csr32.pattern().ptrs();
+        let ci = csr32.pattern().indices();
+        let vv = csr32.values();
+        for r in 0..n {
+            let mut acc = 0.0_f32;
+            for k in rp[r] as usize..rp[r + 1] as usize {
+                acc = vv[k].mul_add(a_h[ci[k] as usize], acc);
+            }
+            assert!((y_gpu[r] - acc).abs() < 1e-5);
+        }
+
+        // Verify HipAmgPreconditioner directly
+        let mut amg = HipAmgPreconditioner::build_with_min_level_nodes(csr32.as_view(), 512)
+            .expect("hip amg");
+        assert!(amg.is_using_hip());
+        assert!(amg.num_gpu_levels() >= 1);
+        let mut z = vec![0.0_f32; n];
+        amg.try_apply(&a_h, &mut z).unwrap();
+        assert_eq!(amg.gpu_vcycles_executed(), 1);
+        assert!(z.iter().all(|v| v.is_finite()));
+    }
+
+    // Verify HipSpdSolver (GPU AMG + FP64 MixedPcg on live GPU, transparent CPU fallback if disabled)
+    let mut opts = SpdSolverOptions {
+        method: SpdMethod::MixedPcgAmg,
+        ..Default::default()
+    };
+    opts.iterative.rtol = 1e-10;
+    let mut solver = HipSpdSolver::prepare_with_hip_cutoff(csr64.as_view(), opts, 1024)
+        .expect("hip spd prepare");
+    assert_eq!(solver.used_hip(), hip_active);
+    let (x, report) = solver.solve(&rhs64).expect("hip spd solve");
+    if hip_active {
+        assert!(solver.gpu_vcycles_executed() > 0);
+    }
+    let out = report.outcome.expect("iterative outcome");
+    out.ensure_converged()
+        .expect("HipSpdSolver did not converge");
+    // Verify exact FP64 residual ||b - A x|| / ||b|| <= 1e-9
+    let rp = csr64.pattern().ptrs();
+    let ci = csr64.pattern().indices();
+    let vv = csr64.values();
+    let mut res2 = 0.0_f64;
+    let mut rhs2 = 0.0_f64;
+    for r in 0..n {
+        let mut ax = 0.0_f64;
+        for k in rp[r] as usize..rp[r + 1] as usize {
+            ax = vv[k].mul_add(x[ci[k] as usize], ax);
+        }
+        let d = rhs64[r] - ax;
+        res2 += d * d;
+        rhs2 += rhs64[r] * rhs64[r];
+    }
+    let rel = (res2 / rhs2).sqrt();
+    assert!(rel < 1e-9, "HipSpdSolver rel_res={rel:.3e}");
+}
+
+#[test]
+fn hip_rdna4_wmma_gemm_and_3precision_gmres_ir_certified_backward_error() {
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let mut seed = 0xDEAD_BEEF_4242_1337u64;
+
+    // 1. Verify raw RDNA 4 FP16 & BF16 16x16x16 hardware WMMA GEMM on asymmetric + non-aligned shapes!
+    if hip_active {
+        for &(m, n, k) in &[(16usize, 16usize, 16usize), (37, 53, 41), (64, 64, 64)] {
+            // Exact half-precision representable integers / quarters so FP16/BF16 WMMA is exact!
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| (((i * 11 + 5) % 9) as f32 - 4.0) * 0.25)
+                .collect();
+            let c0: Vec<f32> = (0..m * n)
+                .map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.5)
+                .collect();
+            let alpha = -1.0_f32;
+            let beta = 1.0_f32;
+
+            let mut c_ref = c0.clone();
+            for r in 0..m {
+                for col in 0..n {
+                    let mut sum = 0.0_f32;
+                    for kk in 0..k {
+                        sum += a[r * k + kk] * b[kk * n + col];
+                    }
+                    c_ref[r * n + col] = alpha * sum + beta * c0[r * n + col];
+                }
+            }
+
+            for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+                let mut c_gpu = c0.clone();
+                HipWmmaGemm::gemm_row_major(m, n, k, &a, &b, &mut c_gpu, alpha, beta, prec)
+                    .expect("wmma gemm");
+                let max_err = c_gpu
+                    .iter()
+                    .zip(&c_ref)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "WMMA GEMM ({m}x{n}x{k}) prec={prec:?}: max_err={max_err:.3e}"
+                );
+            }
+        }
+    }
+
+    // 2. Verify 3-precision HipWmmaGmresIr certifies O(n * eps_64) backward error across
+    //    both FP16 and BF16 and across well-conditioned and ill-conditioned matrices!
+    let n = 96usize;
+    let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+
+    // Generate dense matrix with controlled singular/diagonal spectrum (kappa ~ 1e3 and 1e6)
+    for &diag_boost in &[4.0_f64, 0.25_f64] {
+        let mut a = Mat::<f64>::zeros(n, n);
+        for r in 0..n {
+            for c in 0..n {
+                a[(r, c)] = lcg_next(&mut seed) * 0.15;
+            }
+            // Scale rows across 4 orders of magnitude to stress Ruiz equilibration!
+            let row_scale = 10.0_f64.powf(-2.0 + 4.0 * (r as f64) / (n as f64));
+            a[(r, r)] += diag_boost;
+            for c in 0..n {
+                a[(r, c)] *= row_scale;
+            }
+        }
+        let b: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+
+        for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+            let opts = HipWmmaGmresIrOptions {
+                wmma_precision: prec,
+                block_size: 32,
+                ..Default::default()
+            };
+            let (x, rep) = HipWmmaGmresIr::solve(a.view(), &b, opts).expect("wmma gmres-ir");
+            assert!(
+                rep.converged && rep.backward_error <= target_tol,
+                "HipWmmaGmresIr prec={prec:?} boost={diag_boost}: berr={:.3e} > tol={target_tol:.3e} rep={rep:?}",
+                rep.backward_error
+            );
+            let verified = componentwise_backward_error(
+                a.view(),
+                gemmstone_core::VectorView::from_slice(&b),
+                gemmstone_core::VectorView::from_slice(&x),
+            )
+            .expect("backward error");
+            assert!(verified <= target_tol);
+            if hip_active && diag_boost >= 4.0 {
+                assert!(
+                    rep.used_hip_wmma,
+                    "expected live RDNA 4 WMMA path for prec={prec:?}, got {rep:?}"
+                );
+            }
+            if !hip_active {
+                assert!(!rep.used_hip_wmma);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Live gfx1201 release benchmark metrics capture"]
+fn hip_solvers_live_gfx1201_metrics() {
+    let Some(ctx) = HipContext::global() else {
+        eprintln!("HIP unavailable, skipping metrics");
+        return;
+    };
+    let info = ctx.info();
+    eprintln!(
+        "Device: {} ({}, wave{}, {} CUs, {:.2} GiB VRAM)",
+        info.name,
+        info.gcn_arch_name,
+        info.wavefront_size,
+        info.multi_processor_count,
+        info.total_global_mem as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    // 1. Batched Dense LU (B=1024, N=16, real DoubleSingle + Zen 5 FP64 polish)
+    let mut seed = 0x55AA_1234_5678_9ABC_u64;
+    let n_dense = 16usize;
+    let b_dense = 1024usize;
+    let mut a_batch = vec![0.0_f64; b_dense * n_dense * n_dense];
+    let mut rhs_batch = vec![0.0_f64; b_dense * n_dense];
+    for bi in 0..b_dense {
+        for r in 0..n_dense {
+            for c in 0..n_dense {
+                let mut v = lcg_next(&mut seed) * 0.1;
+                if r == c {
+                    v += 5.0 + 0.001 * (bi as f64);
+                }
+                a_batch[bi * n_dense * n_dense + r * n_dense + c] = v;
+            }
+            rhs_batch[bi * n_dense + r] = lcg_next(&mut seed);
+        }
+    }
+    let dense_solver = HipBatchedDenseLu::new(HipGpuPrecision::DoubleSingle)
+        .with_chunk_size(256)
+        .with_polish_steps(3);
+    let mut x_warm = rhs_batch.clone();
+    let mut ok_warm = vec![false; b_dense];
+    let _ = dense_solver
+        .solve_real_batch(n_dense, &a_batch, &mut x_warm, &mut ok_warm)
+        .unwrap();
+    let mut x_run = rhs_batch.clone();
+    let mut ok_run = vec![false; b_dense];
+    let t0 = std::time::Instant::now();
+    let rep_dense = dense_solver
+        .solve_real_batch(n_dense, &a_batch, &mut x_run, &mut ok_run)
+        .unwrap();
+    let ms_dense = t0.elapsed().as_secs_f64() * 1e3;
+    eprintln!(
+        "HipBatchedDenseLu real B={b_dense} N={n_dense} (ds_float2 + FP64 polish): wall={ms_dense:.2} ms, rep={rep_dense:?}"
+    );
+
+    // 2. Batched Taped Sparse LU (B=2048, 6x6 Poisson N=36, real DoubleSingle + FP64 polish)
+    let csr_tape = build_2d_poisson_csr(6, 6);
+    let tape = BatchRefactorTape::compile_from_sparse(csr_tape.as_view()).unwrap();
+    let taped_gpu = HipBatchedTapedLu::new(tape.clone());
+    let n_sp = tape.nrows();
+    let ns = tape.num_slots();
+    let b_sp = 2048usize;
+    let row_ptr = tape.slot_row_ptr();
+    let col_idx = tape.slot_col_idx();
+    let mut slots_base = vec![0.0_f64; ns * b_sp];
+    let mut rhs_base = vec![0.0_f64; n_sp * b_sp];
+    for r in 0..n_sp {
+        for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+            let c = col_idx[s] as usize;
+            let base_val = if r == c { 6.0 } else { -0.45 };
+            for lane in 0..b_sp {
+                slots_base[s * b_sp + lane] = base_val + 0.05 * lcg_next(&mut seed);
+            }
+        }
+        for lane in 0..b_sp {
+            rhs_base[r * b_sp + lane] = lcg_next(&mut seed);
+        }
+    }
+    let mut s_warm = slots_base.clone();
+    let mut r_warm = rhs_base.clone();
+    let mut ok_sp = vec![false; b_sp];
+    let _ = taped_gpu
+        .factor_and_solve_pivoted_f64(
+            &mut s_warm,
+            &mut r_warm,
+            b_sp,
+            b_sp,
+            HipGpuPrecision::DoubleSingle,
+            1e-18,
+            2,
+            &mut ok_sp,
+        )
+        .unwrap();
+    let mut s_run = slots_base.clone();
+    let mut r_run = rhs_base.clone();
+    let t0 = std::time::Instant::now();
+    let rep_taped = taped_gpu
+        .factor_and_solve_pivoted_f64(
+            &mut s_run,
+            &mut r_run,
+            b_sp,
+            b_sp,
+            HipGpuPrecision::DoubleSingle,
+            1e-18,
+            2,
+            &mut ok_sp,
+        )
+        .unwrap();
+    let ms_taped = t0.elapsed().as_secs_f64() * 1e3;
+    eprintln!(
+        "HipBatchedTapedLu real B={b_sp} N={n_sp} slots={ns} (ds_float2 + FP64 polish): wall={ms_taped:.2} ms, rep={rep_taped:?}"
+    );
+
+    // 3. GPU AMG + FP64 MixedPcg on 128x128 2D Poisson (16,384 nodes)
+    let csr64 = build_2d_poisson_csr(128, 128);
+    let n_amg = csr64.nrows();
+    let rhs64: Vec<f64> = (0..n_amg)
+        .map(|i| ((i as f64) * 0.013).sin() + 0.5)
+        .collect();
+    let mut spd_opts = SpdSolverOptions {
+        method: SpdMethod::MixedPcgAmg,
+        ..Default::default()
+    };
+    spd_opts.iterative.rtol = 1e-10;
+    let t0 = std::time::Instant::now();
+    let mut spd = HipSpdSolver::prepare_with_hip_cutoff(csr64.as_view(), spd_opts, 1024).unwrap();
+    let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = std::time::Instant::now();
+    let (_x, spd_rep) = spd.solve(&rhs64).unwrap();
+    let solve_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let out = spd_rep.outcome.unwrap();
+    eprintln!(
+        "HipSpdSolver 128x128 Poisson (N={n_amg}): prep={prep_ms:.2} ms, solve={solve_ms:.2} ms, vcycles={}, out={out:?}",
+        spd.gpu_vcycles_executed()
+    );
+
+    // 4. RDNA 4 Hardware WMMA GEMM (1024x1024x1024 FP16 & BF16) + 3-precision GMRES-IR (N=512)
+    let m_w = 1024usize;
+    let a_w: Vec<f32> = (0..m_w * m_w)
+        .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.125)
+        .collect();
+    let b_w: Vec<f32> = (0..m_w * m_w)
+        .map(|i| (((i * 11 + 5) % 9) as f32 - 4.0) * 0.125)
+        .collect();
+    for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+        let mut c_w = vec![0.0_f32; m_w * m_w];
+        let _ = HipWmmaGemm::gemm_row_major(m_w, m_w, m_w, &a_w, &b_w, &mut c_w, 1.0, 0.0, prec)
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let gpu_ms =
+            HipWmmaGemm::gemm_row_major(m_w, m_w, m_w, &a_w, &b_w, &mut c_w, 1.0, 0.0, prec)
+                .unwrap()
+                .unwrap_or(0.0) as f64;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let flops = 2.0 * (m_w as f64).powi(3);
+        let tflops_gpu = if gpu_ms > 0.0 {
+            flops / (gpu_ms * 1e-3) / 1e12
+        } else {
+            0.0
+        };
+        eprintln!(
+            "HipWmmaGemm {prec:?} {m_w}x{m_w}x{m_w}: gpu={gpu_ms:.3} ms ({tflops_gpu:.2} TFLOP/s), wall={wall_ms:.2} ms"
+        );
+    }
+
+    let n_ir = 512usize;
+    let mut a_ir = Mat::<f64>::zeros(n_ir, n_ir);
+    for r in 0..n_ir {
+        for c in 0..n_ir {
+            a_ir[(r, c)] = lcg_next(&mut seed) * 0.05;
+        }
+        let row_scale = 10.0_f64.powf(-2.0 + 4.0 * (r as f64) / (n_ir as f64));
+        a_ir[(r, r)] += 8.0;
+        for c in 0..n_ir {
+            a_ir[(r, c)] *= row_scale;
+        }
+    }
+    let b_ir: Vec<f64> = (0..n_ir).map(|_| lcg_next(&mut seed)).collect();
+    for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: prec,
+            block_size: 64,
+            ..Default::default()
+        };
+        let _ = HipWmmaGmresIr::solve(a_ir.view(), &b_ir, opts).unwrap();
+        let t0 = std::time::Instant::now();
+        let (_x, rep) = HipWmmaGmresIr::solve(a_ir.view(), &b_ir, opts).unwrap();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("HipWmmaGmresIr {prec:?} N={n_ir}: wall={wall_ms:.2} ms, rep={rep:?}");
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+repository.workspace = true
+name = "gemmstone-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["hip", "amd", "gpu", "linear-algebra", "sparse"]
+description = "AMD HIP/ROCm GPU batched dense/taped LU, AMG/SPD solvers, and RDNA 4 FP16/BF16 WMMA 3-precision GMRES-IR"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dense = [
+    "dep:gemmstone-dense",
+    "dep:gemmstone-krylov",
+    "dep:gemmstone-matrix",
+    "gemmstone-dense/mixed-lu",
+]
+sparse = ["dep:gemmstone-sparse", "dep:gemmstone-krylov"]
+
+[dependencies]
+cauldrun-hip.workspace = true
+gemmstone-core.workspace = true
+thiserror.workspace = true
+gemmstone-dense = { workspace = true, optional = true, default-features = false }
+gemmstone-krylov = { workspace = true, optional = true, default-features = false }
+gemmstone-matrix = { workspace = true, optional = true, default-features = false }
+gemmstone-sparse = { workspace = true, optional = true, default-features = false }
+
+[dev-dependencies]
+gemmstone-dense = { workspace = true, features = ["mixed-lu"] }
+gemmstone-krylov.workspace = true
+gemmstone-matrix.workspace = true
+gemmstone-sparse.workspace = true

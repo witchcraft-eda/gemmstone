@@ -566,6 +566,18 @@ impl BatchRefactorTape {
         &self.back_ops
     }
 
+    /// CSR row pointers (`len == n + 1`) into the compact pivoted slot layout.
+    #[inline]
+    pub fn slot_row_ptr(&self) -> &[u32] {
+        &self.slot_row_ptr
+    }
+
+    /// Strictly ascending pivoted column indices (`len == num_slots`) for each compact slot.
+    #[inline]
+    pub fn slot_col_idx(&self) -> &[u32] {
+        &self.slot_col_idx
+    }
+
     /// Look up the compact slot index for pivoted coordinate `(piv_row, piv_col)`.
     #[inline]
     pub fn slot_for_piv(&self, piv_row: usize, piv_col: usize) -> Option<u32> {

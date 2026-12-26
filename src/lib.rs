@@ -114,6 +114,10 @@ pub use gemmstone_matrix::{Col, Mat, OpView, SelfAdjointView, TriangularView, co
 #[doc(inline)]
 pub use gemmstone_metal as metal;
 
+#[cfg(feature = "hip")]
+#[doc(inline)]
+pub use gemmstone_hip as hip;
+
 #[cfg(feature = "sparse")]
 #[doc = include_str!("../docs/sparse.md")]
 pub mod sparse {

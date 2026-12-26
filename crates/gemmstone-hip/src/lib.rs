@@ -1,0 +1,40 @@
+#![doc = include_str!("../README.md")]
+#![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! AMD HIP/ROCm GPU dense and sparse linear algebra solvers built atop Layer-0 [`cauldrun_hip`].
+
+pub mod batched_dense_lu;
+pub mod kernels;
+
+#[cfg(feature = "sparse")]
+pub mod amg;
+#[cfg(feature = "sparse")]
+pub mod batched_taped_lu;
+#[cfg(feature = "dense")]
+pub mod wmma_gmres_ir;
+
+pub use cauldrun_hip::{
+    DS_FLOAT2_HIP_HEADER, HIP_BUFFER_ALIGN, HipArena, HipArenaStats, HipBuffer, HipBufferLease,
+    HipCompileOptions, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference,
+    HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer, c64_to_dsc, ds_to_f64, dsc_to_c64,
+    f64_to_ds, hip_disabled_by_env,
+};
+
+pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport};
+pub use kernels::{
+    AxpbyParams, CsrSpmvParams, HipCoreKernels, HipGpuPrecision, SmoothParams,
+    ValidatedHipAmgLevel, validate_csr_u32,
+};
+
+#[cfg(feature = "sparse")]
+pub use amg::{
+    HipAmgAdapter, HipAmgHierarchy, HipAmgLevel, HipAmgPreconditioner, HipCsrMatrix, HipSpdSolver,
+};
+#[cfg(feature = "sparse")]
+pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport};
+#[cfg(feature = "dense")]
+pub use wmma_gmres_ir::{
+    HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport, HipWmmaGmresMode,
+    HipWmmaPrecision,
+};
