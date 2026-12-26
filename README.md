@@ -7,7 +7,7 @@ Metal) and Linux ARM64/x86_64.
 
 ```toml
 [dependencies]
-gemmstone = "0.2"
+gemmstone = "0.3"
 ```
 
 Default features enable `dense` and `sparse`. Use `full` to enable every
@@ -71,8 +71,7 @@ cargo run --example svd_qz_and_sparse_cholesky
 
 ## Development
 
-For a local checkout, place [Broomstick](https://github.com/witchcraft-eda/broomstick) and
-[Cauldrun](https://github.com/witchcraft-eda/cauldrun) beside `gemmstone` and run:
+Run the full workspace test suite:
 
 ```sh
 cargo test --workspace --all-features
