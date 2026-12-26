@@ -659,25 +659,14 @@ impl BatchRefactorTape {
             for op in &self.fwd_ops[fs..fe] {
                 let s_off = op.slot as usize * slots_stride + slots_base;
                 let src_off = op.src_row as usize * TILE;
-                let lr: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let li: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let sr: &[f64; TILE] = rhs_re[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let si: &[f64; TILE] = rhs_im[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    let tr = (-lr[j]).mul_add(sr[j], sum_re[j]);
-                    sum_re[j] = li[j].mul_add(si[j], tr);
-                    let ti = (-lr[j]).mul_add(si[j], sum_im[j]);
-                    sum_im[j] = (-li[j]).mul_add(sr[j], ti);
-                }
+                gemmstone_kernels::panel::fnma_slice_c64_planar(
+                    &slots_re[s_off..s_off + TILE],
+                    &slots_im[s_off..s_off + TILE],
+                    &rhs_re[src_off..src_off + TILE],
+                    &rhs_im[src_off..src_off + TILE],
+                    &mut sum_re,
+                    &mut sum_im,
+                );
             }
 
             rhs_re[r_off..r_off + TILE].copy_from_slice(&sum_re);
@@ -699,25 +688,14 @@ impl BatchRefactorTape {
             for op in &self.back_ops[bs..be] {
                 let s_off = op.slot as usize * slots_stride + slots_base;
                 let src_off = op.src_row as usize * TILE;
-                let ur: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let ui: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let xr: &[f64; TILE] = rhs_re[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let xi: &[f64; TILE] = rhs_im[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    let tr = (-ur[j]).mul_add(xr[j], sum_re[j]);
-                    sum_re[j] = ui[j].mul_add(xi[j], tr);
-                    let ti = (-ur[j]).mul_add(xi[j], sum_im[j]);
-                    sum_im[j] = (-ui[j]).mul_add(xr[j], ti);
-                }
+                gemmstone_kernels::panel::fnma_slice_c64_planar(
+                    &slots_re[s_off..s_off + TILE],
+                    &slots_im[s_off..s_off + TILE],
+                    &rhs_re[src_off..src_off + TILE],
+                    &rhs_im[src_off..src_off + TILE],
+                    &mut sum_re,
+                    &mut sum_im,
+                );
             }
 
             let d_off = self.diag_slots[k] as usize * slots_stride + slots_base;

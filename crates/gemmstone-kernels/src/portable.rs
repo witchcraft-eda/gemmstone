@@ -30,43 +30,71 @@ const BLOCK_NC: usize = 128;
 const BLOCK_NC: usize = 64;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F64_MC: usize = 336;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F64_KC: usize = 288;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F64_NC: usize = 1024;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F32_MC: usize = 576;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F32_KC: usize = 288;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_F32_NC: usize = 2048;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C64_MC: usize = 168;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C64_KC: usize = 288;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C64_NC: usize = 512;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C32_MC: usize = 336;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C32_KC: usize = 288;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const AVX512_C32_NC: usize = 1024;
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usize)> {
-    // Tuned for Zen 5 (`48 KiB L1d`, `1 MiB L2`, `96 MiB L3`):
-    // Every type's `KC x NR` B micro-panel is exactly `32 KiB` (67% of 48 KiB L1d),
-    // `MC x KC` A macro-panel is `<= 384 KiB` (L2-resident), and `KC x NC` B macro-panel
-    // is `512 KiB` so `pa + pb <= 896 KiB < 1 MiB L2`.
+    // Tuned for Zen 5 (`48 KiB` 12-way L1d, `1 MiB` 16-way L2 per core, `32-96 MiB` shared L3):
+    // - `KC x NR` B micro-panel is `36 KiB` (`75%` of `48 KiB` L1d, covering `K <= 288` in one pass).
+    // - `MC x KC` A macro-panel is `648-756 KiB` (`63-74%` of `1 MiB` L2, covering `M <= 336/576` in one pass).
+    // - `KC x NC` B macro-panel is `2.25 MiB` (L3-resident across all 8 cores, cutting A repacks 4x-8x).
     if TypeId::of::<S>() == TypeId::of::<f64>() {
         Some((
             crate::x86::AVX512_F64_MR,
             crate::x86::AVX512_F64_NR,
-            192,
-            256,
-            256,
+            AVX512_F64_MC,
+            AVX512_F64_KC,
+            AVX512_F64_NC,
         ))
     } else if TypeId::of::<S>() == TypeId::of::<f32>() {
         Some((
             crate::x86::AVX512_F32_MR,
             crate::x86::AVX512_F32_NR,
-            240,
-            256,
-            512,
+            AVX512_F32_MC,
+            AVX512_F32_KC,
+            AVX512_F32_NC,
         ))
     } else if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
         Some((
             crate::x86::AVX512_C64_MR,
             crate::x86::AVX512_C64_NR,
-            96,
-            192,
-            128,
+            AVX512_C64_MC,
+            AVX512_C64_KC,
+            AVX512_C64_NC,
         ))
     } else if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
         Some((
             crate::x86::AVX512_C32_MR,
             crate::x86::AVX512_C32_NR,
-            192,
-            256,
-            256,
+            AVX512_C32_MC,
+            AVX512_C32_KC,
+            AVX512_C32_NC,
         ))
     } else {
         None
@@ -262,25 +290,73 @@ fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
 ) -> bool {
     if TypeId::of::<S>() == TypeId::of::<f64>() {
         blocked_avx512::<_, _, _, { crate::x86::AVX512_F64_MR }, { crate::x86::AVX512_F64_NR }>(
-            left, right, output, a, b, conj_left, conj_right, accum, alpha, 192, 256, 256, stack,
+            left,
+            right,
+            output,
+            a,
+            b,
+            conj_left,
+            conj_right,
+            accum,
+            alpha,
+            AVX512_F64_MC,
+            AVX512_F64_KC,
+            AVX512_F64_NC,
+            stack,
         );
         return true;
     }
     if TypeId::of::<S>() == TypeId::of::<f32>() {
         blocked_avx512::<_, _, _, { crate::x86::AVX512_F32_MR }, { crate::x86::AVX512_F32_NR }>(
-            left, right, output, a, b, conj_left, conj_right, accum, alpha, 240, 256, 512, stack,
+            left,
+            right,
+            output,
+            a,
+            b,
+            conj_left,
+            conj_right,
+            accum,
+            alpha,
+            AVX512_F32_MC,
+            AVX512_F32_KC,
+            AVX512_F32_NC,
+            stack,
         );
         return true;
     }
     if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
         blocked_avx512::<_, _, _, { crate::x86::AVX512_C64_MR }, { crate::x86::AVX512_C64_NR }>(
-            left, right, output, a, b, conj_left, conj_right, accum, alpha, 96, 192, 128, stack,
+            left,
+            right,
+            output,
+            a,
+            b,
+            conj_left,
+            conj_right,
+            accum,
+            alpha,
+            AVX512_C64_MC,
+            AVX512_C64_KC,
+            AVX512_C64_NC,
+            stack,
         );
         return true;
     }
     if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
         blocked_avx512::<_, _, _, { crate::x86::AVX512_C32_MR }, { crate::x86::AVX512_C32_NR }>(
-            left, right, output, a, b, conj_left, conj_right, accum, alpha, 192, 256, 256, stack,
+            left,
+            right,
+            output,
+            a,
+            b,
+            conj_left,
+            conj_right,
+            accum,
+            alpha,
+            AVX512_C32_MC,
+            AVX512_C32_KC,
+            AVX512_C32_NC,
+            stack,
         );
         return true;
     }
@@ -326,8 +402,10 @@ fn blocked_avx512<
     let mut nc_cap = target_nc.min(n.next_multiple_of(NR)).max(NR);
 
     if !stack.can_hold(blis_panel_req::<S>(mc_cap, kc_cap, nc_cap)) {
-        // Gracefully scale down for callers supplying a compact fixed stack (e.g. 64 KiB).
+        // Gracefully scale down for callers supplying a compact fixed stack (e.g. 64-512 KiB).
         let candidates = [
+            (mc_cap.min(MR * 16), kc_cap.min(256), nc_cap.min(NR * 16)),
+            (mc_cap.min(MR * 8), kc_cap.min(256), nc_cap.min(NR * 8)),
             (mc_cap.min(MR * 4), kc_cap.min(128), nc_cap.min(NR * 4)),
             (mc_cap.min(MR * 2), kc_cap.min(64), nc_cap.min(NR * 2)),
             (MR, kc_cap.min(64), NR),
@@ -352,22 +430,31 @@ fn blocked_avx512<
         }
     }
 
-    let (pa_buf, stack) = stack.make_aligned_uninit::<S>(mc_cap * kc_cap, LANE_ALIGN);
-    let (pb_buf, _) = stack.make_aligned_uninit::<S>(kc_cap * nc_cap, LANE_ALIGN);
+    // Balanced edge partitioning eliminates tiny tail slabs (e.g. `260 = 256 + 4` -> `130 + 130`
+    // or `517 = 256 + 256 + 5` -> `259 + 258`), preserving full microkernel/cache utilization.
+    let n_blocks = n.div_ceil(nc_cap);
+    let nc_step = n.div_ceil(n_blocks).next_multiple_of(NR).min(nc_cap);
+    let k_blocks = k.div_ceil(kc_cap);
+    let kc_step = k.div_ceil(k_blocks);
+    let m_blocks = m.div_ceil(mc_cap);
+    let mc_step = m.div_ceil(m_blocks).next_multiple_of(MR).min(mc_cap);
+
+    let (pa_buf, stack) = stack.make_aligned_uninit::<S>(mc_step * kc_step, LANE_ALIGN);
+    let (pb_buf, _) = stack.make_aligned_uninit::<S>(kc_step * nc_step, LANE_ALIGN);
 
     let (c_rs, c_cs) = output.strides();
     let direct_c = c_cs == 1;
 
-    for jc in (0..n).step_by(nc_cap) {
-        let nc = nc_cap.min(n - jc);
-        for pc in (0..k).step_by(kc_cap) {
-            let kc = kc_cap.min(k - pc);
+    for jc in (0..n).step_by(nc_step) {
+        let nc = nc_step.min(n - jc);
+        for pc in (0..k).step_by(kc_step) {
+            let kc = kc_step.min(k - pc);
             let add_output = accum == Accum::Add || pc != 0;
 
             // Pack B[pc..pc+kc, jc..jc+nc] into contiguous NR-wide micro-panels.
             for j in (0..nc).step_by(NR) {
                 let start = pb_panel_offset(j, kc);
-                // SAFETY: `nc_cap` is a multiple of `NR` and `pb_buf` holds `kc_cap * nc_cap`
+                // SAFETY: `nc_step` is a multiple of `NR` and `pb_buf` holds `kc_step * nc_step`
                 // 128-byte-aligned slots; each `[start..start + kc * NR]` is disjoint.
                 let panel = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -389,13 +476,13 @@ fn blocked_avx512<
                 );
             }
 
-            for ic in (0..m).step_by(mc_cap) {
-                let mc = mc_cap.min(m - ic);
+            for ic in (0..m).step_by(mc_step) {
+                let mc = mc_step.min(m - ic);
 
                 // Pack A[ic..ic+mc, pc..pc+kc] into L2-resident MR-tall micro-panels.
                 for i in (0..mc).step_by(MR) {
                     let start = i * kc;
-                    // SAFETY: `mc_cap` is a multiple of `MR` and `pa_buf` holds `mc_cap * kc_cap`
+                    // SAFETY: `mc_step` is a multiple of `MR` and `pa_buf` holds `mc_step * kc_step`
                     // 128-byte-aligned slots; each `[start..start + kc * MR]` is disjoint.
                     let panel = unsafe {
                         core::slice::from_raw_parts_mut(

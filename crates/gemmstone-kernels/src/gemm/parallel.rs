@@ -76,9 +76,13 @@ fn split_point(dim: usize, left_lanes: usize, total_lanes: usize) -> usize {
 
 /// Choose a balanced 2D `(grid_m, grid_n)` partition with `grid_m * grid_n <= lanes`
 /// minimizing per-tile perimeter `m / gm + n / gn` (which minimizes total A+B panel packing).
+///
+/// On perimeter ties, prefers splitting the microkernel's `M` side finer (`prefer_more_rows`)
+/// so each worker's `MC x KC` A macro-panel fits in a single L2-resident pass while keeping
+/// the `N` side wide for L1d reuse of packed B micro-panels.
 #[cfg(feature = "std")]
 #[inline]
-fn choose_grid(m: usize, n: usize, lanes: usize) -> (usize, usize) {
+fn choose_grid(m: usize, n: usize, lanes: usize, prefer_more_rows: bool) -> (usize, usize) {
     let max_gm = m.min(lanes).max(1);
     let max_gn = n.min(lanes).max(1);
     let mut best = (1usize, 1usize);
@@ -98,7 +102,9 @@ fn choose_grid(m: usize, n: usize, lanes: usize) -> (usize, usize) {
         }
         let tiles = gm * gn;
         let perim = m.div_ceil(gm) + n.div_ceil(gn);
-        if tiles > best_tiles || (tiles == best_tiles && perim < best_perim) {
+        let better_tie = perim == best_perim
+            && ((prefer_more_rows && gm > best.0) || (!prefer_more_rows && gn > best.1));
+        if tiles > best_tiles || (tiles == best_tiles && (perim < best_perim || better_tie)) {
             best = (gm, gn);
             best_tiles = tiles;
             best_perim = perim;
@@ -118,8 +124,9 @@ fn choose_grid(m: usize, n: usize, lanes: usize) -> (usize, usize) {
     }
 }
 
-/// Partition `dim` into `parts` non-empty contiguous ranges, aligning interior cuts to `align`
-/// when tiles are large enough so worker threads receive full microkernel strips.
+/// Partition `dim` into `parts` non-empty contiguous ranges with minimal thread skew, aligning
+/// interior cuts to `align` when doing so keeps skew small (falling back to 4-element alignment
+/// for compact tiles so lean tail microkernels execute with zero load imbalance).
 #[cfg(feature = "std")]
 #[inline]
 fn split_bounds(dim: usize, parts: usize, align: usize, out: &mut [usize; MAX_FLAT_TILES + 1]) {
@@ -128,20 +135,38 @@ fn split_bounds(dim: usize, parts: usize, align: usize, out: &mut [usize; MAX_FL
     if parts <= 1 {
         return;
     }
-    let use_align = align > 1 && dim / parts >= align * 2;
-    let mut prev = 0usize;
+    let eff_align = if align > 1 && dim >= parts.saturating_mul(align).saturating_mul(6) {
+        align
+    } else if align >= 8 && dim >= parts.saturating_mul(16) {
+        4
+    } else {
+        1
+    };
+
+    if eff_align > 1 {
+        let total_chunks = dim / eff_align;
+        let tail = dim % eff_align;
+        let base = total_chunks / parts;
+        let rem = total_chunks % parts;
+        let mut pos = 0usize;
+        for (i, slot) in out.iter_mut().enumerate().take(parts).skip(1) {
+            let chunks = base + usize::from(i <= rem);
+            pos += chunks * eff_align;
+            let min_pos = i;
+            let max_pos = dim - (parts - i);
+            *slot = pos.clamp(min_pos, max_pos);
+        }
+        // Keep the last slice balanced when `rem == 0` and `tail` is small (already handled).
+        let _ = tail;
+        return;
+    }
+
+    let base = dim / parts;
+    let rem = dim % parts;
+    let mut pos = 0usize;
     for (i, slot) in out.iter_mut().enumerate().take(parts).skip(1) {
-        let raw = ((dim as u128 * i as u128) / parts as u128) as usize;
-        let aligned = if use_align {
-            ((raw + align / 2) / align) * align
-        } else {
-            raw
-        };
-        let min_pos = prev + 1;
-        let max_pos = dim - (parts - i);
-        let cut = aligned.clamp(min_pos, max_pos);
-        *slot = cut;
-        prev = cut;
+        pos += base + usize::from(i <= rem);
+        *slot = pos;
     }
 }
 
@@ -165,13 +190,18 @@ pub(super) fn multiply<A: KernelScalar, B: KernelScalar, T: SerialKernel<A, B>>(
 
     #[cfg(feature = "std")]
     if lanes <= MAX_FLAT_TILES {
-        let (gm, gn) = choose_grid(m, n, lanes);
+        // On x86_64, column-major `C` (`rs == 1, cs != 1`) is transposed inside `portable::multiply`,
+        // swapping the microkernel's `M` (MR=12) and `N` (NR=16/32) axes.
+        let col_major_c =
+            cfg!(target_arch = "x86_64") && output.strides().0 == 1 && output.strides().1 != 1;
+        let (gm, gn) = choose_grid(m, n, lanes, !col_major_c);
         let num_tiles = gm * gn;
         if num_tiles > 1 && num_tiles <= MAX_FLAT_TILES {
             let mut row_cuts = [0usize; MAX_FLAT_TILES + 1];
             let mut col_cuts = [0usize; MAX_FLAT_TILES + 1];
-            split_bounds(m, gm, 12, &mut row_cuts);
-            split_bounds(n, gn, 32, &mut col_cuts);
+            let (row_align, col_align) = if col_major_c { (16, 12) } else { (12, 16) };
+            split_bounds(m, gm, row_align, &mut row_cuts);
+            split_bounds(n, gn, col_align, &mut col_cuts);
 
             // Split `output` into strictly disjoint tiles on the stack with zero heap allocations
             // and zero `unsafe`: each `Mutex` is claimed once by its unique `tile_idx`.

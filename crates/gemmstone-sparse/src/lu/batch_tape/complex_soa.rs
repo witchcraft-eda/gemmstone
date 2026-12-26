@@ -526,21 +526,14 @@ impl BatchRefactorTape {
                 if use_u_cache {
                     for (t, fma) in self.fma_ops[fma_pos..fma_pos + u_len].iter().enumerate() {
                         let d_off = fma.dst_slot as usize * stride + base;
-                        let ur = &u_cache_re[t];
-                        let ui = &u_cache_im[t];
-                        let dr: &mut [f64; TILE] = (&mut slots_re[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-                        let di: &mut [f64; TILE] = (&mut slots_im[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-
-                        for j in 0..TILE {
-                            let tr = neg_l_re[j].mul_add(ur[j], dr[j]);
-                            dr[j] = (-neg_l_im[j]).mul_add(ui[j], tr);
-                            let ti = neg_l_re[j].mul_add(ui[j], di[j]);
-                            di[j] = neg_l_im[j].mul_add(ur[j], ti);
-                        }
+                        gemmstone_kernels::panel::fma_slice_c64_planar(
+                            &neg_l_re,
+                            &neg_l_im,
+                            &u_cache_re[t],
+                            &u_cache_im[t],
+                            &mut slots_re[d_off..d_off + TILE],
+                            &mut slots_im[d_off..d_off + TILE],
+                        );
                     }
                 } else {
                     for fma in &self.fma_ops[fma_pos..fma_pos + u_len] {
@@ -552,19 +545,14 @@ impl BatchRefactorTape {
                         let ui: [f64; TILE] = slots_im[u_off..u_off + TILE]
                             .try_into()
                             .expect("checked tile");
-                        let dr: &mut [f64; TILE] = (&mut slots_re[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-                        let di: &mut [f64; TILE] = (&mut slots_im[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-
-                        for j in 0..TILE {
-                            let tr = neg_l_re[j].mul_add(ur[j], dr[j]);
-                            dr[j] = (-neg_l_im[j]).mul_add(ui[j], tr);
-                            let ti = neg_l_re[j].mul_add(ui[j], di[j]);
-                            di[j] = neg_l_im[j].mul_add(ur[j], ti);
-                        }
+                        gemmstone_kernels::panel::fma_slice_c64_planar(
+                            &neg_l_re,
+                            &neg_l_im,
+                            &ur,
+                            &ui,
+                            &mut slots_re[d_off..d_off + TILE],
+                            &mut slots_im[d_off..d_off + TILE],
+                        );
                     }
                 }
 
@@ -607,25 +595,14 @@ impl BatchRefactorTape {
             for op in &self.fwd_ops[fs..fe] {
                 let s_off = op.slot as usize * stride + base;
                 let src_off = op.src_row as usize * stride + base;
-                let lr: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let li: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let sr: &[f64; TILE] = rhs_re[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let si: &[f64; TILE] = rhs_im[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    let tr = (-lr[j]).mul_add(sr[j], sum_re[j]);
-                    sum_re[j] = li[j].mul_add(si[j], tr);
-                    let ti = (-lr[j]).mul_add(si[j], sum_im[j]);
-                    sum_im[j] = (-li[j]).mul_add(sr[j], ti);
-                }
+                gemmstone_kernels::panel::fnma_slice_c64_planar(
+                    &slots_re[s_off..s_off + TILE],
+                    &slots_im[s_off..s_off + TILE],
+                    &rhs_re[src_off..src_off + TILE],
+                    &rhs_im[src_off..src_off + TILE],
+                    &mut sum_re,
+                    &mut sum_im,
+                );
             }
 
             rhs_re[r_off..r_off + TILE].copy_from_slice(&sum_re);
@@ -647,25 +624,14 @@ impl BatchRefactorTape {
             for op in &self.back_ops[bs..be] {
                 let s_off = op.slot as usize * stride + base;
                 let src_off = op.src_row as usize * stride + base;
-                let ur: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let ui: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let xr: &[f64; TILE] = rhs_re[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let xi: &[f64; TILE] = rhs_im[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    let tr = (-ur[j]).mul_add(xr[j], sum_re[j]);
-                    sum_re[j] = ui[j].mul_add(xi[j], tr);
-                    let ti = (-ur[j]).mul_add(xi[j], sum_im[j]);
-                    sum_im[j] = (-ui[j]).mul_add(xr[j], ti);
-                }
+                gemmstone_kernels::panel::fnma_slice_c64_planar(
+                    &slots_re[s_off..s_off + TILE],
+                    &slots_im[s_off..s_off + TILE],
+                    &rhs_re[src_off..src_off + TILE],
+                    &rhs_im[src_off..src_off + TILE],
+                    &mut sum_re,
+                    &mut sum_im,
+                );
             }
 
             let d_off = self.diag_slots[k] as usize * stride + base;
@@ -892,33 +858,25 @@ impl BatchRefactorTape {
             for op in &self.back_ops[bs..be] {
                 let s_off = op.slot as usize * stride + base;
                 let c_off = op.src_row as usize * stride + base;
-                let ur: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let ui: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let dst_re: &mut [f64; TILE] = (&mut rhs_re[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
-                let dst_im: &mut [f64; TILE] = (&mut rhs_im[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
 
                 if CONJ {
-                    for j in 0..TILE {
-                        let tr = (-ur[j]).mul_add(z_re[j], dst_re[j]);
-                        dst_re[j] = (-ui[j]).mul_add(z_im[j], tr);
-                        let ti = (-ur[j]).mul_add(z_im[j], dst_im[j]);
-                        dst_im[j] = ui[j].mul_add(z_re[j], ti);
-                    }
+                    gemmstone_kernels::panel::fnma_conj_slice_c64_planar(
+                        &slots_re[s_off..s_off + TILE],
+                        &slots_im[s_off..s_off + TILE],
+                        &z_re,
+                        &z_im,
+                        &mut rhs_re[c_off..c_off + TILE],
+                        &mut rhs_im[c_off..c_off + TILE],
+                    );
                 } else {
-                    for j in 0..TILE {
-                        let tr = (-ur[j]).mul_add(z_re[j], dst_re[j]);
-                        dst_re[j] = ui[j].mul_add(z_im[j], tr);
-                        let ti = (-ur[j]).mul_add(z_im[j], dst_im[j]);
-                        dst_im[j] = (-ui[j]).mul_add(z_re[j], ti);
-                    }
+                    gemmstone_kernels::panel::fnma_slice_c64_planar(
+                        &slots_re[s_off..s_off + TILE],
+                        &slots_im[s_off..s_off + TILE],
+                        &z_re,
+                        &z_im,
+                        &mut rhs_re[c_off..c_off + TILE],
+                        &mut rhs_im[c_off..c_off + TILE],
+                    );
                 }
             }
         }
@@ -943,33 +901,25 @@ impl BatchRefactorTape {
             for op in &self.fwd_ops[fs..fe] {
                 let s_off = op.slot as usize * stride + base;
                 let c_off = op.src_row as usize * stride + base;
-                let lr: &[f64; TILE] = slots_re[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let li: &[f64; TILE] = slots_im[s_off..s_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-                let dst_re: &mut [f64; TILE] = (&mut rhs_re[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
-                let dst_im: &mut [f64; TILE] = (&mut rhs_im[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
 
                 if CONJ {
-                    for j in 0..TILE {
-                        let tr = (-lr[j]).mul_add(y_re[j], dst_re[j]);
-                        dst_re[j] = (-li[j]).mul_add(y_im[j], tr);
-                        let ti = (-lr[j]).mul_add(y_im[j], dst_im[j]);
-                        dst_im[j] = li[j].mul_add(y_re[j], ti);
-                    }
+                    gemmstone_kernels::panel::fnma_conj_slice_c64_planar(
+                        &slots_re[s_off..s_off + TILE],
+                        &slots_im[s_off..s_off + TILE],
+                        &y_re,
+                        &y_im,
+                        &mut rhs_re[c_off..c_off + TILE],
+                        &mut rhs_im[c_off..c_off + TILE],
+                    );
                 } else {
-                    for j in 0..TILE {
-                        let tr = (-lr[j]).mul_add(y_re[j], dst_re[j]);
-                        dst_re[j] = li[j].mul_add(y_im[j], tr);
-                        let ti = (-lr[j]).mul_add(y_im[j], dst_im[j]);
-                        dst_im[j] = (-li[j]).mul_add(y_re[j], ti);
-                    }
+                    gemmstone_kernels::panel::fnma_slice_c64_planar(
+                        &slots_re[s_off..s_off + TILE],
+                        &slots_im[s_off..s_off + TILE],
+                        &y_re,
+                        &y_im,
+                        &mut rhs_re[c_off..c_off + TILE],
+                        &mut rhs_im[c_off..c_off + TILE],
+                    );
                 }
             }
         }

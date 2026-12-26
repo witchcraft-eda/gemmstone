@@ -12,9 +12,9 @@ use gemmstone_core::{
 };
 use gemmstone_dense::{Lu, LuOptions, LuWorkspace};
 use gemmstone_hip::{
-    HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedTapedLu, HipContext, HipCsrMatrix,
-    HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions,
-    HipWmmaPrecision,
+    HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedSparseLu, HipBatchedSparseLuOptions,
+    HipBatchedSparsePrecision, HipBatchedTapedLu, HipContext, HipCsrMatrix, HipGpuPrecision,
+    HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaPrecision,
 };
 use gemmstone_matrix::Mat;
 use gemmstone_sparse::{
@@ -1001,7 +1001,101 @@ fn main() {
 
     bench_batched_dense_lu();
     bench_batched_taped_lu();
+    bench_batched_sparse_lu();
     bench_csr_spmv();
     bench_amg_and_spd();
     bench_wmma_and_gmres_ir();
+}
+
+fn bench_batched_sparse_lu() {
+    println!(
+        "\n=== 2b. HipBatchedSparseLu (GM16: 64 KiB XOR-Swizzled LDS + HipGraph + Zen 5 Polish) ==="
+    );
+    let mut seed = 0x7777_4444_1111_8888_u64;
+    for &(nx, ny, label) in &[
+        (5usize, 5usize, "5x5 Tier-1 Full-LDS (N=25)"),
+        (6usize, 6usize, "6x6 Tier-2 (N=36)"),
+        (8usize, 8usize, "8x8 Tier-2 (N=64)"),
+    ] {
+        let nominal = build_2d_poisson_csr(nx, ny);
+        let n = nominal.nrows();
+        let nnz = nominal.nnz();
+        let rp = nominal.pattern().ptrs();
+        let ci = nominal.pattern().indices();
+
+        for &b in &[1024usize, 2048usize] {
+            let mut vals_batch = vec![0.0_f64; b * nnz];
+            let mut rhs_batch = vec![0.0_f64; b * n];
+            for lane in 0..b {
+                for r in 0..n {
+                    for pos in rp[r] as usize..rp[r + 1] as usize {
+                        let base = if r == ci[pos] as usize { 6.0 } else { -0.45 };
+                        vals_batch[lane * nnz + pos] = base + 0.05 * lcg_next(&mut seed);
+                    }
+                    rhs_batch[lane * n + r] = lcg_next(&mut seed);
+                }
+            }
+
+            for prec in [
+                HipBatchedSparsePrecision::Fp32,
+                HipBatchedSparsePrecision::DoubleSingle,
+            ] {
+                let opts = HipBatchedSparseLuOptions::default_real()
+                    .with_precision(prec)
+                    .with_polish_fp64(true)
+                    .with_chunk_size(512)
+                    .with_max_batch_size(b)
+                    .with_max_nrhs(1)
+                    .with_use_hip_graph(true);
+                let mut solver =
+                    HipBatchedSparseLu::prepare_from_sample_f64(nominal.as_view(), opts).unwrap();
+                let mut x_out = vec![0.0_f64; b * n];
+
+                // Warmup
+                let _ = solver
+                    .solve_batch_f64(&vals_batch, &rhs_batch, &mut x_out, b, 1, Executor::Seq)
+                    .unwrap();
+                let _ = solver
+                    .factor_vram_f64(&vals_batch, b, Executor::Seq)
+                    .unwrap();
+                let _ = solver
+                    .solve_vram_f64(&rhs_batch, &mut x_out, 1, Executor::Seq)
+                    .unwrap();
+
+                let mut stream_ms = Vec::new();
+                let mut last_berr = 0.0_f64;
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let rep = solver
+                        .solve_batch_f64(&vals_batch, &rhs_batch, &mut x_out, b, 1, Executor::Seq)
+                        .unwrap();
+                    stream_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    last_berr = rep.max_berr;
+                }
+                let mut vfac_ms = Vec::new();
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let _ = solver
+                        .factor_vram_f64(&vals_batch, b, Executor::Seq)
+                        .unwrap();
+                    vfac_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                let mut vsol_ms = Vec::new();
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let _ = solver
+                        .solve_vram_f64(&rhs_batch, &mut x_out, 1, Executor::Seq)
+                        .unwrap();
+                    vsol_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                println!(
+                    "HipBatchedSparseLu {label} slots={:3} B={b:4} {prec:?}: stream={:6.2}ms | vram_factor={:6.2}ms, vram_solve={:6.2}ms | berr={last_berr:.1e}",
+                    solver.num_slots(),
+                    median_f64(stream_ms),
+                    median_f64(vfac_ms),
+                    median_f64(vsol_ms),
+                );
+            }
+        }
+    }
 }

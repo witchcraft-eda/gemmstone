@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 const NONE: usize = usize::MAX;
 
 /// Minimum independent nodes within a single DAG level to fork parallel `Executor::join` tasks.
-const PARALLEL_LEVEL_MIN_WIDTH: usize = 8;
+const PARALLEL_LEVEL_MIN_WIDTH: usize = 64;
+/// Minimum total level work (`nodes + strict-triangle deps`) to amortize thread fork/join latency.
+const PARALLEL_LEVEL_MIN_WORK: usize = 2048;
 
 #[inline(always)]
 fn apply_conj<T: KernelScalar>(x: T, conj: bool) -> T {
@@ -299,8 +301,11 @@ pub struct SptrsvLevelSchedule {
     side: Side,
     trans: ConjTrans,
     max_level_width: usize,
+    max_level_work: usize,
     /// Level boundaries (`len == num_levels() + 1`) into `level_nodes`.
     level_ptrs: Vec<usize>,
+    /// Total work (`nodes + deps`) in each DAG level.
+    level_work: Vec<usize>,
     /// Row/node indices grouped contiguously by topological DAG level.
     level_nodes: Vec<usize>,
     /// Direct offset into `a.values()` of diagonal entry `(r, r)` (`usize::MAX` if absent).
@@ -401,7 +406,9 @@ pub fn sptrsv_levels<I: SparseIndex>(
             side,
             trans,
             max_level_width: 0,
+            max_level_work: 0,
             level_ptrs: vec![0],
+            level_work: Vec::new(),
             level_nodes: Vec::new(),
             row_diag_offset: Vec::new(),
             row_dep_ptrs: vec![0],
@@ -538,12 +545,15 @@ pub fn sptrsv_levels<I: SparseIndex>(
 
     let mut level_cursor = level_ptrs[..num_levels].to_vec();
     let mut level_nodes = vec![0usize; n];
+    let mut level_work = vec![0usize; num_levels];
 
     for (r, &lvl) in node_level.iter().enumerate() {
         let pos = level_cursor[lvl];
         level_nodes[pos] = r;
         level_cursor[lvl] = pos + 1;
+        level_work[lvl] += 1 + (row_dep_ptrs[r + 1] - row_dep_ptrs[r]);
     }
+    let max_level_work = level_work.iter().copied().max().unwrap_or(0);
 
     Ok(SptrsvLevelSchedule {
         n,
@@ -553,7 +563,9 @@ pub fn sptrsv_levels<I: SparseIndex>(
         side,
         trans,
         max_level_width,
+        max_level_work,
         level_ptrs,
+        level_work,
         level_nodes,
         row_diag_offset,
         row_dep_ptrs,
@@ -593,7 +605,9 @@ fn validate_schedule<T: KernelScalar, I: SparseIndex>(
 /// parallel level-set execution.
 #[inline]
 pub fn sptrsv_parallel_scratch_req<T: KernelScalar>(schedule: &SptrsvLevelSchedule) -> StackReq {
-    if schedule.max_level_width < PARALLEL_LEVEL_MIN_WIDTH {
+    if schedule.max_level_width < PARALLEL_LEVEL_MIN_WIDTH
+        || schedule.max_level_work < PARALLEL_LEVEL_MIN_WORK
+    {
         return StackReq::EMPTY;
     }
 
@@ -743,6 +757,56 @@ fn eval_level_chunk<T: KernelScalar>(
     Ok(())
 }
 
+#[inline]
+fn solve_node_slice<T: KernelScalar>(
+    r: usize,
+    vals: &[T],
+    schedule: &SptrsvLevelSchedule,
+    diag: Diag,
+    conj: bool,
+    rhs: &mut [T],
+) -> Result<(), SolveError> {
+    let dep_start = schedule.row_dep_ptrs[r];
+    let dep_end = schedule.row_dep_ptrs[r + 1];
+    let dep_cols = &schedule.row_dep_cols[dep_start..dep_end];
+    let dep_offs = &schedule.row_dep_val_offsets[dep_start..dep_end];
+
+    let mut sum = rhs[r];
+    for (&c, &off) in dep_cols.iter().zip(dep_offs) {
+        let v_raw = vals[off];
+        if !v_raw.is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+        let v = apply_conj(v_raw, conj);
+        sum = Arithmetic::mul_add(-v, rhs[c], sum);
+    }
+
+    rhs[r] = match diag {
+        Diag::Unit => {
+            if !sum.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+            sum
+        }
+        Diag::NonUnit => {
+            let diag_off = schedule.row_diag_offset[r];
+            if diag_off == NONE {
+                return Err(SolveError::singular(r));
+            }
+            let d_raw = vals[diag_off];
+            if !d_raw.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            let d = apply_conj(d_raw, conj);
+            if d == T::ZERO {
+                return Err(SolveError::singular(r));
+            }
+            checked_div_field(sum, d)?
+        }
+    };
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sptrsv_parallel_core<T: KernelScalar>(
     vals: &[T],
@@ -757,11 +821,24 @@ fn sptrsv_parallel_core<T: KernelScalar>(
     let can_parallel = exec.lanes() > 1
         && (allow_in_scope || !exec.is_in_parallel_scope())
         && schedule.max_level_width >= PARALLEL_LEVEL_MIN_WIDTH
+        && schedule.max_level_work >= PARALLEL_LEVEL_MIN_WORK
         && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0;
 
     let num_levels = schedule.num_levels();
 
     if !can_parallel {
+        if let Some(rhs_slice) = rhs.as_mut_slice() {
+            for lvl in 0..num_levels {
+                if lvl.is_multiple_of(32) {
+                    exec.check_cancelled()?;
+                }
+                for &r in schedule.level(lvl) {
+                    solve_node_slice(r, vals, schedule, diag, conj, rhs_slice)?;
+                }
+            }
+            return Ok(());
+        }
+
         for lvl in 0..num_levels {
             exec.check_cancelled()?;
             let nodes = schedule.level(lvl);
@@ -793,20 +870,28 @@ fn sptrsv_parallel_core<T: KernelScalar>(
         exec.check_cancelled()?;
         let nodes = schedule.level(lvl);
 
-        if nodes.len() < PARALLEL_LEVEL_MIN_WIDTH {
-            for &r in nodes {
-                let val = {
-                    let rhs_ro = rhs.as_view();
-                    let rhs_slice = rhs_ro.as_slice();
-                    solve_node_scalar(r, vals, schedule, diag, conj, rhs_ro, rhs_slice)?
-                };
-                rhs[r] = val;
+        if nodes.len() < PARALLEL_LEVEL_MIN_WIDTH
+            || schedule.level_work[lvl] < PARALLEL_LEVEL_MIN_WORK
+        {
+            if let Some(rhs_slice) = rhs.as_mut_slice() {
+                for &r in nodes {
+                    solve_node_slice(r, vals, schedule, diag, conj, rhs_slice)?;
+                }
+            } else {
+                for &r in nodes {
+                    let val = {
+                        let rhs_ro = rhs.as_view();
+                        let rhs_slice = rhs_ro.as_slice();
+                        solve_node_scalar(r, vals, schedule, diag, conj, rhs_ro, rhs_slice)?
+                    };
+                    rhs[r] = val;
+                }
             }
 
             continue;
         }
 
-        let min_chunk = (nodes.len() / (exec.lanes() * 2)).clamp(4, 256);
+        let min_chunk = (nodes.len() / (exec.lanes() * 2)).clamp(32, 512);
         let out_slice = &mut level_out[..nodes.len()];
         let failed = AtomicBool::new(false);
 
@@ -829,8 +914,14 @@ fn sptrsv_parallel_core<T: KernelScalar>(
             )?;
         }
 
-        for (&r, &val) in nodes.iter().zip(out_slice.iter()) {
-            rhs[r] = val;
+        if let Some(rhs_slice) = rhs.as_mut_slice() {
+            for (&r, &val) in nodes.iter().zip(out_slice.iter()) {
+                rhs_slice[r] = val;
+            }
+        } else {
+            for (&r, &val) in nodes.iter().zip(out_slice.iter()) {
+                rhs[r] = val;
+            }
         }
     }
 
@@ -912,6 +1003,7 @@ pub fn sptrsv_parallel<T: KernelScalar, I: SparseIndex>(
     let needs_buf = exec.lanes() > 1
         && !exec.is_in_parallel_scope()
         && schedule.max_level_width >= PARALLEL_LEVEL_MIN_WIDTH
+        && schedule.max_level_work >= PARALLEL_LEVEL_MIN_WORK
         && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0;
 
     if needs_buf {
@@ -956,19 +1048,28 @@ fn sptrsv_multi_chunk<T: KernelScalar>(
         return Ok(());
     }
 
-    if exec.lanes() > 1 && nc == 1 && schedule.max_level_width >= PARALLEL_LEVEL_MIN_WIDTH {
-        let mut buf = MemBuffer::new(sptrsv_parallel_scratch_req::<T>(schedule));
+    if exec.lanes() > 1
+        && nc == 1
+        && schedule.max_level_width >= PARALLEL_LEVEL_MIN_WIDTH
+        && schedule.max_level_work >= PARALLEL_LEVEL_MIN_WORK
+    {
+        let req = sptrsv_parallel_scratch_req::<T>(schedule);
         let col = rhs.into_column(0)?;
-        let res = sptrsv_parallel_core(
-            vals,
-            schedule,
-            diag,
-            conj,
-            col,
-            exec,
-            true,
-            MemStack::new(&mut buf),
-        );
+        let res = if stack.can_hold(req) {
+            sptrsv_parallel_core(vals, schedule, diag, conj, col, exec, true, stack)
+        } else {
+            let mut buf = MemBuffer::new(req);
+            sptrsv_parallel_core(
+                vals,
+                schedule,
+                diag,
+                conj,
+                col,
+                exec,
+                true,
+                MemStack::new(&mut buf),
+            )
+        };
 
         if res.is_err() {
             failed.store(true, AtomicOrdering::Relaxed);

@@ -174,6 +174,12 @@ impl BatchRefactorTape {
         &self.fma_ops
     }
 
+    /// Row pointers into [`Self::fwd_ops`] (`len == n + 1`).
+    #[inline]
+    pub fn fwd_ptr(&self) -> &[u32] {
+        &self.fwd_ptr
+    }
+
     /// Forward substitution ops (`L y = b_piv`, unit diagonal).
     #[inline]
     pub fn fwd_ops(&self) -> &[TapeTriOp] {

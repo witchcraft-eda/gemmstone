@@ -796,7 +796,15 @@ where
         None => smallest_right_singular_vector(t_mat.view())?,
     };
 
-    let mut res = nep_relative_residual(t_mat.view(), &v)?;
+    // For 1×1 scalar problems `T(λ) = [t(λ)]`, `‖T(λ) v‖₂ / (‖T(λ)‖_F ‖v‖₂)` is identically 1
+    // for every nonzero `t(λ)` regardless of how close `t(λ)` is to zero; anchor the denominator
+    // with the initial/derivative scale so residual descent and convergence are architecture-independent.
+    let mut scalar_scale_floor = if n == 1 {
+        frobenius_norm_f64(t_mat.view())?
+    } else {
+        0.0
+    };
+    let mut res = nep_relative_residual_scaled(t_mat.view(), &v, scalar_scale_floor)?;
 
     if res <= options.tol {
         return Ok(NepEigenpair {
@@ -817,6 +825,12 @@ where
         let dt_mat = eval_dt(lambda);
         validate_nep_matrix(dt_mat.view(), n)?;
 
+        if n == 1 {
+            let dt_norm = frobenius_norm_f64(dt_mat.view())?;
+            let lam_scale = 1.0 + Float::hypot(lambda.re, lambda.im);
+            scalar_scale_floor = Float::max(scalar_scale_floor, dt_norm * lam_scale);
+        }
+
         let rhs = mat_vec_mul(dt_mat.view(), &v);
 
         let u_vec = match Lu::factor_with(t_mat.view(), lu_opts) {
@@ -824,7 +838,8 @@ where
                 Ok(sol) => (0..n).map(|i| sol[i]).collect::<Vec<_>>(),
                 Err(_) => {
                     let null_v = smallest_right_singular_vector(t_mat.view())?;
-                    let null_res = nep_relative_residual(t_mat.view(), &null_v)?;
+                    let null_res =
+                        nep_relative_residual_scaled(t_mat.view(), &null_v, scalar_scale_floor)?;
 
                     if null_res < best_res {
                         best_lambda = lambda;
@@ -844,7 +859,8 @@ where
             Err(SolveError::Numeric(gemmstone_core::NumericError::Singular { .. })) => {
                 // `T(λ)` is already numerically singular: extract its right null vector via SVD.
                 let null_v = smallest_right_singular_vector(t_mat.view())?;
-                let null_res = nep_relative_residual(t_mat.view(), &null_v)?;
+                let null_res =
+                    nep_relative_residual_scaled(t_mat.view(), &null_v, scalar_scale_floor)?;
 
                 if null_res < best_res {
                     best_lambda = lambda;
@@ -882,7 +898,8 @@ where
         let mut next_v = normalize_vec(&u_vec);
         let mut next_t = eval_t(next_lambda);
         validate_nep_matrix(next_t.view(), n)?;
-        let mut next_res = nep_relative_residual(next_t.view(), &next_v)?;
+        let mut next_res =
+            nep_relative_residual_scaled(next_t.view(), &next_v, scalar_scale_floor)?;
 
         if next_res >= res && next_res > options.tol {
             // Backtrack along the exact bordered Newton descent ray
@@ -902,7 +919,8 @@ where
                 let cand_v = normalize_vec(&cand_v_raw);
                 let cand_t = eval_t(cand_lambda);
                 validate_nep_matrix(cand_t.view(), n)?;
-                let cand_res = nep_relative_residual(cand_t.view(), &cand_v)?;
+                let cand_res =
+                    nep_relative_residual_scaled(cand_t.view(), &cand_v, scalar_scale_floor)?;
 
                 if cand_res < best_cand.4 {
                     best_cand = (tau, cand_lambda, cand_v, cand_t, cand_res);
@@ -1453,9 +1471,17 @@ fn nep_relative_residual(
     t_mat: MatrixView<'_, Complex<f64>>,
     v: &[Complex<f64>],
 ) -> Result<f64, SolveError> {
+    nep_relative_residual_scaled(t_mat, v, 0.0)
+}
+
+fn nep_relative_residual_scaled(
+    t_mat: MatrixView<'_, Complex<f64>>,
+    v: &[Complex<f64>],
+    scale_floor: f64,
+) -> Result<f64, SolveError> {
     let tv = mat_vec_mul(t_mat, v);
     let num = vec_norm_2(&tv);
-    let t_norm = frobenius_norm_f64(t_mat)?;
+    let t_norm = Float::max(frobenius_norm_f64(t_mat)?, scale_floor);
     let v_norm = vec_norm_2(v);
     let denom = t_norm * v_norm;
 

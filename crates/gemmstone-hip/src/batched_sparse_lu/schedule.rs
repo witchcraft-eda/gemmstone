@@ -17,9 +17,7 @@ use crate::kernels::{
     lease_arena_pinned_bytes,
 };
 
-use super::shaders::{
-    BatchedSparseLuParams, SparseLuPipelines, sparse_lu_pipelines, wave32_block_size,
-};
+use super::shaders::{BatchedSparseLuParams, SparseLuPipelines, sparse_lu_pipelines};
 use super::types::{HipBatchedSparseLuOptions, HipBatchedSparsePrecision};
 
 const SOA_ALIGN: usize = 64;
@@ -288,8 +286,14 @@ impl UploadedHipSparseSchedule {
         status_dev: &HipBuffer,
         params: BatchedSparseLuParams,
     ) -> Result<(), HipError> {
-        let pipe = self.pipes.select(precision);
-        let blk = wave32_block_size(pipe, params.batch_size as usize, precision);
+        let (pipe, blk, dyn_lds_bytes) = self.pipes.select_with_lds(
+            precision,
+            params.num_slots as usize,
+            params.n as usize,
+            params.batch_size as usize,
+            params.mode,
+            params.nrhs as usize,
+        );
         let grid = Dim3::grid_1d_for(params.batch_size, blk);
 
         let mut args = HipKernelArgs::with_capacity(16);
@@ -312,7 +316,7 @@ impl UploadedHipSparseSchedule {
 
         // SAFETY: Schedule buffers were validated at upload and caller guarantees working buffer
         // sizes and lifetimes through `flight` completion.
-        unsafe { flight.launch(pipe, grid, Dim3::new_1d(blk), 0, &args) }
+        unsafe { flight.launch(pipe, grid, Dim3::new_1d(blk), dyn_lds_bytes, &args) }
     }
 }
 
@@ -398,6 +402,7 @@ impl HipVramFactorSlot {
 struct StreamGraphKey {
     batch_size: usize,
     nrhs: usize,
+    mode: u32,
     precision: HipBatchedSparsePrecision,
     min_pivot_bits: u64,
     work_stride: usize,
@@ -426,10 +431,12 @@ struct VramSolveGraphKey {
 /// and cached replayable [`HipGraphExec`] instances.
 pub(super) struct HipSparseGpuState {
     // Cached `HipGraphExec` handles MUST drop strictly BEFORE any captured schedule or arena lease.
-    stream_graphs: [Option<(StreamGraphKey, HipGraphExec)>; 3],
+    stream_graphs: Vec<(usize, StreamGraphKey, HipGraphExec)>,
     vram_factor_graph: Option<(VramFactorGraphKey, HipGraphExec)>,
-    vram_solve_graphs: [Option<(VramSolveGraphKey, HipGraphExec)>; 3],
+    vram_solve_graphs: Vec<(usize, VramSolveGraphKey, HipGraphExec)>,
     pub(super) schedule: UploadedHipSparseSchedule,
+    pub(super) resolved_real_precision: HipBatchedSparsePrecision,
+    pub(super) resolved_complex_precision: HipBatchedSparsePrecision,
     pub(super) chunk_slots: [HipChunkSlot; 3],
     chunk_cap: usize,
     chunk_nrhs_cap: usize,
@@ -489,11 +496,16 @@ impl HipSparseGpuState {
         ];
         let vram = HipVramFactorSlot::lease(ctx, nnz, num_slots, vram_batch_cap, elem_bytes)?;
 
+        let resolved_real_precision = options.precision.resolve(Some(ctx), false);
+        let resolved_complex_precision = options.precision.resolve(Some(ctx), true);
+
         Ok(Self {
-            stream_graphs: [None, None, None],
+            stream_graphs: Vec::with_capacity(8),
             vram_factor_graph: None,
-            vram_solve_graphs: [None, None, None],
+            vram_solve_graphs: Vec::with_capacity(16),
             schedule,
+            resolved_real_precision,
+            resolved_complex_precision,
             chunk_slots,
             chunk_cap,
             chunk_nrhs_cap,
@@ -528,8 +540,8 @@ impl HipSparseGpuState {
         let new_elem = need_elem_bytes.max(self.chunk_elem_cap).max(4);
 
         // Drop graphs referencing old chunk buffer addresses BEFORE replacing leases.
-        self.stream_graphs = [None, None, None];
-        self.vram_solve_graphs = [None, None, None];
+        self.stream_graphs.clear();
+        self.vram_solve_graphs.clear();
 
         let ctx = self.schedule.ctx;
         self.chunk_slots = [
@@ -562,7 +574,7 @@ impl HipSparseGpuState {
 
         // Drop graphs referencing old VRAM buffer addresses BEFORE replacing leases.
         self.vram_factor_graph = None;
-        self.vram_solve_graphs = [None, None, None];
+        self.vram_solve_graphs.clear();
         self.vram_slots_synced_to_host = false;
 
         let ctx = self.schedule.ctx;
@@ -614,14 +626,17 @@ impl HipSparseGpuState {
         let key = StreamGraphKey {
             batch_size: params.batch_size as usize,
             nrhs: params.nrhs as usize,
+            mode: params.mode,
             precision,
             min_pivot_bits: params.min_pivot_f64.to_bits(),
             work_stride: params.work_stride as usize,
         };
 
         if use_hip_graph && self.schedule.ctx.supports_graphs() {
-            if let Some((cached_key, ref exec)) = self.stream_graphs[bi]
-                && cached_key == key
+            if let Some((_, _, exec)) = self
+                .stream_graphs
+                .iter()
+                .find(|(slot_bi, cached_key, _)| *slot_bi == bi && *cached_key == key)
             {
                 // SAFETY: Captured schedule and `chunk_slots[bi]` stay live through `flight`.
                 unsafe {
@@ -631,7 +646,9 @@ impl HipSparseGpuState {
                 return Ok(());
             }
 
-            self.stream_graphs[bi] = None;
+            if self.stream_graphs.len() >= 32 {
+                self.stream_graphs.clear();
+            }
             let captured = {
                 let _cap_guard = hip_graph_capture_guard();
                 let slot = &self.chunk_slots[bi];
@@ -661,7 +678,7 @@ impl HipSparseGpuState {
                 unsafe {
                     exec.launch(flight)?;
                 }
-                self.stream_graphs[bi] = Some((key, exec));
+                self.stream_graphs.push((bi, key, exec));
                 return Ok(());
             }
         }
@@ -780,8 +797,10 @@ impl HipSparseGpuState {
         };
 
         if use_hip_graph && self.schedule.ctx.supports_graphs() {
-            if let Some((cached_key, ref exec)) = self.vram_solve_graphs[bi]
-                && cached_key == key
+            if let Some((_, _, exec)) = self
+                .vram_solve_graphs
+                .iter()
+                .find(|(slot_bi, cached_key, _)| *slot_bi == bi && *cached_key == key)
             {
                 // SAFETY: Captured VRAM slots and `chunk_slots[bi]` stay live through `flight`.
                 unsafe {
@@ -791,7 +810,9 @@ impl HipSparseGpuState {
                 return Ok(());
             }
 
-            self.vram_solve_graphs[bi] = None;
+            if self.vram_solve_graphs.len() >= 32 {
+                self.vram_solve_graphs.clear();
+            }
             let captured = {
                 let _cap_guard = hip_graph_capture_guard();
                 let slot = &self.chunk_slots[bi];
@@ -821,7 +842,7 @@ impl HipSparseGpuState {
                 unsafe {
                     exec.launch(flight)?;
                 }
-                self.vram_solve_graphs[bi] = Some((key, exec));
+                self.vram_solve_graphs.push((bi, key, exec));
                 return Ok(());
             }
         }

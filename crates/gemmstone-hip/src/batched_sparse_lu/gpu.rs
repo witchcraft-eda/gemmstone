@@ -12,7 +12,8 @@ use super::pack::GpuBatchScalar;
 use super::polish::{ChunkPolishStats, SparseHostState, VramLaneState};
 use super::schedule::{HipChunkSlot, HipSparseGpuState, aligned_stride};
 use super::shaders::{
-    BatchedSparseLuParams, MODE_FACTOR_AND_SOLVE, MODE_FACTOR_ONLY, MODE_SOLVE_ONLY,
+    BatchedSparseLuParams, MODE_FACTOR_AND_SOLVE, MODE_FACTOR_AND_SOLVE_NO_STORE, MODE_FACTOR_ONLY,
+    MODE_SOLVE_ONLY,
 };
 use super::types::{
     BatchSliceInput, BatchSliceOutput, ContiguousInput, HipBatchedSparseLuReport,
@@ -124,6 +125,7 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
     exec: Executor<'_>,
 ) -> Result<ChunkPolishStats, HipError> {
     let nr = host.dim * nrhs;
+    let nnz = host.nnz_pattern;
     let num_slots = host.tape.num_slots();
 
     let mut stats = ChunkPolishStats {
@@ -134,98 +136,103 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
         max_berr: 0.0,
     };
 
-    for local in 0..chunk_len {
-        let lane = chunk_start + local;
-        let rhs_lane = &batch_rhs[lane * nr..(lane + 1) * nr];
-        let x_lane = &mut batch_x[lane * nr..(lane + 1) * nr];
+    let vram_vals_all = T::take_vram_vals(host);
+    let loop_res: Result<(), HipError> = (|| {
+        for local in 0..chunk_len {
+            let lane = chunk_start + local;
+            let rhs_lane = &batch_rhs[lane * nr..(lane + 1) * nr];
+            let x_lane = &mut batch_x[lane * nr..(lane + 1) * nr];
 
-        if host.vram_lane_state[lane] == VramLaneState::Singular {
-            x_lane.fill(T::ZERO_VAL);
-            stats.singular_lanes += 1;
-            host.last_singular_lanes.push(lane);
-            continue;
-        }
+            if host.vram_lane_state[lane] == VramLaneState::Singular {
+                x_lane.fill(T::ZERO_VAL);
+                stats.singular_lanes += 1;
+                host.last_singular_lanes.push(lane);
+                continue;
+            }
 
-        let st = gpu.chunk_slots[bi].status_pin.as_slice::<u32>(chunk_len)[local];
+            let st = gpu.chunk_slots[bi].status_pin.as_slice::<u32>(chunk_len)[local];
+            let vals_lane = &vram_vals_all[lane * nnz..(lane + 1) * nnz];
 
-        if host.vram_lane_state[lane] == VramLaneState::GpuFactored && st == 1 {
-            T::unpack_lane_rhs(
-                precision,
-                &gpu.chunk_slots[bi].rhs_io_pin,
-                local,
-                nr,
-                work_stride,
-                x_lane,
-            );
+            if host.vram_lane_state[lane] == VramLaneState::GpuFactored && st == 1 {
+                T::unpack_lane_rhs(
+                    precision,
+                    &gpu.chunk_slots[bi].rhs_io_pin,
+                    local,
+                    nr,
+                    work_stride,
+                    x_lane,
+                );
 
-            let vals_copy = T::vram_vals_copy(host, lane);
-            let (mut ok, mut pol, mut berr) = T::verify_and_polish_gpu_lane(
-                host,
-                precision,
-                &vals_copy,
-                rhs_lane,
-                x_lane,
-                nrhs,
-                if gpu.vram_slots_synced_to_host {
-                    Some(&*gpu.vram.slots_pin)
-                } else {
-                    None
-                },
-                vram_stride,
-                lane,
-            );
-
-            if !ok && host.options.polish_fp64 && !gpu.vram_slots_synced_to_host {
-                gpu.ensure_vram_slots_on_host(num_slots, vram_stride, precision)?;
-                (ok, pol, berr) = T::verify_and_polish_gpu_lane(
+                let (mut ok, mut pol, mut berr) = T::verify_and_polish_gpu_lane(
                     host,
                     precision,
-                    &vals_copy,
+                    vals_lane,
                     rhs_lane,
                     x_lane,
                     nrhs,
-                    Some(&*gpu.vram.slots_pin),
+                    if gpu.vram_slots_synced_to_host {
+                        Some(&*gpu.vram.slots_pin)
+                    } else {
+                        None
+                    },
                     vram_stride,
                     lane,
                 );
+
+                if !ok && host.options.polish_fp64 && !gpu.vram_slots_synced_to_host {
+                    gpu.ensure_vram_slots_on_host(num_slots, vram_stride, precision)?;
+                    (ok, pol, berr) = T::verify_and_polish_gpu_lane(
+                        host,
+                        precision,
+                        vals_lane,
+                        rhs_lane,
+                        x_lane,
+                        nrhs,
+                        Some(&*gpu.vram.slots_pin),
+                        vram_stride,
+                        lane,
+                    );
+                }
+
+                if ok {
+                    stats.gpu_lanes += 1;
+
+                    if pol {
+                        stats.polished_lanes += 1;
+                    }
+
+                    stats.max_berr = stats.max_berr.max(berr);
+                    continue;
+                }
             }
 
-            if ok {
-                stats.gpu_lanes += 1;
+            let (cpu_ok, cpu_pol, cpu_berr) = if matches!(
+                host.vram_lane_state[lane],
+                VramLaneState::CpuTapeFactored | VramLaneState::CpuSparseLuFactored
+            ) {
+                T::solve_vram_cpu_lane(host, lane, vals_lane, nrhs, rhs_lane, x_lane, exec)
+            } else {
+                T::cpu_solve_lane(host, vals_lane, nrhs, rhs_lane, x_lane, exec)
+            };
 
-                if pol {
+            if cpu_ok {
+                stats.cpu_fallback_lanes += 1;
+
+                if cpu_pol {
                     stats.polished_lanes += 1;
                 }
 
-                stats.max_berr = stats.max_berr.max(berr);
-                continue;
+                stats.max_berr = stats.max_berr.max(cpu_berr);
+            } else {
+                x_lane.fill(T::ZERO_VAL);
+                stats.singular_lanes += 1;
+                host.last_singular_lanes.push(lane);
             }
         }
-
-        let (cpu_ok, cpu_pol, cpu_berr) = if matches!(
-            host.vram_lane_state[lane],
-            VramLaneState::CpuTapeFactored | VramLaneState::CpuSparseLuFactored
-        ) {
-            T::solve_vram_cpu_lane(host, lane, nrhs, rhs_lane, x_lane, exec)
-        } else {
-            let vals_copy = T::vram_vals_copy(host, lane);
-            T::cpu_solve_lane(host, &vals_copy, nrhs, rhs_lane, x_lane, exec)
-        };
-
-        if cpu_ok {
-            stats.cpu_fallback_lanes += 1;
-
-            if cpu_pol {
-                stats.polished_lanes += 1;
-            }
-
-            stats.max_berr = stats.max_berr.max(cpu_berr);
-        } else {
-            x_lane.fill(T::ZERO_VAL);
-            stats.singular_lanes += 1;
-            host.last_singular_lanes.push(lane);
-        }
-    }
+        Ok(())
+    })();
+    T::restore_vram_vals(host, vram_vals_all);
+    loop_res?;
 
     Ok(stats)
 }
@@ -246,10 +253,11 @@ where
     I: BatchSliceInput<T>,
     O: BatchSliceOutput<T>,
 {
-    let precision = host
-        .options
-        .precision
-        .resolve(Some(gpu.schedule.ctx), T::IS_COMPLEX);
+    let precision = if T::IS_COMPLEX {
+        gpu.resolved_complex_precision
+    } else {
+        gpu.resolved_real_precision
+    };
     let elem_bytes = precision.elem_bytes();
     let n = host.dim;
     let nnz = host.nnz_pattern;
@@ -270,14 +278,12 @@ where
 
     host.last_singular_lanes.clear();
 
-    let mut chunks_vec = Vec::with_capacity(batch_size.div_ceil(chunk_size));
-    let mut off = 0usize;
-
-    while off < batch_size {
-        let end = (off + chunk_size).min(batch_size);
-        chunks_vec.push((off, end));
-        off = end;
-    }
+    let num_chunks = batch_size.div_ceil(chunk_size);
+    let stream_mode = if download_slots {
+        MODE_FACTOR_AND_SOLVE
+    } else {
+        MODE_FACTOR_AND_SOLVE_NO_STORE
+    };
 
     let mut gpu_lanes = 0usize;
     let mut cpu_fallback_lanes = 0usize;
@@ -294,8 +300,9 @@ where
         max_berr = max_berr.max(s.max_berr);
     };
 
-    if chunks_vec.len() == 1 {
-        let (start, end) = chunks_vec[0];
+    if num_chunks == 1 {
+        let start = 0usize;
+        let end = batch_size;
         let count = end - start;
         let work_stride = aligned_stride(count);
         let nr = n * nrhs;
@@ -332,7 +339,7 @@ where
             work_stride: work_stride as u32,
             lane_offset: 0,
             nrhs: nrhs as u32,
-            mode: MODE_FACTOR_AND_SOLVE,
+            mode: stream_mode,
             min_pivot_f32: host.options.min_pivot_abs as f32,
             min_pivot_f64: host.options.min_pivot_abs,
         };
@@ -410,7 +417,9 @@ where
         let mut streams = PooledTripleStreams::checkout(gpu.schedule.ctx)?;
         let mut in_flight: [Option<(usize, usize, usize)>; 3] = [None, None, None];
 
-        for (ci, &(start, end)) in chunks_vec.iter().enumerate() {
+        for ci in 0..num_chunks {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(batch_size);
             let bi = ci % 3;
 
             if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
@@ -467,7 +476,7 @@ where
                 work_stride: work_stride as u32,
                 lane_offset: 0,
                 nrhs: nrhs as u32,
-                mode: MODE_FACTOR_AND_SOLVE,
+                mode: stream_mode,
                 min_pivot_f32: host.options.min_pivot_abs as f32,
                 min_pivot_f64: host.options.min_pivot_abs,
             };
@@ -535,9 +544,9 @@ where
             in_flight[bi] = Some((start, count, work_stride));
         }
 
-        let first_tail = chunks_vec.len().saturating_sub(3);
+        let first_tail = num_chunks.saturating_sub(3);
 
-        for tail_ci in first_tail..chunks_vec.len() {
+        for tail_ci in first_tail..num_chunks {
             let bi = tail_ci % 3;
 
             if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
@@ -565,7 +574,7 @@ where
     Ok(HipBatchedSparseLuReport {
         batch_size,
         nrhs,
-        chunks: chunks_vec.len(),
+        chunks: num_chunks,
         gpu_lanes,
         cpu_fallback_lanes,
         singular_lanes,
@@ -586,10 +595,11 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
     batch_size: usize,
     exec: Executor<'_>,
 ) -> Result<HipBatchedSparseLuReport, HipError> {
-    let precision = host
-        .options
-        .precision
-        .resolve(Some(gpu.schedule.ctx), T::IS_COMPLEX);
+    let precision = if T::IS_COMPLEX {
+        gpu.resolved_complex_precision
+    } else {
+        gpu.resolved_real_precision
+    };
     let elem_bytes = precision.elem_bytes();
     let n = host.dim;
     let nnz = host.nnz_pattern;
@@ -730,14 +740,7 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
 
     host.last_singular_lanes.clear();
 
-    let mut chunks_vec = Vec::with_capacity(batch_size.div_ceil(chunk_size));
-    let mut off = 0usize;
-
-    while off < batch_size {
-        let end = (off + chunk_size).min(batch_size);
-        chunks_vec.push((off, end));
-        off = end;
-    }
+    let num_chunks = batch_size.div_ceil(chunk_size);
 
     let rhs_input = ContiguousInput {
         nnz: 0,
@@ -764,7 +767,9 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     let mut streams = PooledTripleStreams::checkout(gpu.schedule.ctx)?;
     let mut in_flight: [Option<(usize, usize, usize)>; 3] = [None, None, None];
 
-    for (ci, &(start, end)) in chunks_vec.iter().enumerate() {
+    for ci in 0..num_chunks {
+        let start = ci * chunk_size;
+        let end = (start + chunk_size).min(batch_size);
         let bi = ci % 3;
 
         if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
@@ -865,9 +870,9 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
         in_flight[bi] = Some((start, count, work_stride));
     }
 
-    let first_tail = chunks_vec.len().saturating_sub(3);
+    let first_tail = num_chunks.saturating_sub(3);
 
-    for tail_ci in first_tail..chunks_vec.len() {
+    for tail_ci in first_tail..num_chunks {
         let bi = tail_ci % 3;
 
         if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
@@ -895,7 +900,7 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     Ok(HipBatchedSparseLuReport {
         batch_size,
         nrhs,
-        chunks: chunks_vec.len(),
+        chunks: num_chunks,
         gpu_lanes,
         cpu_fallback_lanes,
         singular_lanes,

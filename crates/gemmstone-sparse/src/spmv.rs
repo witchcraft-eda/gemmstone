@@ -10,6 +10,7 @@ use gemmstone_core::{
 };
 use gemmstone_core::{ConjTrans, Executor, MemStack, StackReq};
 use gemmstone_kernels::Accum;
+use gemmstone_kernels::panel::axpy_contiguous;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 /// Minimum CSR nonzeros to engage multi-lane parallel row SpMV.
@@ -513,9 +514,9 @@ fn spmv_impl<A: KernelScalar<Real = T::Real>, T: KernelScalar, I: SparseIndex>(
     Ok(())
 }
 
-/// 4-column register-blocked CSR SpMM over contiguous column-major `X` and `Y`
+/// 8/4-column register-blocked CSR SpMM over contiguous column-major `X` and `Y`
 /// (`x.row_stride() == 1` and `y.row_stride() == 1`). Reads each sparse row `(cols, vals)` once
-/// per 4 RHS columns, cutting matrix memory traffic by 4× and exposing independent FMA chains.
+/// per 8 RHS columns, cutting matrix memory traffic by 8× and exposing independent FMA chains.
 ///
 /// Parallelizes by row-partitioning `Y` across `exec` lanes first (scaling to all lanes even for
 /// narrow `nrhs`) and falling back to column-partitioning when rows are too small.
@@ -529,6 +530,7 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     conj: bool,
     alpha: T,
     unit_alpha: bool,
+    zero_first: bool,
     cancelled: &AtomicBool,
     exec: Executor<'_>,
     stack: &mut MemStack,
@@ -555,6 +557,7 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -570,6 +573,7 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -580,7 +584,9 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     }
 
     if exec.lanes() > 1 && nrhs >= 2 {
-        let mid = if nrhs >= 8 {
+        let mid = if nrhs >= 16 {
+            ((nrhs / 2) / 8 * 8).max(8)
+        } else if nrhs >= 8 {
             ((nrhs / 2) / 4 * 4).max(4)
         } else {
             nrhs / 2
@@ -599,6 +605,7 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -614,6 +621,7 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -624,6 +632,143 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     }
 
     let mut col0 = 0usize;
+
+    while col0 + 8 <= nrhs {
+        let x0 = x.column(col0).expect("col0").as_slice().expect("rs == 1");
+        let x1 = x
+            .column(col0 + 1)
+            .expect("col1")
+            .as_slice()
+            .expect("rs == 1");
+        let x2 = x
+            .column(col0 + 2)
+            .expect("col2")
+            .as_slice()
+            .expect("rs == 1");
+        let x3 = x
+            .column(col0 + 3)
+            .expect("col3")
+            .as_slice()
+            .expect("rs == 1");
+        let x4 = x
+            .column(col0 + 4)
+            .expect("col4")
+            .as_slice()
+            .expect("rs == 1");
+        let x5 = x
+            .column(col0 + 5)
+            .expect("col5")
+            .as_slice()
+            .expect("rs == 1");
+        let x6 = x
+            .column(col0 + 6)
+            .expect("col6")
+            .as_slice()
+            .expect("rs == 1");
+        let x7 = x
+            .column(col0 + 7)
+            .expect("col7")
+            .as_slice()
+            .expect("rs == 1");
+
+        let (_, y_panel) = y.reborrow().split_at_columns(col0).expect("col split");
+        let (mut yc0, r1) = y_panel.split_at_columns(1).expect("c0");
+        let (mut yc1, r2) = r1.split_at_columns(1).expect("c1");
+        let (mut yc2, r3) = r2.split_at_columns(1).expect("c2");
+        let (mut yc3, r4) = r3.split_at_columns(1).expect("c3");
+        let (mut yc4, r5) = r4.split_at_columns(1).expect("c4");
+        let (mut yc5, r6) = r5.split_at_columns(1).expect("c5");
+        let (mut yc6, r7) = r6.split_at_columns(1).expect("c6");
+        let (mut yc7, _) = r7.split_at_columns(1).expect("c7");
+        let mut y0v = yc0.column_mut(0).expect("y0");
+        let mut y1v = yc1.column_mut(0).expect("y1");
+        let mut y2v = yc2.column_mut(0).expect("y2");
+        let mut y3v = yc3.column_mut(0).expect("y3");
+        let mut y4v = yc4.column_mut(0).expect("y4");
+        let mut y5v = yc5.column_mut(0).expect("y5");
+        let mut y6v = yc6.column_mut(0).expect("y6");
+        let mut y7v = yc7.column_mut(0).expect("y7");
+        let y0 = y0v.as_mut_slice().expect("rs == 1");
+        let y1 = y1v.as_mut_slice().expect("rs == 1");
+        let y2 = y2v.as_mut_slice().expect("rs == 1");
+        let y3 = y3v.as_mut_slice().expect("rs == 1");
+        let y4 = y4v.as_mut_slice().expect("rs == 1");
+        let y5 = y5v.as_mut_slice().expect("rs == 1");
+        let y6 = y6v.as_mut_slice().expect("rs == 1");
+        let y7 = y7v.as_mut_slice().expect("rs == 1");
+
+        for off in 0..rows {
+            if off % 256 == 0 && (cancelled.load(AtomicOrdering::Relaxed) || exec.is_cancelled()) {
+                cancelled.store(true, AtomicOrdering::Relaxed);
+                return;
+            }
+
+            let (cols, vals) = effective.lane(row_start + off);
+            let mut s0 = T::ZERO;
+            let mut s1 = T::ZERO;
+            let mut s2 = T::ZERO;
+            let mut s3 = T::ZERO;
+            let mut s4 = T::ZERO;
+            let mut s5 = T::ZERO;
+            let mut s6 = T::ZERO;
+            let mut s7 = T::ZERO;
+
+            for (&c, &v_raw) in cols.iter().zip(vals) {
+                let v = apply_conj(v_raw, conj);
+                let idx = c.to_usize();
+                s0 = Arithmetic::mul_add(v, x0[idx], s0);
+                s1 = Arithmetic::mul_add(v, x1[idx], s1);
+                s2 = Arithmetic::mul_add(v, x2[idx], s2);
+                s3 = Arithmetic::mul_add(v, x3[idx], s3);
+                s4 = Arithmetic::mul_add(v, x4[idx], s4);
+                s5 = Arithmetic::mul_add(v, x5[idx], s5);
+                s6 = Arithmetic::mul_add(v, x6[idx], s6);
+                s7 = Arithmetic::mul_add(v, x7[idx], s7);
+            }
+
+            if zero_first {
+                if unit_alpha {
+                    y0[off] = s0;
+                    y1[off] = s1;
+                    y2[off] = s2;
+                    y3[off] = s3;
+                    y4[off] = s4;
+                    y5[off] = s5;
+                    y6[off] = s6;
+                    y7[off] = s7;
+                } else {
+                    y0[off] = KernelScalar::mul_fast(alpha, s0);
+                    y1[off] = KernelScalar::mul_fast(alpha, s1);
+                    y2[off] = KernelScalar::mul_fast(alpha, s2);
+                    y3[off] = KernelScalar::mul_fast(alpha, s3);
+                    y4[off] = KernelScalar::mul_fast(alpha, s4);
+                    y5[off] = KernelScalar::mul_fast(alpha, s5);
+                    y6[off] = KernelScalar::mul_fast(alpha, s6);
+                    y7[off] = KernelScalar::mul_fast(alpha, s7);
+                }
+            } else if unit_alpha {
+                y0[off] += s0;
+                y1[off] += s1;
+                y2[off] += s2;
+                y3[off] += s3;
+                y4[off] += s4;
+                y5[off] += s5;
+                y6[off] += s6;
+                y7[off] += s7;
+            } else {
+                y0[off] += KernelScalar::mul_fast(alpha, s0);
+                y1[off] += KernelScalar::mul_fast(alpha, s1);
+                y2[off] += KernelScalar::mul_fast(alpha, s2);
+                y3[off] += KernelScalar::mul_fast(alpha, s3);
+                y4[off] += KernelScalar::mul_fast(alpha, s4);
+                y5[off] += KernelScalar::mul_fast(alpha, s5);
+                y6[off] += KernelScalar::mul_fast(alpha, s6);
+                y7[off] += KernelScalar::mul_fast(alpha, s7);
+            }
+        }
+
+        col0 += 8;
+    }
 
     while col0 + 4 <= nrhs {
         let x0 = x.column(col0).expect("col0").as_slice().expect("rs == 1");
@@ -678,7 +823,19 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                 s3 = Arithmetic::mul_add(v, x3[idx], s3);
             }
 
-            if unit_alpha {
+            if zero_first {
+                if unit_alpha {
+                    y0[off] = s0;
+                    y1[off] = s1;
+                    y2[off] = s2;
+                    y3[off] = s3;
+                } else {
+                    y0[off] = KernelScalar::mul_fast(alpha, s0);
+                    y1[off] = KernelScalar::mul_fast(alpha, s1);
+                    y2[off] = KernelScalar::mul_fast(alpha, s2);
+                    y3[off] = KernelScalar::mul_fast(alpha, s3);
+                }
+            } else if unit_alpha {
                 y0[off] += s0;
                 y1[off] += s1;
                 y2[off] += s2;
@@ -712,16 +869,21 @@ fn spmm_csr_col_major_chunk<T: KernelScalar, I: SparseIndex>(
                 sum = Arithmetic::mul_add(apply_conj(v_raw, conj), xj[c.to_usize()], sum);
             }
 
-            *dst += if unit_alpha {
+            let val = if unit_alpha {
                 sum
             } else {
                 KernelScalar::mul_fast(alpha, sum)
             };
+            if zero_first {
+                *dst = val;
+            } else {
+                *dst += val;
+            }
         }
     }
 }
 
-/// 4-column register-blocked CSC SpMM over contiguous column-major `X` and `Y`.
+/// 8/4-column register-blocked CSC SpMM over contiguous column-major `X` and `Y`.
 /// Parallelizes across disjoint RHS column panels via `exec.join` whenever `nrhs >= 2`.
 #[allow(clippy::too_many_arguments)]
 fn spmm_csc_col_major_chunk<T: KernelScalar, I: SparseIndex>(
@@ -731,6 +893,7 @@ fn spmm_csc_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     conj: bool,
     alpha: T,
     unit_alpha: bool,
+    zero_first: bool,
     cancelled: &AtomicBool,
     exec: Executor<'_>,
     stack: &mut MemStack,
@@ -742,7 +905,9 @@ fn spmm_csc_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     let nrhs = x.ncols();
 
     if exec.lanes() > 1 && nrhs >= 2 {
-        let mid = if nrhs >= 8 {
+        let mid = if nrhs >= 16 {
+            ((nrhs / 2) / 8 * 8).max(8)
+        } else if nrhs >= 8 {
             ((nrhs / 2) / 4 * 4).max(4)
         } else {
             nrhs / 2
@@ -753,20 +918,127 @@ fn spmm_csc_col_major_chunk<T: KernelScalar, I: SparseIndex>(
             stack,
             |e, s| {
                 spmm_csc_col_major_chunk(
-                    effective, x_lo, y_lo, conj, alpha, unit_alpha, cancelled, e, s,
+                    effective, x_lo, y_lo, conj, alpha, unit_alpha, zero_first, cancelled, e, s,
                 );
             },
             |e, s| {
                 spmm_csc_col_major_chunk(
-                    effective, x_hi, y_hi, conj, alpha, unit_alpha, cancelled, e, s,
+                    effective, x_hi, y_hi, conj, alpha, unit_alpha, zero_first, cancelled, e, s,
                 );
             },
         );
         return;
     }
 
+    if zero_first {
+        y.fill(T::ZERO);
+    }
+
     let op_cols = effective.ncols();
     let mut col0 = 0usize;
+
+    while col0 + 8 <= nrhs {
+        let x0 = x.column(col0).expect("col0").as_slice().expect("rs == 1");
+        let x1 = x
+            .column(col0 + 1)
+            .expect("col1")
+            .as_slice()
+            .expect("rs == 1");
+        let x2 = x
+            .column(col0 + 2)
+            .expect("col2")
+            .as_slice()
+            .expect("rs == 1");
+        let x3 = x
+            .column(col0 + 3)
+            .expect("col3")
+            .as_slice()
+            .expect("rs == 1");
+        let x4 = x
+            .column(col0 + 4)
+            .expect("col4")
+            .as_slice()
+            .expect("rs == 1");
+        let x5 = x
+            .column(col0 + 5)
+            .expect("col5")
+            .as_slice()
+            .expect("rs == 1");
+        let x6 = x
+            .column(col0 + 6)
+            .expect("col6")
+            .as_slice()
+            .expect("rs == 1");
+        let x7 = x
+            .column(col0 + 7)
+            .expect("col7")
+            .as_slice()
+            .expect("rs == 1");
+
+        let (_, y_panel) = y.reborrow().split_at_columns(col0).expect("col split");
+        let (mut yc0, r1) = y_panel.split_at_columns(1).expect("c0");
+        let (mut yc1, r2) = r1.split_at_columns(1).expect("c1");
+        let (mut yc2, r3) = r2.split_at_columns(1).expect("c2");
+        let (mut yc3, r4) = r3.split_at_columns(1).expect("c3");
+        let (mut yc4, r5) = r4.split_at_columns(1).expect("c4");
+        let (mut yc5, r6) = r5.split_at_columns(1).expect("c5");
+        let (mut yc6, r7) = r6.split_at_columns(1).expect("c6");
+        let (mut yc7, _) = r7.split_at_columns(1).expect("c7");
+        let mut y0v = yc0.column_mut(0).expect("y0");
+        let mut y1v = yc1.column_mut(0).expect("y1");
+        let mut y2v = yc2.column_mut(0).expect("y2");
+        let mut y3v = yc3.column_mut(0).expect("y3");
+        let mut y4v = yc4.column_mut(0).expect("y4");
+        let mut y5v = yc5.column_mut(0).expect("y5");
+        let mut y6v = yc6.column_mut(0).expect("y6");
+        let mut y7v = yc7.column_mut(0).expect("y7");
+        let y0 = y0v.as_mut_slice().expect("rs == 1");
+        let y1 = y1v.as_mut_slice().expect("rs == 1");
+        let y2 = y2v.as_mut_slice().expect("rs == 1");
+        let y3 = y3v.as_mut_slice().expect("rs == 1");
+        let y4 = y4v.as_mut_slice().expect("rs == 1");
+        let y5 = y5v.as_mut_slice().expect("rs == 1");
+        let y6 = y6v.as_mut_slice().expect("rs == 1");
+        let y7 = y7v.as_mut_slice().expect("rs == 1");
+
+        for c in 0..op_cols {
+            if c % 256 == 0 && (cancelled.load(AtomicOrdering::Relaxed) || exec.is_cancelled()) {
+                cancelled.store(true, AtomicOrdering::Relaxed);
+                return;
+            }
+
+            let (s0, s1, s2, s3, s4, s5, s6, s7) = if unit_alpha {
+                (x0[c], x1[c], x2[c], x3[c], x4[c], x5[c], x6[c], x7[c])
+            } else {
+                (
+                    KernelScalar::mul_fast(alpha, x0[c]),
+                    KernelScalar::mul_fast(alpha, x1[c]),
+                    KernelScalar::mul_fast(alpha, x2[c]),
+                    KernelScalar::mul_fast(alpha, x3[c]),
+                    KernelScalar::mul_fast(alpha, x4[c]),
+                    KernelScalar::mul_fast(alpha, x5[c]),
+                    KernelScalar::mul_fast(alpha, x6[c]),
+                    KernelScalar::mul_fast(alpha, x7[c]),
+                )
+            };
+            let (rows, vals) = effective.lane(c);
+
+            for (&r, &v_raw) in rows.iter().zip(vals) {
+                let v = apply_conj(v_raw, conj);
+                let row = r.to_usize();
+                y0[row] = Arithmetic::mul_add(v, s0, y0[row]);
+                y1[row] = Arithmetic::mul_add(v, s1, y1[row]);
+                y2[row] = Arithmetic::mul_add(v, s2, y2[row]);
+                y3[row] = Arithmetic::mul_add(v, s3, y3[row]);
+                y4[row] = Arithmetic::mul_add(v, s4, y4[row]);
+                y5[row] = Arithmetic::mul_add(v, s5, y5[row]);
+                y6[row] = Arithmetic::mul_add(v, s6, y6[row]);
+                y7[row] = Arithmetic::mul_add(v, s7, y7[row]);
+            }
+        }
+
+        col0 += 8;
+    }
 
     while col0 + 4 <= nrhs {
         let x0 = x.column(col0).expect("col0").as_slice().expect("rs == 1");
@@ -857,7 +1129,9 @@ fn spmm_csc_col_major_chunk<T: KernelScalar, I: SparseIndex>(
     }
 }
 
-/// Parallel row-chunked CSR SpMM over contiguous row-major `X` and `Y` (`cs == 1`).
+/// Parallel row-chunked CSR SpMM over contiguous row-major `X` and `Y` (`cs == 1`),
+/// dispatching each row's contiguous update through SIMD `axpy_contiguous` (`AVX-512F`/`NEON`)
+/// with worker-local first-touch zeroing for optimal L1/L2 CCD locality.
 #[allow(clippy::too_many_arguments)]
 fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
     effective: CompressedView<'_, T, I>,
@@ -868,6 +1142,7 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
     conj: bool,
     alpha: T,
     unit_alpha: bool,
+    zero_first: bool,
     cancelled: &AtomicBool,
     exec: Executor<'_>,
     stack: &mut MemStack,
@@ -893,6 +1168,7 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -908,6 +1184,7 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -926,6 +1203,9 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
         let (cols, vals) = effective.lane(row_start + off);
         let mut y_row_view = y.row_mut(off).expect("valid row");
         let y_row = y_row_view.as_mut_slice().expect("cs == 1");
+        if zero_first {
+            y_row.fill(T::ZERO);
+        }
 
         for (&c, &v) in cols.iter().zip(vals) {
             let av = if unit_alpha {
@@ -938,10 +1218,7 @@ fn spmm_csr_row_major_chunk<T: KernelScalar, I: SparseIndex>(
                 .expect("valid x row")
                 .as_slice()
                 .expect("cs == 1");
-
-            for (dst, &src) in y_row.iter_mut().zip(x_row) {
-                *dst = Arithmetic::mul_add(av, src, *dst);
-            }
+            let _ = axpy_contiguous(av, x_row, y_row);
         }
     }
 }
@@ -956,6 +1233,7 @@ fn spmm_csc_general_col_chunk<T: KernelScalar, I: SparseIndex>(
     conj: bool,
     alpha: T,
     unit_alpha: bool,
+    zero_first: bool,
     cancelled: &AtomicBool,
     exec: Executor<'_>,
     stack: &mut MemStack,
@@ -981,6 +1259,7 @@ fn spmm_csc_general_col_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -995,6 +1274,7 @@ fn spmm_csc_general_col_chunk<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     cancelled,
                     e,
                     s,
@@ -1002,6 +1282,10 @@ fn spmm_csc_general_col_chunk<T: KernelScalar, I: SparseIndex>(
             },
         );
         return;
+    }
+
+    if zero_first {
+        y.fill(T::ZERO);
     }
 
     let op_cols = effective.ncols();
@@ -1025,10 +1309,7 @@ fn spmm_csc_general_col_chunk<T: KernelScalar, I: SparseIndex>(
                 };
                 let mut y_row_view = y.row_mut(r.to_usize()).expect("valid y row");
                 let y_row = y_row_view.as_mut_slice().expect("cs == 1");
-
-                for (dst, &src) in y_row.iter_mut().zip(x_row) {
-                    *dst = Arithmetic::mul_add(av, src, *dst);
-                }
+                let _ = axpy_contiguous(av, x_row, y_row);
             }
         } else {
             for (&r, &v) in rows.iter().zip(vals) {
@@ -1385,16 +1666,16 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
         return Ok(());
     }
 
-    if accum == Accum::Replace {
-        y.fill(T::ZERO);
-    }
-
     if op_cols == 0 || a.nnz() == 0 {
+        if accum == Accum::Replace {
+            y.fill(T::ZERO);
+        }
         return Ok(());
     }
 
     let conj = trans == ConjTrans::ConjTrans;
     let unit_alpha = alpha == T::ONE;
+    let zero_first = accum == Accum::Replace;
     let y_layout = y.layout();
     let x_layout = x.layout();
     let unit_col_slices = y_layout.row_stride() == 1 && x_layout.row_stride() == 1;
@@ -1410,7 +1691,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
 
         match effective.major() {
             Major::Row => {
-                let min_chunk_rows = (op_rows / (exec.lanes() * 4)).clamp(32, 1024);
+                let min_chunk_rows = (op_rows / (exec.lanes() * 2)).clamp(64, 2048);
                 spmm_csr_col_major_chunk(
                     effective,
                     x,
@@ -1420,6 +1701,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     &cancelled,
                     run_exec,
                     MemStack::new(&mut []),
@@ -1432,6 +1714,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                 conj,
                 alpha,
                 unit_alpha,
+                zero_first,
                 &cancelled,
                 run_exec,
                 MemStack::new(&mut []),
@@ -1448,6 +1731,9 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
     let col_major_y = y_layout.row_stride().unsigned_abs() < y_layout.col_stride().unsigned_abs();
 
     if col_major_y && !can_parallel {
+        if zero_first {
+            y.fill(T::ZERO);
+        }
         // Non-unit-stride column-major dense output: loop over RHS columns outside.
         for j in 0..nrhs {
             spmv_with_executor(
@@ -1467,7 +1753,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
     match effective.major() {
         Major::Row => {
             if unit_row_slices && can_parallel && op_rows >= 2 {
-                let min_chunk_rows = (op_rows / (exec.lanes() * 4)).clamp(16, 1024);
+                let min_chunk_rows = (op_rows / (exec.lanes() * 2)).clamp(64, 2048);
                 let cancelled = AtomicBool::new(false);
                 spmm_csr_row_major_chunk(
                     effective,
@@ -1478,6 +1764,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                     conj,
                     alpha,
                     unit_alpha,
+                    zero_first,
                     &cancelled,
                     run_exec,
                     MemStack::new(&mut []),
@@ -1490,8 +1777,12 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                 return Ok(());
             }
 
+            if zero_first {
+                y.fill(T::ZERO);
+            }
+
             if !unit_row_slices && can_parallel && op_rows >= 2 {
-                let min_chunk_rows = (op_rows / (exec.lanes() * 4)).clamp(16, 1024);
+                let min_chunk_rows = (op_rows / (exec.lanes() * 2)).clamp(64, 2048);
                 let cancelled = AtomicBool::new(false);
                 spmm_csr_strided_row_chunk(
                     effective,
@@ -1532,10 +1823,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                             KernelScalar::mul_fast(alpha, apply_conj(v, conj))
                         };
                         let x_row = x.row(c.to_usize())?.as_slice().expect("cs == 1");
-
-                        for (dst, &src) in y_row.iter_mut().zip(x_row) {
-                            *dst = Arithmetic::mul_add(av, src, *dst);
-                        }
+                        let _ = axpy_contiguous(av, x_row, y_row);
                     }
                 } else {
                     for (&c, &v) in cols.iter().zip(vals) {
@@ -1563,6 +1851,7 @@ pub fn spmm_with_executor<T: KernelScalar, I: SparseIndex>(
                 conj,
                 alpha,
                 unit_alpha,
+                zero_first,
                 &cancelled,
                 run_exec,
                 MemStack::new(&mut []),

@@ -18,7 +18,8 @@ use gemmstone_core::{
 };
 use gemmstone_kernels::{
     GemmBackendPolicy, GemmDispatchOptions, HerkTrans, gemm_conj_with_options, herk_with_options,
-    panel::axpy_contiguous, potrf, trsm,
+    panel::{axpy_contiguous, gemv},
+    potrf, trsm,
 };
 use std::sync::Arc;
 
@@ -4243,22 +4244,38 @@ fn solve_supernodal_in_place<T: KernelScalar, I: SparseIndex>(
                     for (i, &global_r) in s_rows[w..m].iter().enumerate() {
                         tmp_h[i] = work_slice[global_r];
                     }
-                    for c in 0..w {
-                        let l21_col = &panel_s[c * m + w..(c + 1) * m];
-                        let mut sum = work_slice[c0 + c];
-                        if T::IS_REAL {
-                            for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
-                                sum = Arithmetic::mul_add(-lv, tv, sum);
-                            }
-                        } else {
-                            for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
-                                sum = Arithmetic::mul_add(-lv.conj(), tv, sum);
+                    if h >= 8 && w >= 4 {
+                        gemv(
+                            l21,
+                            ConjTrans::ConjTrans,
+                            gemmstone_core::VectorView::from_slice(tmp_h),
+                            VectorViewMut::from_slice(&mut work_slice[c0..c1]),
+                            Accum::Add,
+                            -T::ONE,
+                        )?;
+                        for &v in &work_slice[c0..c1] {
+                            if !v.is_finite() {
+                                return Err(SolveError::OutOfRange);
                             }
                         }
-                        if !sum.is_finite() {
-                            return Err(SolveError::OutOfRange);
+                    } else {
+                        for c in 0..w {
+                            let l21_col = &panel_s[c * m + w..(c + 1) * m];
+                            let mut sum = work_slice[c0 + c];
+                            if T::IS_REAL {
+                                for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
+                                    sum = Arithmetic::mul_add(-lv, tv, sum);
+                                }
+                            } else {
+                                for (&lv, &tv) in l21_col.iter().zip(tmp_h.iter()) {
+                                    sum = Arithmetic::mul_add(-lv.conj(), tv, sum);
+                                }
+                            }
+                            if !sum.is_finite() {
+                                return Err(SolveError::OutOfRange);
+                            }
+                            work_slice[c0 + c] = sum;
                         }
-                        work_slice[c0 + c] = sum;
                     }
                 }
 

@@ -991,7 +991,7 @@ impl<T: KernelScalar> Cholesky<T> {
 
                         let u00 = c0[i0].real();
                         c0[i0] = T::from_real(cs[i0] * u00);
-                        let mut y0 = sn[i0].conj().scale(u00);
+                        let y0 = sn[i0].conj().scale(u00);
 
                         let u11 = c1[i0 + 1].real();
                         c1[i0 + 1] = T::from_real(cs[i0 + 1] * u11);
@@ -1026,27 +1026,18 @@ impl<T: KernelScalar> Cholesky<T> {
                         );
                         apply_upper_downdate_entry(&mut c3[i0], &mut y3, cs[i0], sn[i0]);
 
-                        for k in (0..i0).rev() {
-                            let ck = cs[k];
-                            let sk = sn[k];
-                            let neg_sk = -sk;
-                            let sk_conj = sk.conj();
-
-                            let u0 = c0[k];
-                            let u1 = c1[k];
-                            let u2 = c2[k];
-                            let u3 = c3[k];
-
-                            c0[k] = Arithmetic::mul_add(neg_sk, y0, u0.scale(ck));
-                            c1[k] = Arithmetic::mul_add(neg_sk, y1, u1.scale(ck));
-                            c2[k] = Arithmetic::mul_add(neg_sk, y2, u2.scale(ck));
-                            c3[k] = Arithmetic::mul_add(neg_sk, y3, u3.scale(ck));
-
-                            y0 = Arithmetic::mul_add(sk_conj, u0, y0.scale(ck));
-                            y1 = Arithmetic::mul_add(sk_conj, u1, y1.scale(ck));
-                            y2 = Arithmetic::mul_add(sk_conj, u2, y2.scale(ck));
-                            y3 = Arithmetic::mul_add(sk_conj, u3, y3.scale(ck));
-                        }
+                        let mut ys = [y0, y1, y2, y3];
+                        gemmstone_kernels::panel::rot_upper_cols4_contiguous(
+                            &mut c0[..i0],
+                            &mut c1[..i0],
+                            &mut c2[..i0],
+                            &mut c3[..i0],
+                            &cs[..i0],
+                            &sn[..i0],
+                            &mut ys,
+                            true,
+                            true,
+                        );
 
                         i0 += 4;
                     }
@@ -1371,28 +1362,7 @@ fn solve_lower_vec<T: KernelScalar>(l: MatrixView<'_, T>, x: &mut [T]) -> Result
 
 #[inline]
 fn dot_conj_left_slice<T: KernelScalar>(a: &[T], b: &[T]) -> T {
-    debug_assert_eq!(a.len(), b.len());
-
-    let mut s0 = T::ZERO;
-    let mut s1 = T::ZERO;
-    let mut s2 = T::ZERO;
-    let mut s3 = T::ZERO;
-
-    let (a_chunks, a_rem) = a.as_chunks::<4>();
-    let (b_chunks, b_rem) = b.as_chunks::<4>();
-
-    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
-        s0 = Arithmetic::mul_add(ac[0].conj(), bc[0], s0);
-        s1 = Arithmetic::mul_add(ac[1].conj(), bc[1], s1);
-        s2 = Arithmetic::mul_add(ac[2].conj(), bc[2], s2);
-        s3 = Arithmetic::mul_add(ac[3].conj(), bc[3], s3);
-    }
-
-    for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
-        s0 = Arithmetic::mul_add(av.conj(), bv, s0);
-    }
-
-    (s0 + s1) + (s2 + s3)
+    gemmstone_kernels::panel::dot_conj_contiguous(a, b)
 }
 
 fn solve_upper_conj_trans_vec<T: KernelScalar>(
@@ -1728,40 +1698,7 @@ fn finish_upper_update_diag<T: KernelScalar>(
 
 #[inline]
 fn apply_rot_pair_slice<T: KernelScalar>(a: &mut [T], b: &mut [T], c: T::Real, s_ab: T, s_ba: T) {
-    debug_assert_eq!(a.len(), b.len());
-
-    // Process 4 elements per iteration with independent accumulators so LLVM emits pipelined
-    // SIMD FMAs without bounds checks.
-    let (a_chunks, a_rem) = a.as_chunks_mut::<4>();
-    let (b_chunks, b_rem) = b.as_chunks_mut::<4>();
-
-    for (ac, bc) in a_chunks.iter_mut().zip(b_chunks.iter_mut()) {
-        let a0 = ac[0];
-        let a1 = ac[1];
-        let a2 = ac[2];
-        let a3 = ac[3];
-        let b0 = bc[0];
-        let b1 = bc[1];
-        let b2 = bc[2];
-        let b3 = bc[3];
-
-        ac[0] = Arithmetic::mul_add(s_ab, b0, a0.scale(c));
-        ac[1] = Arithmetic::mul_add(s_ab, b1, a1.scale(c));
-        ac[2] = Arithmetic::mul_add(s_ab, b2, a2.scale(c));
-        ac[3] = Arithmetic::mul_add(s_ab, b3, a3.scale(c));
-
-        bc[0] = Arithmetic::mul_add(s_ba, a0, b0.scale(c));
-        bc[1] = Arithmetic::mul_add(s_ba, a1, b1.scale(c));
-        bc[2] = Arithmetic::mul_add(s_ba, a2, b2.scale(c));
-        bc[3] = Arithmetic::mul_add(s_ba, a3, b3.scale(c));
-    }
-
-    for (ai, bi) in a_rem.iter_mut().zip(b_rem.iter_mut()) {
-        let av = *ai;
-        let bv = *bi;
-        *ai = Arithmetic::mul_add(s_ab, bv, av.scale(c));
-        *bi = Arithmetic::mul_add(s_ba, av, bv.scale(c));
-    }
+    gemmstone_kernels::panel::rot_pair_contiguous(a, b, c, s_ab, s_ba);
 }
 
 fn rank1_update_factors_fast<T: KernelScalar>(
@@ -1859,26 +1796,19 @@ fn rank1_update_factors_fast<T: KernelScalar>(
                     let mut y2 = w[j0 + 2].conj();
                     let mut y3 = w[j0 + 3].conj();
 
-                    for k in 0..j0 {
-                        let ck = cs[k];
-                        let sk = sn[k];
-                        let neg_sk_conj = -sk.conj();
-
-                        let u0 = c0[k];
-                        let u1 = c1[k];
-                        let u2 = c2[k];
-                        let u3 = c3[k];
-
-                        c0[k] = Arithmetic::mul_add(sk, y0, u0.scale(ck));
-                        c1[k] = Arithmetic::mul_add(sk, y1, u1.scale(ck));
-                        c2[k] = Arithmetic::mul_add(sk, y2, u2.scale(ck));
-                        c3[k] = Arithmetic::mul_add(sk, y3, u3.scale(ck));
-
-                        y0 = Arithmetic::mul_add(neg_sk_conj, u0, y0.scale(ck));
-                        y1 = Arithmetic::mul_add(neg_sk_conj, u1, y1.scale(ck));
-                        y2 = Arithmetic::mul_add(neg_sk_conj, u2, y2.scale(ck));
-                        y3 = Arithmetic::mul_add(neg_sk_conj, u3, y3.scale(ck));
-                    }
+                    let mut ys = [y0, y1, y2, y3];
+                    gemmstone_kernels::panel::rot_upper_cols4_contiguous(
+                        &mut c0[..j0],
+                        &mut c1[..j0],
+                        &mut c2[..j0],
+                        &mut c3[..j0],
+                        &cs[..j0],
+                        &sn[..j0],
+                        &mut ys,
+                        false,
+                        false,
+                    );
+                    [y0, y1, y2, y3] = ys;
 
                     let (ck0, sk0) =
                         finish_upper_update_diag(&mut c0[j0], y0, &mut cs[j0], &mut sn[j0])?;

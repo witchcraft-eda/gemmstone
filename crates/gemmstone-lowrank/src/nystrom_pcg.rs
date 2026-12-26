@@ -37,7 +37,7 @@ use gemmstone_core::{
     Scratch, ShapeError, Side, SolveError, StackReq, VectorView, VectorViewMut, Zero,
 };
 use gemmstone_dense::{Cholesky, Qr, Svd, SvdJob};
-use gemmstone_kernels::panel::axpy_contiguous;
+use gemmstone_kernels::panel::{axpy_contiguous, gemv_row_streaming, hemv_lower_col_range};
 use gemmstone_kernels::{axpy, gemm_conj, gemm_scratch_req, gemv, trsm, trsm_scratch_req};
 use gemmstone_krylov::{Cg, IterativeOptions, IterativeOutcome, TerminationReason};
 use gemmstone_matrix::{Col, Mat};
@@ -672,11 +672,10 @@ impl<T: KernelScalar> NystromPcg<T> {
 
         let vec_req = StackReq::new_aligned::<T>(n, LANE_ALIGN);
 
-        vec_req
-            .and(vec_req)
-            .and(vec_req)
-            .and(vec_req)
-            .and(self.apply_scratch_req(exec))
+        vec_req.and(vec_req).and(vec_req).and(vec_req).and(
+            self.apply_scratch_req(exec)
+                .or(hermitian_dense_gemv_scratch_req::<T>(n, exec)),
+        )
     }
 
     /// Solve `(k + μ I) x = rhs` in place using the initial guess in `x` with **zero heap
@@ -2472,6 +2471,7 @@ fn copy_lower_triangle<T: KernelScalar>(mat: MatrixView<'_, T>) -> Result<Mat<T>
     Ok(out)
 }
 
+#[allow(clippy::eq_op)]
 fn check_slice_finite_parallel<T: KernelScalar>(slice: &[T], exec: Executor<'_>) -> bool {
     const MIN_PARALLEL_LEN: usize = 65_536;
 
@@ -2488,7 +2488,22 @@ fn check_slice_finite_parallel<T: KernelScalar>(slice: &[T], exec: Executor<'_>)
         return ok_l && ok_r;
     }
 
-    slice.iter().all(|v| v.is_finite())
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut a0 = T::ZERO;
+    let mut a1 = T::ZERO;
+    let mut a2 = T::ZERO;
+    let mut a3 = T::ZERO;
+    for chunk in chunks {
+        a0 += (chunk[0] - chunk[0]) + (chunk[4] - chunk[4]);
+        a1 += (chunk[1] - chunk[1]) + (chunk[5] - chunk[5]);
+        a2 += (chunk[2] - chunk[2]) + (chunk[6] - chunk[6]);
+        a3 += (chunk[3] - chunk[3]) + (chunk[7] - chunk[7]);
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    for &v in rem {
+        acc += v - v;
+    }
+    acc.is_finite() && (acc == T::ZERO || slice.iter().all(|v| v.is_finite()))
 }
 
 fn check_matrix_finite_fast<T: KernelScalar>(
@@ -2745,8 +2760,8 @@ impl<T: KernelScalar> LinOp<T> for ShiftedDenseOp<'_, T> {
     }
 
     #[inline]
-    fn apply_scratch_req(&self, _exec: Executor<'_>) -> StackReq {
-        StackReq::EMPTY
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        hermitian_dense_gemv_scratch_req::<T>(self.k.nrows(), exec)
     }
 
     fn apply(
@@ -2868,20 +2883,137 @@ impl<T: KernelScalar, O: LinOp<T> + ?Sized> LinOp<T> for ShiftedLinOpRef<'_, T, 
     }
 }
 
+#[inline]
+fn hermitian_dense_gemv_scratch_req<T: KernelScalar>(n: usize, exec: Executor<'_>) -> StackReq {
+    if T::IS_REAL && n >= 256 {
+        StackReq::new_aligned::<T>(exec.lanes().max(1).saturating_mul(n), LANE_ALIGN)
+    } else {
+        StackReq::EMPTY
+    }
+}
+
+/// Equal-area lower-triangle split index in `[j_start, j_end)` so `left_lanes` and `right_lanes`
+/// read the same number of lower-triangle entries (`~0.5 * n^2 / lanes` per lane).
+#[inline]
+fn split_lower_tri_equal_area(
+    n: usize,
+    j_start: usize,
+    j_end: usize,
+    left_lanes: usize,
+    total_lanes: usize,
+) -> usize {
+    let rem_s = (n - j_start) as f64;
+    let rem_e = (n - j_end) as f64;
+    let frac = (left_lanes as f64) / (total_lanes as f64);
+    let rem_mid_sq = rem_s * rem_s - (rem_s * rem_s - rem_e * rem_e) * frac;
+    let rem_mid = Elementary::sqrt(rem_mid_sq.max(0.0));
+    let raw = n.saturating_sub(rem_mid as usize);
+    let aligned = raw & !3;
+    aligned.clamp(j_start + 1, j_end - 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_hemv_lower_rec<T: KernelScalar>(
+    cols: &[T],
+    n: usize,
+    j_start: usize,
+    j_end: usize,
+    x: &[T],
+    y_out: &mut [T],
+    y_extra: &mut [T],
+    lanes: usize,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    exec.check_cancelled()?;
+    if lanes > 1 && j_end - j_start >= 8 && y_extra.len() >= n {
+        let left_lanes = lanes / 2;
+        let right_lanes = lanes - left_lanes;
+        let j_mid = split_lower_tri_equal_area(n, j_start, j_end, left_lanes, lanes);
+        let left_extra_len = (left_lanes - 1) * n;
+        let (left_extra, rest) = y_extra.split_at_mut(left_extra_len);
+        let (y_right, right_extra) = rest.split_at_mut(n);
+
+        let mut empty = [];
+        let (r1, r2) = exec.join(
+            MemStack::new(&mut empty),
+            |e1, _| {
+                parallel_hemv_lower_rec(
+                    cols, n, j_start, j_mid, x, y_out, left_extra, left_lanes, e1,
+                )
+            },
+            |e2, _| {
+                parallel_hemv_lower_rec(
+                    cols,
+                    n,
+                    j_mid,
+                    j_end,
+                    x,
+                    y_right,
+                    right_extra,
+                    right_lanes,
+                    e2,
+                )
+            },
+        );
+        r1?;
+        r2?;
+
+        axpy_contiguous(T::ONE, &y_right[j_mid..n], &mut y_out[j_mid..n])?;
+        return Ok(());
+    }
+
+    hemv_lower_col_range(cols, n, j_start, j_end, x, y_out)?;
+    Ok(())
+}
+
 /// Fast Hermitian dense GEMV `y <- alpha * op(K) * x` exploiting `Kᴴ == K` so column-major `K`
-/// streams through memory in contiguous row-major order via `gemv(..., ConjTrans::ConjTrans, ...)`
-/// and splits cleanly across parallel executor lanes without losing SIMD contiguity.
+/// reads only the lower triangle (`50%` DRAM traffic) on real symmetric systems with sufficient
+/// scratch, or streams contiguous row-major SIMD GEMV otherwise.
 #[allow(clippy::too_many_arguments)]
 fn parallel_hermitian_dense_gemv<T: KernelScalar>(
     k: MatrixView<'_, T>,
     trans: ConjTrans,
     x: VectorView<'_, T>,
-    y: VectorViewMut<'_, T>,
+    mut y: VectorViewMut<'_, T>,
     accum: Accum,
     alpha: T,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
+    let n = k.nrows();
+    if T::IS_REAL
+        && n >= 256
+        && n == k.ncols()
+        && let (Some(col_slice), Some(xs), Some(ys)) =
+            (k.as_col_major_slice(), x.as_slice(), y.as_mut_slice())
+    {
+        let lanes = exec.lanes().max(1);
+        let need_direct = accum == Accum::Replace && alpha == T::ONE;
+        let scratch_vecs = if need_direct { lanes - 1 } else { lanes };
+        let req = StackReq::new_aligned::<T>(scratch_vecs.saturating_mul(n), LANE_ALIGN);
+        if stack.can_hold(req) {
+            if need_direct {
+                ys.fill(T::ZERO);
+                let (mut y_extra, _) =
+                    stack.make_aligned_with::<T>(scratch_vecs * n, LANE_ALIGN, |_| T::ZERO);
+                parallel_hemv_lower_rec(col_slice, n, 0, n, xs, ys, &mut y_extra, lanes, exec)?;
+            } else {
+                let (mut scratch_buf, _) =
+                    stack.make_aligned_with::<T>(scratch_vecs * n, LANE_ALIGN, |_| T::ZERO);
+                let (y_acc, y_extra) = scratch_buf.split_at_mut(n);
+                parallel_hemv_lower_rec(col_slice, n, 0, n, xs, y_acc, y_extra, lanes, exec)?;
+                if accum == Accum::Replace {
+                    for (dst, &src) in ys.iter_mut().zip(y_acc.iter()) {
+                        *dst = KernelScalar::mul_fast(alpha, src);
+                    }
+                } else {
+                    axpy_contiguous(alpha, y_acc, ys)?;
+                }
+            }
+            return Ok(());
+        }
+    }
+
     // Column-major `K` (`K == Kᴴ`): `K * x == Kᴴ * x`, whose transpose is contiguous row-major.
     if k.as_col_major_slice().is_some() {
         let mode = match trans {
@@ -2913,7 +3045,7 @@ fn parallel_gemv_split_cols<T: KernelScalar>(
     a: MatrixView<'_, T>,
     mode: ConjTrans,
     x: VectorView<'_, T>,
-    y: VectorViewMut<'_, T>,
+    mut y: VectorViewMut<'_, T>,
     accum: Accum,
     alpha: T,
     exec: Executor<'_>,
@@ -2942,7 +3074,14 @@ fn parallel_gemv_split_cols<T: KernelScalar>(
         return Ok(());
     }
 
-    gemv(a, mode, x, y, accum, alpha)?;
+    if let (Some(col_slice), Some(xs), Some(ys)) =
+        (a.as_col_major_slice(), x.as_slice(), y.as_mut_slice())
+    {
+        let conj = matches!(mode, ConjTrans::ConjTrans);
+        gemv_row_streaming(col_slice, out_rows, k_dim, xs, ys, conj, accum, alpha)?;
+    } else {
+        gemv(a, mode, x, y, accum, alpha)?;
+    }
 
     Ok(())
 }
@@ -2953,7 +3092,7 @@ fn parallel_gemv_split_rows<T: KernelScalar>(
     a: MatrixView<'_, T>,
     mode: ConjTrans,
     x: VectorView<'_, T>,
-    y: VectorViewMut<'_, T>,
+    mut y: VectorViewMut<'_, T>,
     accum: Accum,
     alpha: T,
     exec: Executor<'_>,
@@ -2982,7 +3121,14 @@ fn parallel_gemv_split_rows<T: KernelScalar>(
         return Ok(());
     }
 
-    gemv(a, mode, x, y, accum, alpha)?;
+    if matches!(mode, ConjTrans::NoTrans)
+        && let (Some(row_slice), Some(xs), Some(ys)) =
+            (a.as_row_major_slice(), x.as_slice(), y.as_mut_slice())
+    {
+        gemv_row_streaming(row_slice, out_rows, k_dim, xs, ys, false, accum, alpha)?;
+    } else {
+        gemv(a, mode, x, y, accum, alpha)?;
+    }
 
     Ok(())
 }

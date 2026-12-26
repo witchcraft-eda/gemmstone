@@ -76,13 +76,16 @@ pub(super) trait GpuBatchScalar: Copy {
     fn solve_vram_cpu_lane(
         host: &mut SparseHostState,
         lane: usize,
+        vals_lane: &[Self],
         nrhs: usize,
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         exec: Executor<'_>,
     ) -> (bool, bool, f64);
 
-    fn vram_vals_copy(host: &SparseHostState, lane: usize) -> Vec<Self>;
+    fn take_vram_vals(host: &mut SparseHostState) -> Vec<Self>;
+
+    fn restore_vram_vals(host: &mut SparseHostState, vals: Vec<Self>);
 }
 
 impl GpuBatchScalar for f64 {
@@ -186,17 +189,21 @@ impl GpuBatchScalar for f64 {
     fn solve_vram_cpu_lane(
         host: &mut SparseHostState,
         lane: usize,
+        vals_lane: &[Self],
         nrhs: usize,
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         exec: Executor<'_>,
     ) -> (bool, bool, f64) {
-        host.solve_vram_cpu_lane_real(lane, nrhs, rhs_lane, x_lane, exec)
+        host.solve_vram_cpu_lane_real(lane, vals_lane, nrhs, rhs_lane, x_lane, exec)
     }
 
-    fn vram_vals_copy(host: &SparseHostState, lane: usize) -> Vec<Self> {
-        let nnz = host.nnz_pattern;
-        host.vram_values_f64[lane * nnz..(lane + 1) * nnz].to_vec()
+    fn take_vram_vals(host: &mut SparseHostState) -> Vec<Self> {
+        std::mem::take(&mut host.vram_values_f64)
+    }
+
+    fn restore_vram_vals(host: &mut SparseHostState, vals: Vec<Self>) {
+        host.vram_values_f64 = vals;
     }
 }
 
@@ -301,17 +308,21 @@ impl GpuBatchScalar for Complex64 {
     fn solve_vram_cpu_lane(
         host: &mut SparseHostState,
         lane: usize,
+        vals_lane: &[Self],
         nrhs: usize,
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         exec: Executor<'_>,
     ) -> (bool, bool, f64) {
-        host.solve_vram_cpu_lane_complex(lane, nrhs, rhs_lane, x_lane, exec)
+        host.solve_vram_cpu_lane_complex(lane, vals_lane, nrhs, rhs_lane, x_lane, exec)
     }
 
-    fn vram_vals_copy(host: &SparseHostState, lane: usize) -> Vec<Self> {
-        let nnz = host.nnz_pattern;
-        host.vram_values_c64[lane * nnz..(lane + 1) * nnz].to_vec()
+    fn take_vram_vals(host: &mut SparseHostState) -> Vec<Self> {
+        std::mem::take(&mut host.vram_values_c64)
+    }
+
+    fn restore_vram_vals(host: &mut SparseHostState, vals: Vec<Self>) {
+        host.vram_values_c64 = vals;
     }
 }
 

@@ -534,8 +534,123 @@ pub(crate) unsafe fn avx2_fma_4x8_c32(
     }
 }
 
-/// Register-blocked 2x K-unrolled `12x16` `f64` `AVX-512F` microkernel (`24` `__m512d`
-/// accumulators out of 32 ZMM registers, zero register spills, fused masked epilogue).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx512f_tail_f64<const ROWS: usize, const TWO_COLS: bool>(
+    pa: *const [f64; AVX512_F64_MR],
+    pb: *const [f64; AVX512_F64_NR],
+    kc: usize,
+    c_ptr: *mut f64,
+    c_rs: isize,
+    mc: usize,
+    nr: usize,
+    add: bool,
+    alpha: f64,
+) {
+    use core::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
+        _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd,
+        _mm512_setzero_pd,
+    };
+
+    // SAFETY: Caller guarantees `avx512f`, `1 <= mc <= ROWS <= 12`, `1 <= nr <= 16`
+    // (`nr <= 8` when `!TWO_COLS`), `kc` readable panels `pa`/`pb`, and writable `c_ptr`.
+    unsafe {
+        let z = _mm512_setzero_pd();
+        let mut c0 = [z; ROWS];
+        let mut c1 = [z; ROWS];
+
+        macro_rules! step_tail_f64 {
+            ($idx:expr) => {{
+                let ap = pa.add($idx).cast::<f64>();
+                let bp = pb.add($idx).cast::<f64>();
+                let b0 = _mm512_loadu_pd(bp);
+                let b1 = if TWO_COLS {
+                    _mm512_loadu_pd(bp.add(8))
+                } else {
+                    z
+                };
+                let mut r = 0usize;
+                while r < ROWS {
+                    let a = _mm512_set1_pd(*ap.add(r));
+                    c0[r] = _mm512_fmadd_pd(a, b0, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmadd_pd(a, b1, c1[r]);
+                    }
+                    r += 1;
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 3 < kc_pref {
+            _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 12).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            step_tail_f64!(k);
+            step_tail_f64!(k + 1);
+            step_tail_f64!(k + 2);
+            step_tail_f64!(k + 3);
+            k += 4;
+        }
+        for r in 0..mc {
+            _mm_prefetch::<_MM_HINT_T0>(c_ptr.offset((r as isize) * c_rs).cast::<i8>());
+        }
+        while k + 1 < kc {
+            step_tail_f64!(k);
+            step_tail_f64!(k + 1);
+            k += 2;
+        }
+        if k < kc {
+            step_tail_f64!(k);
+        }
+
+        let unit_alpha = alpha == 1.0;
+        let va = _mm512_set1_pd(alpha);
+        let (mask0, mask1): (u8, u8) = if nr <= 8 {
+            (((1u16 << nr) - 1) as u8, 0)
+        } else {
+            (0xFF, ((1u16 << (nr - 8)) - 1) as u8)
+        };
+
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs);
+            let out0 = if unit_alpha {
+                if add {
+                    _mm512_add_pd(_mm512_maskz_loadu_pd(mask0, dst), c0[r])
+                } else {
+                    c0[r]
+                }
+            } else if add {
+                _mm512_fmadd_pd(va, c0[r], _mm512_maskz_loadu_pd(mask0, dst))
+            } else {
+                _mm512_mul_pd(va, c0[r])
+            };
+            _mm512_mask_storeu_pd(dst, mask0, out0);
+            if TWO_COLS && mask1 != 0 {
+                let dst1 = dst.add(8);
+                let out1 = if unit_alpha {
+                    if add {
+                        _mm512_add_pd(_mm512_maskz_loadu_pd(mask1, dst1), c1[r])
+                    } else {
+                        c1[r]
+                    }
+                } else if add {
+                    _mm512_fmadd_pd(va, c1[r], _mm512_maskz_loadu_pd(mask1, dst1))
+                } else {
+                    _mm512_mul_pd(va, c1[r])
+                };
+                _mm512_mask_storeu_pd(dst1, mask1, out1);
+            }
+        }
+    }
+}
+
+/// Register-blocked 4x K-unrolled `12x16` `f64` `AVX-512F` microkernel (`24` `__m512d`
+/// accumulators out of 32 ZMM registers, pipelined A-broadcasts, zero register spills,
+/// lean tail dispatch for edge panels, and fused masked epilogue).
 ///
 /// Writes directly into a unit-column-stride destination `c_ptr` with signed row stride `c_rs`
 /// (in `f64` elements) for `0..mc` rows and `0..nr` columns, applying `alpha` and `add`.
@@ -570,6 +685,29 @@ pub(crate) unsafe fn avx512f_12x16_f64(
     // SAFETY: Caller guarantees `avx512f` CPU availability, `kc` readable panels `pa`/`pb`, and
     // valid writable unit-column-stride destination rows `[0..mc, 0..nr]`.
     unsafe {
+        if mc != AVX512_F64_MR || nr != AVX512_F64_NR {
+            if nr <= 8 {
+                if mc <= 4 {
+                    avx512f_tail_f64::<4, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                    return;
+                }
+                if mc <= 8 {
+                    avx512f_tail_f64::<8, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                    return;
+                }
+                avx512f_tail_f64::<12, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+            if mc <= 4 {
+                avx512f_tail_f64::<4, true>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+            if mc <= 8 {
+                avx512f_tail_f64::<8, true>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+        }
+
         let z = _mm512_setzero_pd();
         let (mut c00, mut c01) = (z, z);
         let (mut c10, mut c11) = (z, z);
@@ -584,6 +722,8 @@ pub(crate) unsafe fn avx512f_12x16_f64(
         let (mut c10_0, mut c10_1) = (z, z);
         let (mut c11_0, mut c11_1) = (z, z);
 
+        // 3-ZMM sliding broadcast pipeline keeps 24 accum + 2 B + 3 A = 29 <= 32 ZMMs (0 spills)
+        // while hiding `vbroadcastsd` load latency even under generic non-native LLVM scheduling.
         macro_rules! f64_step {
             ($idx:expr) => {{
                 let ap = pa.add($idx).cast::<f64>();
@@ -592,101 +732,141 @@ pub(crate) unsafe fn avx512f_12x16_f64(
                 let b1 = _mm512_loadu_pd(bp.add(8));
 
                 let a0 = _mm512_set1_pd(*ap);
+                let a1 = _mm512_set1_pd(*ap.add(1));
+                let a2 = _mm512_set1_pd(*ap.add(2));
                 c00 = _mm512_fmadd_pd(a0, b0, c00);
                 c01 = _mm512_fmadd_pd(a0, b1, c01);
-                let a1 = _mm512_set1_pd(*ap.add(1));
+                let a3 = _mm512_set1_pd(*ap.add(3));
                 c10 = _mm512_fmadd_pd(a1, b0, c10);
                 c11 = _mm512_fmadd_pd(a1, b1, c11);
-                let a2 = _mm512_set1_pd(*ap.add(2));
+                let a4 = _mm512_set1_pd(*ap.add(4));
                 c20 = _mm512_fmadd_pd(a2, b0, c20);
                 c21 = _mm512_fmadd_pd(a2, b1, c21);
-                let a3 = _mm512_set1_pd(*ap.add(3));
+                let a5 = _mm512_set1_pd(*ap.add(5));
                 c30 = _mm512_fmadd_pd(a3, b0, c30);
                 c31 = _mm512_fmadd_pd(a3, b1, c31);
-                let a4 = _mm512_set1_pd(*ap.add(4));
+                let a6 = _mm512_set1_pd(*ap.add(6));
                 c40 = _mm512_fmadd_pd(a4, b0, c40);
                 c41 = _mm512_fmadd_pd(a4, b1, c41);
-                let a5 = _mm512_set1_pd(*ap.add(5));
+                let a7 = _mm512_set1_pd(*ap.add(7));
                 c50 = _mm512_fmadd_pd(a5, b0, c50);
                 c51 = _mm512_fmadd_pd(a5, b1, c51);
-                let a6 = _mm512_set1_pd(*ap.add(6));
+                let a8 = _mm512_set1_pd(*ap.add(8));
                 c60 = _mm512_fmadd_pd(a6, b0, c60);
                 c61 = _mm512_fmadd_pd(a6, b1, c61);
-                let a7 = _mm512_set1_pd(*ap.add(7));
+                let a9 = _mm512_set1_pd(*ap.add(9));
                 c70 = _mm512_fmadd_pd(a7, b0, c70);
                 c71 = _mm512_fmadd_pd(a7, b1, c71);
-                let a8 = _mm512_set1_pd(*ap.add(8));
+                let a10 = _mm512_set1_pd(*ap.add(10));
                 c80 = _mm512_fmadd_pd(a8, b0, c80);
                 c81 = _mm512_fmadd_pd(a8, b1, c81);
-                let a9 = _mm512_set1_pd(*ap.add(9));
+                let a11 = _mm512_set1_pd(*ap.add(11));
                 c90 = _mm512_fmadd_pd(a9, b0, c90);
                 c91 = _mm512_fmadd_pd(a9, b1, c91);
-                let a10 = _mm512_set1_pd(*ap.add(10));
                 c10_0 = _mm512_fmadd_pd(a10, b0, c10_0);
                 c10_1 = _mm512_fmadd_pd(a10, b1, c10_1);
-                let a11 = _mm512_set1_pd(*ap.add(11));
                 c11_0 = _mm512_fmadd_pd(a11, b0, c11_0);
                 c11_1 = _mm512_fmadd_pd(a11, b1, c11_1);
             }};
         }
 
         let mut k = 0usize;
-        while k + 1 < kc {
-            if k + 8 < kc {
-                _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 8).cast::<i8>());
-                _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 8).cast::<i8>());
-            }
+        let kc_pref = kc.saturating_sub(16);
+        while k + 3 < kc_pref {
+            let pa_pf = pa.add(k + 16).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf);
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(128));
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(256));
             f64_step!(k);
             f64_step!(k + 1);
-            k += 2;
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 16).cast::<i8>());
+            f64_step!(k + 2);
+            f64_step!(k + 3);
+            k += 4;
         }
-        if k < kc {
+        // Warm C rows into L1d ~16 K-steps (~192 cycles) before epilogue stores/updates.
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(dst);
+            _mm_prefetch::<_MM_HINT_T0>(dst.add(64));
+        }
+        while k + 3 < kc {
             f64_step!(k);
+            f64_step!(k + 1);
+            f64_step!(k + 2);
+            f64_step!(k + 3);
+            k += 4;
+        }
+        while k < kc {
+            f64_step!(k);
+            k += 1;
         }
 
         let unit_alpha = alpha == 1.0;
         let va = _mm512_set1_pd(alpha);
 
         if mc == AVX512_F64_MR && nr == AVX512_F64_NR {
-            macro_rules! store_full_row {
-                ($r:expr, $v0:ident, $v1:ident) => {{
-                    let dst = c_ptr.offset(($r as isize) * c_rs);
-                    if unit_alpha {
-                        if add {
+            macro_rules! store_all_full {
+                ($body:ident) => {{
+                    $body!(0, c00, c01);
+                    $body!(1, c10, c11);
+                    $body!(2, c20, c21);
+                    $body!(3, c30, c31);
+                    $body!(4, c40, c41);
+                    $body!(5, c50, c51);
+                    $body!(6, c60, c61);
+                    $body!(7, c70, c71);
+                    $body!(8, c80, c81);
+                    $body!(9, c90, c91);
+                    $body!(10, c10_0, c10_1);
+                    $body!(11, c11_0, c11_1);
+                }};
+            }
+            if unit_alpha {
+                if add {
+                    macro_rules! st {
+                        ($r:expr, $v0:ident, $v1:ident) => {{
+                            let dst = c_ptr.offset(($r as isize) * c_rs);
                             _mm512_storeu_pd(dst, _mm512_add_pd(_mm512_loadu_pd(dst), $v0));
                             _mm512_storeu_pd(
                                 dst.add(8),
                                 _mm512_add_pd(_mm512_loadu_pd(dst.add(8)), $v1),
                             );
-                        } else {
+                        }};
+                    }
+                    store_all_full!(st);
+                } else {
+                    macro_rules! st {
+                        ($r:expr, $v0:ident, $v1:ident) => {{
+                            let dst = c_ptr.offset(($r as isize) * c_rs);
                             _mm512_storeu_pd(dst, $v0);
                             _mm512_storeu_pd(dst.add(8), $v1);
-                        }
-                    } else if add {
+                        }};
+                    }
+                    store_all_full!(st);
+                }
+            } else if add {
+                macro_rules! st {
+                    ($r:expr, $v0:ident, $v1:ident) => {{
+                        let dst = c_ptr.offset(($r as isize) * c_rs);
                         _mm512_storeu_pd(dst, _mm512_fmadd_pd(va, $v0, _mm512_loadu_pd(dst)));
                         _mm512_storeu_pd(
                             dst.add(8),
                             _mm512_fmadd_pd(va, $v1, _mm512_loadu_pd(dst.add(8))),
                         );
-                    } else {
+                    }};
+                }
+                store_all_full!(st);
+            } else {
+                macro_rules! st {
+                    ($r:expr, $v0:ident, $v1:ident) => {{
+                        let dst = c_ptr.offset(($r as isize) * c_rs);
                         _mm512_storeu_pd(dst, _mm512_mul_pd(va, $v0));
                         _mm512_storeu_pd(dst.add(8), _mm512_mul_pd(va, $v1));
-                    }
-                }};
+                    }};
+                }
+                store_all_full!(st);
             }
-
-            store_full_row!(0, c00, c01);
-            store_full_row!(1, c10, c11);
-            store_full_row!(2, c20, c21);
-            store_full_row!(3, c30, c31);
-            store_full_row!(4, c40, c41);
-            store_full_row!(5, c50, c51);
-            store_full_row!(6, c60, c61);
-            store_full_row!(7, c70, c71);
-            store_full_row!(8, c80, c81);
-            store_full_row!(9, c90, c91);
-            store_full_row!(10, c10_0, c10_1);
-            store_full_row!(11, c11_0, c11_1);
         } else {
             let rows = [
                 (c00, c01),
@@ -741,8 +921,123 @@ pub(crate) unsafe fn avx512f_12x16_f64(
     }
 }
 
-/// Register-blocked 2x K-unrolled `12x32` `f32` `AVX-512F` microkernel (`24` `__m512`
-/// accumulators out of 32 ZMM registers, zero register spills, fused masked epilogue).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx512f_tail_f32<const ROWS: usize, const TWO_COLS: bool>(
+    pa: *const [f32; AVX512_F32_MR],
+    pb: *const [f32; AVX512_F32_NR],
+    kc: usize,
+    c_ptr: *mut f32,
+    c_rs: isize,
+    mc: usize,
+    nr: usize,
+    add: bool,
+    alpha: f32,
+) {
+    use core::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_ps,
+        _mm512_mask_storeu_ps, _mm512_maskz_loadu_ps, _mm512_mul_ps, _mm512_set1_ps,
+        _mm512_setzero_ps,
+    };
+
+    // SAFETY: Caller guarantees `avx512f`, `1 <= mc <= ROWS <= 12`, `1 <= nr <= 32`
+    // (`nr <= 16` when `!TWO_COLS`), `kc` readable panels `pa`/`pb`, and writable `c_ptr`.
+    unsafe {
+        let z = _mm512_setzero_ps();
+        let mut c0 = [z; ROWS];
+        let mut c1 = [z; ROWS];
+
+        macro_rules! step_tail_f32 {
+            ($idx:expr) => {{
+                let ap = pa.add($idx).cast::<f32>();
+                let bp = pb.add($idx).cast::<f32>();
+                let b0 = _mm512_loadu_ps(bp);
+                let b1 = if TWO_COLS {
+                    _mm512_loadu_ps(bp.add(16))
+                } else {
+                    z
+                };
+                let mut r = 0usize;
+                while r < ROWS {
+                    let a = _mm512_set1_ps(*ap.add(r));
+                    c0[r] = _mm512_fmadd_ps(a, b0, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmadd_ps(a, b1, c1[r]);
+                    }
+                    r += 1;
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 3 < kc_pref {
+            _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 12).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            step_tail_f32!(k);
+            step_tail_f32!(k + 1);
+            step_tail_f32!(k + 2);
+            step_tail_f32!(k + 3);
+            k += 4;
+        }
+        for r in 0..mc {
+            _mm_prefetch::<_MM_HINT_T0>(c_ptr.offset((r as isize) * c_rs).cast::<i8>());
+        }
+        while k + 1 < kc {
+            step_tail_f32!(k);
+            step_tail_f32!(k + 1);
+            k += 2;
+        }
+        if k < kc {
+            step_tail_f32!(k);
+        }
+
+        let unit_alpha = alpha == 1.0;
+        let va = _mm512_set1_ps(alpha);
+        let (mask0, mask1): (u16, u16) = if nr <= 16 {
+            (((1u32 << nr) - 1) as u16, 0)
+        } else {
+            (0xFFFF, ((1u32 << (nr - 16)) - 1) as u16)
+        };
+
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs);
+            let out0 = if unit_alpha {
+                if add {
+                    _mm512_add_ps(_mm512_maskz_loadu_ps(mask0, dst), c0[r])
+                } else {
+                    c0[r]
+                }
+            } else if add {
+                _mm512_fmadd_ps(va, c0[r], _mm512_maskz_loadu_ps(mask0, dst))
+            } else {
+                _mm512_mul_ps(va, c0[r])
+            };
+            _mm512_mask_storeu_ps(dst, mask0, out0);
+            if TWO_COLS && mask1 != 0 {
+                let dst1 = dst.add(16);
+                let out1 = if unit_alpha {
+                    if add {
+                        _mm512_add_ps(_mm512_maskz_loadu_ps(mask1, dst1), c1[r])
+                    } else {
+                        c1[r]
+                    }
+                } else if add {
+                    _mm512_fmadd_ps(va, c1[r], _mm512_maskz_loadu_ps(mask1, dst1))
+                } else {
+                    _mm512_mul_ps(va, c1[r])
+                };
+                _mm512_mask_storeu_ps(dst1, mask1, out1);
+            }
+        }
+    }
+}
+
+/// Register-blocked 4x K-unrolled `12x32` `f32` `AVX-512F` microkernel (`24` `__m512`
+/// accumulators out of 32 ZMM registers, pipelined A-broadcasts, zero register spills,
+/// lean tail dispatch for edge panels, and fused masked epilogue).
 ///
 /// # Safety
 /// - The executing CPU must support `avx512f` (`has_avx512f() == true`).
@@ -774,6 +1069,29 @@ pub(crate) unsafe fn avx512f_12x32_f32(
     // SAFETY: Caller guarantees `avx512f` CPU availability, `kc` readable panels `pa`/`pb`, and
     // valid writable unit-column-stride destination rows `[0..mc, 0..nr]`.
     unsafe {
+        if mc != AVX512_F32_MR || nr != AVX512_F32_NR {
+            if nr <= 16 {
+                if mc <= 4 {
+                    avx512f_tail_f32::<4, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                    return;
+                }
+                if mc <= 8 {
+                    avx512f_tail_f32::<8, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                    return;
+                }
+                avx512f_tail_f32::<12, false>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+            if mc <= 4 {
+                avx512f_tail_f32::<4, true>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+            if mc <= 8 {
+                avx512f_tail_f32::<8, true>(pa, pb, kc, c_ptr, c_rs, mc, nr, add, alpha);
+                return;
+            }
+        }
+
         let z = _mm512_setzero_ps();
         let (mut c00, mut c01) = (z, z);
         let (mut c10, mut c11) = (z, z);
@@ -796,101 +1114,140 @@ pub(crate) unsafe fn avx512f_12x32_f32(
                 let b1 = _mm512_loadu_ps(bp.add(16));
 
                 let a0 = _mm512_set1_ps(*ap);
+                let a1 = _mm512_set1_ps(*ap.add(1));
+                let a2 = _mm512_set1_ps(*ap.add(2));
                 c00 = _mm512_fmadd_ps(a0, b0, c00);
                 c01 = _mm512_fmadd_ps(a0, b1, c01);
-                let a1 = _mm512_set1_ps(*ap.add(1));
+                let a3 = _mm512_set1_ps(*ap.add(3));
                 c10 = _mm512_fmadd_ps(a1, b0, c10);
                 c11 = _mm512_fmadd_ps(a1, b1, c11);
-                let a2 = _mm512_set1_ps(*ap.add(2));
+                let a4 = _mm512_set1_ps(*ap.add(4));
                 c20 = _mm512_fmadd_ps(a2, b0, c20);
                 c21 = _mm512_fmadd_ps(a2, b1, c21);
-                let a3 = _mm512_set1_ps(*ap.add(3));
+                let a5 = _mm512_set1_ps(*ap.add(5));
                 c30 = _mm512_fmadd_ps(a3, b0, c30);
                 c31 = _mm512_fmadd_ps(a3, b1, c31);
-                let a4 = _mm512_set1_ps(*ap.add(4));
+                let a6 = _mm512_set1_ps(*ap.add(6));
                 c40 = _mm512_fmadd_ps(a4, b0, c40);
                 c41 = _mm512_fmadd_ps(a4, b1, c41);
-                let a5 = _mm512_set1_ps(*ap.add(5));
+                let a7 = _mm512_set1_ps(*ap.add(7));
                 c50 = _mm512_fmadd_ps(a5, b0, c50);
                 c51 = _mm512_fmadd_ps(a5, b1, c51);
-                let a6 = _mm512_set1_ps(*ap.add(6));
+                let a8 = _mm512_set1_ps(*ap.add(8));
                 c60 = _mm512_fmadd_ps(a6, b0, c60);
                 c61 = _mm512_fmadd_ps(a6, b1, c61);
-                let a7 = _mm512_set1_ps(*ap.add(7));
+                let a9 = _mm512_set1_ps(*ap.add(9));
                 c70 = _mm512_fmadd_ps(a7, b0, c70);
                 c71 = _mm512_fmadd_ps(a7, b1, c71);
-                let a8 = _mm512_set1_ps(*ap.add(8));
+                let a10 = _mm512_set1_ps(*ap.add(10));
                 c80 = _mm512_fmadd_ps(a8, b0, c80);
                 c81 = _mm512_fmadd_ps(a8, b1, c81);
-                let a9 = _mm512_set1_ps(*ap.add(9));
+                let a11 = _mm512_set1_ps(*ap.add(11));
                 c90 = _mm512_fmadd_ps(a9, b0, c90);
                 c91 = _mm512_fmadd_ps(a9, b1, c91);
-                let a10 = _mm512_set1_ps(*ap.add(10));
                 c10_0 = _mm512_fmadd_ps(a10, b0, c10_0);
                 c10_1 = _mm512_fmadd_ps(a10, b1, c10_1);
-                let a11 = _mm512_set1_ps(*ap.add(11));
                 c11_0 = _mm512_fmadd_ps(a11, b0, c11_0);
                 c11_1 = _mm512_fmadd_ps(a11, b1, c11_1);
             }};
         }
 
         let mut k = 0usize;
-        while k + 1 < kc {
-            if k + 8 < kc {
-                _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 8).cast::<i8>());
-                _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 8).cast::<i8>());
-            }
+        let kc_pref = kc.saturating_sub(16);
+        while k + 3 < kc_pref {
+            let pa_pf = pa.add(k + 16).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf);
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(64));
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(128));
             f32_step!(k);
             f32_step!(k + 1);
-            k += 2;
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 16).cast::<i8>());
+            f32_step!(k + 2);
+            f32_step!(k + 3);
+            k += 4;
         }
-        if k < kc {
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(dst);
+            _mm_prefetch::<_MM_HINT_T0>(dst.add(64));
+        }
+        while k + 3 < kc {
             f32_step!(k);
+            f32_step!(k + 1);
+            f32_step!(k + 2);
+            f32_step!(k + 3);
+            k += 4;
+        }
+        while k < kc {
+            f32_step!(k);
+            k += 1;
         }
 
         let unit_alpha = alpha == 1.0;
         let va = _mm512_set1_ps(alpha);
 
         if mc == AVX512_F32_MR && nr == AVX512_F32_NR {
-            macro_rules! store_full_row {
-                ($r:expr, $v0:ident, $v1:ident) => {{
-                    let dst = c_ptr.offset(($r as isize) * c_rs);
-                    if unit_alpha {
-                        if add {
+            macro_rules! store_all_full {
+                ($body:ident) => {{
+                    $body!(0, c00, c01);
+                    $body!(1, c10, c11);
+                    $body!(2, c20, c21);
+                    $body!(3, c30, c31);
+                    $body!(4, c40, c41);
+                    $body!(5, c50, c51);
+                    $body!(6, c60, c61);
+                    $body!(7, c70, c71);
+                    $body!(8, c80, c81);
+                    $body!(9, c90, c91);
+                    $body!(10, c10_0, c10_1);
+                    $body!(11, c11_0, c11_1);
+                }};
+            }
+            if unit_alpha {
+                if add {
+                    macro_rules! st {
+                        ($r:expr, $v0:ident, $v1:ident) => {{
+                            let dst = c_ptr.offset(($r as isize) * c_rs);
                             _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), $v0));
                             _mm512_storeu_ps(
                                 dst.add(16),
                                 _mm512_add_ps(_mm512_loadu_ps(dst.add(16)), $v1),
                             );
-                        } else {
+                        }};
+                    }
+                    store_all_full!(st);
+                } else {
+                    macro_rules! st {
+                        ($r:expr, $v0:ident, $v1:ident) => {{
+                            let dst = c_ptr.offset(($r as isize) * c_rs);
                             _mm512_storeu_ps(dst, $v0);
                             _mm512_storeu_ps(dst.add(16), $v1);
-                        }
-                    } else if add {
+                        }};
+                    }
+                    store_all_full!(st);
+                }
+            } else if add {
+                macro_rules! st {
+                    ($r:expr, $v0:ident, $v1:ident) => {{
+                        let dst = c_ptr.offset(($r as isize) * c_rs);
                         _mm512_storeu_ps(dst, _mm512_fmadd_ps(va, $v0, _mm512_loadu_ps(dst)));
                         _mm512_storeu_ps(
                             dst.add(16),
                             _mm512_fmadd_ps(va, $v1, _mm512_loadu_ps(dst.add(16))),
                         );
-                    } else {
+                    }};
+                }
+                store_all_full!(st);
+            } else {
+                macro_rules! st {
+                    ($r:expr, $v0:ident, $v1:ident) => {{
+                        let dst = c_ptr.offset(($r as isize) * c_rs);
                         _mm512_storeu_ps(dst, _mm512_mul_ps(va, $v0));
                         _mm512_storeu_ps(dst.add(16), _mm512_mul_ps(va, $v1));
-                    }
-                }};
+                    }};
+                }
+                store_all_full!(st);
             }
-
-            store_full_row!(0, c00, c01);
-            store_full_row!(1, c10, c11);
-            store_full_row!(2, c20, c21);
-            store_full_row!(3, c30, c31);
-            store_full_row!(4, c40, c41);
-            store_full_row!(5, c50, c51);
-            store_full_row!(6, c60, c61);
-            store_full_row!(7, c70, c71);
-            store_full_row!(8, c80, c81);
-            store_full_row!(9, c90, c91);
-            store_full_row!(10, c10_0, c10_1);
-            store_full_row!(11, c11_0, c11_1);
         } else {
             let rows = [
                 (c00, c01),
@@ -945,9 +1302,137 @@ pub(crate) unsafe fn avx512f_12x32_f32(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx512f_tail_c64<const ROWS: usize, const TWO_COLS: bool>(
+    pa: *const [f64; AVX512_C64_MR * 2],
+    pb: *const [f64; AVX512_C64_NR * 2],
+    kc: usize,
+    c_ptr: *mut f64,
+    c_rs_f64: isize,
+    mc: usize,
+    nr: usize,
+    add: bool,
+    alpha_re: f64,
+    alpha_im: f64,
+) {
+    use core::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_fmaddsub_pd, _mm512_loadu_pd,
+        _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_permute_pd,
+        _mm512_set1_pd, _mm512_setzero_pd,
+    };
+
+    // SAFETY: Caller guarantees `avx512f`, `1 <= mc <= ROWS <= 12`, `1 <= nr <= 8`
+    // (`nr <= 4` when `!TWO_COLS`), `kc` readable panels `pa`/`pb`, and writable `c_ptr`.
+    unsafe {
+        let z = _mm512_setzero_pd();
+        let mut c0 = [z; ROWS];
+        let mut c1 = [z; ROWS];
+
+        macro_rules! step_tail_c64 {
+            ($idx:expr) => {{
+                let ap = pa.add($idx).cast::<f64>();
+                let bp = pb.add($idx).cast::<f64>();
+                let b0 = _mm512_loadu_pd(bp);
+                let b0_p = _mm512_permute_pd::<0x55>(b0);
+                let (b1, b1_p) = if TWO_COLS {
+                    let v = _mm512_loadu_pd(bp.add(8));
+                    (v, _mm512_permute_pd::<0x55>(v))
+                } else {
+                    (z, z)
+                };
+                let mut r = 0usize;
+                while r < ROWS {
+                    let ai = _mm512_set1_pd(*ap.add(r * 2 + 1));
+                    c0[r] = _mm512_fmaddsub_pd(ai, b0_p, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmaddsub_pd(ai, b1_p, c1[r]);
+                    }
+                    r += 1;
+                }
+                let mut r = 0usize;
+                while r < ROWS {
+                    let ar = _mm512_set1_pd(*ap.add(r * 2));
+                    c0[r] = _mm512_fmaddsub_pd(ar, b0, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmaddsub_pd(ar, b1, c1[r]);
+                    }
+                    r += 1;
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 1 < kc_pref {
+            _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 12).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            step_tail_c64!(k);
+            step_tail_c64!(k + 1);
+            k += 2;
+        }
+        for r in 0..mc {
+            _mm_prefetch::<_MM_HINT_T0>(c_ptr.offset((r as isize) * c_rs_f64).cast::<i8>());
+        }
+        while k < kc {
+            step_tail_c64!(k);
+            k += 1;
+        }
+
+        let unit_alpha = alpha_re == 1.0 && alpha_im == 0.0;
+        let ar = _mm512_set1_pd(alpha_re);
+        let ai = _mm512_set1_pd(alpha_im);
+        let lanes = nr * 2;
+        let (mask0, mask1): (u8, u8) = if lanes <= 8 {
+            (((1u16 << lanes) - 1) as u8, 0)
+        } else {
+            (0xFF, ((1u16 << (lanes - 8)) - 1) as u8)
+        };
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs_f64);
+            let s0 = if unit_alpha {
+                c0[r]
+            } else {
+                _mm512_fmaddsub_pd(
+                    ar,
+                    c0[r],
+                    _mm512_mul_pd(ai, _mm512_permute_pd::<0x55>(c0[r])),
+                )
+            };
+            let out0 = if add {
+                _mm512_add_pd(_mm512_maskz_loadu_pd(mask0, dst), s0)
+            } else {
+                s0
+            };
+            _mm512_mask_storeu_pd(dst, mask0, out0);
+            if TWO_COLS && mask1 != 0 {
+                let dst1 = dst.add(8);
+                let s1 = if unit_alpha {
+                    c1[r]
+                } else {
+                    _mm512_fmaddsub_pd(
+                        ar,
+                        c1[r],
+                        _mm512_mul_pd(ai, _mm512_permute_pd::<0x55>(c1[r])),
+                    )
+                };
+                let out1 = if add {
+                    _mm512_add_pd(_mm512_maskz_loadu_pd(mask1, dst1), s1)
+                } else {
+                    s1
+                };
+                _mm512_mask_storeu_pd(dst1, mask1, out1);
+            }
+        }
+    }
+}
+
 /// Register-blocked 2x K-unrolled `12x8` `Complex<f64>` `AVX-512F` microkernel (`24` `__m512d`
 /// accumulators, 4 interleaved `Complex<f64>` values per ZMM register, pure base `avx512f`
-/// using `_mm512_fmaddsub_pd` with zero sign-multiply overhead and fused masked epilogue).
+/// using `_mm512_fmaddsub_pd` with zero sign-multiply overhead, lean tail dispatch, and fused
+/// masked epilogue).
 ///
 /// # Safety
 /// - The executing CPU must support `avx512f` (`has_avx512f() == true`).
@@ -980,6 +1465,39 @@ pub(crate) unsafe fn avx512f_12x8_c64(
     // SAFETY: Caller guarantees `avx512f` CPU availability, `kc` readable interleaved complex
     // panels `pa`/`pb`, and writable destination rows `[0..mc, 0..2*nr]`.
     unsafe {
+        if mc != AVX512_C64_MR || nr != AVX512_C64_NR {
+            if nr <= 4 {
+                if mc <= 4 {
+                    avx512f_tail_c64::<4, false>(
+                        pa, pb, kc, c_ptr, c_rs_f64, mc, nr, add, alpha_re, alpha_im,
+                    );
+                    return;
+                }
+                if mc <= 8 {
+                    avx512f_tail_c64::<8, false>(
+                        pa, pb, kc, c_ptr, c_rs_f64, mc, nr, add, alpha_re, alpha_im,
+                    );
+                    return;
+                }
+                avx512f_tail_c64::<12, false>(
+                    pa, pb, kc, c_ptr, c_rs_f64, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+            if mc <= 4 {
+                avx512f_tail_c64::<4, true>(
+                    pa, pb, kc, c_ptr, c_rs_f64, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+            if mc <= 8 {
+                avx512f_tail_c64::<8, true>(
+                    pa, pb, kc, c_ptr, c_rs_f64, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+        }
+
         let z = _mm512_setzero_pd();
         let (mut c00, mut c01) = (z, z);
         let (mut c10, mut c11) = (z, z);
@@ -994,12 +1512,8 @@ pub(crate) unsafe fn avx512f_12x8_c64(
         let (mut c10_0, mut c10_1) = (z, z);
         let (mut c11_0, mut c11_1) = (z, z);
 
-        // Two consecutive `_mm512_fmaddsub_pd` operations compute exact interleaved complex FMA:
-        //   t   = fmaddsub(a_im, perm(b), c)  => [a_im*b_im - c_re, a_im*b_re + c_im]
-        //   out = fmaddsub(a_re, b, t)        => [c_re + a_re*b_re - a_im*b_im, c_im + a_re*b_im + a_im*b_re]
-        // Grouping all 12 rows' `a_im` updates before all 12 rows' `a_re` updates separates every
-        // dependent accumulator chain by 24 independent FMAs (12 cycles >> 4-cycle FMA latency)
-        // while keeping register usage <= 29 ZMMs (zero spills).
+        // Two consecutive `_mm512_fmaddsub_pd` operations compute exact interleaved complex FMA
+        // with 2-ZMM pipelined A broadcasts (24 accum + 4 B + 2 A = 30 <= 32 ZMMs, zero spills).
         macro_rules! c64_step {
             ($idx:expr) => {{
                 let ap = pa.add($idx).cast::<f64>();
@@ -1010,55 +1524,100 @@ pub(crate) unsafe fn avx512f_12x8_c64(
                 let b0_p = _mm512_permute_pd::<0x55>(b0);
                 let b1_p = _mm512_permute_pd::<0x55>(b1);
 
-                macro_rules! im_row {
-                    ($r:expr, $acc0:ident, $acc1:ident) => {
-                        let ai = _mm512_set1_pd(*ap.add($r * 2 + 1));
-                        $acc0 = _mm512_fmaddsub_pd(ai, b0_p, $acc0);
-                        $acc1 = _mm512_fmaddsub_pd(ai, b1_p, $acc1);
-                    };
-                }
-                macro_rules! re_row {
-                    ($r:expr, $acc0:ident, $acc1:ident) => {
-                        let ar = _mm512_set1_pd(*ap.add($r * 2));
-                        $acc0 = _mm512_fmaddsub_pd(ar, b0, $acc0);
-                        $acc1 = _mm512_fmaddsub_pd(ar, b1, $acc1);
-                    };
-                }
+                let a0i = _mm512_set1_pd(*ap.add(1));
+                let a1i = _mm512_set1_pd(*ap.add(3));
+                c00 = _mm512_fmaddsub_pd(a0i, b0_p, c00);
+                c01 = _mm512_fmaddsub_pd(a0i, b1_p, c01);
+                let a2i = _mm512_set1_pd(*ap.add(5));
+                c10 = _mm512_fmaddsub_pd(a1i, b0_p, c10);
+                c11 = _mm512_fmaddsub_pd(a1i, b1_p, c11);
+                let a3i = _mm512_set1_pd(*ap.add(7));
+                c20 = _mm512_fmaddsub_pd(a2i, b0_p, c20);
+                c21 = _mm512_fmaddsub_pd(a2i, b1_p, c21);
+                let a4i = _mm512_set1_pd(*ap.add(9));
+                c30 = _mm512_fmaddsub_pd(a3i, b0_p, c30);
+                c31 = _mm512_fmaddsub_pd(a3i, b1_p, c31);
+                let a5i = _mm512_set1_pd(*ap.add(11));
+                c40 = _mm512_fmaddsub_pd(a4i, b0_p, c40);
+                c41 = _mm512_fmaddsub_pd(a4i, b1_p, c41);
+                let a6i = _mm512_set1_pd(*ap.add(13));
+                c50 = _mm512_fmaddsub_pd(a5i, b0_p, c50);
+                c51 = _mm512_fmaddsub_pd(a5i, b1_p, c51);
+                let a7i = _mm512_set1_pd(*ap.add(15));
+                c60 = _mm512_fmaddsub_pd(a6i, b0_p, c60);
+                c61 = _mm512_fmaddsub_pd(a6i, b1_p, c61);
+                let a8i = _mm512_set1_pd(*ap.add(17));
+                c70 = _mm512_fmaddsub_pd(a7i, b0_p, c70);
+                c71 = _mm512_fmaddsub_pd(a7i, b1_p, c71);
+                let a9i = _mm512_set1_pd(*ap.add(19));
+                c80 = _mm512_fmaddsub_pd(a8i, b0_p, c80);
+                c81 = _mm512_fmaddsub_pd(a8i, b1_p, c81);
+                let a10i = _mm512_set1_pd(*ap.add(21));
+                c90 = _mm512_fmaddsub_pd(a9i, b0_p, c90);
+                c91 = _mm512_fmaddsub_pd(a9i, b1_p, c91);
+                let a11i = _mm512_set1_pd(*ap.add(23));
+                c10_0 = _mm512_fmaddsub_pd(a10i, b0_p, c10_0);
+                c10_1 = _mm512_fmaddsub_pd(a10i, b1_p, c10_1);
+                let a0r = _mm512_set1_pd(*ap);
+                c11_0 = _mm512_fmaddsub_pd(a11i, b0_p, c11_0);
+                c11_1 = _mm512_fmaddsub_pd(a11i, b1_p, c11_1);
 
-                im_row!(0, c00, c01);
-                im_row!(1, c10, c11);
-                im_row!(2, c20, c21);
-                im_row!(3, c30, c31);
-                im_row!(4, c40, c41);
-                im_row!(5, c50, c51);
-                im_row!(6, c60, c61);
-                im_row!(7, c70, c71);
-                im_row!(8, c80, c81);
-                im_row!(9, c90, c91);
-                im_row!(10, c10_0, c10_1);
-                im_row!(11, c11_0, c11_1);
-
-                re_row!(0, c00, c01);
-                re_row!(1, c10, c11);
-                re_row!(2, c20, c21);
-                re_row!(3, c30, c31);
-                re_row!(4, c40, c41);
-                re_row!(5, c50, c51);
-                re_row!(6, c60, c61);
-                re_row!(7, c70, c71);
-                re_row!(8, c80, c81);
-                re_row!(9, c90, c91);
-                re_row!(10, c10_0, c10_1);
-                re_row!(11, c11_0, c11_1);
+                let a1r = _mm512_set1_pd(*ap.add(2));
+                c00 = _mm512_fmaddsub_pd(a0r, b0, c00);
+                c01 = _mm512_fmaddsub_pd(a0r, b1, c01);
+                let a2r = _mm512_set1_pd(*ap.add(4));
+                c10 = _mm512_fmaddsub_pd(a1r, b0, c10);
+                c11 = _mm512_fmaddsub_pd(a1r, b1, c11);
+                let a3r = _mm512_set1_pd(*ap.add(6));
+                c20 = _mm512_fmaddsub_pd(a2r, b0, c20);
+                c21 = _mm512_fmaddsub_pd(a2r, b1, c21);
+                let a4r = _mm512_set1_pd(*ap.add(8));
+                c30 = _mm512_fmaddsub_pd(a3r, b0, c30);
+                c31 = _mm512_fmaddsub_pd(a3r, b1, c31);
+                let a5r = _mm512_set1_pd(*ap.add(10));
+                c40 = _mm512_fmaddsub_pd(a4r, b0, c40);
+                c41 = _mm512_fmaddsub_pd(a4r, b1, c41);
+                let a6r = _mm512_set1_pd(*ap.add(12));
+                c50 = _mm512_fmaddsub_pd(a5r, b0, c50);
+                c51 = _mm512_fmaddsub_pd(a5r, b1, c51);
+                let a7r = _mm512_set1_pd(*ap.add(14));
+                c60 = _mm512_fmaddsub_pd(a6r, b0, c60);
+                c61 = _mm512_fmaddsub_pd(a6r, b1, c61);
+                let a8r = _mm512_set1_pd(*ap.add(16));
+                c70 = _mm512_fmaddsub_pd(a7r, b0, c70);
+                c71 = _mm512_fmaddsub_pd(a7r, b1, c71);
+                let a9r = _mm512_set1_pd(*ap.add(18));
+                c80 = _mm512_fmaddsub_pd(a8r, b0, c80);
+                c81 = _mm512_fmaddsub_pd(a8r, b1, c81);
+                let a10r = _mm512_set1_pd(*ap.add(20));
+                c90 = _mm512_fmaddsub_pd(a9r, b0, c90);
+                c91 = _mm512_fmaddsub_pd(a9r, b1, c91);
+                let a11r = _mm512_set1_pd(*ap.add(22));
+                c10_0 = _mm512_fmaddsub_pd(a10r, b0, c10_0);
+                c10_1 = _mm512_fmaddsub_pd(a10r, b1, c10_1);
+                c11_0 = _mm512_fmaddsub_pd(a11r, b0, c11_0);
+                c11_1 = _mm512_fmaddsub_pd(a11r, b1, c11_1);
             }};
         }
 
         let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 1 < kc_pref {
+            let pa_pf = pa.add(k + 12).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf);
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(128));
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(256));
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            c64_step!(k);
+            c64_step!(k + 1);
+            k += 2;
+        }
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs_f64).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(dst);
+            _mm_prefetch::<_MM_HINT_T0>(dst.add(64));
+        }
         while k + 1 < kc {
-            if k + 8 < kc {
-                _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 8).cast::<i8>());
-                _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 8).cast::<i8>());
-            }
             c64_step!(k);
             c64_step!(k + 1);
             k += 2;
@@ -1157,9 +1716,137 @@ pub(crate) unsafe fn avx512f_12x8_c64(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn avx512f_tail_c32<const ROWS: usize, const TWO_COLS: bool>(
+    pa: *const [f32; AVX512_C32_MR * 2],
+    pb: *const [f32; AVX512_C32_NR * 2],
+    kc: usize,
+    c_ptr: *mut f32,
+    c_rs_f32: isize,
+    mc: usize,
+    nr: usize,
+    add: bool,
+    alpha_re: f32,
+    alpha_im: f32,
+) {
+    use core::arch::x86_64::{
+        _MM_HINT_T0, _mm_prefetch, _mm512_add_ps, _mm512_fmaddsub_ps, _mm512_loadu_ps,
+        _mm512_mask_storeu_ps, _mm512_maskz_loadu_ps, _mm512_mul_ps, _mm512_permute_ps,
+        _mm512_set1_ps, _mm512_setzero_ps,
+    };
+
+    // SAFETY: Caller guarantees `avx512f`, `1 <= mc <= ROWS <= 12`, `1 <= nr <= 16`
+    // (`nr <= 8` when `!TWO_COLS`), `kc` readable panels `pa`/`pb`, and writable `c_ptr`.
+    unsafe {
+        let z = _mm512_setzero_ps();
+        let mut c0 = [z; ROWS];
+        let mut c1 = [z; ROWS];
+
+        macro_rules! step_tail_c32 {
+            ($idx:expr) => {{
+                let ap = pa.add($idx).cast::<f32>();
+                let bp = pb.add($idx).cast::<f32>();
+                let b0 = _mm512_loadu_ps(bp);
+                let b0_p = _mm512_permute_ps::<0xB1>(b0);
+                let (b1, b1_p) = if TWO_COLS {
+                    let v = _mm512_loadu_ps(bp.add(16));
+                    (v, _mm512_permute_ps::<0xB1>(v))
+                } else {
+                    (z, z)
+                };
+                let mut r = 0usize;
+                while r < ROWS {
+                    let ai = _mm512_set1_ps(*ap.add(r * 2 + 1));
+                    c0[r] = _mm512_fmaddsub_ps(ai, b0_p, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmaddsub_ps(ai, b1_p, c1[r]);
+                    }
+                    r += 1;
+                }
+                let mut r = 0usize;
+                while r < ROWS {
+                    let ar = _mm512_set1_ps(*ap.add(r * 2));
+                    c0[r] = _mm512_fmaddsub_ps(ar, b0, c0[r]);
+                    if TWO_COLS {
+                        c1[r] = _mm512_fmaddsub_ps(ar, b1, c1[r]);
+                    }
+                    r += 1;
+                }
+            }};
+        }
+
+        let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 1 < kc_pref {
+            _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 12).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            step_tail_c32!(k);
+            step_tail_c32!(k + 1);
+            k += 2;
+        }
+        for r in 0..mc {
+            _mm_prefetch::<_MM_HINT_T0>(c_ptr.offset((r as isize) * c_rs_f32).cast::<i8>());
+        }
+        while k < kc {
+            step_tail_c32!(k);
+            k += 1;
+        }
+
+        let unit_alpha = alpha_re == 1.0 && alpha_im == 0.0;
+        let ar = _mm512_set1_ps(alpha_re);
+        let ai = _mm512_set1_ps(alpha_im);
+        let lanes = nr * 2;
+        let (mask0, mask1): (u16, u16) = if lanes <= 16 {
+            (((1u32 << lanes) - 1) as u16, 0)
+        } else {
+            (0xFFFF, ((1u32 << (lanes - 16)) - 1) as u16)
+        };
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs_f32);
+            let s0 = if unit_alpha {
+                c0[r]
+            } else {
+                _mm512_fmaddsub_ps(
+                    ar,
+                    c0[r],
+                    _mm512_mul_ps(ai, _mm512_permute_ps::<0xB1>(c0[r])),
+                )
+            };
+            let out0 = if add {
+                _mm512_add_ps(_mm512_maskz_loadu_ps(mask0, dst), s0)
+            } else {
+                s0
+            };
+            _mm512_mask_storeu_ps(dst, mask0, out0);
+            if TWO_COLS && mask1 != 0 {
+                let dst1 = dst.add(16);
+                let s1 = if unit_alpha {
+                    c1[r]
+                } else {
+                    _mm512_fmaddsub_ps(
+                        ar,
+                        c1[r],
+                        _mm512_mul_ps(ai, _mm512_permute_ps::<0xB1>(c1[r])),
+                    )
+                };
+                let out1 = if add {
+                    _mm512_add_ps(_mm512_maskz_loadu_ps(mask1, dst1), s1)
+                } else {
+                    s1
+                };
+                _mm512_mask_storeu_ps(dst1, mask1, out1);
+            }
+        }
+    }
+}
+
 /// Register-blocked 2x K-unrolled `12x16` `Complex<f32>` `AVX-512F` microkernel (`24` `__m512`
 /// accumulators, 8 interleaved `Complex<f32>` values per ZMM register, pure base `avx512f`
-/// using `_mm512_fmaddsub_ps` with zero sign-multiply overhead and fused masked epilogue).
+/// using `_mm512_fmaddsub_ps` with zero sign-multiply overhead, lean tail dispatch, and fused
+/// masked epilogue).
 ///
 /// # Safety
 /// - The executing CPU must support `avx512f` (`has_avx512f() == true`).
@@ -1192,6 +1879,39 @@ pub(crate) unsafe fn avx512f_12x16_c32(
     // SAFETY: Caller guarantees `avx512f` CPU availability, `kc` readable interleaved complex
     // panels `pa`/`pb`, and writable destination rows `[0..mc, 0..2*nr]`.
     unsafe {
+        if mc != AVX512_C32_MR || nr != AVX512_C32_NR {
+            if nr <= 8 {
+                if mc <= 4 {
+                    avx512f_tail_c32::<4, false>(
+                        pa, pb, kc, c_ptr, c_rs_f32, mc, nr, add, alpha_re, alpha_im,
+                    );
+                    return;
+                }
+                if mc <= 8 {
+                    avx512f_tail_c32::<8, false>(
+                        pa, pb, kc, c_ptr, c_rs_f32, mc, nr, add, alpha_re, alpha_im,
+                    );
+                    return;
+                }
+                avx512f_tail_c32::<12, false>(
+                    pa, pb, kc, c_ptr, c_rs_f32, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+            if mc <= 4 {
+                avx512f_tail_c32::<4, true>(
+                    pa, pb, kc, c_ptr, c_rs_f32, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+            if mc <= 8 {
+                avx512f_tail_c32::<8, true>(
+                    pa, pb, kc, c_ptr, c_rs_f32, mc, nr, add, alpha_re, alpha_im,
+                );
+                return;
+            }
+        }
+
         let z = _mm512_setzero_ps();
         let (mut c00, mut c01) = (z, z);
         let (mut c10, mut c11) = (z, z);
@@ -1216,55 +1936,99 @@ pub(crate) unsafe fn avx512f_12x16_c32(
                 let b0_p = _mm512_permute_ps::<0xB1>(b0);
                 let b1_p = _mm512_permute_ps::<0xB1>(b1);
 
-                macro_rules! im_row {
-                    ($r:expr, $acc0:ident, $acc1:ident) => {
-                        let ai = _mm512_set1_ps(*ap.add($r * 2 + 1));
-                        $acc0 = _mm512_fmaddsub_ps(ai, b0_p, $acc0);
-                        $acc1 = _mm512_fmaddsub_ps(ai, b1_p, $acc1);
-                    };
-                }
-                macro_rules! re_row {
-                    ($r:expr, $acc0:ident, $acc1:ident) => {
-                        let ar = _mm512_set1_ps(*ap.add($r * 2));
-                        $acc0 = _mm512_fmaddsub_ps(ar, b0, $acc0);
-                        $acc1 = _mm512_fmaddsub_ps(ar, b1, $acc1);
-                    };
-                }
+                let a0i = _mm512_set1_ps(*ap.add(1));
+                let a1i = _mm512_set1_ps(*ap.add(3));
+                c00 = _mm512_fmaddsub_ps(a0i, b0_p, c00);
+                c01 = _mm512_fmaddsub_ps(a0i, b1_p, c01);
+                let a2i = _mm512_set1_ps(*ap.add(5));
+                c10 = _mm512_fmaddsub_ps(a1i, b0_p, c10);
+                c11 = _mm512_fmaddsub_ps(a1i, b1_p, c11);
+                let a3i = _mm512_set1_ps(*ap.add(7));
+                c20 = _mm512_fmaddsub_ps(a2i, b0_p, c20);
+                c21 = _mm512_fmaddsub_ps(a2i, b1_p, c21);
+                let a4i = _mm512_set1_ps(*ap.add(9));
+                c30 = _mm512_fmaddsub_ps(a3i, b0_p, c30);
+                c31 = _mm512_fmaddsub_ps(a3i, b1_p, c31);
+                let a5i = _mm512_set1_ps(*ap.add(11));
+                c40 = _mm512_fmaddsub_ps(a4i, b0_p, c40);
+                c41 = _mm512_fmaddsub_ps(a4i, b1_p, c41);
+                let a6i = _mm512_set1_ps(*ap.add(13));
+                c50 = _mm512_fmaddsub_ps(a5i, b0_p, c50);
+                c51 = _mm512_fmaddsub_ps(a5i, b1_p, c51);
+                let a7i = _mm512_set1_ps(*ap.add(15));
+                c60 = _mm512_fmaddsub_ps(a6i, b0_p, c60);
+                c61 = _mm512_fmaddsub_ps(a6i, b1_p, c61);
+                let a8i = _mm512_set1_ps(*ap.add(17));
+                c70 = _mm512_fmaddsub_ps(a7i, b0_p, c70);
+                c71 = _mm512_fmaddsub_ps(a7i, b1_p, c71);
+                let a9i = _mm512_set1_ps(*ap.add(19));
+                c80 = _mm512_fmaddsub_ps(a8i, b0_p, c80);
+                c81 = _mm512_fmaddsub_ps(a8i, b1_p, c81);
+                let a10i = _mm512_set1_ps(*ap.add(21));
+                c90 = _mm512_fmaddsub_ps(a9i, b0_p, c90);
+                c91 = _mm512_fmaddsub_ps(a9i, b1_p, c91);
+                let a11i = _mm512_set1_ps(*ap.add(23));
+                c10_0 = _mm512_fmaddsub_ps(a10i, b0_p, c10_0);
+                c10_1 = _mm512_fmaddsub_ps(a10i, b1_p, c10_1);
+                let a0r = _mm512_set1_ps(*ap);
+                c11_0 = _mm512_fmaddsub_ps(a11i, b0_p, c11_0);
+                c11_1 = _mm512_fmaddsub_ps(a11i, b1_p, c11_1);
 
-                im_row!(0, c00, c01);
-                im_row!(1, c10, c11);
-                im_row!(2, c20, c21);
-                im_row!(3, c30, c31);
-                im_row!(4, c40, c41);
-                im_row!(5, c50, c51);
-                im_row!(6, c60, c61);
-                im_row!(7, c70, c71);
-                im_row!(8, c80, c81);
-                im_row!(9, c90, c91);
-                im_row!(10, c10_0, c10_1);
-                im_row!(11, c11_0, c11_1);
-
-                re_row!(0, c00, c01);
-                re_row!(1, c10, c11);
-                re_row!(2, c20, c21);
-                re_row!(3, c30, c31);
-                re_row!(4, c40, c41);
-                re_row!(5, c50, c51);
-                re_row!(6, c60, c61);
-                re_row!(7, c70, c71);
-                re_row!(8, c80, c81);
-                re_row!(9, c90, c91);
-                re_row!(10, c10_0, c10_1);
-                re_row!(11, c11_0, c11_1);
+                let a1r = _mm512_set1_ps(*ap.add(2));
+                c00 = _mm512_fmaddsub_ps(a0r, b0, c00);
+                c01 = _mm512_fmaddsub_ps(a0r, b1, c01);
+                let a2r = _mm512_set1_ps(*ap.add(4));
+                c10 = _mm512_fmaddsub_ps(a1r, b0, c10);
+                c11 = _mm512_fmaddsub_ps(a1r, b1, c11);
+                let a3r = _mm512_set1_ps(*ap.add(6));
+                c20 = _mm512_fmaddsub_ps(a2r, b0, c20);
+                c21 = _mm512_fmaddsub_ps(a2r, b1, c21);
+                let a4r = _mm512_set1_ps(*ap.add(8));
+                c30 = _mm512_fmaddsub_ps(a3r, b0, c30);
+                c31 = _mm512_fmaddsub_ps(a3r, b1, c31);
+                let a5r = _mm512_set1_ps(*ap.add(10));
+                c40 = _mm512_fmaddsub_ps(a4r, b0, c40);
+                c41 = _mm512_fmaddsub_ps(a4r, b1, c41);
+                let a6r = _mm512_set1_ps(*ap.add(12));
+                c50 = _mm512_fmaddsub_ps(a5r, b0, c50);
+                c51 = _mm512_fmaddsub_ps(a5r, b1, c51);
+                let a7r = _mm512_set1_ps(*ap.add(14));
+                c60 = _mm512_fmaddsub_ps(a6r, b0, c60);
+                c61 = _mm512_fmaddsub_ps(a6r, b1, c61);
+                let a8r = _mm512_set1_ps(*ap.add(16));
+                c70 = _mm512_fmaddsub_ps(a7r, b0, c70);
+                c71 = _mm512_fmaddsub_ps(a7r, b1, c71);
+                let a9r = _mm512_set1_ps(*ap.add(18));
+                c80 = _mm512_fmaddsub_ps(a8r, b0, c80);
+                c81 = _mm512_fmaddsub_ps(a8r, b1, c81);
+                let a10r = _mm512_set1_ps(*ap.add(20));
+                c90 = _mm512_fmaddsub_ps(a9r, b0, c90);
+                c91 = _mm512_fmaddsub_ps(a9r, b1, c91);
+                let a11r = _mm512_set1_ps(*ap.add(22));
+                c10_0 = _mm512_fmaddsub_ps(a10r, b0, c10_0);
+                c10_1 = _mm512_fmaddsub_ps(a10r, b1, c10_1);
+                c11_0 = _mm512_fmaddsub_ps(a11r, b0, c11_0);
+                c11_1 = _mm512_fmaddsub_ps(a11r, b1, c11_1);
             }};
         }
 
         let mut k = 0usize;
+        let kc_pref = kc.saturating_sub(12);
+        while k + 1 < kc_pref {
+            let pa_pf = pa.add(k + 12).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf);
+            _mm_prefetch::<_MM_HINT_T0>(pa_pf.add(128));
+            _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 12).cast::<i8>());
+            c32_step!(k);
+            c32_step!(k + 1);
+            k += 2;
+        }
+        for r in 0..mc {
+            let dst = c_ptr.offset((r as isize) * c_rs_f32).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T0>(dst);
+            _mm_prefetch::<_MM_HINT_T0>(dst.add(64));
+        }
         while k + 1 < kc {
-            if k + 8 < kc {
-                _mm_prefetch::<_MM_HINT_T0>(pa.add(k + 8).cast::<i8>());
-                _mm_prefetch::<_MM_HINT_T0>(pb.add(k + 8).cast::<i8>());
-            }
             c32_step!(k);
             c32_step!(k + 1);
             k += 2;

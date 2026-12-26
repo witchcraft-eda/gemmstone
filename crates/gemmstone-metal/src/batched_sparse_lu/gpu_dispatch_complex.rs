@@ -524,7 +524,10 @@ impl MetalBatchedSparseLu {
                 &slot0.params,
             ));
 
-            if let Ok(mut flight0) = schedule.dispatch_bound_async(b0_ref, len0, true) {
+            'gpu_dispatch: {
+                let Ok(mut flight0) = schedule.dispatch_bound_async(b0_ref, len0, true) else {
+                    break 'gpu_dispatch;
+                };
                 gpu_flights_submitted += 1;
                 let mut cur_chunk = 0usize;
                 let mut gpu_failed = false;
@@ -833,7 +836,10 @@ impl MetalBatchedSparseLu {
                 &slot0.params,
             ));
 
-            if let Ok(mut flight0) = schedule.dispatch_bound_async(b0_ref, len0, false) {
+            'gpu_dispatch: {
+                let Ok(mut flight0) = schedule.dispatch_bound_async(b0_ref, len0, false) else {
+                    break 'gpu_dispatch;
+                };
                 gpu_flights_submitted += 1;
                 let mut cur_chunk = 0usize;
                 let mut gpu_failed = false;

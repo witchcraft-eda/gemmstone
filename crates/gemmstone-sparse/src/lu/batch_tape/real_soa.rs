@@ -449,14 +449,11 @@ impl BatchRefactorTape {
                 if use_u_cache {
                     for (t, fma) in self.fma_ops[fma_pos..fma_pos + u_len].iter().enumerate() {
                         let d_off = fma.dst_slot as usize * stride + base;
-                        let uv = &u_cache[t];
-                        let dst: &mut [f64; TILE] = (&mut slots[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-
-                        for j in 0..TILE {
-                            dst[j] = neg_lv[j].mul_add(uv[j], dst[j]);
-                        }
+                        gemmstone_kernels::panel::fma_slice_f64(
+                            &neg_lv,
+                            &u_cache[t],
+                            &mut slots[d_off..d_off + TILE],
+                        );
                     }
                 } else {
                     for fma in &self.fma_ops[fma_pos..fma_pos + u_len] {
@@ -464,13 +461,11 @@ impl BatchRefactorTape {
                         let d_off = fma.dst_slot as usize * stride + base;
                         let uv: [f64; TILE] =
                             slots[u_off..u_off + TILE].try_into().expect("checked tile");
-                        let dst: &mut [f64; TILE] = (&mut slots[d_off..d_off + TILE])
-                            .try_into()
-                            .expect("checked tile");
-
-                        for j in 0..TILE {
-                            dst[j] = neg_lv[j].mul_add(uv[j], dst[j]);
-                        }
+                        gemmstone_kernels::panel::fma_slice_f64(
+                            &neg_lv,
+                            &uv,
+                            &mut slots[d_off..d_off + TILE],
+                        );
                     }
                 }
 
@@ -505,14 +500,11 @@ impl BatchRefactorTape {
             for op in &self.fwd_ops[fs..fe] {
                 let s_off = op.slot as usize * stride + base;
                 let src_off = op.src_row as usize * stride + base;
-                let lv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
-                let sv: &[f64; TILE] = rhs[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    sum[j] = (-lv[j]).mul_add(sv[j], sum[j]);
-                }
+                gemmstone_kernels::panel::fnma_slice_f64(
+                    &slots[s_off..s_off + TILE],
+                    &rhs[src_off..src_off + TILE],
+                    &mut sum,
+                );
             }
 
             rhs[r_off..r_off + TILE].copy_from_slice(&sum);
@@ -528,14 +520,11 @@ impl BatchRefactorTape {
             for op in &self.back_ops[bs..be] {
                 let s_off = op.slot as usize * stride + base;
                 let src_off = op.src_row as usize * stride + base;
-                let uv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
-                let xv: &[f64; TILE] = rhs[src_off..src_off + TILE]
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    sum[j] = (-uv[j]).mul_add(xv[j], sum[j]);
-                }
+                gemmstone_kernels::panel::fnma_slice_f64(
+                    &slots[s_off..s_off + TILE],
+                    &rhs[src_off..src_off + TILE],
+                    &mut sum,
+                );
             }
 
             let d_off = self.diag_slots[k] as usize * stride + base;
@@ -696,14 +685,11 @@ impl BatchRefactorTape {
             for op in &self.back_ops[bs..be] {
                 let s_off = op.slot as usize * stride + base;
                 let c_off = op.src_row as usize * stride + base;
-                let uv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
-                let dst: &mut [f64; TILE] = (&mut rhs[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    dst[j] = (-uv[j]).mul_add(zk[j], dst[j]);
-                }
+                gemmstone_kernels::panel::fnma_slice_f64(
+                    &slots[s_off..s_off + TILE],
+                    &zk,
+                    &mut rhs[c_off..c_off + TILE],
+                );
             }
         }
 
@@ -722,14 +708,11 @@ impl BatchRefactorTape {
             for op in &self.fwd_ops[fs..fe] {
                 let s_off = op.slot as usize * stride + base;
                 let c_off = op.src_row as usize * stride + base;
-                let lv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
-                let dst: &mut [f64; TILE] = (&mut rhs[c_off..c_off + TILE])
-                    .try_into()
-                    .expect("checked tile");
-
-                for j in 0..TILE {
-                    dst[j] = (-lv[j]).mul_add(yr[j], dst[j]);
-                }
+                gemmstone_kernels::panel::fnma_slice_f64(
+                    &slots[s_off..s_off + TILE],
+                    &yr,
+                    &mut rhs[c_off..c_off + TILE],
+                );
             }
         }
     }

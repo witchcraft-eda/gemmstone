@@ -175,6 +175,12 @@ impl HipBatchedSparseLu {
         .ok();
         let scratch = HostPolishScratch::new(dim, tape.num_slots());
 
+        let max_b = options.max_batch_size;
+        let num_slots = tape.num_slots();
+        let cpu_only = gpu.is_none();
+        let want_real = matches!(domain, PreparedDomain::Real | PreparedDomain::Any);
+        let want_cplx = matches!(domain, PreparedDomain::Complex | PreparedDomain::Any);
+
         let host = SparseHostState {
             symbolic,
             csr_map,
@@ -189,15 +195,31 @@ impl HipBatchedSparseLu {
             vram_factored_batch: 0,
             vram_factored_stride: 0,
             vram_precision: HipBatchedSparsePrecision::Auto,
-            vram_gpu_status: Vec::new(),
-            vram_lane_state: Vec::new(),
-            vram_values_f64: Vec::new(),
-            vram_values_c64: Vec::new(),
-            vram_cpu_slots_re: Vec::new(),
-            vram_cpu_slots_im: Vec::new(),
+            vram_gpu_status: Vec::with_capacity(max_b),
+            vram_lane_state: Vec::with_capacity(max_b),
+            vram_values_f64: Vec::with_capacity(if want_real {
+                max_b.saturating_mul(nnz_pattern)
+            } else {
+                0
+            }),
+            vram_values_c64: Vec::with_capacity(if want_cplx {
+                max_b.saturating_mul(nnz_pattern)
+            } else {
+                0
+            }),
+            vram_cpu_slots_re: Vec::with_capacity(if cpu_only {
+                max_b.saturating_mul(num_slots)
+            } else {
+                0
+            }),
+            vram_cpu_slots_im: Vec::with_capacity(if cpu_only && want_cplx {
+                max_b.saturating_mul(num_slots)
+            } else {
+                0
+            }),
             vram_cpu_lus_f64: Vec::new(),
             vram_cpu_lus_c64: Vec::new(),
-            last_singular_lanes: Vec::new(),
+            last_singular_lanes: Vec::with_capacity(max_b.min(64)),
         };
 
         Ok(Self {
@@ -456,6 +478,51 @@ impl HipBatchedSparseLu {
                 &mut self.vram_realloc_count,
             )
             .map_err(|_| SolveError::OutOfRange)?;
+        }
+
+        let nnz = self.host.nnz_pattern;
+        let num_slots = self.host.tape.num_slots();
+        let cpu_only = self.gpu.is_none();
+        let want_real = matches!(self.domain, PreparedDomain::Real | PreparedDomain::Any);
+        let want_cplx = matches!(self.domain, PreparedDomain::Complex | PreparedDomain::Any);
+        if self.host.vram_gpu_status.capacity() < max_batch_size {
+            self.host
+                .vram_gpu_status
+                .reserve(max_batch_size - self.host.vram_gpu_status.len());
+        }
+        if self.host.vram_lane_state.capacity() < max_batch_size {
+            self.host
+                .vram_lane_state
+                .reserve(max_batch_size - self.host.vram_lane_state.len());
+        }
+        if want_real {
+            let need = max_batch_size.saturating_mul(nnz);
+            if self.host.vram_values_f64.capacity() < need {
+                self.host
+                    .vram_values_f64
+                    .reserve(need - self.host.vram_values_f64.len());
+            }
+        }
+        if want_cplx {
+            let need = max_batch_size.saturating_mul(nnz);
+            if self.host.vram_values_c64.capacity() < need {
+                self.host
+                    .vram_values_c64
+                    .reserve(need - self.host.vram_values_c64.len());
+            }
+        }
+        if cpu_only {
+            let need_s = max_batch_size.saturating_mul(num_slots);
+            if self.host.vram_cpu_slots_re.capacity() < need_s {
+                self.host
+                    .vram_cpu_slots_re
+                    .reserve(need_s - self.host.vram_cpu_slots_re.len());
+            }
+            if want_cplx && self.host.vram_cpu_slots_im.capacity() < need_s {
+                self.host
+                    .vram_cpu_slots_im
+                    .reserve(need_s - self.host.vram_cpu_slots_im.len());
+            }
         }
 
         self.host.options.max_batch_size = self.host.options.max_batch_size.max(max_batch_size);

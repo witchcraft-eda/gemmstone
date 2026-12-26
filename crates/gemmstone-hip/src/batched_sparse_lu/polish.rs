@@ -187,8 +187,8 @@ pub(super) fn compute_real_residual_and_cberr(
             for k in start..end {
                 let a = vals_lane[k];
                 let xc = x[csr.col_idx[k]];
-                ax = a.mul_add(xc, ax);
-                denom = a.abs().mul_add(xc.abs(), denom);
+                ax += a * xc;
+                denom += a.abs() * xc.abs();
             }
 
             let res = br - ax;
@@ -218,8 +218,8 @@ pub(super) fn compute_real_residual_and_cberr(
             for k in start..end {
                 let a = vals_lane[csr.val_pos[k]];
                 let xc = x[csr.col_idx[k]];
-                ax = a.mul_add(xc, ax);
-                denom = a.abs().mul_add(xc.abs(), denom);
+                ax += a * xc;
+                denom += a.abs() * xc.abs();
             }
 
             let res = br - ax;
@@ -692,6 +692,7 @@ impl SparseHostState {
     pub(super) fn solve_vram_cpu_lane_real(
         &mut self,
         lane: usize,
+        vals_lane: &[f64],
         nrhs: usize,
         rhs_lane: &[f64],
         x_lane: &mut [f64],
@@ -702,13 +703,10 @@ impl SparseHostState {
         }
 
         let n = self.dim;
-        let nnz = self.nnz_pattern;
         let num_slots = self.tape.num_slots();
         let min_pivot = self.options.min_pivot_abs;
         let polish = self.options.polish_fp64;
         let target_berr = self.options.target_berr;
-        let vals_start = lane * nnz;
-        let vals_end = vals_start + nnz;
 
         match self.vram_lane_state[lane] {
             VramLaneState::CpuTapeFactored => {
@@ -717,9 +715,9 @@ impl SparseHostState {
                     .lu_re
                     .copy_from_slice(&self.vram_cpu_slots_re[slot_base..slot_base + num_slots]);
 
-                let vals_copy = self.vram_values_f64[vals_start..vals_end].to_vec();
                 let mut lane_polished = false;
                 let mut lane_max_berr = 0.0_f64;
+                let mut fallback_needed = false;
 
                 for col in 0..nrhs {
                     let b_col = &rhs_lane[col * n..(col + 1) * n];
@@ -738,7 +736,8 @@ impl SparseHostState {
                         )
                         .unwrap_or(false)
                     {
-                        return self.cpu_solve_lane_real(&vals_copy, nrhs, rhs_lane, x_lane, exec);
+                        fallback_needed = true;
+                        break;
                     }
 
                     for (piv_c, &orig_c) in self.tape.col_perm().iter().enumerate() {
@@ -747,19 +746,20 @@ impl SparseHostState {
 
                     let (r_inf, mut berr) = compute_real_residual_and_cberr(
                         &self.csr_map,
-                        &vals_copy,
+                        vals_lane,
                         b_col,
                         x_col,
                         &mut self.scratch.r_real,
                     );
 
                     if !r_inf.is_finite() || !berr.is_finite() {
-                        return self.cpu_solve_lane_real(&vals_copy, nrhs, rhs_lane, x_lane, exec);
+                        fallback_needed = true;
+                        break;
                     }
 
                     if polish && berr > target_berr {
                         let (pol, final_berr) = self.ir_polish_real_tape_col(
-                            &vals_copy,
+                            vals_lane,
                             b_col,
                             x_col,
                             r_inf,
@@ -771,28 +771,31 @@ impl SparseHostState {
                         berr = final_berr;
 
                         if berr > target_berr {
-                            return self
-                                .cpu_solve_lane_real(&vals_copy, nrhs, rhs_lane, x_lane, exec);
+                            fallback_needed = true;
+                            break;
                         }
                     }
 
                     lane_max_berr = lane_max_berr.max(berr);
                 }
 
-                (true, lane_polished, lane_max_berr)
+                if fallback_needed {
+                    self.cpu_solve_lane_real(vals_lane, nrhs, rhs_lane, x_lane, exec)
+                } else {
+                    (true, lane_polished, lane_max_berr)
+                }
             }
             VramLaneState::CpuSparseLuFactored => {
-                let Some(pos) = self.vram_cpu_lus_f64.iter().position(|(l, _)| *l == lane) else {
-                    let vals_copy = self.vram_values_f64[vals_start..vals_end].to_vec();
-                    return self.cpu_solve_lane_real(&vals_copy, nrhs, rhs_lane, x_lane, exec);
-                };
-                let (_, lu) = self.vram_cpu_lus_f64.swap_remove(pos);
-                let vals_copy = self.vram_values_f64[vals_start..vals_end].to_vec();
-                let res = self.solve_columns_with_sparse_lu_real(
-                    &lu, &vals_copy, nrhs, rhs_lane, x_lane, exec,
-                );
-                self.vram_cpu_lus_f64.push((lane, lu));
-                res
+                if let Some(pos) = self.vram_cpu_lus_f64.iter().position(|(l, _)| *l == lane) {
+                    let (_, lu) = self.vram_cpu_lus_f64.swap_remove(pos);
+                    let r = self.solve_columns_with_sparse_lu_real(
+                        &lu, vals_lane, nrhs, rhs_lane, x_lane, exec,
+                    );
+                    self.vram_cpu_lus_f64.push((lane, lu));
+                    r
+                } else {
+                    self.cpu_solve_lane_real(vals_lane, nrhs, rhs_lane, x_lane, exec)
+                }
             }
             VramLaneState::Singular | VramLaneState::GpuFactored => (false, false, f64::INFINITY),
         }
@@ -907,6 +910,9 @@ impl SparseHostState {
         let mut polished_lanes = 0usize;
         let mut max_berr = 0.0_f64;
 
+        let nnz = self.nnz_pattern;
+        let vram_vals_all = std::mem::take(&mut self.vram_values_f64);
+
         for lane in 0..batch_size {
             let rhs_lane = &batch_rhs[lane * nr..(lane + 1) * nr];
             let x_lane = &mut batch_x[lane * nr..(lane + 1) * nr];
@@ -917,7 +923,9 @@ impl SparseHostState {
                 continue;
             }
 
-            let (ok, pol, berr) = self.solve_vram_cpu_lane_real(lane, nrhs, rhs_lane, x_lane, exec);
+            let vals_lane = &vram_vals_all[lane * nnz..(lane + 1) * nnz];
+            let (ok, pol, berr) =
+                self.solve_vram_cpu_lane_real(lane, vals_lane, nrhs, rhs_lane, x_lane, exec);
 
             if ok {
                 fallback_lanes += 1;
@@ -932,6 +940,8 @@ impl SparseHostState {
                 self.last_singular_lanes.push(lane);
             }
         }
+
+        self.vram_values_f64 = vram_vals_all;
 
         HipBatchedSparseLuReport {
             batch_size,

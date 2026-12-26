@@ -11,8 +11,11 @@ use cauldrun_hip::{
     Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight, HipKernelArgs,
     HipPipeline, HipPod, hip_disabled_by_env,
 };
-use gemmstone_core::{Executor, MatrixView, MemBuffer, MemStack, SolveError, VectorView};
+use gemmstone_core::{
+    Accum, Executor, MatrixView, MemBuffer, MemStack, SolveError, VectorView, VectorViewMut,
+};
 use gemmstone_dense::{ConjTrans, Lu, LuOptions, LuWorkspace, componentwise_backward_error};
+use gemmstone_kernels::panel::gemv as panel_gemv;
 use gemmstone_matrix::Mat;
 
 use crate::kernels::{PooledFlight, lease_arena_device_bytes, lease_arena_pinned_bytes};
@@ -95,12 +98,19 @@ typedef short short8 __attribute__((ext_vector_type(8)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 
 // 128x128x32 workgroup tile (8 wave32s = 256 threads, 4x2 waves, 2x4 WMMA tiles/wave):
-// LDS stride = 40 halves (80 bytes) -> 16-byte aligned for single-instruction ds_read_b128!
-// Total double-buffered LDS = 2 * (128 + 128) * 40 * 2 = 40 KiB (fits inside gfx1201 64 KiB LDS).
+// Zero-padding LDS stride = 32 halves (64 bytes = 16 banks) with XOR chunk swizzling:
+//   - Total double-buffered LDS = 2 * (128 + 128) * 32 * 2 = 32 KiB (exact half of gfx1201 64 KiB
+//     LDS -> 2 workgroups / CU = 16 wave32s / CU = 2x occupancy with __launch_bounds__(256, 2)!).
+//   - XORing the 8-half (16-byte = 4-bank) chunk index with `(row >> 1) & 3` gives 0 bank
+//     conflicts across all 32 LDS banks for every 8-lane phase of `ds_read_b128` & `ds_write_b128`.
 #define WMMA_BM 128u
 #define WMMA_BN 128u
 #define WMMA_BK 32u
-#define WMMA_LDS_STRIDE 40u
+#define WMMA_LDS_STRIDE 32u
+
+__device__ __forceinline__ unsigned int wmma_swiz(unsigned int row, unsigned int k_off) {
+    return k_off ^ ((((row >> 1) ^ (row >> 3)) & 3u) << 3);
+}
 
 __device__ __forceinline__ void load_a_f32_to_f16(
     const float* a_mat,
@@ -135,8 +145,18 @@ __device__ __forceinline__ void load_a_f32_to_f16(
             }
         }
         wmma_half4 h4 = {(_Float16)v0, (_Float16)v1, (_Float16)v2, (_Float16)v3};
-        *reinterpret_cast<wmma_half4*>(&lds_a[lr][k_off]) = h4;
+        *reinterpret_cast<wmma_half4*>(&lds_a[lr][wmma_swiz(lr, k_off)]) = h4;
     }
+}
+
+__device__ __forceinline__ unsigned int pack_f16_pair(_Float16 lo, _Float16 hi) {
+    unsigned short a = *reinterpret_cast<const unsigned short*>(&lo);
+    unsigned short b = *reinterpret_cast<const unsigned short*>(&hi);
+    return (unsigned int)a | ((unsigned int)b << 16);
+}
+
+__device__ __forceinline__ unsigned int pack_s16_pair(short lo, short hi) {
+    return (unsigned int)(unsigned short)lo | ((unsigned int)(unsigned short)hi << 16);
 }
 
 __device__ __forceinline__ void load_b_f32_to_f16(
@@ -148,33 +168,52 @@ __device__ __forceinline__ void load_b_f32_to_f16(
     WmmaGemmParams p,
     bool aligned_b)
 {
-    // 256 threads = 8 K-rows x 32 float4-columns along BN=128 (4 iterations cover BK=32 K-rows).
+    // 256 threads = 8 K-pairs x 32 float4-columns along BN=128 (2 iterations cover BK=32 K-rows).
+    // Packing adjacent K-rows (lk0, lk0+1) cuts LDS writes in half (8 ds_write_b32 vs 16 b16).
     unsigned int k_base = tid >> 5;
     unsigned int c_off = (tid & 31u) << 2;
     unsigned int gc = block_col + c_off;
     bool full_c = (gc + 4u <= p.n);
 
     #pragma unroll
-    for (unsigned int s = 0u; s < 4u; ++s) {
-        unsigned int lk = k_base + s * 8u;
-        unsigned int gk = kk + lk;
-        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-        if (gk < p.k) {
-            const float* row_ptr = b_mat + (unsigned long long)gk * p.ldb + gc;
+    for (unsigned int s = 0u; s < 2u; ++s) {
+        unsigned int lk0 = (k_base << 1) + (s << 4);
+        unsigned int gk0 = kk + lk0;
+        unsigned int gk1 = gk0 + 1u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        if (gk0 < p.k) {
+            const float* row0 = b_mat + (unsigned long long)gk0 * p.ldb + gc;
             if (aligned_b && full_c) {
-                float4 fv = *reinterpret_cast<const float4*>(row_ptr);
-                v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
+                float4 fv = *reinterpret_cast<const float4*>(row0);
+                a0 = fv.x; a1 = fv.y; a2 = fv.z; a3 = fv.w;
             } else {
-                if (gc < p.n)      { v0 = row_ptr[0]; }
-                if (gc + 1u < p.n) { v1 = row_ptr[1]; }
-                if (gc + 2u < p.n) { v2 = row_ptr[2]; }
-                if (gc + 3u < p.n) { v3 = row_ptr[3]; }
+                if (gc < p.n)      { a0 = row0[0]; }
+                if (gc + 1u < p.n) { a1 = row0[1]; }
+                if (gc + 2u < p.n) { a2 = row0[2]; }
+                if (gc + 3u < p.n) { a3 = row0[3]; }
             }
         }
-        lds_b[c_off][lk]      = (_Float16)v0;
-        lds_b[c_off + 1u][lk] = (_Float16)v1;
-        lds_b[c_off + 2u][lk] = (_Float16)v2;
-        lds_b[c_off + 3u][lk] = (_Float16)v3;
+        if (gk1 < p.k) {
+            const float* row1 = b_mat + (unsigned long long)gk1 * p.ldb + gc;
+            if (aligned_b && full_c) {
+                float4 fv = *reinterpret_cast<const float4*>(row1);
+                b0 = fv.x; b1 = fv.y; b2 = fv.z; b3 = fv.w;
+            } else {
+                if (gc < p.n)      { b0 = row1[0]; }
+                if (gc + 1u < p.n) { b1 = row1[1]; }
+                if (gc + 2u < p.n) { b2 = row1[2]; }
+                if (gc + 3u < p.n) { b3 = row1[3]; }
+            }
+        }
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off][wmma_swiz(c_off, lk0)]) =
+            pack_f16_pair((_Float16)a0, (_Float16)b0);
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 1u][wmma_swiz(c_off + 1u, lk0)]) =
+            pack_f16_pair((_Float16)a1, (_Float16)b1);
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 2u][wmma_swiz(c_off + 2u, lk0)]) =
+            pack_f16_pair((_Float16)a2, (_Float16)b2);
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 3u][wmma_swiz(c_off + 3u, lk0)]) =
+            pack_f16_pair((_Float16)a3, (_Float16)b3);
     }
 }
 
@@ -215,7 +254,7 @@ __device__ __forceinline__ void load_a_f32_to_bf16(
             f32_to_bf16_rne(v2),
             f32_to_bf16_rne(v3)
         };
-        *reinterpret_cast<wmma_short4*>(&lds_a[lr][k_off]) = s4;
+        *reinterpret_cast<wmma_short4*>(&lds_a[lr][wmma_swiz(lr, k_off)]) = s4;
     }
 }
 
@@ -234,113 +273,146 @@ __device__ __forceinline__ void load_b_f32_to_bf16(
     bool full_c = (gc + 4u <= p.n);
 
     #pragma unroll
-    for (unsigned int s = 0u; s < 4u; ++s) {
-        unsigned int lk = k_base + s * 8u;
-        unsigned int gk = kk + lk;
-        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-        if (gk < p.k) {
-            const float* row_ptr = b_mat + (unsigned long long)gk * p.ldb + gc;
+    for (unsigned int s = 0u; s < 2u; ++s) {
+        unsigned int lk0 = (k_base << 1) + (s << 4);
+        unsigned int gk0 = kk + lk0;
+        unsigned int gk1 = gk0 + 1u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        if (gk0 < p.k) {
+            const float* row0 = b_mat + (unsigned long long)gk0 * p.ldb + gc;
             if (aligned_b && full_c) {
-                float4 fv = *reinterpret_cast<const float4*>(row_ptr);
-                v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
+                float4 fv = *reinterpret_cast<const float4*>(row0);
+                a0 = fv.x; a1 = fv.y; a2 = fv.z; a3 = fv.w;
             } else {
-                if (gc < p.n)      { v0 = row_ptr[0]; }
-                if (gc + 1u < p.n) { v1 = row_ptr[1]; }
-                if (gc + 2u < p.n) { v2 = row_ptr[2]; }
-                if (gc + 3u < p.n) { v3 = row_ptr[3]; }
+                if (gc < p.n)      { a0 = row0[0]; }
+                if (gc + 1u < p.n) { a1 = row0[1]; }
+                if (gc + 2u < p.n) { a2 = row0[2]; }
+                if (gc + 3u < p.n) { a3 = row0[3]; }
             }
         }
-        lds_b[c_off][lk]      = f32_to_bf16_rne(v0);
-        lds_b[c_off + 1u][lk] = f32_to_bf16_rne(v1);
-        lds_b[c_off + 2u][lk] = f32_to_bf16_rne(v2);
-        lds_b[c_off + 3u][lk] = f32_to_bf16_rne(v3);
+        if (gk1 < p.k) {
+            const float* row1 = b_mat + (unsigned long long)gk1 * p.ldb + gc;
+            if (aligned_b && full_c) {
+                float4 fv = *reinterpret_cast<const float4*>(row1);
+                b0 = fv.x; b1 = fv.y; b2 = fv.z; b3 = fv.w;
+            } else {
+                if (gc < p.n)      { b0 = row1[0]; }
+                if (gc + 1u < p.n) { b1 = row1[1]; }
+                if (gc + 2u < p.n) { b2 = row1[2]; }
+                if (gc + 3u < p.n) { b3 = row1[3]; }
+            }
+        }
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off][wmma_swiz(c_off, lk0)]) =
+            pack_s16_pair(f32_to_bf16_rne(a0), f32_to_bf16_rne(b0));
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 1u][wmma_swiz(c_off + 1u, lk0)]) =
+            pack_s16_pair(f32_to_bf16_rne(a1), f32_to_bf16_rne(b1));
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 2u][wmma_swiz(c_off + 2u, lk0)]) =
+            pack_s16_pair(f32_to_bf16_rne(a2), f32_to_bf16_rne(b2));
+        *reinterpret_cast<unsigned int*>(&lds_b[c_off + 3u][wmma_swiz(c_off + 3u, lk0)]) =
+            pack_s16_pair(f32_to_bf16_rne(a3), f32_to_bf16_rne(b3));
     }
 }
 
-// Native packed 16-bit loaders (half8 global_load_b128 -> ds_write_b128, zero conversion ALU!).
-__device__ __forceinline__ void load_a_u16_tile(
+// Software-pipelined native packed 16-bit loaders:
+// Split `prefetch_*_u16` (global_load_b128 into VGPRs) from `store_*_u16_lds` (ds_write_b128 /
+// paired-K ds_write_b32) so global memory latency overlaps all 16 WMMA instructions per K-tile!
+__device__ __forceinline__ uint4 load_u16x8_safe(
+    const unsigned short* mat,
+    unsigned int row,
+    unsigned int col,
+    unsigned int max_row,
+    unsigned int max_col,
+    unsigned int ld,
+    bool aligned_row)
+{
+    if (row < max_row && aligned_row && (col + 8u <= max_col)) {
+        return *reinterpret_cast<const uint4*>(mat + (unsigned long long)row * ld + col);
+    }
+    unsigned short tmp[8];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) {
+        tmp[i] = (row < max_row && (col + i) < max_col)
+            ? mat[(unsigned long long)row * ld + col + i]
+            : 0u;
+    }
+    return *reinterpret_cast<const uint4*>(tmp);
+}
+
+__device__ __forceinline__ void prefetch_a_u16(
     const unsigned short* a_mat,
-    unsigned short lds_a[WMMA_BM][WMMA_LDS_STRIDE],
     unsigned int block_row,
     unsigned int kk,
     unsigned int tid,
     WmmaGemmParams p,
-    bool aligned_a)
+    bool aligned_a,
+    uint4& ra0,
+    uint4& ra1)
 {
-    // 256 threads = 64 rows x 4 16-byte chunks along K=32 (2 iterations cover BM=128 rows).
     unsigned int r_base = tid >> 2;
-    unsigned int k_off = (tid & 3u) << 3;
-    unsigned int k_glob = kk + k_off;
-    bool full_k = (k_glob + 8u <= p.k);
-
-    #pragma unroll
-    for (unsigned int s = 0u; s < 2u; ++s) {
-        unsigned int lr = r_base + s * 64u;
-        unsigned int gr = block_row + lr;
-        if (gr < p.m && aligned_a && full_k) {
-            const unsigned short* row_ptr = a_mat + (unsigned long long)gr * p.lda + k_glob;
-            *reinterpret_cast<uint4*>(&lds_a[lr][k_off]) =
-                *reinterpret_cast<const uint4*>(row_ptr);
-        } else {
-            #pragma unroll
-            for (unsigned int i = 0u; i < 8u; ++i) {
-                unsigned short v = 0u;
-                if (gr < p.m && k_glob + i < p.k) {
-                    v = a_mat[(unsigned long long)gr * p.lda + k_glob + i];
-                }
-                lds_a[lr][k_off + i] = v;
-            }
-        }
-    }
+    unsigned int k_glob = kk + ((tid & 3u) << 3);
+    ra0 = load_u16x8_safe(a_mat, block_row + r_base,       k_glob, p.m, p.k, p.lda, aligned_a);
+    ra1 = load_u16x8_safe(a_mat, block_row + r_base + 64u, k_glob, p.m, p.k, p.lda, aligned_a);
 }
 
-__device__ __forceinline__ void load_b_u16_tile(
+__device__ __forceinline__ void store_a_u16_lds(
+    unsigned short lds_a[WMMA_BM][WMMA_LDS_STRIDE],
+    unsigned int tid,
+    uint4 ra0,
+    uint4 ra1)
+{
+    unsigned int r_base = tid >> 2;
+    unsigned int k_off = (tid & 3u) << 3;
+    *reinterpret_cast<uint4*>(&lds_a[r_base][wmma_swiz(r_base, k_off)]) = ra0;
+    *reinterpret_cast<uint4*>(&lds_a[r_base + 64u][wmma_swiz(r_base + 64u, k_off)]) = ra1;
+}
+
+__device__ __forceinline__ void prefetch_b_u16(
     const unsigned short* b_mat,
-    unsigned short lds_b[WMMA_BN][WMMA_LDS_STRIDE],
     unsigned int block_col,
     unsigned int kk,
     unsigned int tid,
     WmmaGemmParams p,
-    bool aligned_b)
+    bool aligned_b,
+    uint4& rb0,
+    uint4& rb1)
 {
-    // 256 threads = 16 K-rows x 16 16-byte chunks along BN=128 (2 iterations cover BK=32 K-rows).
-    unsigned int k_base = tid >> 4;
-    unsigned int c_off = (tid & 15u) << 3;
-    unsigned int gc = block_col + c_off;
-    bool full_c = (gc + 8u <= p.n);
+    unsigned int lk0 = (tid >> 4) << 1;
+    unsigned int gc = block_col + ((tid & 15u) << 3);
+    rb0 = load_u16x8_safe(b_mat, kk + lk0,      gc, p.k, p.n, p.ldb, aligned_b);
+    rb1 = load_u16x8_safe(b_mat, kk + lk0 + 1u, gc, p.k, p.n, p.ldb, aligned_b);
+}
 
-    #pragma unroll
-    for (unsigned int s = 0u; s < 2u; ++s) {
-        unsigned int lk = k_base + s * 16u;
-        unsigned int gk = kk + lk;
-        if (gk < p.k && aligned_b && full_c) {
-            const unsigned short* row_ptr = b_mat + (unsigned long long)gk * p.ldb + gc;
-            uint4 packed = *reinterpret_cast<const uint4*>(row_ptr);
-            lds_b[c_off][lk]      = (unsigned short)(packed.x & 0xffffu);
-            lds_b[c_off + 1u][lk] = (unsigned short)(packed.x >> 16);
-            lds_b[c_off + 2u][lk] = (unsigned short)(packed.y & 0xffffu);
-            lds_b[c_off + 3u][lk] = (unsigned short)(packed.y >> 16);
-            lds_b[c_off + 4u][lk] = (unsigned short)(packed.z & 0xffffu);
-            lds_b[c_off + 5u][lk] = (unsigned short)(packed.z >> 16);
-            lds_b[c_off + 6u][lk] = (unsigned short)(packed.w & 0xffffu);
-            lds_b[c_off + 7u][lk] = (unsigned short)(packed.w >> 16);
-        } else {
-            #pragma unroll
-            for (unsigned int i = 0u; i < 8u; ++i) {
-                unsigned short v = 0u;
-                if (gk < p.k && gc + i < p.n) {
-                    v = b_mat[(unsigned long long)gk * p.ldb + gc + i];
-                }
-                lds_b[c_off + i][lk] = v;
-            }
-        }
-    }
+__device__ __forceinline__ void store_b_u16_lds(
+    unsigned short lds_b[WMMA_BN][WMMA_LDS_STRIDE],
+    unsigned int tid,
+    uint4 rb0,
+    uint4 rb1)
+{
+    unsigned int lk0 = (tid >> 4) << 1;
+    unsigned int c_off = (tid & 15u) << 3;
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off][wmma_swiz(c_off, lk0)]) =
+        (rb0.x & 0xffffu) | ((rb1.x & 0xffffu) << 16);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 1u][wmma_swiz(c_off + 1u, lk0)]) =
+        (rb0.x >> 16) | (rb1.x & 0xffff0000u);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 2u][wmma_swiz(c_off + 2u, lk0)]) =
+        (rb0.y & 0xffffu) | ((rb1.y & 0xffffu) << 16);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 3u][wmma_swiz(c_off + 3u, lk0)]) =
+        (rb0.y >> 16) | (rb1.y & 0xffff0000u);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 4u][wmma_swiz(c_off + 4u, lk0)]) =
+        (rb0.z & 0xffffu) | ((rb1.z & 0xffffu) << 16);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 5u][wmma_swiz(c_off + 5u, lk0)]) =
+        (rb0.z >> 16) | (rb1.z & 0xffff0000u);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 6u][wmma_swiz(c_off + 6u, lk0)]) =
+        (rb0.w & 0xffffu) | ((rb1.w & 0xffffu) << 16);
+    *reinterpret_cast<unsigned int*>(&lds_b[c_off + 7u][wmma_swiz(c_off + 7u, lk0)]) =
+        (rb0.w >> 16) | (rb1.w & 0xffff0000u);
 }
 #endif
 
-// High-throughput RDNA 4 (`gfx12`) LDS-double-buffered 128x128x32 FP16 WMMA GEMM (FP32 inputs):
-//   8 wave32s (256 threads, 4x2 wave grid), 2x4 WMMA tiles/wave, single-instruction ds_read_b128!
-extern "C" __global__ void wmma_gemm_f16_f32(
+// High-throughput RDNA 4 (`gfx12`) XOR-swizzled 32 KiB double-buffered 128x128x32 FP16 WMMA GEMM:
+//   8 wave32s (256 threads, 4x2 wave grid), 2x4 WMMA tiles/wave, 2 WGs/CU (16 waves/CU)!
+extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_f32(
     const float* a_mat,
     const float* b_mat,
     float* c_mat,
@@ -395,13 +467,13 @@ extern "C" __global__ void wmma_gemm_f16_f32(
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
                 unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][k_lds]);
+                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
             }
             half8 frag_b[4];
             #pragma unroll
             for (unsigned int wn = 0u; wn < 4u; ++wn) {
                 unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][k_lds]);
+                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
             }
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
@@ -472,7 +544,7 @@ extern "C" __global__ void wmma_gemm_f16_f32(
 }
 
 // High-throughput RDNA 4 (`gfx12`) LDS-double-buffered 128x128x32 BF16 WMMA GEMM (FP32 inputs).
-extern "C" __global__ void wmma_gemm_bf16_f32(
+extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_f32(
     const float* a_mat,
     const float* b_mat,
     float* c_mat,
@@ -527,13 +599,13 @@ extern "C" __global__ void wmma_gemm_bf16_f32(
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
                 unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][k_lds]);
+                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
             }
             short8 frag_b[4];
             #pragma unroll
             for (unsigned int wn = 0u; wn < 4u; ++wn) {
                 unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][k_lds]);
+                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
             }
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
@@ -604,7 +676,7 @@ extern "C" __global__ void wmma_gemm_bf16_f32(
 }
 
 // Native packed 16-bit FP16 WMMA GEMM (`u16` IEEE binary16 inputs -> `f32` accumulate).
-extern "C" __global__ void wmma_gemm_f16_u16_f32(
+extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_u16_f32(
     const unsigned short* a_mat,
     const unsigned short* b_mat,
     float* c_mat,
@@ -639,8 +711,11 @@ extern "C" __global__ void wmma_gemm_f16_u16_f32(
     }
     if (p.k == 0u) { return; }
 
-    load_a_u16_tile(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
-    load_b_u16_tile(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
+    uint4 ra0, ra1, rb0, rb1;
+    prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
+    prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
+    store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+    store_b_u16_lds(lds_b[0], tid, rb0, rb1);
     __syncthreads();
 
     unsigned int stage = 0u;
@@ -648,8 +723,8 @@ extern "C" __global__ void wmma_gemm_f16_u16_f32(
         unsigned int next_stage = stage ^ 1u;
         unsigned int next_kk = kk + WMMA_BK;
         if (next_kk < p.k) {
-            load_a_u16_tile(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
-            load_b_u16_tile(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
+            prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
+            prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
         }
 
         #pragma unroll
@@ -659,13 +734,13 @@ extern "C" __global__ void wmma_gemm_f16_u16_f32(
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
                 unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][k_lds]);
+                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
             }
             half8 frag_b[4];
             #pragma unroll
             for (unsigned int wn = 0u; wn < 4u; ++wn) {
                 unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][k_lds]);
+                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
             }
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
@@ -678,6 +753,8 @@ extern "C" __global__ void wmma_gemm_f16_u16_f32(
         }
 
         if (next_kk < p.k) {
+            store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+            store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
             __syncthreads();
             stage = next_stage;
         }
@@ -738,7 +815,7 @@ extern "C" __global__ void wmma_gemm_f16_u16_f32(
 }
 
 // Native packed 16-bit BF16 WMMA GEMM (`u16` BF16 inputs -> `f32` accumulate).
-extern "C" __global__ void wmma_gemm_bf16_u16_f32(
+extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_u16_f32(
     const unsigned short* a_mat,
     const unsigned short* b_mat,
     float* c_mat,
@@ -773,8 +850,11 @@ extern "C" __global__ void wmma_gemm_bf16_u16_f32(
     }
     if (p.k == 0u) { return; }
 
-    load_a_u16_tile(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
-    load_b_u16_tile(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
+    uint4 ra0, ra1, rb0, rb1;
+    prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
+    prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
+    store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+    store_b_u16_lds(lds_b[0], tid, rb0, rb1);
     __syncthreads();
 
     unsigned int stage = 0u;
@@ -782,8 +862,8 @@ extern "C" __global__ void wmma_gemm_bf16_u16_f32(
         unsigned int next_stage = stage ^ 1u;
         unsigned int next_kk = kk + WMMA_BK;
         if (next_kk < p.k) {
-            load_a_u16_tile(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
-            load_b_u16_tile(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
+            prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
+            prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
         }
 
         #pragma unroll
@@ -793,13 +873,13 @@ extern "C" __global__ void wmma_gemm_bf16_u16_f32(
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
                 unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][k_lds]);
+                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
             }
             short8 frag_b[4];
             #pragma unroll
             for (unsigned int wn = 0u; wn < 4u; ++wn) {
                 unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][k_lds]);
+                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
             }
             #pragma unroll
             for (unsigned int wm = 0u; wm < 2u; ++wm) {
@@ -812,6 +892,8 @@ extern "C" __global__ void wmma_gemm_bf16_u16_f32(
         }
 
         if (next_kk < p.k) {
+            store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+            store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
             __syncthreads();
             stage = next_stage;
         }
@@ -1033,11 +1115,34 @@ extern "C" __global__ void lu_trsm_u12_f32(
     const unsigned int* ok_flag,
     LuPanelParams p)
 {
+    __shared__ float s_l11[64][65];
     if (ok_flag[0] == 0u) { return; }
-    unsigned int k1 = p.k0 + p.kb;
+    unsigned int kb = p.kb;
+    unsigned int k1 = p.k0 + kb;
     unsigned int col = k1 + blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (kb <= 64u) {
+        unsigned int total = kb * kb;
+        for (unsigned int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+            unsigned int r = idx / kb;
+            unsigned int j = idx - r * kb;
+            s_l11[r][j] = (j < r) ? a_mat[(unsigned long long)(p.k0 + r) * p.n + (p.k0 + j)] : 0.0f;
+        }
+        __syncthreads();
+        if (col >= p.n) { return; }
+        for (unsigned int r = 1u; r < kb; ++r) {
+            unsigned long long dst_idx = (unsigned long long)(p.k0 + r) * p.n + col;
+            float s = a_mat[dst_idx];
+            for (unsigned int j = 0u; j < r; ++j) {
+                s = fmaf(-s_l11[r][j], a_mat[(unsigned long long)(p.k0 + j) * p.n + col], s);
+            }
+            a_mat[dst_idx] = s;
+        }
+        return;
+    }
+
     if (col >= p.n) { return; }
-    for (unsigned int r = 1u; r < p.kb; ++r) {
+    for (unsigned int r = 1u; r < kb; ++r) {
         unsigned long long dst_idx = (unsigned long long)(p.k0 + r) * p.n + col;
         float s = a_mat[dst_idx];
         unsigned long long l_row = (unsigned long long)(p.k0 + r) * p.n + p.k0;
@@ -1068,7 +1173,7 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
     let res = WMMA_PIPES.get_or_init(|| {
         let mut it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_wmma_gemm_v4",
+                "gemmstone_hip_wmma_gemm_v6",
                 WMMA_GEMM_HIP,
                 &[
                     "wmma_gemm_f16_f32",
@@ -1630,17 +1735,146 @@ fn ruiz_equilibrate_row_major_f64(
     Some((a_rm, row_scales, col_scales))
 }
 
-/// Cache-friendly row-major `FP64` GEMV `out = a_rm * x`.
+/// AVX-512F / SIMD accelerated row-major `FP64` GEMV `out = a_rm * x`.
 #[inline]
 fn gemv_row_major_f64(a_rm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
-    for (r, dst) in out.iter_mut().enumerate().take(n) {
-        let row = &a_rm[r * n..(r + 1) * n];
-        let mut acc = 0.0_f64;
-        for (&arc, &xc) in row.iter().zip(x) {
-            acc = arc.mul_add(xc, acc);
-        }
-        *dst = acc;
+    let a_view = MatrixView::from_row_major(a_rm, n, n).expect("valid row-major n x n");
+    let _ = panel_gemv(
+        a_view,
+        ConjTrans::NoTrans,
+        VectorView::from_slice(x),
+        VectorViewMut::from_slice(out),
+        Accum::Replace,
+        1.0,
+    );
+}
+
+/// Blocked `AVX-512F` `FP64` triangular preconditioner apply `out = U^{-1} L^{-1} P rhs` on
+/// row-major widened `lu64`, routing 95%+ of FLOPs through `gemmstone_kernels::panel::gemv`.
+fn apply_precond_blocked_f64(
+    lu64: &[f64],
+    piv: &[usize],
+    inv_diag: &[f64],
+    n: usize,
+    rhs: &[f64],
+    out: &mut [f64],
+) -> bool {
+    const BLK: usize = 64;
+    for (dst, &p) in out.iter_mut().zip(piv) {
+        *dst = rhs[p];
     }
+    let lu_view = MatrixView::from_row_major(lu64, n, n).expect("valid lu64 view");
+
+    // 1. Unit lower-triangular forward solve `L y = P rhs`.
+    for b0 in (0..n).step_by(BLK) {
+        let b1 = (b0 + BLK).min(n);
+        if b0 > 0 {
+            let l_panel = lu_view.slice(b0..b1, 0..b0).expect("L off-diag panel");
+            let (head, tail) = out.split_at_mut(b0);
+            let _ = panel_gemv(
+                l_panel,
+                ConjTrans::NoTrans,
+                VectorView::from_slice(head),
+                VectorViewMut::from_slice(&mut tail[..(b1 - b0)]),
+                Accum::Add,
+                -1.0,
+            );
+        }
+        for r in b0..b1 {
+            let mut s = out[r];
+            let row = &lu64[r * n + b0..r * n + r];
+            for (off, &lc) in row.iter().enumerate() {
+                s -= lc * out[b0 + off];
+            }
+            out[r] = s;
+        }
+    }
+
+    // 2. Non-unit upper-triangular backward solve `U x = y`.
+    let mut b1 = n;
+    while b1 > 0 {
+        let b0 = b1.saturating_sub(BLK);
+        if b1 < n {
+            let u_panel = lu_view.slice(b0..b1, b1..n).expect("U off-diag panel");
+            let (head, tail) = out.split_at_mut(b1);
+            let _ = panel_gemv(
+                u_panel,
+                ConjTrans::NoTrans,
+                VectorView::from_slice(tail),
+                VectorViewMut::from_slice(&mut head[b0..b1]),
+                Accum::Add,
+                -1.0,
+            );
+        }
+        for k in (b0..b1).rev() {
+            let mut s = out[k];
+            let row = &lu64[k * n + (k + 1)..k * n + b1];
+            for (off, &uc) in row.iter().enumerate() {
+                s -= uc * out[k + 1 + off];
+            }
+            out[k] = s * inv_diag[k];
+        }
+        b1 = b0;
+    }
+
+    out.iter().all(|v| v.is_finite())
+}
+
+/// Fast `AVX-512F` componentwise backward error using the exact power-of-two Ruiz scaling
+/// identity `|b_i - (A x)_i| / (|A| |x| + |b|)_i == |b_hat_i - (A_hat x_hat)_i| / (|A_hat| |x_hat| + |b_hat|)_i`,
+/// also outputting `ax_hat = A_hat * x_hat` for immediate residual reuse (`r_hat = b_hat - ax_hat`).
+#[allow(clippy::too_many_arguments)]
+fn fast_scaled_berr_f64(
+    a_orig: MatrixView<'_, f64>,
+    b_orig: &[f64],
+    col_scales: &[f64],
+    a_hat_rm: &[f64],
+    abs_a_hat_rm: &[f64],
+    b_hat: &[f64],
+    abs_b_hat: &[f64],
+    x_hat: &[f64],
+    x_out: &mut [f64],
+    ax_hat: &mut [f64],
+    abs_x_hat: &mut [f64],
+    abs_ax_hat: &mut [f64],
+) -> f64 {
+    let n = b_hat.len();
+    for i in 0..n {
+        let xh = x_hat[i];
+        let xo = xh / col_scales[i];
+        if !xh.is_finite() || !xo.is_finite() || !b_orig[i].is_finite() {
+            return f64::INFINITY;
+        }
+        x_out[i] = xo;
+        abs_x_hat[i] = xh.abs();
+    }
+    gemv_row_major_f64(a_hat_rm, n, x_hat, ax_hat);
+    gemv_row_major_f64(abs_a_hat_rm, n, abs_x_hat, abs_ax_hat);
+
+    let mut worst = 0.0_f64;
+    let mut needs_exact = false;
+    for r in 0..n {
+        let den = abs_ax_hat[r] + abs_b_hat[r];
+        let num = (b_hat[r] - ax_hat[r]).abs();
+        if !den.is_finite() || !num.is_finite() || den > 1e250 || (den > 0.0 && den < 1e-250) {
+            needs_exact = true;
+            break;
+        }
+        if den > 0.0 {
+            worst = worst.max(num / den);
+        } else if num > 0.0 {
+            return f64::INFINITY;
+        }
+    }
+    if needs_exact {
+        return componentwise_backward_error(
+            a_orig,
+            VectorView::from_slice(b_orig),
+            VectorView::from_slice(x_out),
+        )
+        .unwrap_or(f64::INFINITY);
+    }
+    worst
 }
 
 /// Fast cache-friendly `FP64` componentwise backward error `max_i |b_i - (Ax)_i| / (|A||x| + |b|)_i`,
@@ -1979,55 +2213,49 @@ impl HipWmmaGmresIr {
             .map(|&p| p as usize)
             .collect();
         let lu32 = pin_a.as_slice::<f32>(n * n);
+        let lu64: Vec<f64> = lu32.iter().map(|&v| f64::from(v)).collect();
+        let mut inv_diag = vec![0.0_f64; n];
+        for k in 0..n {
+            let d = lu64[k * n + k];
+            if !d.is_finite() || d == 0.0 {
+                return Ok(None);
+            }
+            let inv = 1.0 / d;
+            if !inv.is_finite() {
+                return Ok(None);
+            }
+            inv_diag[k] = inv;
+        }
 
-        // Apply low-precision LU preconditioner `y = U^{-1} L^{-1} P r` in FP64 arithmetic.
-        let apply_precond = |rhs: &[f64], out: &mut [f64]| -> bool {
-            for (dst, &p) in out.iter_mut().zip(&piv) {
-                *dst = rhs[p];
-            }
-            for r in 1..n {
-                let mut s = out[r];
-                let row = &lu32[r * n..r * n + r];
-                for (c, &lc) in row.iter().enumerate() {
-                    s = (-f64::from(lc)).mul_add(out[c], s);
-                }
-                out[r] = s;
-            }
-            for k in (0..n).rev() {
-                let mut s = out[k];
-                let row = &lu32[k * n..(k + 1) * n];
-                for c in (k + 1)..n {
-                    s = (-f64::from(row[c])).mul_add(out[c], s);
-                }
-                let d = f64::from(row[k]);
-                if !d.is_finite() || d == 0.0 {
-                    return false;
-                }
-                out[k] = s / d;
-            }
-            out.iter().all(|v| v.is_finite())
-        };
-
+        let abs_a_hat_rm: Vec<f64> = a_hat_rm.iter().map(|v| v.abs()).collect();
+        let abs_b_hat: Vec<f64> = b_hat.iter().map(|v| v.abs()).collect();
         let mut ax_buf = vec![0.0_f64; n];
-        let mut berr_ax_buf = vec![0.0_f64; n];
+        let mut abs_x_buf = vec![0.0_f64; n];
         let mut abs_ax_buf = vec![0.0_f64; n];
-        let mut unscale_and_berr = |x_hat: &[f64], x_out: &mut [f64]| -> f64 {
-            for i in 0..n {
-                x_out[i] = x_hat[i] / col_scales[i];
-            }
-            fast_componentwise_berr_f64(a, b, x_out, &mut berr_ax_buf, &mut abs_ax_buf)
-        };
 
         // Tighten internal stop slightly (0.5 * target_tol) so exact Shewchuk verification is
         // strictly guaranteed `<= target_tol` even after FP64 residual rounding.
         let internal_tol = 0.5 * target_tol;
 
         let mut x_hat = vec![0.0_f64; n];
-        if !apply_precond(&b_hat, &mut x_hat) {
+        if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &b_hat, &mut x_hat) {
             return Ok(None);
         }
         let mut x_unscaled = vec![0.0_f64; n];
-        let mut berr = unscale_and_berr(&x_hat, &mut x_unscaled);
+        let mut berr = fast_scaled_berr_f64(
+            a,
+            b,
+            &col_scales,
+            &a_hat_rm,
+            &abs_a_hat_rm,
+            &b_hat,
+            &abs_b_hat,
+            &x_hat,
+            &mut x_unscaled,
+            &mut ax_buf,
+            &mut abs_x_buf,
+            &mut abs_ax_buf,
+        );
         if berr <= internal_tol {
             return Ok(Some((
                 x_unscaled,
@@ -2043,26 +2271,40 @@ impl HipWmmaGmresIr {
             )));
         }
 
-        // 3a. Classical FP64 iterative refinement (cache-friendly row-major GEMV on Zen 5).
+        // 3a. Classical FP64 iterative refinement (reuses `ax_buf` computed by `fast_scaled_berr_f64`).
         let mut r_hat = vec![0.0_f64; n];
         let mut dx_hat = vec![0.0_f64; n];
         let mut x_cand = vec![0.0_f64; n];
+        let mut cand_ax_buf = vec![0.0_f64; n];
         let mut ir_iters = 0usize;
         for step in 0..options.max_ir_steps {
-            gemv_row_major_f64(&a_hat_rm, n, &x_hat, &mut ax_buf);
             for i in 0..n {
                 r_hat[i] = b_hat[i] - ax_buf[i];
             }
-            if !apply_precond(&r_hat, &mut dx_hat) {
+            if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &r_hat, &mut dx_hat) {
                 break;
             }
             for i in 0..n {
                 x_cand[i] = x_hat[i] + dx_hat[i];
             }
-            let cand_berr = unscale_and_berr(&x_cand, &mut x_unscaled);
+            let cand_berr = fast_scaled_berr_f64(
+                a,
+                b,
+                &col_scales,
+                &a_hat_rm,
+                &abs_a_hat_rm,
+                &b_hat,
+                &abs_b_hat,
+                &x_cand,
+                &mut x_unscaled,
+                &mut cand_ax_buf,
+                &mut abs_x_buf,
+                &mut abs_ax_buf,
+            );
             ir_iters = step + 1;
             if cand_berr < berr {
                 x_hat.copy_from_slice(&x_cand);
+                ax_buf.copy_from_slice(&cand_ax_buf);
                 berr = cand_berr;
                 if berr <= internal_tol {
                     return Ok(Some((
@@ -2087,7 +2329,6 @@ impl HipWmmaGmresIr {
         let m_sub = options.gmres_subspace.clamp(4, n);
         let mut total_gmres = 0usize;
         for _restart in 0..options.max_gmres_restarts {
-            gemv_row_major_f64(&a_hat_rm, n, &x_hat, &mut ax_buf);
             let mut r_norm2 = 0.0_f64;
             for i in 0..n {
                 r_hat[i] = b_hat[i] - ax_buf[i];
@@ -2110,7 +2351,7 @@ impl HipWmmaGmresIr {
 
             for j in 0..m_sub {
                 let mut zj = vec![0.0_f64; n];
-                if !apply_precond(&v_basis[j], &mut zj) {
+                if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &v_basis[j], &mut zj) {
                     return Ok(None);
                 }
                 let mut w = vec![0.0_f64; n];
@@ -2119,9 +2360,7 @@ impl HipWmmaGmresIr {
                     for (i, vi) in v_basis.iter().enumerate().take(j + 1) {
                         let dot: f64 = w.iter().zip(vi).map(|(&a, &b)| a * b).sum();
                         h[i * m_sub + j] += dot;
-                        for (wi, &v) in w.iter_mut().zip(vi) {
-                            *wi -= dot * v;
-                        }
+                        let _ = gemmstone_kernels::panel::axpy_contiguous(-dot, vi, &mut w);
                     }
                 }
                 let h_next = w.iter().map(|&x| x * x).sum::<f64>().sqrt();
@@ -2171,16 +2410,27 @@ impl HipWmmaGmresIr {
                 }
                 y[i] = s / d;
             }
-            for i in 0..n {
-                let mut upd = 0.0_f64;
-                for j in 0..k_done {
-                    upd = y[j].mul_add(z_basis[j][i], upd);
-                }
-                x_cand[i] = x_hat[i] + upd;
+            x_cand.copy_from_slice(&x_hat);
+            for j in 0..k_done {
+                let _ = gemmstone_kernels::panel::axpy_contiguous(y[j], &z_basis[j], &mut x_cand);
             }
-            let cand_berr = unscale_and_berr(&x_cand, &mut x_unscaled);
+            let cand_berr = fast_scaled_berr_f64(
+                a,
+                b,
+                &col_scales,
+                &a_hat_rm,
+                &abs_a_hat_rm,
+                &b_hat,
+                &abs_b_hat,
+                &x_cand,
+                &mut x_unscaled,
+                &mut cand_ax_buf,
+                &mut abs_x_buf,
+                &mut abs_ax_buf,
+            );
             if cand_berr < berr {
                 x_hat.copy_from_slice(&x_cand);
+                ax_buf.copy_from_slice(&cand_ax_buf);
                 berr = cand_berr;
                 if berr <= internal_tol {
                     return Ok(Some((

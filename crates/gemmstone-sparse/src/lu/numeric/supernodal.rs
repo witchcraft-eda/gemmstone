@@ -21,7 +21,11 @@ pub(super) fn solve_unit_lower_tile<T: KernelScalar>(
     u_tile: &mut [T],
     active_pw: usize,
 ) {
-    let use_simd = active_pw >= 8;
+    let use_simd = if cfg!(target_arch = "x86_64") {
+        active_pw >= 4
+    } else {
+        active_pw >= 8
+    };
 
     for c in 0..sw {
         let (head, tail) = u_tile.split_at_mut((c + 1) * active_pw);
@@ -44,6 +48,17 @@ pub(super) fn solve_unit_lower_tile<T: KernelScalar>(
                 }
             }
         }
+    }
+}
+
+/// Architecture-tuned frontal BLAS-3 GEMM cutoff: `x86_64` AVX-512F has zero mode-switch overhead,
+/// benefiting from GEMM at smaller frontal panels than `aarch64` SME2 (`smstart`/`smstop`).
+#[inline(always)]
+fn use_frontal_gemm(h_sub: usize, sw: usize, active_pw: usize) -> bool {
+    if cfg!(target_arch = "x86_64") {
+        h_sub >= 8 && ((sw >= 8 && active_pw >= 4) || (sw >= 4 && active_pw >= 8))
+    } else {
+        h_sub >= 16 && ((sw >= 16 && active_pw >= 4) || (sw >= 8 && active_pw >= 6))
     }
 }
 
@@ -270,8 +285,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
                     if h_sub > 0 {
                         let l21 = &snode.l_dense[sw * sw..];
-                        let use_gemm = h_sub >= 16
-                            && ((sw >= 16 && active_pw >= 4) || (sw >= 8 && active_pw >= 6));
+                        let use_gemm = use_frontal_gemm(h_sub, sw, active_pw);
                         if use_gemm
                             && gemm_l21_u_tile(
                                 l21,
@@ -308,7 +322,12 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                 }
                             }
                         } else {
-                            let use_axpy = active_pw == pw && pw >= 8;
+                            let use_axpy = active_pw == pw
+                                && if cfg!(target_arch = "x86_64") {
+                                    pw >= 4
+                                } else {
+                                    pw >= 8
+                                };
                             for r in 0..h_sub {
                                 let orig_r = snode.rows[sw + r] as usize;
                                 let l_row = &l21[r * sw..(r + 1) * sw];
@@ -859,8 +878,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                         }
                         if h_sub > 0 {
                             let l21 = &snode.l_dense[sw * sw..];
-                            let use_gemm = h_sub >= 16
-                                && ((sw >= 16 && active_pw >= 4) || (sw >= 8 && active_pw >= 6));
+                            let use_gemm = use_frontal_gemm(h_sub, sw, active_pw);
                             if use_gemm
                                 && gemm_l21_u_tile(
                                     l21,
@@ -902,7 +920,12 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                     }
                                 }
                             } else {
-                                let use_axpy = active_pw == pw && pw >= 8;
+                                let use_axpy = active_pw == pw
+                                    && if cfg!(target_arch = "x86_64") {
+                                        pw >= 4
+                                    } else {
+                                        pw >= 8
+                                    };
                                 for r in 0..h_sub {
                                     let piv_r = snode.rows[sw + r] as usize;
                                     if row_mark[piv_r] != panel_id {

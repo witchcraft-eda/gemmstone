@@ -32,7 +32,7 @@ for `no_std + alloc` and `wasm32-unknown-unknown` builds. Parallel worker pools,
 | `iterative`     | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, deflated `BlockCg` / `BlockGmres`, recycled `GcroDr`, Harmonic-Balance `BlockDiagonalPreconditioner` / `CirculantBlockPreconditioner`, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos (+ generalized $M$-orthogonal / shift-invert), and Krylov–Schur implicitly restarted Arnoldi (+ generalized / shift-invert) (`no_std + alloc`) |
 | `sparse`        | CSC/CSR/COO assembly (`u32`, `usize`, `u64`, `i64`), pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, parallel `SpMM` and DAG level-set `sptrsv_parallel`, pure-Rust multilevel hypergraph partitioning (`Hypergraph`, `partition_hypergraph_kway`) and `Ordering::MultilevelNd` nested dissection, multifrontal task-DAG `SparseLu` / `SparseCholesky` / `SparseLdlt` / `SparseQr` / `SparseComplexSymmetricLdlt` / `SparseKktSolver`, out-of-core NVMe-streamed `OocCholesky` & `OocLu` under `cauldrun_core::MemoryBudget`, Spectre APS-style `SchurBorderSolver`, incremental rank-$k$ `WoodburySolver`, `SingularityWitness`, `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, symmetric & non-symmetric AMG (`NonsymAmgPreconditioner`), Hiptmair–Xu 3D `H(curl)` Maxwell `AmsPreconditioner`, Restricted Additive Schwarz (`RasPreconditioner`), saddle-point KKT preconditioners, Polizzi `FEAST` contour-integral & shift-invert sparse eigensolvers, and passivity-preserving MOR (`PRIMA`, `SPRIM`, `Loewner`) |
 | `metal`         | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32`, `Complex32`, ~48-bit `DoubleSingle` `ds_float2`, and `DoubleSingleComplex` `ds_complex2`), async `MetalFlight`-pipelined `MetalBatchedDenseLu`, `BatchedTapedLu`, VRAM-resident `MetalBatchedSparseLu`, and `MetalSpdSolver`, plus supernodal frontal GPU offload (`MetalFrontalOffload`, `N_front >= 512`) built on `cauldrun-metal` (with transparent CPU fallback) |
-| `hip`           | AMD HIP/ROCm GPU batched dense/taped/sparse LU (`HipBatchedDenseLu`, `HipBatchedTapedLu`, VRAM-resident `HipBatchedSparseLu`), AMG/SPD solvers, and RDNA 4 `FP16`/`BF16` `WMMA` 3-precision GMRES-IR built on `cauldrun-hip` (with transparent CPU fallback) |
+| `hip`           | AMD HIP/ROCm GPU batched dense/taped/sparse LU (`HipBatchedDenseLu`, `HipBatchedTapedLu`, VRAM-resident `64 KiB` XOR-swizzled LDS `HipBatchedSparseLu`), AMG/SPD solvers, and RDNA 4 `FP16`/`BF16` `WMMA` (`70+` TFLOP/s) 3-precision GMRES-IR built on `cauldrun-hip` (with transparent CPU fallback) |
 
 Add `serde` separately to enable serialization across supported types in enabled modules.
 
@@ -47,8 +47,9 @@ Add `serde` separately to enable serialization across supported types in enabled
   between `SparseCholesky`, CG+IC(0), and mixed-precision FP64/FP32 PCG (IC(0)/AMG) based on
   problem size and options.
 - **Parameter sweeps / Monte Carlo batches**: compile a fixed sparsity pattern once into
-  `BatchRefactorTape` (CPU SoA or Metal `BatchedTapedLu`), or use `MetalBatchedDenseLu` for
-  independent dense batches.
+  `BatchRefactorTape` (AVX-512F/NEON CPU SoA, Metal `BatchedTapedLu`, or AMD HIP `HipBatchedTapedLu`),
+  use `MetalBatchedSparseLu` / `HipBatchedSparseLu` for high-level VRAM-resident `1,000+`-circuit
+  KLU-class sweeps, or use `MetalBatchedDenseLu` / `HipBatchedDenseLu` for independent dense batches.
 - **Matrix-free systems & eigenproblems**: wrap closures with `FnLinOp` / `FnPreconditioner`
   and compose with `ScaledOp`, `ShiftedOp`, `SumOp`, `ComposedOp`, `Block2x2Op`, then solve
   with `Gmres`/`Cg`/`Minres`/`Lsqr`/`Lsmr`, `thick_restart_lanczos`, or
