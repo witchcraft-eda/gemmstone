@@ -8,3 +8,5 @@ __pycache__/
 /tools/gemmstone-oss-suites/.cache/
 /tools/gemmstone-oss-suites/*/target/
 /tools/gemmstone-oss-suites/*/Cargo.lock
+/tools/gemmstone-bench-compare/target/
+/tools/gemmstone-bench-compare/Cargo.lock

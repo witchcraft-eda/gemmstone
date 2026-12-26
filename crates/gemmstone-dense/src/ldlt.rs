@@ -193,6 +193,24 @@ impl PivotedLdlt {
         self.inertia
     }
 
+    /// Borrow the packed lower-triangular `L` and block-diagonal `D` factor matrix.
+    #[inline]
+    pub fn factors(&self) -> MatrixView<'_, f64> {
+        self.ld.view()
+    }
+
+    /// Borrow the symmetric pivot swap indices applied during factorization.
+    #[inline]
+    pub fn swaps(&self) -> &[usize] {
+        &self.swaps
+    }
+
+    /// Borrow the `(start_col, width)` block descriptors (`width` in `{1, 2}`) of `D`.
+    #[inline]
+    pub fn blocks(&self) -> &[(usize, usize)] {
+        &self.blocks
+    }
+
     fn update(&mut self, a: MatrixView<'_, f64>, side: Side) -> Result<(), SolveError> {
         let n = a.nrows();
         if n != a.ncols() {

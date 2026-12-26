@@ -825,6 +825,52 @@ fn qz_2x2_nullvector<R: KernelReal>(
     v
 }
 
+/// Compute overflow- and underflow-safe normalized pencil coefficients `(c_s, c_t)` such that
+/// `c_s * S_hat - c_t * T_hat` is proportional to `beta * S - alpha * T`, where
+/// `S_hat = S / scale_s`, `T_hat = T / scale_t`, and `max(|c_s|, |c_t|) <= 1`.
+///
+/// Dividing `beta * scale_s * S_hat - alpha * scale_t * T_hat` by `scale_s * scale_t` gives
+/// `(beta / scale_t) * S_hat - (alpha / scale_s) * T_hat`, where both quotients are `O(1)` even
+/// when `scale_s / scale_t` spans the full IEEE-754 exponent range (e.g. `1e+300` vs `1e-300`).
+fn qz_normalized_pencil_coeffs<R: KernelReal>(
+    alpha: Complex<R>,
+    beta_r: R,
+    scale_s: R,
+    scale_t: R,
+) -> (Complex<R>, Complex<R>) {
+    let cs_raw = if scale_s > R::ZERO && scale_t > R::ZERO {
+        Complex::from_cartesian(KernelScalar::div_fast(beta_r, scale_t), R::ZERO)
+    } else if scale_s > R::ZERO && beta_r > R::ZERO {
+        Complex::ONE
+    } else {
+        Complex::ZERO
+    };
+
+    let ct_raw = if scale_t > R::ZERO && scale_s > R::ZERO {
+        Complex::from_cartesian(
+            KernelScalar::div_fast(alpha.re, scale_s),
+            KernelScalar::div_fast(alpha.im, scale_s),
+        )
+    } else if scale_t > R::ZERO && alpha != Complex::ZERO {
+        Complex::ONE
+    } else {
+        Complex::ZERO
+    };
+
+    let c_max = cs_raw.abs().max(ct_raw.abs());
+    if c_max == R::ZERO || !c_max.is_finite() {
+        (Complex::ZERO, Complex::ZERO)
+    } else {
+        (
+            Complex::from_cartesian(KernelScalar::div_fast(cs_raw.re, c_max), R::ZERO),
+            Complex::from_cartesian(
+                KernelScalar::div_fast(ct_raw.re, c_max),
+                KernelScalar::div_fast(ct_raw.im, c_max),
+            ),
+        )
+    }
+}
+
 fn qz_right_eigenvectors<T: KernelScalar>(
     z: MatrixView<'_, T>,
     s: MatrixView<'_, T>,
@@ -840,29 +886,51 @@ fn qz_right_eigenvectors<T: KernelScalar>(
     let blocks = schur_blocks(s);
     let scale_s = Mat::from_view(s).norm_max();
     let scale_t = Mat::from_view(t).norm_max();
-    let base_scale = scale_s.max(scale_t).max(T::Real::ONE);
-    let overflow_cap = T::Real::from_f64(1e100);
+    let s_hat = Mat::from_fn(n, n, |r, c| {
+        if scale_s > T::Real::ZERO {
+            let v = s[(r, c)];
+            Complex::from_cartesian(
+                KernelScalar::div_fast(v.real(), scale_s),
+                KernelScalar::div_fast(v.imag(), scale_s),
+            )
+        } else {
+            Complex::ZERO
+        }
+    });
+    let t_hat = Mat::from_fn(n, n, |r, c| {
+        if scale_t > T::Real::ZERO {
+            let v = t[(r, c)];
+            Complex::from_cartesian(
+                KernelScalar::div_fast(v.real(), scale_t),
+                KernelScalar::div_fast(v.imag(), scale_t),
+            )
+        } else {
+            Complex::ZERO
+        }
+    });
+
+    let overflow_cap = T::Real::MAX.sqrt();
+    let inv_cap = KernelScalar::div_fast(T::Real::ONE, overflow_cap);
     let mut out = Mat::<Complex<T::Real>>::zeros(n, n);
     let mut y = vec![Complex::<T::Real>::ZERO; n];
     let mut col_vec = vec![Complex::<T::Real>::ZERO; n];
 
     for (b_idx, &(j, nb)) in blocks.iter().enumerate() {
         let (alpha, beta_r) = eigenvalues[j];
-        let beta = Complex::from_cartesian(beta_r, T::Real::ZERO);
-        let pair_scale = (beta_r * scale_s + alpha.abs() * scale_t).max(base_scale);
-        let smin = (T::Real::EPSILON * pair_scale).max(T::Real::MIN_POSITIVE);
+        let (cs, ct) = qz_normalized_pencil_coeffs(alpha, beta_r, scale_s, scale_t);
+        let cs_abs = cs.abs();
+        let ct_abs = ct.abs();
         let j_end = j + nb;
         y[..j_end].fill(Complex::ZERO);
 
         if nb == 1 {
             y[j] = Complex::ONE;
         } else {
-            // Solve (beta * S_jj - alpha * T_jj) [v0, v1] = 0
-            let m00 = beta * qz_to_complex(s[(j, j)]) - alpha * qz_to_complex(t[(j, j)]);
-            let m01 = beta * qz_to_complex(s[(j, j + 1)]) - alpha * qz_to_complex(t[(j, j + 1)]);
-            let m10 = beta * qz_to_complex(s[(j + 1, j)]) - alpha * qz_to_complex(t[(j + 1, j)]);
-            let m11 =
-                beta * qz_to_complex(s[(j + 1, j + 1)]) - alpha * qz_to_complex(t[(j + 1, j + 1)]);
+            // Solve (cs * S_hat_jj - ct * T_hat_jj) [v0, v1] = 0
+            let m00 = cs * s_hat[(j, j)] - ct * t_hat[(j, j)];
+            let m01 = cs * s_hat[(j, j + 1)] - ct * t_hat[(j, j + 1)];
+            let m10 = cs * s_hat[(j + 1, j)] - ct * t_hat[(j + 1, j)];
+            let m11 = cs * s_hat[(j + 1, j + 1)] - ct * t_hat[(j + 1, j + 1)];
             let v2 = qz_2x2_nullvector(m00, m01, m10, m11);
             y[j] = v2[0];
             y[j + 1] = v2[1];
@@ -872,32 +940,68 @@ fn qz_right_eigenvectors<T: KernelScalar>(
             if nk == 1 {
                 let mut rhs = Complex::<T::Real>::ZERO;
                 for (m, &ym) in y.iter().enumerate().take(j_end).skip(k + 1) {
-                    let c_km = beta * qz_to_complex(s[(k, m)]) - alpha * qz_to_complex(t[(k, m)]);
+                    let c_km = cs * s_hat[(k, m)] - ct * t_hat[(k, m)];
                     rhs = Arithmetic::mul_add(-c_km, ym, rhs);
                 }
-                let mut diag = beta * qz_to_complex(s[(k, k)]) - alpha * qz_to_complex(t[(k, k)]);
+
+                let local_k = cs_abs * s_hat[(k, k)].abs() + ct_abs * t_hat[(k, k)].abs();
+                let smin = (T::Real::EPSILON * local_k).max(T::Real::MIN_POSITIVE);
+                let mut diag = cs * s_hat[(k, k)] - ct * t_hat[(k, k)];
                 if diag.abs() < smin {
                     diag = Complex::from_cartesian(smin, T::Real::ZERO);
                 }
+
+                let rhs_abs = rhs.abs();
+                let diag_abs = diag.abs();
+                if rhs_abs * inv_cap > diag_abs {
+                    let down = KernelScalar::div_fast(diag_abs, rhs_abs);
+                    for val in &mut y[k + 1..j_end] {
+                        *val = Complex::from_cartesian(val.re * down, val.im * down);
+                    }
+                    rhs = Complex::from_cartesian(rhs.re * down, rhs.im * down);
+                }
+
                 y[k] = KernelScalar::div_fast(rhs, diag);
             } else {
                 let mut rhs = [Complex::<T::Real>::ZERO; 2];
                 for (m, &ym) in y.iter().enumerate().take(j_end).skip(k + 2) {
-                    let c0 = beta * qz_to_complex(s[(k, m)]) - alpha * qz_to_complex(t[(k, m)]);
-                    let c1 =
-                        beta * qz_to_complex(s[(k + 1, m)]) - alpha * qz_to_complex(t[(k + 1, m)]);
+                    let c0 = cs * s_hat[(k, m)] - ct * t_hat[(k, m)];
+                    let c1 = cs * s_hat[(k + 1, m)] - ct * t_hat[(k + 1, m)];
                     rhs[0] = Arithmetic::mul_add(-c0, ym, rhs[0]);
                     rhs[1] = Arithmetic::mul_add(-c1, ym, rhs[1]);
                 }
+
+                let s_blk = s_hat[(k, k)]
+                    .abs()
+                    .max(s_hat[(k, k + 1)].abs())
+                    .max(s_hat[(k + 1, k)].abs())
+                    .max(s_hat[(k + 1, k + 1)].abs());
+                let t_blk = t_hat[(k, k)]
+                    .abs()
+                    .max(t_hat[(k, k + 1)].abs())
+                    .max(t_hat[(k + 1, k)].abs())
+                    .max(t_hat[(k + 1, k + 1)].abs());
+                let smin = (T::Real::EPSILON * (cs_abs * s_blk + ct_abs * t_blk))
+                    .max(T::Real::MIN_POSITIVE);
+
+                let rhs_max = rhs[0].abs().max(rhs[1].abs());
+                if rhs_max > overflow_cap {
+                    let down = KernelScalar::div_fast(T::Real::ONE, rhs_max);
+                    for val in &mut y[k + 2..j_end] {
+                        *val = Complex::from_cartesian(val.re * down, val.im * down);
+                    }
+                    rhs[0] = Complex::from_cartesian(rhs[0].re * down, rhs[0].im * down);
+                    rhs[1] = Complex::from_cartesian(rhs[1].re * down, rhs[1].im * down);
+                }
+
                 let sys = [
                     [
-                        beta * qz_to_complex(s[(k, k)]) - alpha * qz_to_complex(t[(k, k)]),
-                        beta * qz_to_complex(s[(k, k + 1)]) - alpha * qz_to_complex(t[(k, k + 1)]),
+                        cs * s_hat[(k, k)] - ct * t_hat[(k, k)],
+                        cs * s_hat[(k, k + 1)] - ct * t_hat[(k, k + 1)],
                     ],
                     [
-                        beta * qz_to_complex(s[(k + 1, k)]) - alpha * qz_to_complex(t[(k + 1, k)]),
-                        beta * qz_to_complex(s[(k + 1, k + 1)])
-                            - alpha * qz_to_complex(t[(k + 1, k + 1)]),
+                        cs * s_hat[(k + 1, k)] - ct * t_hat[(k + 1, k)],
+                        cs * s_hat[(k + 1, k + 1)] - ct * t_hat[(k + 1, k + 1)],
                     ],
                 ];
                 let sol = solve_small_complex_2x2_safeguarded(sys, rhs, smin)?;
@@ -959,32 +1063,51 @@ fn qz_left_eigenvectors<T: KernelScalar>(
     let blocks = schur_blocks(s);
     let scale_s = Mat::from_view(s).norm_max();
     let scale_t = Mat::from_view(t).norm_max();
-    let base_scale = scale_s.max(scale_t).max(T::Real::ONE);
-    let overflow_cap = T::Real::from_f64(1e100);
+    let s_hat = Mat::from_fn(n, n, |r, c| {
+        if scale_s > T::Real::ZERO {
+            let v = s[(r, c)];
+            Complex::from_cartesian(
+                KernelScalar::div_fast(v.real(), scale_s),
+                KernelScalar::div_fast(v.imag(), scale_s),
+            )
+        } else {
+            Complex::ZERO
+        }
+    });
+    let t_hat = Mat::from_fn(n, n, |r, c| {
+        if scale_t > T::Real::ZERO {
+            let v = t[(r, c)];
+            Complex::from_cartesian(
+                KernelScalar::div_fast(v.real(), scale_t),
+                KernelScalar::div_fast(v.imag(), scale_t),
+            )
+        } else {
+            Complex::ZERO
+        }
+    });
+
+    let overflow_cap = T::Real::MAX.sqrt();
+    let inv_cap = KernelScalar::div_fast(T::Real::ONE, overflow_cap);
     let mut out = Mat::<Complex<T::Real>>::zeros(n, n);
     let mut w = vec![Complex::<T::Real>::ZERO; n];
     let mut col_vec = vec![Complex::<T::Real>::ZERO; n];
 
     for (b_idx, &(j, nb)) in blocks.iter().enumerate() {
         let (alpha, beta_r) = eigenvalues[j];
-        let alpha_c = alpha.conj();
-        let beta = Complex::from_cartesian(beta_r, T::Real::ZERO);
-        let pair_scale = (beta_r * scale_s + alpha.abs() * scale_t).max(base_scale);
-        let smin = (T::Real::EPSILON * pair_scale).max(T::Real::MIN_POSITIVE);
+        let (cs, ct) = qz_normalized_pencil_coeffs(alpha, beta_r, scale_s, scale_t);
+        let ct_c = ct.conj();
+        let cs_abs = cs.abs();
+        let ct_abs = ct.abs();
         w[j..n].fill(Complex::ZERO);
 
         if nb == 1 {
             w[j] = Complex::ONE;
         } else {
-            // Solve (beta * S_jj^H - conj(alpha) * T_jj^H) [w0, w1] = 0
-            let m00 =
-                beta * qz_to_complex(s[(j, j)]).conj() - alpha_c * qz_to_complex(t[(j, j)]).conj();
-            let m01 = beta * qz_to_complex(s[(j + 1, j)]).conj()
-                - alpha_c * qz_to_complex(t[(j + 1, j)]).conj();
-            let m10 = beta * qz_to_complex(s[(j, j + 1)]).conj()
-                - alpha_c * qz_to_complex(t[(j, j + 1)]).conj();
-            let m11 = beta * qz_to_complex(s[(j + 1, j + 1)]).conj()
-                - alpha_c * qz_to_complex(t[(j + 1, j + 1)]).conj();
+            // Solve (cs * S_hat_jj^H - conj(ct) * T_hat_jj^H) [w0, w1] = 0
+            let m00 = cs * s_hat[(j, j)].conj() - ct_c * t_hat[(j, j)].conj();
+            let m01 = cs * s_hat[(j + 1, j)].conj() - ct_c * t_hat[(j + 1, j)].conj();
+            let m10 = cs * s_hat[(j, j + 1)].conj() - ct_c * t_hat[(j, j + 1)].conj();
+            let m11 = cs * s_hat[(j + 1, j + 1)].conj() - ct_c * t_hat[(j + 1, j + 1)].conj();
             let w2 = qz_2x2_nullvector(m00, m01, m10, m11);
             w[j] = w2[0];
             w[j + 1] = w2[1];
@@ -994,38 +1117,68 @@ fn qz_left_eigenvectors<T: KernelScalar>(
             if nk == 1 {
                 let mut rhs = Complex::<T::Real>::ZERO;
                 for (m, &wm) in w.iter().enumerate().take(k).skip(j) {
-                    let c_mk = beta * qz_to_complex(s[(m, k)]).conj()
-                        - alpha_c * qz_to_complex(t[(m, k)]).conj();
+                    let c_mk = cs * s_hat[(m, k)].conj() - ct_c * t_hat[(m, k)].conj();
                     rhs = Arithmetic::mul_add(-c_mk, wm, rhs);
                 }
-                let mut diag = beta * qz_to_complex(s[(k, k)]).conj()
-                    - alpha_c * qz_to_complex(t[(k, k)]).conj();
+
+                let local_k = cs_abs * s_hat[(k, k)].abs() + ct_abs * t_hat[(k, k)].abs();
+                let smin = (T::Real::EPSILON * local_k).max(T::Real::MIN_POSITIVE);
+                let mut diag = cs * s_hat[(k, k)].conj() - ct_c * t_hat[(k, k)].conj();
                 if diag.abs() < smin {
                     diag = Complex::from_cartesian(smin, T::Real::ZERO);
                 }
+
+                let rhs_abs = rhs.abs();
+                let diag_abs = diag.abs();
+                if rhs_abs * inv_cap > diag_abs {
+                    let down = KernelScalar::div_fast(diag_abs, rhs_abs);
+                    for val in &mut w[j..k] {
+                        *val = Complex::from_cartesian(val.re * down, val.im * down);
+                    }
+                    rhs = Complex::from_cartesian(rhs.re * down, rhs.im * down);
+                }
+
                 w[k] = KernelScalar::div_fast(rhs, diag);
             } else {
                 let mut rhs = [Complex::<T::Real>::ZERO; 2];
                 for (m, &wm) in w.iter().enumerate().take(k).skip(j) {
-                    let c0 = beta * qz_to_complex(s[(m, k)]).conj()
-                        - alpha_c * qz_to_complex(t[(m, k)]).conj();
-                    let c1 = beta * qz_to_complex(s[(m, k + 1)]).conj()
-                        - alpha_c * qz_to_complex(t[(m, k + 1)]).conj();
+                    let c0 = cs * s_hat[(m, k)].conj() - ct_c * t_hat[(m, k)].conj();
+                    let c1 = cs * s_hat[(m, k + 1)].conj() - ct_c * t_hat[(m, k + 1)].conj();
                     rhs[0] = Arithmetic::mul_add(-c0, wm, rhs[0]);
                     rhs[1] = Arithmetic::mul_add(-c1, wm, rhs[1]);
                 }
+
+                let s_blk = s_hat[(k, k)]
+                    .abs()
+                    .max(s_hat[(k, k + 1)].abs())
+                    .max(s_hat[(k + 1, k)].abs())
+                    .max(s_hat[(k + 1, k + 1)].abs());
+                let t_blk = t_hat[(k, k)]
+                    .abs()
+                    .max(t_hat[(k, k + 1)].abs())
+                    .max(t_hat[(k + 1, k)].abs())
+                    .max(t_hat[(k + 1, k + 1)].abs());
+                let smin = (T::Real::EPSILON * (cs_abs * s_blk + ct_abs * t_blk))
+                    .max(T::Real::MIN_POSITIVE);
+
+                let rhs_max = rhs[0].abs().max(rhs[1].abs());
+                if rhs_max > overflow_cap {
+                    let down = KernelScalar::div_fast(T::Real::ONE, rhs_max);
+                    for val in &mut w[j..k] {
+                        *val = Complex::from_cartesian(val.re * down, val.im * down);
+                    }
+                    rhs[0] = Complex::from_cartesian(rhs[0].re * down, rhs[0].im * down);
+                    rhs[1] = Complex::from_cartesian(rhs[1].re * down, rhs[1].im * down);
+                }
+
                 let sys = [
                     [
-                        beta * qz_to_complex(s[(k, k)]).conj()
-                            - alpha_c * qz_to_complex(t[(k, k)]).conj(),
-                        beta * qz_to_complex(s[(k + 1, k)]).conj()
-                            - alpha_c * qz_to_complex(t[(k + 1, k)]).conj(),
+                        cs * s_hat[(k, k)].conj() - ct_c * t_hat[(k, k)].conj(),
+                        cs * s_hat[(k + 1, k)].conj() - ct_c * t_hat[(k + 1, k)].conj(),
                     ],
                     [
-                        beta * qz_to_complex(s[(k, k + 1)]).conj()
-                            - alpha_c * qz_to_complex(t[(k, k + 1)]).conj(),
-                        beta * qz_to_complex(s[(k + 1, k + 1)]).conj()
-                            - alpha_c * qz_to_complex(t[(k + 1, k + 1)]).conj(),
+                        cs * s_hat[(k, k + 1)].conj() - ct_c * t_hat[(k, k + 1)].conj(),
+                        cs * s_hat[(k + 1, k + 1)].conj() - ct_c * t_hat[(k + 1, k + 1)].conj(),
                     ],
                 ];
                 let sol = solve_small_complex_2x2_safeguarded(sys, rhs, smin)?;
@@ -1159,7 +1312,7 @@ fn frob_pair<T: KernelScalar>(a: &Mat<T>, b: &Mat<T>) -> T::Real {
 
 /// Complete-pivoting `d × d` (`d <= D`) safeguarded linear solver (`DGETC2` + `DGESC2`)
 /// solving `A x = scale * b` with `0 <= scale <= 1`, returning `(x, scale, exact_zero_pivot)`.
-fn solve_small_complete_pivot_scaled<T: KernelScalar, const D: usize>(
+pub(crate) fn solve_small_complete_pivot_scaled<T: KernelScalar, const D: usize>(
     mut a: [[T; D]; D],
     mut b: [T; D],
     d: usize,
@@ -1324,7 +1477,11 @@ fn solve_small_complete_pivot_scaled<T: KernelScalar, const D: usize>(
 
 /// Column-normalized, norm-pivoted Householder QR of an `m × p` (`m <= 4, p <= 2`) real matrix
 /// returning an explicit orthogonal `m × m` matrix `U` whose first `p` columns span `col(W)`.
-fn householder_qr_small_real<R: KernelReal>(mut w: [[R; 2]; 4], m: usize, p: usize) -> [[R; 4]; 4] {
+pub(crate) fn householder_qr_small_real<R: KernelReal>(
+    mut w: [[R; 2]; 4],
+    m: usize,
+    p: usize,
+) -> [[R; 4]; 4] {
     for c in 0..p {
         let mut col_max = R::ZERO;
         for row in w.iter().take(m) {

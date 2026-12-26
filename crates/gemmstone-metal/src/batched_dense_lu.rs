@@ -2980,22 +2980,43 @@ fn compute_dense_complex_residual(
         }
     }
 
-    for i in 0..n {
-        let bi = b[i];
+    for &bi in b {
         let bm = bi.norm();
         if bm > b_inf {
             b_inf = bm;
         }
+    }
 
-        let mut acc = ProductAccumulator::<Complex<f64>>::new();
-        acc.add_term(bi);
+    let safe_fast = a_inf.is_finite()
+        && x_inf.is_finite()
+        && b_inf.is_finite()
+        && a_inf <= 1e100
+        && x_inf <= 1e100
+        && b_inf <= 1e200
+        && (a_inf == 0.0 || a_inf >= 1e-100)
+        && (x_inf == 0.0 || x_inf >= 1e-100);
 
+    for i in 0..n {
+        let bi = b[i];
         let row = &a_row_major[i * n..(i + 1) * n];
-        for (aij, &xj) in row.iter().zip(x.iter()) {
-            acc.sub_product(*aij, xj);
-        }
 
-        let ri = acc.rounded();
+        let ri = if safe_fast {
+            let mut re = bi.re;
+            let mut im = bi.im;
+            for (aij, &xj) in row.iter().zip(x.iter()) {
+                re = (-aij.re).mul_add(xj.re, aij.im.mul_add(xj.im, re));
+                im = (-aij.re).mul_add(xj.im, (-aij.im).mul_add(xj.re, im));
+            }
+            Complex::new(re, im)
+        } else {
+            let mut acc = ProductAccumulator::<Complex<f64>>::new();
+            acc.add_term(bi);
+            for (aij, &xj) in row.iter().zip(x.iter()) {
+                acc.sub_product(*aij, xj);
+            }
+            acc.rounded()
+        };
+
         r_out[i] = ri;
 
         let rm = ri.norm();

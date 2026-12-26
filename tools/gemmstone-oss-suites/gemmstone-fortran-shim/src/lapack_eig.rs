@@ -1,9 +1,14 @@
 use std::ffi::c_char;
 use std::sync::atomic::Ordering;
 
-use gemmstone::dense::{HermitianEigen, Qz, Schur, Side, Svd, SvdJob};
+use gemmstone::dense::{
+    Cholesky, CholeskyOptions, ConjTrans, Diag, Eigen, GeneralizedEigen, GeneralizedHermitianEigen,
+    HermitianDiagPolicy, HermitianEigen, OpSide, Qz, QzOptions, Schur, Side, Svd, SvdJob, trsm,
+    trsm_scratch_req,
+};
+use gemmstone::kernels::{Accum, Conj, gemm_conj, gemm_scratch_req};
 use gemmstone::{
-    Arithmetic, Complex, Float, KernelReal, KernelScalar, Magnitude, MemBuffer, MemStack, One,
+    Complex, Float, KernelReal, KernelScalar, Mat, MemBuffer, MemStack, One, SolveError,
 };
 
 use crate::{
@@ -14,198 +19,6 @@ type RealSelect2<R> = unsafe extern "C" fn(*const R, *const R) -> i32;
 type ComplexSelect1<R> = unsafe extern "C" fn(*const Complex<R>) -> i32;
 type RealSelect3<R> = unsafe extern "C" fn(*const R, *const R, *const R) -> i32;
 type ComplexSelect2<R> = unsafe extern "C" fn(*const Complex<R>, *const Complex<R>) -> i32;
-
-unsafe extern "C" {
-    fn strsen_(
-        job: *const c_char,
-        compq: *const c_char,
-        select: *const i32,
-        n: *const i32,
-        t: *mut f32,
-        ldt: *const i32,
-        q: *mut f32,
-        ldq: *const i32,
-        wr: *mut f32,
-        wi: *mut f32,
-        m: *mut i32,
-        s: *mut f32,
-        sep: *mut f32,
-        work: *mut f32,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-        lj: usize,
-        lc: usize,
-    );
-    fn dtrsen_(
-        job: *const c_char,
-        compq: *const c_char,
-        select: *const i32,
-        n: *const i32,
-        t: *mut f64,
-        ldt: *const i32,
-        q: *mut f64,
-        ldq: *const i32,
-        wr: *mut f64,
-        wi: *mut f64,
-        m: *mut i32,
-        s: *mut f64,
-        sep: *mut f64,
-        work: *mut f64,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-        lj: usize,
-        lc: usize,
-    );
-    fn ctrsen_(
-        job: *const c_char,
-        compq: *const c_char,
-        select: *const i32,
-        n: *const i32,
-        t: *mut Complex<f32>,
-        ldt: *const i32,
-        q: *mut Complex<f32>,
-        ldq: *const i32,
-        w: *mut Complex<f32>,
-        m: *mut i32,
-        s: *mut f32,
-        sep: *mut f32,
-        work: *mut Complex<f32>,
-        lwork: *const i32,
-        info: *mut i32,
-        lj: usize,
-        lc: usize,
-    );
-    fn ztrsen_(
-        job: *const c_char,
-        compq: *const c_char,
-        select: *const i32,
-        n: *const i32,
-        t: *mut Complex<f64>,
-        ldt: *const i32,
-        q: *mut Complex<f64>,
-        ldq: *const i32,
-        w: *mut Complex<f64>,
-        m: *mut i32,
-        s: *mut f64,
-        sep: *mut f64,
-        work: *mut Complex<f64>,
-        lwork: *const i32,
-        info: *mut i32,
-        lj: usize,
-        lc: usize,
-    );
-
-    fn stgsen_(
-        ijob: *const i32,
-        wantq: *const i32,
-        wantz: *const i32,
-        select: *const i32,
-        n: *const i32,
-        a: *mut f32,
-        lda: *const i32,
-        b: *mut f32,
-        ldb: *const i32,
-        alphar: *mut f32,
-        alphai: *mut f32,
-        beta: *mut f32,
-        q: *mut f32,
-        ldq: *const i32,
-        z: *mut f32,
-        ldz: *const i32,
-        m: *mut i32,
-        pl: *mut f32,
-        pr: *mut f32,
-        dif: *mut f32,
-        work: *mut f32,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-    fn dtgsen_(
-        ijob: *const i32,
-        wantq: *const i32,
-        wantz: *const i32,
-        select: *const i32,
-        n: *const i32,
-        a: *mut f64,
-        lda: *const i32,
-        b: *mut f64,
-        ldb: *const i32,
-        alphar: *mut f64,
-        alphai: *mut f64,
-        beta: *mut f64,
-        q: *mut f64,
-        ldq: *const i32,
-        z: *mut f64,
-        ldz: *const i32,
-        m: *mut i32,
-        pl: *mut f64,
-        pr: *mut f64,
-        dif: *mut f64,
-        work: *mut f64,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-    fn ctgsen_(
-        ijob: *const i32,
-        wantq: *const i32,
-        wantz: *const i32,
-        select: *const i32,
-        n: *const i32,
-        a: *mut Complex<f32>,
-        lda: *const i32,
-        b: *mut Complex<f32>,
-        ldb: *const i32,
-        alpha: *mut Complex<f32>,
-        beta: *mut Complex<f32>,
-        q: *mut Complex<f32>,
-        ldq: *const i32,
-        z: *mut Complex<f32>,
-        ldz: *const i32,
-        m: *mut i32,
-        pl: *mut f32,
-        pr: *mut f32,
-        dif: *mut f32,
-        work: *mut Complex<f32>,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-    fn ztgsen_(
-        ijob: *const i32,
-        wantq: *const i32,
-        wantz: *const i32,
-        select: *const i32,
-        n: *const i32,
-        a: *mut Complex<f64>,
-        lda: *const i32,
-        b: *mut Complex<f64>,
-        ldb: *const i32,
-        alpha: *mut Complex<f64>,
-        beta: *mut Complex<f64>,
-        q: *mut Complex<f64>,
-        ldq: *const i32,
-        z: *mut Complex<f64>,
-        ldz: *const i32,
-        m: *mut i32,
-        pl: *mut f64,
-        pr: *mut f64,
-        dif: *mut f64,
-        work: *mut Complex<f64>,
-        lwork: *const i32,
-        iwork: *mut i32,
-        liwork: *const i32,
-        info: *mut i32,
-    );
-}
 
 // ---------- xSYEV / xHEEV ----------
 #[allow(clippy::too_many_arguments)]
@@ -481,520 +294,9 @@ unsafe fn gesvd_impl<T: KernelScalar>(
     }
 }
 
-/// Exact power-of-two scale near `norm` when `norm` is extreme, else `1.0`.
-#[inline]
-fn pow2_scale_for_reorder<R: KernelReal>(norm: R) -> R {
-    let x = norm.to_f64();
-    if !x.is_finite() || x <= 0.0 {
-        return R::ONE;
-    }
-    let lo = if std::mem::size_of::<R>() <= 4 {
-        1e-10
-    } else {
-        1e-100
-    };
-    let hi = if std::mem::size_of::<R>() <= 4 {
-        1e10
-    } else {
-        1e100
-    };
-    if x >= lo && x <= hi {
-        return R::ONE;
-    }
-    let bits = x.to_bits();
-    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
-    let max_exp = if std::mem::size_of::<R>() <= 4 {
-        120
-    } else {
-        990
-    };
-    let clamped = exp.clamp(-max_exp, max_exp);
-    R::from_f64(f64::from_bits(((clamped + 1023) as u64) << 52))
-}
-
-// ---------- xGEES (Float & Complex) ----------
-trait RealTrsen: KernelReal {
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut Self,
-        ldt: i32,
-        q: *mut Self,
-        ldq: i32,
-        wr: *mut Self,
-        wi: *mut Self,
-        m: *mut i32,
-    ) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut Self,
-        lda: i32,
-        b: *mut Self,
-        ldb: i32,
-        ar: *mut Self,
-        ai: *mut Self,
-        beta: *mut Self,
-        q: *mut Self,
-        ldq: i32,
-        z: *mut Self,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32;
-}
-
-impl RealTrsen for f32 {
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut f32,
-        ldt: i32,
-        q: *mut f32,
-        ldq: i32,
-        wr: *mut f32,
-        wi: *mut f32,
-        m: *mut i32,
-    ) -> i32 {
-        let job = b'N' as c_char;
-        let mut s = 0.0f32;
-        let mut sep = 0.0f32;
-        let lwork = n.max(1);
-        let mut work = vec![0.0f32; lwork as usize];
-        let mut iwork = [0i32; 1];
-        let liwork = 1i32;
-        let mut info = 0;
-        unsafe {
-            strsen_(
-                &job,
-                &compq,
-                select,
-                &n,
-                t,
-                &ldt,
-                q,
-                &ldq,
-                wr,
-                wi,
-                m,
-                &mut s,
-                &mut sep,
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-                1,
-                1,
-            )
-        };
-        info
-    }
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut f32,
-        lda: i32,
-        b: *mut f32,
-        ldb: i32,
-        ar: *mut f32,
-        ai: *mut f32,
-        beta: *mut f32,
-        q: *mut f32,
-        ldq: i32,
-        z: *mut f32,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32 {
-        let ijob = 0i32;
-        let mut pl = 0.0f32;
-        let mut pr = 0.0f32;
-        let mut dif = [0.0f32; 2];
-        let lwork = (4 * n + 16).max(1);
-        let mut work = vec![0.0f32; lwork as usize];
-        let liwork = (n + 6).max(1);
-        let mut iwork = vec![0i32; liwork as usize];
-        let mut info = 0;
-        unsafe {
-            stgsen_(
-                &ijob,
-                &wantq,
-                &wantz,
-                select,
-                &n,
-                a,
-                &lda,
-                b,
-                &ldb,
-                ar,
-                ai,
-                beta,
-                q,
-                &ldq,
-                z,
-                &ldz,
-                m,
-                &mut pl,
-                &mut pr,
-                dif.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-            )
-        };
-        info
-    }
-}
-
-impl RealTrsen for f64 {
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut f64,
-        ldt: i32,
-        q: *mut f64,
-        ldq: i32,
-        wr: *mut f64,
-        wi: *mut f64,
-        m: *mut i32,
-    ) -> i32 {
-        let job = b'N' as c_char;
-        let mut s = 0.0f64;
-        let mut sep = 0.0f64;
-        let lwork = n.max(1);
-        let mut work = vec![0.0f64; lwork as usize];
-        let mut iwork = [0i32; 1];
-        let liwork = 1i32;
-        let mut info = 0;
-        unsafe {
-            dtrsen_(
-                &job,
-                &compq,
-                select,
-                &n,
-                t,
-                &ldt,
-                q,
-                &ldq,
-                wr,
-                wi,
-                m,
-                &mut s,
-                &mut sep,
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-                1,
-                1,
-            )
-        };
-        info
-    }
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut f64,
-        lda: i32,
-        b: *mut f64,
-        ldb: i32,
-        ar: *mut f64,
-        ai: *mut f64,
-        beta: *mut f64,
-        q: *mut f64,
-        ldq: i32,
-        z: *mut f64,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32 {
-        let ijob = 0i32;
-        let mut pl = 0.0f64;
-        let mut pr = 0.0f64;
-        let mut dif = [0.0f64; 2];
-        let lwork = (4 * n + 16).max(1);
-        let mut work = vec![0.0f64; lwork as usize];
-        let liwork = (n + 6).max(1);
-        let mut iwork = vec![0i32; liwork as usize];
-        let mut info = 0;
-        unsafe {
-            dtgsen_(
-                &ijob,
-                &wantq,
-                &wantz,
-                select,
-                &n,
-                a,
-                &lda,
-                b,
-                &ldb,
-                ar,
-                ai,
-                beta,
-                q,
-                &ldq,
-                z,
-                &ldz,
-                m,
-                &mut pl,
-                &mut pr,
-                dif.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-            )
-        };
-        info
-    }
-}
-
-trait ComplexTrsen: KernelReal {
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut Complex<Self>,
-        ldt: i32,
-        q: *mut Complex<Self>,
-        ldq: i32,
-        w: *mut Complex<Self>,
-        m: *mut i32,
-    ) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut Complex<Self>,
-        lda: i32,
-        b: *mut Complex<Self>,
-        ldb: i32,
-        alpha: *mut Complex<Self>,
-        beta: *mut Complex<Self>,
-        q: *mut Complex<Self>,
-        ldq: i32,
-        z: *mut Complex<Self>,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32;
-}
-
-impl ComplexTrsen for f32 {
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut Complex<f32>,
-        ldt: i32,
-        q: *mut Complex<f32>,
-        ldq: i32,
-        w: *mut Complex<f32>,
-        m: *mut i32,
-    ) -> i32 {
-        let job = b'N' as c_char;
-        let mut s = 0.0f32;
-        let mut sep = 0.0f32;
-        let lwork = n.max(1);
-        let mut work = vec![Complex::ZERO; lwork as usize];
-        let mut info = 0;
-        unsafe {
-            ctrsen_(
-                &job,
-                &compq,
-                select,
-                &n,
-                t,
-                &ldt,
-                q,
-                &ldq,
-                w,
-                m,
-                &mut s,
-                &mut sep,
-                work.as_mut_ptr(),
-                &lwork,
-                &mut info,
-                1,
-                1,
-            )
-        };
-        info
-    }
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut Complex<f32>,
-        lda: i32,
-        b: *mut Complex<f32>,
-        ldb: i32,
-        alpha: *mut Complex<f32>,
-        beta: *mut Complex<f32>,
-        q: *mut Complex<f32>,
-        ldq: i32,
-        z: *mut Complex<f32>,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32 {
-        let ijob = 0i32;
-        let mut pl = 0.0f32;
-        let mut pr = 0.0f32;
-        let mut dif = [0.0f32; 2];
-        let lwork = (2 * n + 16).max(1);
-        let mut work = vec![Complex::ZERO; lwork as usize];
-        let liwork = (n + 6).max(1);
-        let mut iwork = vec![0i32; liwork as usize];
-        let mut info = 0;
-        unsafe {
-            ctgsen_(
-                &ijob,
-                &wantq,
-                &wantz,
-                select,
-                &n,
-                a,
-                &lda,
-                b,
-                &ldb,
-                alpha,
-                beta,
-                q,
-                &ldq,
-                z,
-                &ldz,
-                m,
-                &mut pl,
-                &mut pr,
-                dif.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-            )
-        };
-        info
-    }
-}
-
-impl ComplexTrsen for f64 {
-    unsafe fn call_trsen(
-        compq: c_char,
-        select: *const i32,
-        n: i32,
-        t: *mut Complex<f64>,
-        ldt: i32,
-        q: *mut Complex<f64>,
-        ldq: i32,
-        w: *mut Complex<f64>,
-        m: *mut i32,
-    ) -> i32 {
-        let job = b'N' as c_char;
-        let mut s = 0.0f64;
-        let mut sep = 0.0f64;
-        let lwork = n.max(1);
-        let mut work = vec![Complex::ZERO; lwork as usize];
-        let mut info = 0;
-        unsafe {
-            ztrsen_(
-                &job,
-                &compq,
-                select,
-                &n,
-                t,
-                &ldt,
-                q,
-                &ldq,
-                w,
-                m,
-                &mut s,
-                &mut sep,
-                work.as_mut_ptr(),
-                &lwork,
-                &mut info,
-                1,
-                1,
-            )
-        };
-        info
-    }
-    unsafe fn call_tgsen(
-        wantq: i32,
-        wantz: i32,
-        select: *const i32,
-        n: i32,
-        a: *mut Complex<f64>,
-        lda: i32,
-        b: *mut Complex<f64>,
-        ldb: i32,
-        alpha: *mut Complex<f64>,
-        beta: *mut Complex<f64>,
-        q: *mut Complex<f64>,
-        ldq: i32,
-        z: *mut Complex<f64>,
-        ldz: i32,
-        m: *mut i32,
-    ) -> i32 {
-        let ijob = 0i32;
-        let mut pl = 0.0f64;
-        let mut pr = 0.0f64;
-        let mut dif = [0.0f64; 2];
-        let lwork = (2 * n + 16).max(1);
-        let mut work = vec![Complex::ZERO; lwork as usize];
-        let liwork = (n + 6).max(1);
-        let mut iwork = vec![0i32; liwork as usize];
-        let mut info = 0;
-        unsafe {
-            ztgsen_(
-                &ijob,
-                &wantq,
-                &wantz,
-                select,
-                &n,
-                a,
-                &lda,
-                b,
-                &ldb,
-                alpha,
-                beta,
-                q,
-                &ldq,
-                z,
-                &ldz,
-                m,
-                &mut pl,
-                &mut pr,
-                dif.as_mut_ptr(),
-                work.as_mut_ptr(),
-                &lwork,
-                iwork.as_mut_ptr(),
-                &liwork,
-                &mut info,
-            )
-        };
-        info
-    }
-}
-
+// ---------- xGEES (Real & Complex Schur with native Schur::reorder) ----------
 #[allow(clippy::too_many_arguments)]
-unsafe fn gees_real_impl<R: RealTrsen>(
+unsafe fn gees_real_impl<R: KernelReal>(
     name: &[u8],
     jobvs_ptr: *const c_char,
     sort_ptr: *const c_char,
@@ -1057,8 +359,19 @@ unsafe fn gees_real_impl<R: RealTrsen>(
     });
     match res {
         Ok(schur) => {
+            let (final_schur, reorder_failed) = if srt == b'S' {
+                COUNTERS.gees_reorder_ours.fetch_add(1, Ordering::Relaxed);
+                let _ = bwork_ptr;
+                match schur.reorder(|eig| unsafe { select(&eig.re, &eig.im) } != 0) {
+                    Ok((reordered, _m)) => (reordered, false),
+                    Err(_) => (schur, true),
+                }
+            } else {
+                (schur, false)
+            };
+
             let mut a_mut = unsafe { col_major_view_mut(a_ptr, nu, nu, lda as usize) };
-            let t = schur.t();
+            let t = final_schur.t();
             for j in 0..nu {
                 for i in 0..nu {
                     a_mut[(i, j)] = t[(i, j)];
@@ -1066,71 +379,28 @@ unsafe fn gees_real_impl<R: RealTrsen>(
             }
             if jvs == b'V' {
                 let mut vs_mut = unsafe { col_major_view_mut(vs_ptr, nu, nu, ldvs as usize) };
-                let q = schur.q();
+                let q = final_schur.q();
                 for j in 0..nu {
                     for i in 0..nu {
                         vs_mut[(i, j)] = q[(i, j)];
                     }
                 }
             }
-            let eigs = schur.eigenvalues();
+            let eigs = final_schur.eigenvalues();
             let wr = unsafe { std::slice::from_raw_parts_mut(wr_ptr, nu) };
             let wi = unsafe { std::slice::from_raw_parts_mut(wi_ptr, nu) };
             for i in 0..nu {
                 wr[i] = eigs[i].re;
                 wi[i] = eigs[i].im;
             }
+
             if srt == b'S' {
-                let bwork = unsafe { std::slice::from_raw_parts_mut(bwork_ptr, nu) };
-                for i in 0..nu {
-                    bwork[i] = unsafe { select(&wr[i], &wi[i]) };
-                }
-                // Match LAPACK xGEES: normalize `T` to O(1) before calling Reference xTRSEN
-                // so xTREXC/xLASY2 do not underflow/overflow on extreme-scaled Schur forms.
-                let mut t_max = R::ZERO;
-                for j in 0..nu {
-                    for i in 0..nu {
-                        let v = a_mut[(i, j)].abs();
-                        if v > t_max {
-                            t_max = v;
-                        }
-                    }
-                }
-                let t_scale = pow2_scale_for_reorder(t_max);
-                if t_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, t_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] *= inv;
-                        }
-                    }
-                }
-                let mut m_out = 0i32;
-                let compq = if jvs == b'V' { b'V' } else { b'N' } as c_char;
-                let rinfo = unsafe {
-                    R::call_trsen(
-                        compq, bwork_ptr, n, a_ptr, lda, vs_ptr, ldvs, wr_ptr, wi_ptr, &mut m_out,
-                    )
-                };
-                if t_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] *= t_scale;
-                        }
-                    }
-                    for i in 0..nu {
-                        wr[i] *= t_scale;
-                        wi[i] *= t_scale;
-                    }
-                }
-                let mut final_info = if rinfo != 0 { n + 1 } else { 0 };
-                let mut sdim = m_out;
+                let mut final_info = if reorder_failed { n + 1 } else { 0 };
+                let mut sdim = 0i32;
                 if final_info == 0 {
-                    // Match LAPACK xGEES: verify reordering and recompute SDIM after xTRSEN.
                     let mut lastsl = true;
                     let mut lst2sl = true;
                     let mut ip = 0i32;
-                    sdim = 0;
                     for i in 0..nu {
                         let mut cursl = unsafe { select(&wr[i], &wi[i]) } != 0;
                         if wi[i] == R::ZERO {
@@ -1177,7 +447,7 @@ unsafe fn gees_real_impl<R: RealTrsen>(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn gees_complex_impl<R: ComplexTrsen>(
+unsafe fn gees_complex_impl<R: KernelReal>(
     name: &[u8],
     jobvs_ptr: *const c_char,
     sort_ptr: *const c_char,
@@ -1244,8 +514,19 @@ unsafe fn gees_complex_impl<R: ComplexTrsen>(
     });
     match res {
         Ok(schur) => {
+            let (final_schur, reorder_failed) = if srt == b'S' {
+                COUNTERS.gees_reorder_ours.fetch_add(1, Ordering::Relaxed);
+                let _ = bwork_ptr;
+                match schur.reorder(|eig| unsafe { select(&eig) } != 0) {
+                    Ok((reordered, _m)) => (reordered, false),
+                    Err(_) => (schur, true),
+                }
+            } else {
+                (schur, false)
+            };
+
             let mut a_mut = unsafe { col_major_view_mut(a_ptr, nu, nu, lda as usize) };
-            let t = schur.t();
+            let t = final_schur.t();
             for j in 0..nu {
                 for i in 0..nu {
                     a_mut[(i, j)] = t[(i, j)];
@@ -1253,61 +534,22 @@ unsafe fn gees_complex_impl<R: ComplexTrsen>(
             }
             if jvs == b'V' {
                 let mut vs_mut = unsafe { col_major_view_mut(vs_ptr, nu, nu, ldvs as usize) };
-                let q = schur.q();
+                let q = final_schur.q();
                 for j in 0..nu {
                     for i in 0..nu {
                         vs_mut[(i, j)] = q[(i, j)];
                     }
                 }
             }
-            let eigs = schur.eigenvalues();
+            let eigs = final_schur.eigenvalues();
             let w = unsafe { std::slice::from_raw_parts_mut(w_ptr, nu) };
             w.copy_from_slice(&eigs);
+
             if srt == b'S' {
-                let bwork = unsafe { std::slice::from_raw_parts_mut(bwork_ptr, nu) };
-                for i in 0..nu {
-                    bwork[i] = unsafe { select(&w[i]) };
-                }
-                let mut t_max = R::ZERO;
-                for j in 0..nu {
-                    for i in 0..nu {
-                        let v = a_mut[(i, j)].abs();
-                        if v > t_max {
-                            t_max = v;
-                        }
-                    }
-                }
-                let t_scale = pow2_scale_for_reorder(t_max);
-                if t_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, t_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] = a_mut[(i, j)].scale(inv);
-                        }
-                    }
-                }
-                let mut m_out = 0i32;
-                let compq = if jvs == b'V' { b'V' } else { b'N' } as c_char;
-                let rinfo = unsafe {
-                    R::call_trsen(
-                        compq, bwork_ptr, n, a_ptr, lda, vs_ptr, ldvs, w_ptr, &mut m_out,
-                    )
-                };
-                if t_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] = a_mut[(i, j)].scale(t_scale);
-                        }
-                    }
-                    for wi in w.iter_mut() {
-                        *wi = wi.scale(t_scale);
-                    }
-                }
-                let mut final_info = if rinfo != 0 { n + 1 } else { 0 };
-                let mut sdim = m_out;
+                let mut final_info = if reorder_failed { n + 1 } else { 0 };
+                let mut sdim = 0i32;
                 if final_info == 0 {
                     let mut lastsl = true;
-                    sdim = 0;
                     for wi in w.iter() {
                         let cursl = unsafe { select(wi) } != 0;
                         if cursl {
@@ -1337,9 +579,9 @@ unsafe fn gees_complex_impl<R: ComplexTrsen>(
     }
 }
 
-// ---------- xGGES (Float & Complex QZ) ----------
+// ---------- xGGES (Real & Complex QZ with native GeneralizedSchur::reorder) ----------
 #[allow(clippy::too_many_arguments)]
-unsafe fn gges_real_impl<R: RealTrsen>(
+unsafe fn gges_real_impl<R: KernelReal>(
     name: &[u8],
     jobvsl_ptr: *const c_char,
     jobvsr_ptr: *const c_char,
@@ -1373,7 +615,7 @@ unsafe fn gges_real_impl<R: RealTrsen>(
     let ldvsr = unsafe { *ldvsr_ptr };
     let lwork = unsafe { *lwork_ptr };
     let lquery = lwork == -1;
-    let min_lwork = if n == 0 { 1 } else { (8 * n + 16).max(1) };
+    let min_lwork = if n == 0 { 1 } else { (8 * n).max(6 * n + 16) };
 
     let mut info = 0;
     if !matches!(jvsl, b'N' | b'V') {
@@ -1419,10 +661,22 @@ unsafe fn gges_real_impl<R: RealTrsen>(
     });
     match res {
         Ok(qz) => {
+            let (final_qz, reorder_failed) = if srt == b'S' {
+                COUNTERS.gges_reorder_ours.fetch_add(1, Ordering::Relaxed);
+                let _ = bwork_ptr;
+                match qz.reorder(|alpha, beta| unsafe { selctg(&alpha.re, &alpha.im, &beta) } != 0)
+                {
+                    Ok((reordered, _m)) => (reordered, false),
+                    Err(_) => (qz, true),
+                }
+            } else {
+                (qz, false)
+            };
+
             let mut a_mut = unsafe { col_major_view_mut(a_ptr, nu, nu, lda as usize) };
             let mut b_mut = unsafe { col_major_view_mut(b_ptr, nu, nu, ldb as usize) };
-            let s = qz.s();
-            let t = qz.t();
+            let s = final_qz.s();
+            let t = final_qz.t();
             for j in 0..nu {
                 for i in 0..nu {
                     a_mut[(i, j)] = s[(i, j)];
@@ -1431,7 +685,7 @@ unsafe fn gges_real_impl<R: RealTrsen>(
             }
             if jvsl == b'V' {
                 let mut vsl = unsafe { col_major_view_mut(vsl_ptr, nu, nu, ldvsl as usize) };
-                let q = qz.q();
+                let q = final_qz.q();
                 for j in 0..nu {
                     for i in 0..nu {
                         vsl[(i, j)] = q[(i, j)];
@@ -1440,14 +694,14 @@ unsafe fn gges_real_impl<R: RealTrsen>(
             }
             if jvsr == b'V' {
                 let mut vsr = unsafe { col_major_view_mut(vsr_ptr, nu, nu, ldvsr as usize) };
-                let z = qz.z();
+                let z = final_qz.z();
                 for j in 0..nu {
                     for i in 0..nu {
                         vsr[(i, j)] = z[(i, j)];
                     }
                 }
             }
-            let eigs = qz.eigenvalues();
+            let eigs = final_qz.eigenvalues();
             let ar = unsafe { std::slice::from_raw_parts_mut(alphar_ptr, nu) };
             let ai = unsafe { std::slice::from_raw_parts_mut(alphai_ptr, nu) };
             let bt = unsafe { std::slice::from_raw_parts_mut(beta_ptr, nu) };
@@ -1456,94 +710,9 @@ unsafe fn gges_real_impl<R: RealTrsen>(
                 ai[i] = eigs[i].0.im;
                 bt[i] = eigs[i].1;
             }
+
             if srt == b'S' {
-                let bwork = unsafe { std::slice::from_raw_parts_mut(bwork_ptr, nu) };
-                for i in 0..nu {
-                    bwork[i] = unsafe { selctg(&ar[i], &ai[i], &bt[i]) };
-                }
-                // Match LAPACK xGGES: normalize `(S, T)` to O(1) before calling Reference xTGSEN
-                // so xTGEX2 does not underflow/overflow on extreme-scaled pencils.
-                let mut s_max = R::ZERO;
-                let mut t_max = R::ZERO;
-                for j in 0..nu {
-                    for i in 0..nu {
-                        let vs = a_mut[(i, j)].abs();
-                        if vs > s_max {
-                            s_max = vs;
-                        }
-                        let vt = b_mut[(i, j)].abs();
-                        if vt > t_max {
-                            t_max = vt;
-                        }
-                    }
-                }
-                let s_scale = pow2_scale_for_reorder(s_max);
-                let t_scale = pow2_scale_for_reorder(t_max);
-                if s_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, s_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] *= inv;
-                        }
-                    }
-                }
-                if t_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, t_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            b_mut[(i, j)] *= inv;
-                        }
-                    }
-                }
-                let wantq = if jvsl == b'V' { 1 } else { 0 };
-                let wantz = if jvsr == b'V' { 1 } else { 0 };
-                let mut m_out = 0i32;
-                let rinfo = unsafe {
-                    R::call_tgsen(
-                        wantq, wantz, bwork_ptr, n, a_ptr, lda, b_ptr, ldb, alphar_ptr, alphai_ptr,
-                        beta_ptr, vsl_ptr, ldvsl, vsr_ptr, ldvsr, &mut m_out,
-                    )
-                };
-                if s_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] *= s_scale;
-                        }
-                    }
-                    for i in 0..nu {
-                        ar[i] *= s_scale;
-                        ai[i] *= s_scale;
-                    }
-                }
-                if t_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            b_mut[(i, j)] *= t_scale;
-                        }
-                    }
-                    for b in bt.iter_mut().take(nu) {
-                        *b *= t_scale;
-                    }
-                }
-                if std::env::var("GEMMSTONE_DEBUG_QZ").as_deref() == Ok("1") && nu == 2 {
-                    eprintln!(
-                        "[DEBUG_QZ n=2] bwork={:?} m_out={m_out} rinfo={rinfo} ar={:?} ai={:?} bt={:?} S=[[{:?},{:?}],[{:?},{:?}]] T=[[{:?},{:?}],[{:?},{:?}]]",
-                        bwork,
-                        ar,
-                        ai,
-                        bt,
-                        a_mut[(0, 0)],
-                        a_mut[(0, 1)],
-                        a_mut[(1, 0)],
-                        a_mut[(1, 1)],
-                        b_mut[(0, 0)],
-                        b_mut[(0, 1)],
-                        b_mut[(1, 0)],
-                        b_mut[(1, 1)]
-                    );
-                }
-                let mut final_info = if rinfo != 0 { n + 3 } else { 0 };
-                // Match LAPACK xGGES: recompute SDIM and detect post-reorder mismatches.
+                let mut final_info = if reorder_failed { n + 3 } else { 0 };
                 let mut lastsl = true;
                 let mut lst2sl = true;
                 let mut ip = 0i32;
@@ -1593,7 +762,7 @@ unsafe fn gges_real_impl<R: RealTrsen>(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn gges_complex_impl<R: ComplexTrsen>(
+unsafe fn gges_complex_impl<R: KernelReal>(
     name: &[u8],
     jobvsl_ptr: *const c_char,
     jobvsr_ptr: *const c_char,
@@ -1677,10 +846,24 @@ unsafe fn gges_complex_impl<R: ComplexTrsen>(
     });
     match res {
         Ok(qz) => {
+            let (final_qz, reorder_failed) = if srt == b'S' {
+                COUNTERS.gges_reorder_ours.fetch_add(1, Ordering::Relaxed);
+                let _ = bwork_ptr;
+                match qz.reorder(|alpha, beta| {
+                    let bc = Complex::new(beta, R::ZERO);
+                    unsafe { selctg(&alpha, &bc) != 0 }
+                }) {
+                    Ok((reordered, _m)) => (reordered, false),
+                    Err(_) => (qz, true),
+                }
+            } else {
+                (qz, false)
+            };
+
             let mut a_mut = unsafe { col_major_view_mut(a_ptr, nu, nu, lda as usize) };
             let mut b_mut = unsafe { col_major_view_mut(b_ptr, nu, nu, ldb as usize) };
-            let s = qz.s();
-            let t = qz.t();
+            let s = final_qz.s();
+            let t = final_qz.t();
             for j in 0..nu {
                 for i in 0..nu {
                     a_mut[(i, j)] = s[(i, j)];
@@ -1689,7 +872,7 @@ unsafe fn gges_complex_impl<R: ComplexTrsen>(
             }
             if jvsl == b'V' {
                 let mut vsl = unsafe { col_major_view_mut(vsl_ptr, nu, nu, ldvsl as usize) };
-                let q = qz.q();
+                let q = final_qz.q();
                 for j in 0..nu {
                     for i in 0..nu {
                         vsl[(i, j)] = q[(i, j)];
@@ -1698,87 +881,23 @@ unsafe fn gges_complex_impl<R: ComplexTrsen>(
             }
             if jvsr == b'V' {
                 let mut vsr = unsafe { col_major_view_mut(vsr_ptr, nu, nu, ldvsr as usize) };
-                let z = qz.z();
+                let z = final_qz.z();
                 for j in 0..nu {
                     for i in 0..nu {
                         vsr[(i, j)] = z[(i, j)];
                     }
                 }
             }
-            let eigs = qz.eigenvalues();
+            let eigs = final_qz.eigenvalues();
             let al = unsafe { std::slice::from_raw_parts_mut(alpha_ptr, nu) };
             let bt = unsafe { std::slice::from_raw_parts_mut(beta_ptr, nu) };
             for i in 0..nu {
                 al[i] = eigs[i].0;
                 bt[i] = Complex::new(eigs[i].1, R::ZERO);
             }
+
             if srt == b'S' {
-                let bwork = unsafe { std::slice::from_raw_parts_mut(bwork_ptr, nu) };
-                for i in 0..nu {
-                    bwork[i] = unsafe { selctg(&al[i], &bt[i]) };
-                }
-                let mut s_max = R::ZERO;
-                let mut t_max = R::ZERO;
-                for j in 0..nu {
-                    for i in 0..nu {
-                        let vs = a_mut[(i, j)].abs();
-                        if vs > s_max {
-                            s_max = vs;
-                        }
-                        let vt = b_mut[(i, j)].abs();
-                        if vt > t_max {
-                            t_max = vt;
-                        }
-                    }
-                }
-                let s_scale = pow2_scale_for_reorder(s_max);
-                let t_scale = pow2_scale_for_reorder(t_max);
-                if s_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, s_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] = a_mut[(i, j)].scale(inv);
-                        }
-                    }
-                }
-                if t_scale != R::ONE {
-                    let inv = KernelScalar::div_fast(R::ONE, t_scale);
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            b_mut[(i, j)] = b_mut[(i, j)].scale(inv);
-                        }
-                    }
-                }
-                let wantq = if jvsl == b'V' { 1 } else { 0 };
-                let wantz = if jvsr == b'V' { 1 } else { 0 };
-                let mut m_out = 0i32;
-                let rinfo = unsafe {
-                    R::call_tgsen(
-                        wantq, wantz, bwork_ptr, n, a_ptr, lda, b_ptr, ldb, alpha_ptr, beta_ptr,
-                        vsl_ptr, ldvsl, vsr_ptr, ldvsr, &mut m_out,
-                    )
-                };
-                if s_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            a_mut[(i, j)] = a_mut[(i, j)].scale(s_scale);
-                        }
-                    }
-                    for ai in al.iter_mut() {
-                        *ai = ai.scale(s_scale);
-                    }
-                }
-                if t_scale != R::ONE {
-                    for j in 0..nu {
-                        for i in 0..nu {
-                            b_mut[(i, j)] = b_mut[(i, j)].scale(t_scale);
-                        }
-                    }
-                    for bi in bt.iter_mut() {
-                        *bi = bi.scale(t_scale);
-                    }
-                }
-                let mut final_info = if rinfo != 0 { n + 3 } else { 0 };
+                let mut final_info = if reorder_failed { n + 3 } else { 0 };
                 let mut lastsl = true;
                 let mut sdim = 0i32;
                 for i in 0..nu {
@@ -1809,10 +928,1126 @@ unsafe fn gges_complex_impl<R: ComplexTrsen>(
     }
 }
 
+// ---------- xSYGV / xHEGV / xSYGVD / xHEGVD (GeneralizedHermitianEigen) ----------
+#[allow(clippy::too_many_arguments)]
+unsafe fn sygv_hegv_core<T: KernelScalar>(
+    is_complex: bool,
+    itype: i32,
+    wantz: bool,
+    side: Side,
+    n: usize,
+    a_ptr: *mut T,
+    lda: usize,
+    b_ptr: *mut T,
+    ldb: usize,
+    w_ptr: *mut T::Real,
+    info_ptr: *mut i32,
+) {
+    if is_complex {
+        COUNTERS.hegv_ours.fetch_add(1, Ordering::Relaxed);
+    } else {
+        COUNTERS.sygv_ours.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let a_in = unsafe { col_major_view(a_ptr as *const T, n, n, lda) };
+    let b_in = unsafe { col_major_view(b_ptr as *const T, n, n, ldb) };
+
+    // Copy full Hermitian `A` and `B` with real-projected diagonals (matching LAPACK contract).
+    let mut a_full = Mat::<T>::zeros(n, n);
+    let mut b_full = Mat::<T>::zeros(n, n);
+    match side {
+        Side::Lower => {
+            for j in 0..n {
+                a_full[(j, j)] = T::from_real(a_in[(j, j)].real());
+                b_full[(j, j)] = T::from_real(b_in[(j, j)].real());
+                for i in (j + 1)..n {
+                    a_full[(i, j)] = a_in[(i, j)];
+                    a_full[(j, i)] = a_in[(i, j)].conj();
+                    b_full[(i, j)] = b_in[(i, j)];
+                    b_full[(j, i)] = b_in[(i, j)].conj();
+                }
+            }
+        }
+        Side::Upper => {
+            for j in 0..n {
+                a_full[(j, j)] = T::from_real(a_in[(j, j)].real());
+                b_full[(j, j)] = T::from_real(b_in[(j, j)].real());
+                for i in 0..j {
+                    a_full[(i, j)] = a_in[(i, j)];
+                    a_full[(j, i)] = a_in[(i, j)].conj();
+                    b_full[(i, j)] = b_in[(i, j)];
+                    b_full[(j, i)] = b_in[(i, j)].conj();
+                }
+            }
+        }
+    }
+
+    // 1. Factor B = L * L^H (and also write requested U or L factor back to B on exit).
+    let mut l_mat = b_full.clone();
+    let chol_opts =
+        CholeskyOptions::default().hermitian_diag_policy(HermitianDiagPolicy::ProjectReal);
+    let chol_res = with_executor(|exec| {
+        let mut buf = MemBuffer::new(Cholesky::<T>::factor_scratch_req(n, exec));
+        Cholesky::factor_in_place_with(
+            l_mat.view_mut(),
+            Side::Lower,
+            chol_opts,
+            exec,
+            MemStack::new(&mut buf),
+        )
+    });
+    if let Err(err) = chol_res {
+        match err {
+            SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite { pivot }) => {
+                unsafe { *info_ptr = (n + pivot + 1) as i32 };
+            }
+            _ => {
+                unsafe { *info_ptr = (n + 1) as i32 };
+            }
+        }
+        return;
+    }
+
+    // Zero strict upper triangle of `l_mat` so `l_mat` is exact lower-triangular `L`.
+    for j in 0..n {
+        for i in 0..j {
+            l_mat[(i, j)] = T::ZERO;
+        }
+    }
+
+    // Write requested Cholesky triangle (`L` or `U = L^H`) into `B` (LAPACK exit contract).
+    let mut b_mut = unsafe { col_major_view_mut(b_ptr, n, n, ldb) };
+    match side {
+        Side::Lower => {
+            for j in 0..n {
+                for i in j..n {
+                    b_mut[(i, j)] = l_mat[(i, j)];
+                }
+            }
+        }
+        Side::Upper => {
+            // Note: B = U^H U for Side::Upper; factor `b_full` directly with Side::Upper so
+            // `B` holds the exact upper Cholesky factor U (not L^H, which differs when B != I).
+            let mut u_mat = b_full.clone();
+            let u_ok = with_executor(|exec| {
+                let mut buf = MemBuffer::new(Cholesky::<T>::factor_scratch_req(n, exec));
+                Cholesky::factor_in_place_with(
+                    u_mat.view_mut(),
+                    Side::Upper,
+                    chol_opts,
+                    exec,
+                    MemStack::new(&mut buf),
+                )
+            });
+            if let Err(SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite {
+                pivot,
+            })) = u_ok
+            {
+                unsafe { *info_ptr = (n + pivot + 1) as i32 };
+                return;
+            }
+            for j in 0..n {
+                for i in 0..=j {
+                    b_mut[(i, j)] = u_mat[(i, j)];
+                }
+            }
+        }
+    }
+
+    if itype == 1 {
+        let res = with_executor(|exec| {
+            let mut buf =
+                MemBuffer::new(GeneralizedHermitianEigen::<T>::compute_scratch_req(n, exec));
+            GeneralizedHermitianEigen::compute(
+                a_full.view(),
+                b_full.view(),
+                Side::Lower,
+                exec,
+                MemStack::new(&mut buf),
+            )
+        });
+        match res {
+            Ok(geig) => {
+                let w = unsafe { std::slice::from_raw_parts_mut(w_ptr, n) };
+                w.copy_from_slice(geig.eigenvalues());
+                if wantz {
+                    let mut a_mut = unsafe { col_major_view_mut(a_ptr, n, n, lda) };
+                    let v = geig.eigenvectors();
+                    for j in 0..n {
+                        for i in 0..n {
+                            a_mut[(i, j)] = v[(i, j)];
+                        }
+                    }
+                }
+                unsafe { *info_ptr = 0 };
+            }
+            Err(SolveError::Numeric(gemmstone::NumericError::NotPositiveDefinite { pivot })) => {
+                unsafe { *info_ptr = (n + pivot + 1) as i32 };
+            }
+            Err(e) => {
+                eprintln!("[BUG] GeneralizedHermitianEigen failed (n={n}): {e:?}");
+                unsafe { *info_ptr = 1 };
+            }
+        }
+        return;
+    }
+
+    // ITYPE = 2 (A B x = λ x, Z^H B Z = I) or ITYPE = 3 (B A x = λ x, Z^H B^-1 Z = I):
+    // Reduce to standard Hermitian eigenproblem C y = λ y where C = L^H A L.
+    let res: Result<(Vec<T::Real>, Mat<T>), SolveError> = with_executor(|exec| {
+        let req = gemm_scratch_req::<T>(n, n, n, exec)
+            .or(HermitianEigen::<T>::compute_scratch_req(n, exec))
+            .or(trsm_scratch_req::<T>(OpSide::Left, n, n, exec));
+        let mut buf = MemBuffer::new(req);
+
+        let mut tmp = Mat::<T>::zeros(n, n);
+        gemm_conj(
+            a_full.view(),
+            Conj::No,
+            l_mat.view(),
+            Conj::No,
+            tmp.view_mut(),
+            Accum::Replace,
+            T::ONE,
+            exec,
+            MemStack::new(&mut buf),
+        )?;
+
+        let mut c_mat = Mat::<T>::zeros(n, n);
+        gemm_conj(
+            l_mat.view().transpose(),
+            Conj::Yes,
+            tmp.view(),
+            Conj::No,
+            c_mat.view_mut(),
+            Accum::Replace,
+            T::ONE,
+            exec,
+            MemStack::new(&mut buf),
+        )?;
+
+        // Project exact Hermiticity on lower triangle.
+        for j in 0..n {
+            c_mat[(j, j)] = T::from_real(c_mat[(j, j)].real());
+            for i in (j + 1)..n {
+                let half = T::Real::from_f64(0.5);
+                let avg = (c_mat[(i, j)] + c_mat[(j, i)].conj()).scale(half);
+                c_mat[(i, j)] = avg;
+                c_mat[(j, i)] = avg.conj();
+            }
+        }
+
+        let eig =
+            HermitianEigen::compute(c_mat.view(), Side::Lower, exec, MemStack::new(&mut buf))?;
+        let evals = eig.eigenvalues().to_vec();
+
+        if !wantz {
+            return Ok((evals, Mat::zeros(0, 0)));
+        }
+
+        let mut z = Mat::<T>::zeros(n, n);
+        if itype == 2 {
+            // Solve L^H * Z = Y so Z^H B Z = Y^H Y = I.
+            z.view_mut().copy_from(eig.eigenvectors())?;
+            trsm(
+                OpSide::Left,
+                Side::Lower,
+                Diag::NonUnit,
+                ConjTrans::ConjTrans,
+                l_mat.view(),
+                z.view_mut(),
+                exec,
+                MemStack::new(&mut buf),
+            )?;
+        } else {
+            // ITYPE == 3: Z = L * Y so Z^H B^-1 Z = Y^H Y = I.
+            gemm_conj(
+                l_mat.view(),
+                Conj::No,
+                eig.eigenvectors(),
+                Conj::No,
+                z.view_mut(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+                MemStack::new(&mut buf),
+            )?;
+        }
+
+        Ok((evals, z))
+    });
+
+    match res {
+        Ok((evals, z)) => {
+            let w = unsafe { std::slice::from_raw_parts_mut(w_ptr, n) };
+            w.copy_from_slice(&evals);
+            if wantz {
+                let mut a_mut = unsafe { col_major_view_mut(a_ptr, n, n, lda) };
+                for j in 0..n {
+                    for i in 0..n {
+                        a_mut[(i, j)] = z[(i, j)];
+                    }
+                }
+            }
+            unsafe { *info_ptr = 0 };
+        }
+        Err(e) => {
+            eprintln!("[BUG] xSYGV/xHEGV itype={itype} failed (n={n}): {e:?}");
+            unsafe { *info_ptr = 1 };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn sygv_hegv_impl<T: KernelScalar>(
+    name: &[u8],
+    is_complex: bool,
+    itype_ptr: *const i32,
+    jobz_ptr: *const c_char,
+    uplo_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut T,
+    lda_ptr: *const i32,
+    b_ptr: *mut T,
+    ldb_ptr: *const i32,
+    w_ptr: *mut T::Real,
+    work_ptr: *mut T,
+    lwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) {
+    let itype = unsafe { *itype_ptr };
+    let jz = upper_ascii(jobz_ptr);
+    let up = upper_ascii(uplo_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldb = unsafe { *ldb_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lquery = lwork == -1;
+    let lwmin = if is_complex {
+        (2 * n - 1).max(1)
+    } else {
+        (3 * n - 1).max(1)
+    };
+
+    let mut info = 0;
+    if !(1..=3).contains(&itype) {
+        info = -1;
+    } else if !matches!(jz, b'N' | b'V') {
+        info = -2;
+    } else if !matches!(up, b'U' | b'L') {
+        info = -3;
+    } else if n < 0 {
+        info = -4;
+    } else if lda < n.max(1) {
+        info = -6;
+    } else if ldb < n.max(1) {
+        info = -8;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr =
+                T::from_real(T::Real::from_usize((lwmin as usize) * 4).unwrap_or(T::Real::ONE));
+        }
+        if lwork < lwmin && !lquery {
+            info = -11;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    let side = if up == b'U' { Side::Upper } else { Side::Lower };
+    unsafe {
+        sygv_hegv_core(
+            is_complex,
+            itype,
+            jz == b'V',
+            side,
+            n as usize,
+            a_ptr,
+            lda as usize,
+            b_ptr,
+            ldb as usize,
+            w_ptr,
+            info_ptr,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn sygvd_real_impl<R: KernelReal>(
+    name: &[u8],
+    itype_ptr: *const i32,
+    jobz_ptr: *const c_char,
+    uplo_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut R,
+    lda_ptr: *const i32,
+    b_ptr: *mut R,
+    ldb_ptr: *const i32,
+    w_ptr: *mut R,
+    work_ptr: *mut R,
+    lwork_ptr: *const i32,
+    iwork_ptr: *mut i32,
+    liwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) {
+    let itype = unsafe { *itype_ptr };
+    let jz = upper_ascii(jobz_ptr);
+    let up = upper_ascii(uplo_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldb = unsafe { *ldb_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let liwork = unsafe { *liwork_ptr };
+    let wantz = jz == b'V';
+    let lquery = lwork == -1 || liwork == -1;
+
+    let (lwmin, liwmin) = if n <= 1 {
+        (1, 1)
+    } else if wantz {
+        (1 + 6 * n + 2 * n * n, 3 + 5 * n)
+    } else {
+        (2 * n + 1, 1)
+    };
+
+    let mut info = 0;
+    if !(1..=3).contains(&itype) {
+        info = -1;
+    } else if !matches!(jz, b'N' | b'V') {
+        info = -2;
+    } else if !matches!(up, b'U' | b'L') {
+        info = -3;
+    } else if n < 0 {
+        info = -4;
+    } else if lda < n.max(1) {
+        info = -6;
+    } else if ldb < n.max(1) {
+        info = -8;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = R::from_usize(lwmin as usize).unwrap_or(R::ONE);
+            *iwork_ptr = liwmin;
+        }
+        if lwork < lwmin && !lquery {
+            info = -11;
+        } else if liwork < liwmin && !lquery {
+            info = -13;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    let side = if up == b'U' { Side::Upper } else { Side::Lower };
+    unsafe {
+        sygv_hegv_core(
+            false,
+            itype,
+            wantz,
+            side,
+            n as usize,
+            a_ptr,
+            lda as usize,
+            b_ptr,
+            ldb as usize,
+            w_ptr,
+            info_ptr,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn hegvd_complex_impl<R: KernelReal>(
+    name: &[u8],
+    itype_ptr: *const i32,
+    jobz_ptr: *const c_char,
+    uplo_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut Complex<R>,
+    lda_ptr: *const i32,
+    b_ptr: *mut Complex<R>,
+    ldb_ptr: *const i32,
+    w_ptr: *mut R,
+    work_ptr: *mut Complex<R>,
+    lwork_ptr: *const i32,
+    rwork_ptr: *mut R,
+    lrwork_ptr: *const i32,
+    iwork_ptr: *mut i32,
+    liwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) where
+    Complex<R>: KernelScalar<Real = R>,
+{
+    let itype = unsafe { *itype_ptr };
+    let jz = upper_ascii(jobz_ptr);
+    let up = upper_ascii(uplo_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldb = unsafe { *ldb_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lrwork = unsafe { *lrwork_ptr };
+    let liwork = unsafe { *liwork_ptr };
+    let wantz = jz == b'V';
+    let lquery = lwork == -1 || lrwork == -1 || liwork == -1;
+
+    let (lwmin, lrwmin, liwmin) = if n <= 1 {
+        (1, 1, 1)
+    } else if wantz {
+        (2 * n + n * n, 1 + 5 * n + 2 * n * n, 3 + 5 * n)
+    } else {
+        (n + 1, n, 1)
+    };
+
+    let mut info = 0;
+    if !(1..=3).contains(&itype) {
+        info = -1;
+    } else if !matches!(jz, b'N' | b'V') {
+        info = -2;
+    } else if !matches!(up, b'U' | b'L') {
+        info = -3;
+    } else if n < 0 {
+        info = -4;
+    } else if lda < n.max(1) {
+        info = -6;
+    } else if ldb < n.max(1) {
+        info = -8;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = Complex::new(R::from_usize(lwmin as usize).unwrap_or(R::ONE), R::ZERO);
+            *rwork_ptr = R::from_usize(lrwmin as usize).unwrap_or(R::ONE);
+            *iwork_ptr = liwmin;
+        }
+        if lwork < lwmin && !lquery {
+            info = -11;
+        } else if lrwork < lrwmin && !lquery {
+            info = -13;
+        } else if liwork < liwmin && !lquery {
+            info = -15;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    let side = if up == b'U' { Side::Upper } else { Side::Lower };
+    unsafe {
+        sygv_hegv_core(
+            true,
+            itype,
+            wantz,
+            side,
+            n as usize,
+            a_ptr,
+            lda as usize,
+            b_ptr,
+            ldb as usize,
+            w_ptr,
+            info_ptr,
+        );
+    }
+}
+
+// ---------- Eigenvector packing helpers for xGEEV and xGGEV ----------
+
+/// Normalize a complex vector to unit Euclidean norm with its largest-magnitude component real
+/// positive (matching LAPACK `xGEEV` convention).
+fn normalize_geev_col<R: KernelReal>(col: &mut [Complex<R>]) {
+    let mut max_abs = R::ZERO;
+    let mut max_idx = 0usize;
+    for (i, z) in col.iter().enumerate() {
+        let m = z.re.hypot(z.im);
+        if m > max_abs {
+            max_abs = m;
+            max_idx = i;
+        }
+    }
+    if max_abs == R::ZERO || !max_abs.is_finite() {
+        return;
+    }
+
+    let inv_max = KernelScalar::div_fast(R::ONE, max_abs);
+    let mut sum_sq = R::ZERO;
+    for z in col.iter_mut() {
+        z.re *= inv_max;
+        z.im *= inv_max;
+        sum_sq += z.re * z.re + z.im * z.im;
+    }
+    let norm = sum_sq.sqrt();
+    if norm == R::ZERO || !norm.is_finite() {
+        return;
+    }
+    let inv_norm = KernelScalar::div_fast(R::ONE, norm);
+    let zmax = col[max_idx];
+    let zmax_abs = zmax.re.hypot(zmax.im);
+    let phase = if zmax_abs > R::ZERO {
+        Complex::new(
+            KernelScalar::div_fast(zmax.re, zmax_abs),
+            -KernelScalar::div_fast(zmax.im, zmax_abs),
+        )
+    } else {
+        Complex::new(R::ONE, R::ZERO)
+    };
+    for z in col.iter_mut() {
+        let r = Complex::new(z.re * inv_norm, z.im * inv_norm) * phase;
+        *z = r;
+    }
+    col[max_idx].im = R::ZERO;
+}
+
+/// Normalize a complex vector so `max_i (|Re(v_i)| + |Im(v_i)|) == 1` (matching LAPACK `xGGEV`).
+fn normalize_ggev_col<R: KernelReal>(col: &mut [Complex<R>]) {
+    let mut max_l1 = R::ZERO;
+    for z in col.iter() {
+        let v = z.re.abs() + z.im.abs();
+        if v > max_l1 {
+            max_l1 = v;
+        }
+    }
+    if max_l1 == R::ZERO || !max_l1.is_finite() {
+        return;
+    }
+    let inv = KernelScalar::div_fast(R::ONE, max_l1);
+    for z in col.iter_mut() {
+        z.re *= inv;
+        z.im *= inv;
+    }
+}
+
+/// Pack complex eigenvectors of a real matrix into LAPACK's real `(Re, Im)` column-pair layout.
+fn pack_real_eigenvectors<R: KernelReal>(
+    vecs: gemmstone::MatrixView<'_, Complex<R>>,
+    wi: &[R],
+    mut out: gemmstone::MatrixViewMut<'_, R>,
+    unit_2norm: bool,
+) {
+    let n = wi.len();
+    let mut col_buf = vec![Complex::new(R::ZERO, R::ZERO); n];
+    let mut j = 0usize;
+    while j < n {
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = vecs[(i, j)];
+        }
+        if wi[j] == R::ZERO || j + 1 >= n {
+            for z in &mut col_buf {
+                z.im = R::ZERO;
+            }
+            if unit_2norm {
+                normalize_geev_col(&mut col_buf);
+            } else {
+                normalize_ggev_col(&mut col_buf);
+            }
+            for (i, z) in col_buf.iter().enumerate() {
+                out[(i, j)] = z.re;
+            }
+            j += 1;
+        } else {
+            if unit_2norm {
+                normalize_geev_col(&mut col_buf);
+            } else {
+                normalize_ggev_col(&mut col_buf);
+            }
+            for (i, z) in col_buf.iter().enumerate() {
+                out[(i, j)] = z.re;
+                out[(i, j + 1)] = z.im;
+            }
+            j += 2;
+        }
+    }
+}
+
+// ---------- xGEEV (Real & Complex Eigen) ----------
+#[allow(clippy::too_many_arguments)]
+unsafe fn geev_real_impl<R: KernelReal>(
+    name: &[u8],
+    jobvl_ptr: *const c_char,
+    jobvr_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut R,
+    lda_ptr: *const i32,
+    wr_ptr: *mut R,
+    wi_ptr: *mut R,
+    vl_ptr: *mut R,
+    ldvl_ptr: *const i32,
+    vr_ptr: *mut R,
+    ldvr_ptr: *const i32,
+    work_ptr: *mut R,
+    lwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) {
+    let jvl = upper_ascii(jobvl_ptr);
+    let jvr = upper_ascii(jobvr_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldvl = unsafe { *ldvl_ptr };
+    let ldvr = unsafe { *ldvr_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lquery = lwork == -1;
+    let want_vl = jvl == b'V';
+    let want_vr = jvr == b'V';
+    let min_lwork = if n == 0 {
+        1
+    } else if want_vl || want_vr {
+        (4 * n).max(1)
+    } else {
+        (3 * n).max(1)
+    };
+
+    let mut info = 0;
+    if !matches!(jvl, b'N' | b'V') {
+        info = -1;
+    } else if !matches!(jvr, b'N' | b'V') {
+        info = -2;
+    } else if n < 0 {
+        info = -3;
+    } else if lda < n.max(1) {
+        info = -5;
+    } else if ldvl < 1 || (want_vl && ldvl < n) {
+        info = -9;
+    } else if ldvr < 1 || (want_vr && ldvr < n) {
+        info = -11;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = R::from_usize((min_lwork as usize) * 4).unwrap_or(R::ONE);
+        }
+        if lwork < min_lwork && !lquery {
+            info = -13;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    COUNTERS.geev_ours.fetch_add(1, Ordering::Relaxed);
+    let nu = n as usize;
+    let a = unsafe { col_major_view(a_ptr as *const R, nu, nu, lda as usize) };
+    let res = with_executor(|exec| {
+        let mut buf = MemBuffer::new(Eigen::<R>::compute_scratch_req(nu, exec));
+        if want_vl {
+            Eigen::compute_with_left(a, exec, MemStack::new(&mut buf))
+        } else {
+            Eigen::compute(a, exec, MemStack::new(&mut buf))
+        }
+    });
+    match res {
+        Ok(eig) => {
+            let eigs = eig.eigenvalues();
+            let wr = unsafe { std::slice::from_raw_parts_mut(wr_ptr, nu) };
+            let wi = unsafe { std::slice::from_raw_parts_mut(wi_ptr, nu) };
+            for i in 0..nu {
+                wr[i] = eigs[i].re;
+                wi[i] = eigs[i].im;
+            }
+            if want_vr {
+                let vr = unsafe { col_major_view_mut(vr_ptr, nu, nu, ldvr as usize) };
+                pack_real_eigenvectors(eig.eigenvectors(), wi, vr, true);
+            }
+            if want_vl && let Some(left) = eig.left_eigenvectors() {
+                let vl = unsafe { col_major_view_mut(vl_ptr, nu, nu, ldvl as usize) };
+                pack_real_eigenvectors(left, wi, vl, true);
+            }
+            unsafe { *info_ptr = 0 };
+        }
+        Err(e) => {
+            eprintln!("[BUG] Float Eigen failed (n={nu}): {e:?}");
+            unsafe { *info_ptr = 1 };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn geev_complex_impl<R: KernelReal>(
+    name: &[u8],
+    jobvl_ptr: *const c_char,
+    jobvr_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut Complex<R>,
+    lda_ptr: *const i32,
+    w_ptr: *mut Complex<R>,
+    vl_ptr: *mut Complex<R>,
+    ldvl_ptr: *const i32,
+    vr_ptr: *mut Complex<R>,
+    ldvr_ptr: *const i32,
+    work_ptr: *mut Complex<R>,
+    lwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) where
+    Complex<R>: KernelScalar<Real = R>,
+{
+    let jvl = upper_ascii(jobvl_ptr);
+    let jvr = upper_ascii(jobvr_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldvl = unsafe { *ldvl_ptr };
+    let ldvr = unsafe { *ldvr_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lquery = lwork == -1;
+    let want_vl = jvl == b'V';
+    let want_vr = jvr == b'V';
+    let min_lwork = (2 * n).max(1);
+
+    let mut info = 0;
+    if !matches!(jvl, b'N' | b'V') {
+        info = -1;
+    } else if !matches!(jvr, b'N' | b'V') {
+        info = -2;
+    } else if n < 0 {
+        info = -3;
+    } else if lda < n.max(1) {
+        info = -5;
+    } else if ldvl < 1 || (want_vl && ldvl < n) {
+        info = -8;
+    } else if ldvr < 1 || (want_vr && ldvr < n) {
+        info = -10;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = Complex::new(
+                R::from_usize((min_lwork as usize) * 4).unwrap_or(R::ONE),
+                R::ZERO,
+            );
+        }
+        if lwork < min_lwork && !lquery {
+            info = -12;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    COUNTERS.geev_ours.fetch_add(1, Ordering::Relaxed);
+    let nu = n as usize;
+    let a = unsafe { col_major_view(a_ptr as *const Complex<R>, nu, nu, lda as usize) };
+    let res = with_executor(|exec| {
+        let mut buf = MemBuffer::new(Eigen::<Complex<R>>::compute_scratch_req(nu, exec));
+        if want_vl {
+            Eigen::compute_with_left(a, exec, MemStack::new(&mut buf))
+        } else {
+            Eigen::compute(a, exec, MemStack::new(&mut buf))
+        }
+    });
+    match res {
+        Ok(eig) => {
+            let w = unsafe { std::slice::from_raw_parts_mut(w_ptr, nu) };
+            w.copy_from_slice(eig.eigenvalues());
+            let mut col_buf = vec![Complex::new(R::ZERO, R::ZERO); nu];
+            if want_vr {
+                let mut vr = unsafe { col_major_view_mut(vr_ptr, nu, nu, ldvr as usize) };
+                let vecs = eig.eigenvectors();
+                for j in 0..nu {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = vecs[(i, j)];
+                    }
+                    normalize_geev_col(&mut col_buf);
+                    for (i, &z) in col_buf.iter().enumerate() {
+                        vr[(i, j)] = z;
+                    }
+                }
+            }
+            if want_vl && let Some(left) = eig.left_eigenvectors() {
+                let mut vl = unsafe { col_major_view_mut(vl_ptr, nu, nu, ldvl as usize) };
+                for j in 0..nu {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = left[(i, j)];
+                    }
+                    normalize_geev_col(&mut col_buf);
+                    for (i, &z) in col_buf.iter().enumerate() {
+                        vl[(i, j)] = z;
+                    }
+                }
+            }
+            unsafe { *info_ptr = 0 };
+        }
+        Err(e) => {
+            eprintln!("[BUG] Complex Eigen failed (n={nu}): {e:?}");
+            unsafe { *info_ptr = 1 };
+        }
+    }
+}
+
+// ---------- xGGEV (Real & Complex GeneralizedEigen) ----------
+#[allow(clippy::too_many_arguments)]
+unsafe fn ggev_real_impl<R: KernelReal>(
+    name: &[u8],
+    jobvl_ptr: *const c_char,
+    jobvr_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut R,
+    lda_ptr: *const i32,
+    b_ptr: *mut R,
+    ldb_ptr: *const i32,
+    alphar_ptr: *mut R,
+    alphai_ptr: *mut R,
+    beta_ptr: *mut R,
+    vl_ptr: *mut R,
+    ldvl_ptr: *const i32,
+    vr_ptr: *mut R,
+    ldvr_ptr: *const i32,
+    work_ptr: *mut R,
+    lwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) {
+    let jvl = upper_ascii(jobvl_ptr);
+    let jvr = upper_ascii(jobvr_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldb = unsafe { *ldb_ptr };
+    let ldvl = unsafe { *ldvl_ptr };
+    let ldvr = unsafe { *ldvr_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lquery = lwork == -1;
+    let want_vl = jvl == b'V';
+    let want_vr = jvr == b'V';
+    let min_lwork = (8 * n).max(1);
+
+    let mut info = 0;
+    if !matches!(jvl, b'N' | b'V') {
+        info = -1;
+    } else if !matches!(jvr, b'N' | b'V') {
+        info = -2;
+    } else if n < 0 {
+        info = -3;
+    } else if lda < n.max(1) {
+        info = -5;
+    } else if ldb < n.max(1) {
+        info = -7;
+    } else if ldvl < 1 || (want_vl && ldvl < n) {
+        info = -12;
+    } else if ldvr < 1 || (want_vr && ldvr < n) {
+        info = -14;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = R::from_usize((min_lwork as usize) * 2).unwrap_or(R::ONE);
+        }
+        if lwork < min_lwork && !lquery {
+            info = -16;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    COUNTERS.ggev_ours.fetch_add(1, Ordering::Relaxed);
+    let nu = n as usize;
+    let a = unsafe { col_major_view(a_ptr as *const R, nu, nu, lda as usize) };
+    let b = unsafe { col_major_view(b_ptr as *const R, nu, nu, ldb as usize) };
+    let res = with_executor(|exec| {
+        let mut buf = MemBuffer::new(GeneralizedEigen::<R>::compute_scratch_req(nu, exec));
+        GeneralizedEigen::compute_with_options(
+            a,
+            b,
+            QzOptions::default(),
+            want_vl,
+            exec,
+            MemStack::new(&mut buf),
+        )
+    });
+    match res {
+        Ok(geig) => {
+            let eigs = geig.eigenvalues();
+            let ar = unsafe { std::slice::from_raw_parts_mut(alphar_ptr, nu) };
+            let ai = unsafe { std::slice::from_raw_parts_mut(alphai_ptr, nu) };
+            let bt = unsafe { std::slice::from_raw_parts_mut(beta_ptr, nu) };
+            for i in 0..nu {
+                ar[i] = eigs[i].0.re;
+                ai[i] = eigs[i].0.im;
+                bt[i] = eigs[i].1;
+            }
+            if want_vr {
+                let vr = unsafe { col_major_view_mut(vr_ptr, nu, nu, ldvr as usize) };
+                pack_real_eigenvectors(geig.eigenvectors(), ai, vr, false);
+            }
+            if want_vl && let Some(left) = geig.left_eigenvectors() {
+                let vl = unsafe { col_major_view_mut(vl_ptr, nu, nu, ldvl as usize) };
+                pack_real_eigenvectors(left, ai, vl, false);
+            }
+            unsafe { *info_ptr = 0 };
+        }
+        Err(e) => {
+            eprintln!("[BUG] Float GeneralizedEigen failed (n={nu}): {e:?}");
+            unsafe { *info_ptr = 1 };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn ggev_complex_impl<R: KernelReal>(
+    name: &[u8],
+    jobvl_ptr: *const c_char,
+    jobvr_ptr: *const c_char,
+    n_ptr: *const i32,
+    a_ptr: *mut Complex<R>,
+    lda_ptr: *const i32,
+    b_ptr: *mut Complex<R>,
+    ldb_ptr: *const i32,
+    alpha_ptr: *mut Complex<R>,
+    beta_ptr: *mut Complex<R>,
+    vl_ptr: *mut Complex<R>,
+    ldvl_ptr: *const i32,
+    vr_ptr: *mut Complex<R>,
+    ldvr_ptr: *const i32,
+    work_ptr: *mut Complex<R>,
+    lwork_ptr: *const i32,
+    info_ptr: *mut i32,
+) where
+    Complex<R>: KernelScalar<Real = R>,
+{
+    let jvl = upper_ascii(jobvl_ptr);
+    let jvr = upper_ascii(jobvr_ptr);
+    let n = unsafe { *n_ptr };
+    let lda = unsafe { *lda_ptr };
+    let ldb = unsafe { *ldb_ptr };
+    let ldvl = unsafe { *ldvl_ptr };
+    let ldvr = unsafe { *ldvr_ptr };
+    let lwork = unsafe { *lwork_ptr };
+    let lquery = lwork == -1;
+    let want_vl = jvl == b'V';
+    let want_vr = jvr == b'V';
+    let min_lwork = (2 * n).max(1);
+
+    let mut info = 0;
+    if !matches!(jvl, b'N' | b'V') {
+        info = -1;
+    } else if !matches!(jvr, b'N' | b'V') {
+        info = -2;
+    } else if n < 0 {
+        info = -3;
+    } else if lda < n.max(1) {
+        info = -5;
+    } else if ldb < n.max(1) {
+        info = -7;
+    } else if ldvl < 1 || (want_vl && ldvl < n) {
+        info = -11;
+    } else if ldvr < 1 || (want_vr && ldvr < n) {
+        info = -13;
+    }
+    if info == 0 {
+        unsafe {
+            *work_ptr = Complex::new(
+                R::from_usize((min_lwork as usize) * 4).unwrap_or(R::ONE),
+                R::ZERO,
+            );
+        }
+        if lwork < min_lwork && !lquery {
+            info = -15;
+        }
+    }
+    if info != 0 {
+        unsafe { *info_ptr = info };
+        call_xerbla(name, -info);
+        return;
+    }
+    unsafe { *info_ptr = 0 };
+    if lquery || n == 0 {
+        return;
+    }
+
+    COUNTERS.ggev_ours.fetch_add(1, Ordering::Relaxed);
+    let nu = n as usize;
+    let a = unsafe { col_major_view(a_ptr as *const Complex<R>, nu, nu, lda as usize) };
+    let b = unsafe { col_major_view(b_ptr as *const Complex<R>, nu, nu, ldb as usize) };
+    let res = with_executor(|exec| {
+        let mut buf = MemBuffer::new(GeneralizedEigen::<Complex<R>>::compute_scratch_req(
+            nu, exec,
+        ));
+        GeneralizedEigen::compute_with_options(
+            a,
+            b,
+            QzOptions::default(),
+            want_vl,
+            exec,
+            MemStack::new(&mut buf),
+        )
+    });
+    match res {
+        Ok(geig) => {
+            let eigs = geig.eigenvalues();
+            let al = unsafe { std::slice::from_raw_parts_mut(alpha_ptr, nu) };
+            let bt = unsafe { std::slice::from_raw_parts_mut(beta_ptr, nu) };
+            for i in 0..nu {
+                al[i] = eigs[i].0;
+                bt[i] = Complex::new(eigs[i].1, R::ZERO);
+            }
+            let mut col_buf = vec![Complex::new(R::ZERO, R::ZERO); nu];
+            if want_vr {
+                let mut vr = unsafe { col_major_view_mut(vr_ptr, nu, nu, ldvr as usize) };
+                let vecs = geig.eigenvectors();
+                for j in 0..nu {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = vecs[(i, j)];
+                    }
+                    normalize_ggev_col(&mut col_buf);
+                    for (i, &z) in col_buf.iter().enumerate() {
+                        vr[(i, j)] = z;
+                    }
+                }
+            }
+            if want_vl && let Some(left) = geig.left_eigenvectors() {
+                let mut vl = unsafe { col_major_view_mut(vl_ptr, nu, nu, ldvl as usize) };
+                for j in 0..nu {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = left[(i, j)];
+                    }
+                    normalize_ggev_col(&mut col_buf);
+                    for (i, &z) in col_buf.iter().enumerate() {
+                        vl[(i, j)] = z;
+                    }
+                }
+            }
+            unsafe { *info_ptr = 0 };
+        }
+        Err(e) => {
+            eprintln!("[BUG] Complex GeneralizedEigen failed (n={nu}): {e:?}");
+            unsafe { *info_ptr = 1 };
+        }
+    }
+}
+
 // --- Exported Fortran ABI symbols ---
 
 macro_rules! export_eig_real {
-    ($syev:ident, $gesvd:ident, $gees:ident, $gges:ident, $n_syev:literal, $n_svd:literal, $n_gees:literal, $n_gges:literal, $rty:ty) => {
+    ($syev:ident, $sygv:ident, $sygvd:ident, $gesvd:ident, $gees:ident, $gges:ident, $geev:ident, $ggev:ident, $ggev3:ident,
+     $n_syev:literal, $n_sygv:literal, $n_sygvd:literal, $n_svd:literal, $n_gees:literal, $n_gges:literal, $n_geev:literal, $n_ggev:literal, $n_ggev3:literal, $rty:ty) => {
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $syev(
@@ -1829,6 +2064,57 @@ macro_rules! export_eig_real {
             _l2: usize,
         ) {
             unsafe { syev_heev_impl($n_syev, false, jobz, uplo, n, a, lda, w, work, lwork, info) };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sygv(
+            itype: *const i32,
+            jobz: *const c_char,
+            uplo: *const c_char,
+            n: *const i32,
+            a: *mut $rty,
+            lda: *const i32,
+            b: *mut $rty,
+            ldb: *const i32,
+            w: *mut $rty,
+            work: *mut $rty,
+            lwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                sygv_hegv_impl(
+                    $n_sygv, false, itype, jobz, uplo, n, a, lda, b, ldb, w, work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $sygvd(
+            itype: *const i32,
+            jobz: *const c_char,
+            uplo: *const c_char,
+            n: *const i32,
+            a: *mut $rty,
+            lda: *const i32,
+            b: *mut $rty,
+            ldb: *const i32,
+            w: *mut $rty,
+            work: *mut $rty,
+            lwork: *const i32,
+            iwork: *mut i32,
+            liwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                sygvd_real_impl(
+                    $n_sygvd, itype, jobz, uplo, n, a, lda, b, ldb, w, work, lwork, iwork, liwork,
+                    info,
+                )
+            };
         }
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
@@ -1920,18 +2206,107 @@ macro_rules! export_eig_real {
                 )
             };
         }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $geev(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut $rty,
+            lda: *const i32,
+            wr: *mut $rty,
+            wi: *mut $rty,
+            vl: *mut $rty,
+            ldvl: *const i32,
+            vr: *mut $rty,
+            ldvr: *const i32,
+            work: *mut $rty,
+            lwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                geev_real_impl(
+                    $n_geev, jobvl, jobvr, n, a, lda, wr, wi, vl, ldvl, vr, ldvr, work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $ggev(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut $rty,
+            lda: *const i32,
+            b: *mut $rty,
+            ldb: *const i32,
+            alphar: *mut $rty,
+            alphai: *mut $rty,
+            beta: *mut $rty,
+            vl: *mut $rty,
+            ldvl: *const i32,
+            vr: *mut $rty,
+            ldvr: *const i32,
+            work: *mut $rty,
+            lwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                ggev_real_impl(
+                    $n_ggev, jobvl, jobvr, n, a, lda, b, ldb, alphar, alphai, beta, vl, ldvl, vr,
+                    ldvr, work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $ggev3(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut $rty,
+            lda: *const i32,
+            b: *mut $rty,
+            ldb: *const i32,
+            alphar: *mut $rty,
+            alphai: *mut $rty,
+            beta: *mut $rty,
+            vl: *mut $rty,
+            ldvl: *const i32,
+            vr: *mut $rty,
+            ldvr: *const i32,
+            work: *mut $rty,
+            lwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                ggev_real_impl(
+                    $n_ggev3, jobvl, jobvr, n, a, lda, b, ldb, alphar, alphai, beta, vl, ldvl, vr,
+                    ldvr, work, lwork, info,
+                )
+            };
+        }
     };
 }
 
 export_eig_real!(
-    ssyev_, sgesvd_, sgees_, sgges_, b"SSYEV ", b"SGESVD", b"SGEES ", b"SGGES ", f32
+    ssyev_, ssygv_, ssygvd_, sgesvd_, sgees_, sgges_, sgeev_, sggev_, sggev3_, b"SSYEV ",
+    b"SSYGV ", b"SSYGVD", b"SGESVD", b"SGEES ", b"SGGES ", b"SGEEV ", b"SGGEV ", b"SGGEV3", f32
 );
 export_eig_real!(
-    dsyev_, dgesvd_, dgees_, dgges_, b"DSYEV ", b"DGESVD", b"DGEES ", b"DGGES ", f64
+    dsyev_, dsygv_, dsygvd_, dgesvd_, dgees_, dgges_, dgeev_, dggev_, dggev3_, b"DSYEV ",
+    b"DSYGV ", b"DSYGVD", b"DGESVD", b"DGEES ", b"DGGES ", b"DGEEV ", b"DGGEV ", b"DGGEV3", f64
 );
 
 macro_rules! export_eig_complex {
-    ($heev:ident, $gesvd:ident, $gees:ident, $gges:ident, $n_heev:literal, $n_svd:literal, $n_gees:literal, $n_gges:literal, $rty:ty) => {
+    ($heev:ident, $hegv:ident, $hegvd:ident, $gesvd:ident, $gees:ident, $gges:ident, $geev:ident, $ggev:ident, $ggev3:ident,
+     $n_heev:literal, $n_hegv:literal, $n_hegvd:literal, $n_svd:literal, $n_gees:literal, $n_gges:literal, $n_geev:literal, $n_ggev:literal, $n_ggev3:literal, $rty:ty) => {
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $heev(
@@ -1949,6 +2324,60 @@ macro_rules! export_eig_complex {
             _l2: usize,
         ) {
             unsafe { syev_heev_impl($n_heev, true, jobz, uplo, n, a, lda, w, work, lwork, info) };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $hegv(
+            itype: *const i32,
+            jobz: *const c_char,
+            uplo: *const c_char,
+            n: *const i32,
+            a: *mut Complex<$rty>,
+            lda: *const i32,
+            b: *mut Complex<$rty>,
+            ldb: *const i32,
+            w: *mut $rty,
+            work: *mut Complex<$rty>,
+            lwork: *const i32,
+            _rwork: *mut $rty,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                sygv_hegv_impl(
+                    $n_hegv, true, itype, jobz, uplo, n, a, lda, b, ldb, w, work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $hegvd(
+            itype: *const i32,
+            jobz: *const c_char,
+            uplo: *const c_char,
+            n: *const i32,
+            a: *mut Complex<$rty>,
+            lda: *const i32,
+            b: *mut Complex<$rty>,
+            ldb: *const i32,
+            w: *mut $rty,
+            work: *mut Complex<$rty>,
+            lwork: *const i32,
+            rwork: *mut $rty,
+            lrwork: *const i32,
+            iwork: *mut i32,
+            liwork: *const i32,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                hegvd_complex_impl(
+                    $n_hegvd, itype, jobz, uplo, n, a, lda, b, ldb, w, work, lwork, rwork, lrwork,
+                    iwork, liwork, info,
+                )
+            };
         }
         #[unsafe(no_mangle)]
         #[allow(clippy::too_many_arguments)]
@@ -2040,12 +2469,100 @@ macro_rules! export_eig_complex {
                 )
             };
         }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $geev(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut Complex<$rty>,
+            lda: *const i32,
+            w: *mut Complex<$rty>,
+            vl: *mut Complex<$rty>,
+            ldvl: *const i32,
+            vr: *mut Complex<$rty>,
+            ldvr: *const i32,
+            work: *mut Complex<$rty>,
+            lwork: *const i32,
+            _rwork: *mut $rty,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                geev_complex_impl(
+                    $n_geev, jobvl, jobvr, n, a, lda, w, vl, ldvl, vr, ldvr, work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $ggev(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut Complex<$rty>,
+            lda: *const i32,
+            b: *mut Complex<$rty>,
+            ldb: *const i32,
+            alpha: *mut Complex<$rty>,
+            beta: *mut Complex<$rty>,
+            vl: *mut Complex<$rty>,
+            ldvl: *const i32,
+            vr: *mut Complex<$rty>,
+            ldvr: *const i32,
+            work: *mut Complex<$rty>,
+            lwork: *const i32,
+            _rwork: *mut $rty,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                ggev_complex_impl(
+                    $n_ggev, jobvl, jobvr, n, a, lda, b, ldb, alpha, beta, vl, ldvl, vr, ldvr,
+                    work, lwork, info,
+                )
+            };
+        }
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $ggev3(
+            jobvl: *const c_char,
+            jobvr: *const c_char,
+            n: *const i32,
+            a: *mut Complex<$rty>,
+            lda: *const i32,
+            b: *mut Complex<$rty>,
+            ldb: *const i32,
+            alpha: *mut Complex<$rty>,
+            beta: *mut Complex<$rty>,
+            vl: *mut Complex<$rty>,
+            ldvl: *const i32,
+            vr: *mut Complex<$rty>,
+            ldvr: *const i32,
+            work: *mut Complex<$rty>,
+            lwork: *const i32,
+            _rwork: *mut $rty,
+            info: *mut i32,
+            _l1: usize,
+            _l2: usize,
+        ) {
+            unsafe {
+                ggev_complex_impl(
+                    $n_ggev3, jobvl, jobvr, n, a, lda, b, ldb, alpha, beta, vl, ldvl, vr, ldvr,
+                    work, lwork, info,
+                )
+            };
+        }
     };
 }
 
 export_eig_complex!(
-    cheev_, cgesvd_, cgees_, cgges_, b"CHEEV ", b"CGESVD", b"CGEES ", b"CGGES ", f32
+    cheev_, chegv_, chegvd_, cgesvd_, cgees_, cgges_, cgeev_, cggev_, cggev3_, b"CHEEV ",
+    b"CHEGV ", b"CHEGVD", b"CGESVD", b"CGEES ", b"CGGES ", b"CGEEV ", b"CGGEV ", b"CGGEV3", f32
 );
 export_eig_complex!(
-    zheev_, zgesvd_, zgees_, zgges_, b"ZHEEV ", b"ZGESVD", b"ZGEES ", b"ZGGES ", f64
+    zheev_, zhegv_, zhegvd_, zgesvd_, zgees_, zgges_, zgeev_, zggev_, zggev3_, b"ZHEEV ",
+    b"ZHEGV ", b"ZHEGVD", b"ZGESVD", b"ZGEES ", b"ZGGES ", b"ZGEEV ", b"ZGGEV ", b"ZGGEV3", f64
 );

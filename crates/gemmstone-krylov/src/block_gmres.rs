@@ -14,6 +14,35 @@ use gemmstone_core::{
 };
 use gemmstone_matrix::Mat;
 
+#[inline]
+fn fast_dot_conj<T: KernelScalar>(a: &[T], b: &[T]) -> Result<T, SolveError> {
+    let mut s0 = T::ZERO;
+    let mut s1 = T::ZERO;
+    let mut s2 = T::ZERO;
+    let mut s3 = T::ZERO;
+
+    let (a_chunks, a_rem) = a.as_chunks::<4>();
+    let (b_chunks, b_rem) = b.as_chunks::<4>();
+
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        s0 = Arithmetic::mul_add(ac[0].conj(), bc[0], s0);
+        s1 = Arithmetic::mul_add(ac[1].conj(), bc[1], s1);
+        s2 = Arithmetic::mul_add(ac[2].conj(), bc[2], s2);
+        s3 = Arithmetic::mul_add(ac[3].conj(), bc[3], s3);
+    }
+
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&ai, &bi) in a_rem.iter().zip(b_rem.iter()) {
+        sum = Arithmetic::mul_add(ai.conj(), bi, sum);
+    }
+
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        Ok(dot_conj(a, b)?)
+    }
+}
+
 /// Restarted right-preconditioned Deflated Block GMRES(`m`) solver for general real and complex
 /// multi-RHS linear systems `A * X = B` via [`LinOp::apply_block`] and
 /// [`Preconditioner::apply_block`].
@@ -610,10 +639,13 @@ impl BlockGmres {
 
                     r_col[..max_v].fill(T::ZERO);
 
-                    for _pass in 0..2 {
+                    let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
+                    let mut h_next = T::Real::ZERO;
+
+                    for pass in 0..2 {
                         for i in 0..v_cols {
                             let vi = &v_basis[i * n..(i + 1) * n];
-                            let hij = dot_conj(vi, w_col)?;
+                            let hij = fast_dot_conj(vi, w_col)?;
                             if !hij.is_finite() {
                                 return Ok(BlockIterativeOutcome::NotConverged {
                                     reason: TerminationReason::NonFinite,
@@ -625,20 +657,24 @@ impl BlockGmres {
 
                             r_col[i] += hij;
                             let neg_h = -hij;
-                            for r in 0..n {
-                                w_col[r] = Arithmetic::mul_add(neg_h, vi[r], w_col[r]);
+                            for (wr, &vr) in w_col.iter_mut().zip(vi.iter()) {
+                                *wr = Arithmetic::mul_add(neg_h, vr, *wr);
                             }
                         }
-                    }
 
-                    let h_next = norm2(w_col);
-                    if !h_next.is_finite() {
-                        return Ok(BlockIterativeOutcome::NotConverged {
-                            reason: TerminationReason::NonFinite,
-                            iterations: total_iters,
-                            column_residuals: col_res,
-                            deflated_columns,
-                        });
+                        h_next = norm2(w_col);
+                        if !h_next.is_finite() {
+                            return Ok(BlockIterativeOutcome::NotConverged {
+                                reason: TerminationReason::NonFinite,
+                                iterations: total_iters,
+                                column_residuals: col_res,
+                                deflated_columns,
+                            });
+                        }
+
+                        if pass == 0 && h_next >= dgks_eta * w_norm {
+                            break;
+                        }
                     }
 
                     if h_next > defl_tol * w_norm && v_cols < max_v {

@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "gemmstone-bench-compare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Reproducible cross-architecture benchmark runner for gemmstone"
+
+[lib]
+name = "blas_ref"
+path = "src/blas_ref.rs"
+
+[[bin]]
+name = "gemmstone-bench-compare"
+path = "src/main.rs"
+
+[features]
+default = []
+accelerate = []
+openblas = []
+
+[dependencies]
+cauldrun-metal = "0.2.0"
+cauldrun-scheduler = "0.2.0"
+gemmstone = { path = "../..", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+items_after_statements = "warn"
+needless_bool = "warn"
+
+[profile.release]
+opt-level = 3

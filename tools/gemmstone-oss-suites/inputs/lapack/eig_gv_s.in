@@ -1,0 +1,8 @@
+SGV               Data for Single Real Generalized Nonsymmetric Eigenvalue Driver (gemmstone GeneralizedEigen)
+6                 Number of matrix dimensions
+0 1 2 6 12 20     Matrix dimensions
+1 1 1 2 1         Parameters NB, NBMIN, NXOVER, NS, NBCOL
+15.0              Threshold for test ratios
+T                 Put T to test the error exits
+0                 Code to interpret the seed
+SGV 26            Test all 26 matrix types

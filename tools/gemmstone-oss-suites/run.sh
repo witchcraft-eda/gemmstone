@@ -16,7 +16,7 @@ Usage: run.sh [all|blas3|lapack|sparse|mixed ...] [options]
 Suites:
   all       Run blas3, lapack, and sparse (default)
   blas3     Netlib Reference BLAS Level-3 (S/D/C/Z, std + extended N<=65 across backends)
-  lapack    Netlib Reference LAPACK 3.12.1 LIN (GE/PO/QR/Q3) & EIG (SVD/SEP/ES/GS) (S/D/C/Z)
+  lapack    Netlib Reference LAPACK 3.12.1 LIN (GE/PO/SR/TR/QR/LQ/QP) & EIG (SVD/SEP/SG/ES/GS/EV/GV) (S/D/C/Z, 0 fallbacks)
   sparse    SuiteSparse bundled matrix suite (KLU, CXSparse, SPQR, LDL)
   mixed     Informational Netlib DSGESV/ZCGESV diagnostic against MixedLu
 
@@ -263,6 +263,11 @@ check_lapack_output() {
     echo "FAIL: $label — no shim calls recorded in $err_file" >&2
     exit 1
   fi
+  if grep -qE "_fb=[1-9]" "$err_file"; then
+    echo "FAIL: $label — nonzero Fortran fallback recorded in $err_file" >&2
+    grep "\[gemmstone-shim calls\]" "$err_file" >&2
+    exit 1
+  fi
 }
 
 run_lapack_suite() {
@@ -311,11 +316,11 @@ run_lapack_suite() {
     echo "  PASS: LAPACK LIN ($p) — $(grep '\[gemmstone-shim calls\]' "$err" | tail -n 1)"
   done
 
-  # EIG (SVD, SEP, ES, GS across S, D, C, Z)
+  # EIG (SVD, SEP, SG, ES, GS, EV, GV across S, D, C, Z)
   for p in s d c z; do
-    for suite in svd sep es gs; do
+    for suite in svd sep sg es gs ev gv; do
       local deck="$SCRIPT_DIR/inputs/lapack/eig_${suite}.in"
-      if [[ "$suite" == "es" || "$suite" == "gs" ]]; then
+      if [[ "$suite" == "sg" || "$suite" == "es" || "$suite" == "gs" || "$suite" == "ev" || "$suite" == "gv" ]]; then
         deck="$SCRIPT_DIR/inputs/lapack/eig_${suite}_${p}.in"
       fi
       local out="$lap_out/eig_${suite}_${p}.out"
@@ -323,7 +328,7 @@ run_lapack_suite() {
       GEMMSTONE_SHIM_STATS=1 "$LAPACK_DIR/TESTING/EIG/xeigtst$p" <"$deck" >"$out" 2>"$err"
       check_lapack_output "LAPACK EIG $suite ($p)" "$out" "$err"
     done
-    echo "  PASS: LAPACK EIG SVD/SEP/ES/GS ($p)"
+    echo "  PASS: LAPACK EIG SVD/SEP/SG/ES/GS/EV/GV ($p)"
   done
 }
 

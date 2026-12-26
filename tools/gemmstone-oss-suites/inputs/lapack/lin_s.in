@@ -16,6 +16,8 @@ T                      Put T to test the driver routines
 T                      Put T to test the error exits
 SGE   11               LU: SGETRF, SGETRS, SGESV, SGECON
 SPO    9               Cholesky: SPOTRF, SPOTRS, SPOSV, SPOCON
+STR   18               Triangular: STRTRS, STRSM
 SQR    9               QR: SGEQRF
+SLQ    8               LQ: SGELQF
 SQP    3               ColPivQR: SGEQP3 (unfixed columns)
 1 2 3

@@ -16,6 +16,8 @@ T                      Put T to test the driver routines
 T                      Put T to test the error exits
 ZGE   11               LU: ZGETRF, ZGETRS, ZGESV, ZGECON
 ZPO    9               Cholesky: ZPOTRF, ZPOTRS, ZPOSV, ZPOCON
+ZTR   18               Triangular: ZTRTRS, ZTRSM
 ZQR    9               QR: ZGEQRF
+ZLQ    8               LQ: ZGELQF
 ZQP    3               ColPivQR: ZGEQP3 (unfixed columns)
 1 2 3

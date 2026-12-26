@@ -1,16 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use gemmstone::iterative::{BiCgStab, Cg, Gmres, IterativeOptions, Minres};
 use gemmstone::sparse::{
     CholeskyOptions, CompressedMat, ConjTrans, Coo, Ilu0Preconditioner, IlutOptions,
     IlutPreconditioner, JacobiPreconditioner, LuOptions, MixedPcg, MixedPcgPreconditioner,
-    Ordering, SolveError, SparseCholesky, SparseLdlt, SparseLu, SymbolicCholesky, SymbolicLu,
-    compressed_norm_1, sparse_componentwise_backward_error,
-    sparse_componentwise_backward_error_trans, spmv,
+    Ordering, SolveError, SparseCholesky, SparseLdlt, SparseLu, SparseQr, SparseQrOptions,
+    SparseQrWorkspace, SymbolicCholesky, SymbolicLu, SymbolicSparseQr, compressed_norm_1,
+    sparse_componentwise_backward_error, sparse_componentwise_backward_error_trans, spmv,
 };
 use gemmstone::{
-    Accum, Complex, Executor, KernelScalar, Magnitude, MemBuffer, MemStack, VectorView,
+    Accum, Complex, Executor, KernelScalar, Magnitude, Mat, MemBuffer, MemStack, VectorView,
     VectorViewMut,
 };
 
@@ -448,11 +449,19 @@ struct Stats {
     lu_refactor_pass: usize,
     lu_refactor_fail: usize,
     chol_pass: usize,
+    chol_supernodal: usize,
+    chol_refactor_pass: usize,
     chol_nonspd: usize,
     chol_fail: usize,
     ldlt_pass: usize,
+    ldlt_indef_pass: usize,
     ldlt_sing: usize,
     ldlt_fail: usize,
+    qr_pass: usize,
+    qr_rank_def: usize,
+    qr_multi_rhs_pass: usize,
+    qr_refactor_pass: usize,
+    qr_fail: usize,
     cg_pass: usize,
     cg_nonconv: usize,
     cg_fail: usize,
@@ -838,13 +847,29 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
 
     let req = sym
         .factor_scratch_req::<T>(exec)
-        .or(sym.solve_scratch_req::<T>(1, exec));
+        .or(sym.solve_scratch_req::<T>(1, exec))
+        .or(sym.refactor_scratch_req::<T>(exec));
     let mut sbuf = MemBuffer::new(req);
 
     let mut is_spd = false;
+    let chol_t0 = Instant::now();
     match SparseCholesky::factor(mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)) {
         Ok(chol) => {
+            let chol_ms = chol_t0.elapsed().as_secs_f64() * 1e3;
             is_spd = true;
+
+            if chol.uses_supernodal() {
+                stats.chol_supernodal += 1;
+                println!(
+                    "  [CHOL-SUPERNODAL] {name} (n={n}, nnz_l={}, snodes={}, avg_w={:.2}, max_w={}): {:.2} ms",
+                    chol.nnz_l(),
+                    sym.num_supernodes(),
+                    sym.avg_supernode_width(),
+                    sym.max_supernode_width(),
+                    chol_ms
+                );
+            }
+
             let mut x = b.clone();
             match chol.solve_vec_in_place(
                 VectorViewMut::from_slice(&mut x),
@@ -863,6 +888,56 @@ fn test_symmetric_solvers<T: KernelScalar<Real = f64>>(
                 Err(e) => {
                     stats.chol_fail += 1;
                     stats.failures.push(format!("[CHOL solve] {name}: {e:?}"));
+                }
+            }
+
+            // Verify SparseCholesky::refactor on uniformly scaled SPD values (1.05 * A).
+            let mut mat2 = mat.clone();
+            for val in mat2.values_mut() {
+                *val = val.scale(1.05);
+            }
+            let mut b2 = vec![T::ZERO; n];
+            spmv(
+                mat2.as_view(),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(x_true),
+                VectorViewMut::from_slice(&mut b2),
+                Accum::Replace,
+                T::ONE,
+            )
+            .unwrap();
+            match chol.refactor(mat2.as_view(), exec, MemStack::new(&mut sbuf)) {
+                Ok(chol2) => {
+                    let mut x2 = b2.clone();
+                    match chol2.solve_vec_in_place(
+                        VectorViewMut::from_slice(&mut x2),
+                        exec,
+                        MemStack::new(&mut sbuf),
+                    ) {
+                        Ok(()) => {
+                            let rr2 = rel_residual(&mat2, &x2, &b2, ConjTrans::NoTrans);
+                            if rr2.is_finite() && rr2 < 1e-10 {
+                                stats.chol_refactor_pass += 1;
+                            } else {
+                                stats.chol_fail += 1;
+                                stats
+                                    .failures
+                                    .push(format!("[CHOL refactor] {name}: rr2={rr2:.2e}"));
+                            }
+                        }
+                        Err(e) => {
+                            stats.chol_fail += 1;
+                            stats
+                                .failures
+                                .push(format!("[CHOL refactor solve] {name}: {e:?}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    stats.chol_fail += 1;
+                    stats
+                        .failures
+                        .push(format!("[CHOL refactor] {name}: {e:?}"));
                 }
             }
         }
@@ -1277,6 +1352,816 @@ fn test_unsymmetric_krylov<T: KernelScalar<Real = f64>>(
     }
 }
 
+fn vec_norm_2<T: KernelScalar<Real = f64>>(v: &[T]) -> f64 {
+    let mut acc = 0.0_f64;
+    for &x in v {
+        acc = acc.hypot(x.abs());
+    }
+    acc
+}
+
+trait TestScalar: KernelScalar<Real = f64> {
+    fn from_re_im(re: f64, im: f64) -> Self;
+}
+
+impl TestScalar for f64 {
+    fn from_re_im(re: f64, _im: f64) -> Self {
+        re
+    }
+}
+
+impl TestScalar for Complex<f64> {
+    fn from_re_im(re: f64, im: f64) -> Self {
+        Complex::new(re, im)
+    }
+}
+
+fn test_sparse_qr<T: TestScalar>(
+    name: &str,
+    mat: &CompressedMat<T, u32>,
+    is_complex: bool,
+    stats: &mut Stats,
+) {
+    let m = mat.nrows();
+    let n = mat.ncols();
+
+    if m == 0 || n == 0 {
+        // Degenerate zero-dimension SuiteSparse matrices (a01, a04, a10): ensure analyze/factor
+        // handles or cleanly rejects without panicking.
+        match SymbolicSparseQr::analyze(mat.pattern()) {
+            Ok(sym) => {
+                let mut ws = SparseQrWorkspace::<T>::new();
+                match ws.factor_with_symbolic_options(
+                    mat.as_view(),
+                    &sym,
+                    SparseQrOptions::rank_revealing(),
+                ) {
+                    Ok(qr) => {
+                        if qr.rank() <= n {
+                            stats.qr_pass += 1;
+                        } else {
+                            stats.qr_fail += 1;
+                            stats
+                                .failures
+                                .push(format!("[QR] {name}: invalid rank {}", qr.rank()));
+                        }
+                    }
+                    Err(SolveError::DimensionMismatch { .. }) => stats.qr_pass += 1,
+                    Err(e) => {
+                        stats.qr_fail += 1;
+                        stats
+                            .failures
+                            .push(format!("[QR empty] {name} ({m}x{n}): {e:?}"));
+                    }
+                }
+            }
+            Err(SolveError::DimensionMismatch { .. }) => stats.qr_pass += 1,
+            Err(e) => {
+                stats.qr_fail += 1;
+                stats
+                    .failures
+                    .push(format!("[QR analyze empty] {name} ({m}x{n}): {e:?}"));
+            }
+        }
+        return;
+    }
+
+    let sym = match SymbolicSparseQr::analyze(mat.pattern()) {
+        Ok(s) => s,
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR analyze] {name} ({m}x{n}): {e:?}"));
+            return;
+        }
+    };
+
+    let mut ws = SparseQrWorkspace::<T>::new();
+    let qr = match ws.factor_with_symbolic_options(
+        mat.as_view(),
+        &sym,
+        SparseQrOptions::rank_revealing(),
+    ) {
+        Ok(q) => q,
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR factor] {name} ({m}x{n}): {e:?}"));
+            return;
+        }
+    };
+
+    let r_mat = qr.r_factor();
+    if r_mat.nrows() != n || r_mat.ncols() != n || qr.rank() > n {
+        stats.qr_fail += 1;
+        stats.failures.push(format!(
+            "[QR metadata] {name} ({m}x{n}): rank={}, r={}x{}",
+            qr.rank(),
+            r_mat.nrows(),
+            r_mat.ncols()
+        ));
+        return;
+    }
+
+    if !qr.is_full_rank() {
+        // Verify default strict factorization reports RankDeficient.
+        match SparseQr::factor(mat.as_view()) {
+            Err(SolveError::Numeric(gemmstone::NumericError::RankDeficient { .. })) => {
+                stats.qr_rank_def += 1;
+            }
+            other => {
+                stats.qr_fail += 1;
+                stats.failures.push(format!(
+                    "[QR rank-def] {name} ({m}x{n}, rank={}): strict factor returned {:?}",
+                    qr.rank(),
+                    other.map(|q| q.rank())
+                ));
+            }
+        }
+        return;
+    }
+
+    let a_norm = compressed_norm_1(mat.as_view()).unwrap_or(1.0).max(1e-30);
+    let x_true: Vec<T> = (0..n)
+        .map(|i| {
+            let re = 1.0 + ((i % 11) as f64 - 5.0) * 0.13;
+            let im = if is_complex {
+                ((i % 7) as f64 - 3.0) * 0.09
+            } else {
+                0.0
+            };
+            T::from_re_im(re, im)
+        })
+        .collect();
+
+    // 1. Consistent RHS: b = A * x_true.
+    let mut b = vec![T::ZERO; m];
+    spmv(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x_true),
+        VectorViewMut::from_slice(&mut b),
+        Accum::Replace,
+        T::ONE,
+    )
+    .unwrap();
+
+    let mut x = vec![T::ZERO; n];
+    let res_norm = match qr.solve_into(&b, &mut x) {
+        Ok(rn) => rn,
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR solve] {name} ({m}x{n}): {e:?}"));
+            return;
+        }
+    };
+
+    let mut ax = vec![T::ZERO; m];
+    spmv(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x),
+        VectorViewMut::from_slice(&mut ax),
+        Accum::Replace,
+        T::ONE,
+    )
+    .unwrap();
+    let r_vec: Vec<T> = (0..m).map(|i| ax[i] - b[i]).collect();
+    let r_norm_direct = vec_norm_2(&r_vec);
+    let x_norm = vec_norm_2(&x);
+    let b_norm = vec_norm_2(&b);
+    let rel_exact = r_norm_direct / (a_norm * x_norm + b_norm).max(f64::MIN_POSITIVE);
+
+    if !rel_exact.is_finite() || rel_exact > 1e-8 || !res_norm.is_finite() {
+        stats.qr_fail += 1;
+        stats.failures.push(format!(
+            "[QR consistent] {name} ({m}x{n}): rel_exact={rel_exact:.2e}, res_norm={res_norm:.2e}"
+        ));
+        return;
+    }
+
+    // 2. Overdetermined least-squares RHS: b_ls = A * x_true + noise; check A^H (A x - b) = 0.
+    let b_ls: Vec<T> = (0..m)
+        .map(|i| {
+            let re = (((i * 17 + 3) % 23) as f64 - 11.0) * 0.05;
+            let im = if is_complex {
+                (((i * 13 + 5) % 19) as f64 - 9.0) * 0.04
+            } else {
+                0.0
+            };
+            b[i] + T::from_re_im(re, im)
+        })
+        .collect();
+
+    let mut x_ls = vec![T::ZERO; n];
+    let ls_res_norm = match qr.solve_into(&b_ls, &mut x_ls) {
+        Ok(rn) => rn,
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR LS solve] {name} ({m}x{n}): {e:?}"));
+            return;
+        }
+    };
+
+    let mut ax_ls = vec![T::ZERO; m];
+    spmv(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x_ls),
+        VectorViewMut::from_slice(&mut ax_ls),
+        Accum::Replace,
+        T::ONE,
+    )
+    .unwrap();
+    let r_ls: Vec<T> = (0..m).map(|i| ax_ls[i] - b_ls[i]).collect();
+    let r_ls_norm = vec_norm_2(&r_ls);
+
+    let mut ahr = vec![T::ZERO; n];
+    spmv(
+        mat.as_view(),
+        ConjTrans::ConjTrans,
+        VectorView::from_slice(&r_ls),
+        VectorViewMut::from_slice(&mut ahr),
+        Accum::Replace,
+        T::ONE,
+    )
+    .unwrap();
+    let ahr_norm = vec_norm_2(&ahr);
+    let ls_scale = (a_norm * (r_ls_norm + a_norm * vec_norm_2(&x_ls) + vec_norm_2(&b_ls)))
+        .max(f64::MIN_POSITIVE);
+    let normal_rel = ahr_norm / ls_scale;
+    let res_norm_err = (ls_res_norm - r_ls_norm).abs() / (r_ls_norm + vec_norm_2(&b_ls) + 1.0);
+
+    if !normal_rel.is_finite() || normal_rel > 1e-8 || res_norm_err > 1e-7 {
+        stats.qr_fail += 1;
+        stats.failures.push(format!(
+            "[QR LS normal] {name} ({m}x{n}): normal_rel={normal_rel:.2e}, res_norm_err={res_norm_err:.2e}"
+        ));
+        return;
+    }
+
+    stats.qr_pass += 1;
+
+    // 3. Multi-RHS Compact-WY solve (`nrhs = 4`).
+    let nrhs = 4usize;
+    let mut rhs_mat = Mat::<T>::zeros(m, nrhs);
+    for col in 0..nrhs {
+        for row in 0..m {
+            let scale = 1.0 + 0.25 * (col as f64);
+            rhs_mat[(row, col)] = if col % 2 == 0 {
+                b[row].scale(scale)
+            } else {
+                b_ls[row].scale(scale)
+            };
+        }
+    }
+
+    match qr.solve_multi_rhs(rhs_mat.view()) {
+        Ok(x_multi) => {
+            let mut max_diff = 0.0_f64;
+            for col in 0..nrhs {
+                let scale = 1.0 + 0.25 * (col as f64);
+                let expected = if col % 2 == 0 { &x } else { &x_ls };
+                let mut diff = 0.0_f64;
+                let mut ref_n = 0.0_f64;
+                for row in 0..n {
+                    let exp = expected[row].scale(scale);
+                    diff = diff.hypot((x_multi[(row, col)] - exp).abs());
+                    ref_n = ref_n.hypot(exp.abs());
+                }
+                max_diff = max_diff.max(diff / ref_n.max(1.0));
+            }
+            if max_diff < 1e-9 {
+                stats.qr_multi_rhs_pass += 1;
+            } else {
+                stats.qr_fail += 1;
+                stats.failures.push(format!(
+                    "[QR multi-RHS] {name} ({m}x{n}): max_diff={max_diff:.2e}"
+                ));
+            }
+        }
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR multi-RHS] {name} ({m}x{n}): {e:?}"));
+        }
+    }
+
+    // 4. Warm workspace refactor on scaled matrix `1.07 * A`.
+    let mut mat2 = mat.clone();
+    for val in mat2.values_mut() {
+        *val = val.scale(1.07);
+    }
+    let mut b2 = vec![T::ZERO; m];
+    spmv(
+        mat2.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x_true),
+        VectorViewMut::from_slice(&mut b2),
+        Accum::Replace,
+        T::ONE,
+    )
+    .unwrap();
+
+    match ws.factor_with_symbolic_options(mat2.as_view(), &sym, SparseQrOptions::rank_revealing()) {
+        Ok(qr2) => {
+            let mut x2 = vec![T::ZERO; n];
+            match qr2.solve_into(&b2, &mut x2) {
+                Ok(_) => {
+                    let mut ax2 = vec![T::ZERO; m];
+                    spmv(
+                        mat2.as_view(),
+                        ConjTrans::NoTrans,
+                        VectorView::from_slice(&x2),
+                        VectorViewMut::from_slice(&mut ax2),
+                        Accum::Replace,
+                        T::ONE,
+                    )
+                    .unwrap();
+                    let r2: Vec<T> = (0..m).map(|i| ax2[i] - b2[i]).collect();
+                    let rel2 = vec_norm_2(&r2)
+                        / (1.07 * a_norm * vec_norm_2(&x2) + vec_norm_2(&b2))
+                            .max(f64::MIN_POSITIVE);
+                    if rel2.is_finite() && rel2 < 1e-8 {
+                        stats.qr_refactor_pass += 1;
+                    } else {
+                        stats.qr_fail += 1;
+                        stats
+                            .failures
+                            .push(format!("[QR refactor] {name} ({m}x{n}): rel2={rel2:.2e}"));
+                    }
+                }
+                Err(e) => {
+                    stats.qr_fail += 1;
+                    stats
+                        .failures
+                        .push(format!("[QR refactor solve] {name} ({m}x{n}): {e:?}"));
+                }
+            }
+        }
+        Err(e) => {
+            stats.qr_fail += 1;
+            stats
+                .failures
+                .push(format!("[QR refactor] {name} ({m}x{n}): {e:?}"));
+        }
+    }
+}
+
+fn test_3d_laplacian_supernodal_cholesky(exec: Executor<'_>, stats: &mut Stats) {
+    let nx = 12usize;
+    let ny = 12usize;
+    let nz = 12usize;
+    let n = nx * ny * nz;
+    let mut coo = Coo::<f64, u32>::with_capacity(n, n, n * 7);
+
+    let idx = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let r = idx(x, y, z);
+                coo.push(r, r, 6.01);
+                if x > 0 {
+                    coo.push(r, idx(x - 1, y, z), -1.0);
+                }
+                if x + 1 < nx {
+                    coo.push(r, idx(x + 1, y, z), -1.0);
+                }
+                if y > 0 {
+                    coo.push(r, idx(x, y - 1, z), -1.0);
+                }
+                if y + 1 < ny {
+                    coo.push(r, idx(x, y + 1, z), -1.0);
+                }
+                if z > 0 {
+                    coo.push(r, idx(x, y, z - 1), -1.0);
+                }
+                if z + 1 < nz {
+                    coo.push(r, idx(x, y, z + 1), -1.0);
+                }
+            }
+        }
+    }
+
+    let (mat, _) = coo.compile_csc().expect("compile 3D Laplacian");
+    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n, exec));
+    let sym = SymbolicCholesky::analyze(
+        mat.pattern(),
+        CholeskyOptions {
+            ordering: Ordering::Amd,
+        },
+        exec,
+        MemStack::new(&mut abuf),
+    )
+    .expect("symbolic 3D Laplacian");
+
+    if !sym.uses_supernodal() || sym.avg_supernode_width() < 3.0 {
+        stats.chol_fail += 1;
+        stats.failures.push(format!(
+            "[CHOL-3D-PDE] expected supernodal dispatch (avg_w={:.2})",
+            sym.avg_supernode_width()
+        ));
+        return;
+    }
+
+    let req = sym
+        .factor_scratch_req::<f64>(exec)
+        .or(sym.solve_scratch_req::<f64>(4, exec))
+        .or(sym.refactor_scratch_req::<f64>(exec));
+    let mut sbuf = MemBuffer::new(req);
+
+    let t0 = Instant::now();
+    let chol = match SparseCholesky::factor(mat.as_view(), &sym, exec, MemStack::new(&mut sbuf)) {
+        Ok(c) => c,
+        Err(e) => {
+            stats.chol_fail += 1;
+            stats
+                .failures
+                .push(format!("[CHOL-3D-PDE] factor failed: {e:?}"));
+            return;
+        }
+    };
+    let factor_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let x_true = make_truth::<f64>(n, false);
+    let mut b = vec![0.0_f64; n];
+    spmv(
+        mat.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x_true),
+        VectorViewMut::from_slice(&mut b),
+        Accum::Replace,
+        1.0,
+    )
+    .unwrap();
+
+    let mut x = b.clone();
+    chol.solve_vec_in_place(
+        VectorViewMut::from_slice(&mut x),
+        exec,
+        MemStack::new(&mut sbuf),
+    )
+    .expect("solve 3D Laplacian");
+    let rr = rel_residual(&mat, &x, &b, ConjTrans::NoTrans);
+
+    // Multi-RHS solve (`nrhs = 4`).
+    let mut rhs_multi = Mat::<f64>::zeros(n, 4);
+    for col in 0..4 {
+        let s = 1.0 + 0.5 * (col as f64);
+        for row in 0..n {
+            rhs_multi[(row, col)] = b[row] * s;
+        }
+    }
+    chol.solve_in_place(rhs_multi.view_mut(), exec, MemStack::new(&mut sbuf))
+        .expect("multi-RHS solve 3D Laplacian");
+    let mut multi_err = 0.0_f64;
+    for col in 0..4 {
+        let s = 1.0 + 0.5 * (col as f64);
+        for row in 0..n {
+            multi_err = multi_err.max((rhs_multi[(row, col)] - x[row] * s).abs());
+        }
+    }
+
+    // Refactor on shifted SPD matrix (`+0.25 I`).
+    let mut mat2 = mat.clone();
+    let pat = mat2.pattern().clone();
+    for c in 0..n {
+        if let Some(off) = pat.find_offset(c, c) {
+            mat2.values_mut()[off] += 0.25;
+        }
+    }
+    let mut b2 = vec![0.0_f64; n];
+    spmv(
+        mat2.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&x_true),
+        VectorViewMut::from_slice(&mut b2),
+        Accum::Replace,
+        1.0,
+    )
+    .unwrap();
+    let chol2 = chol
+        .refactor(mat2.as_view(), exec, MemStack::new(&mut sbuf))
+        .expect("refactor 3D Laplacian");
+    let mut x2 = b2.clone();
+    chol2
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x2),
+            exec,
+            MemStack::new(&mut sbuf),
+        )
+        .expect("refactor solve 3D Laplacian");
+    let rr2 = rel_residual(&mat2, &x2, &b2, ConjTrans::NoTrans);
+
+    println!(
+        "  [CHOL-3D-PDE] 12x12x12 Laplacian (n={n}, nnz_l={}, snodes={}, avg_w={:.2}, max_w={}): {:.2} ms, rr={rr:.2e}, rr_ref={rr2:.2e}",
+        chol2.nnz_l(),
+        sym.num_supernodes(),
+        sym.avg_supernode_width(),
+        sym.max_supernode_width(),
+        factor_ms
+    );
+
+    if rr < 1e-12 && rr2 < 1e-12 && multi_err < 1e-11 {
+        stats.chol_pass += 1;
+        stats.chol_supernodal += 1;
+        stats.chol_refactor_pass += 1;
+    } else {
+        stats.chol_fail += 1;
+        stats.failures.push(format!(
+            "[CHOL-3D-PDE] rr={rr:.2e}, rr2={rr2:.2e}, multi_err={multi_err:.2e}"
+        ));
+    }
+}
+
+fn test_indefinite_kkt_and_helmholtz_ldlt(exec: Executor<'_>, stats: &mut Stats) {
+    // 1. Real KKT / saddle-point system [[H, J^T], [J, 0]] with exact zero (2,2) block.
+    let n_primal = 200usize;
+    let n_dual = 100usize;
+    let n_kkt = n_primal + n_dual;
+    let mut coo_kkt = Coo::<f64, u32>::with_capacity(n_kkt, n_kkt, n_primal * 4 + n_dual * 6);
+
+    for i in 0..n_primal {
+        coo_kkt.push(i, i, 4.0 + 0.01 * (i as f64));
+        if i + 1 < n_primal {
+            coo_kkt.push(i, i + 1, -0.5);
+            coo_kkt.push(i + 1, i, -0.5);
+        }
+    }
+    for c in 0..n_dual {
+        let row = n_primal + c;
+        let p0 = (2 * c) % n_primal;
+        let p1 = (2 * c + 1) % n_primal;
+        let p2 = (2 * c + 7) % n_primal;
+        for (p, w) in [(p0, 1.0), (p1, -0.7), (p2, 0.35)] {
+            coo_kkt.push(row, p, w);
+            coo_kkt.push(p, row, w);
+        }
+    }
+
+    let (kkt_mat, _) = coo_kkt.compile_csc().expect("compile KKT");
+    let mut abuf = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n_kkt, exec));
+    let sym_kkt = SymbolicCholesky::analyze(
+        kkt_mat.pattern(),
+        CholeskyOptions {
+            ordering: Ordering::Amd,
+        },
+        exec,
+        MemStack::new(&mut abuf),
+    )
+    .expect("symbolic KKT");
+    let req_kkt = sym_kkt
+        .factor_scratch_req::<f64>(exec)
+        .or(sym_kkt.solve_scratch_req::<f64>(1, exec))
+        .or(sym_kkt.refactor_scratch_req::<f64>(exec));
+    let mut sbuf_kkt = MemBuffer::new(req_kkt);
+
+    match SparseLdlt::factor(
+        kkt_mat.as_view(),
+        &sym_kkt,
+        exec,
+        MemStack::new(&mut sbuf_kkt),
+    ) {
+        Ok(ldlt) => {
+            let x_true = make_truth::<f64>(n_kkt, false);
+            let mut b = vec![0.0_f64; n_kkt];
+            spmv(
+                kkt_mat.as_view(),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(&x_true),
+                VectorViewMut::from_slice(&mut b),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+            let mut x = b.clone();
+            ldlt.solve_vec_in_place(
+                VectorViewMut::from_slice(&mut x),
+                exec,
+                MemStack::new(&mut sbuf_kkt),
+            )
+            .expect("solve KKT");
+            let rr = rel_residual(&kkt_mat, &x, &b, ConjTrans::NoTrans);
+            let (pos, neg, zero) = ldlt.inertia();
+            let n2x2 = ldlt.num_2x2_pivots();
+
+            // Refactor with scaled H block.
+            let mut kkt2 = kkt_mat.clone();
+            for val in kkt2.values_mut() {
+                *val *= 1.1;
+            }
+            let mut b2 = vec![0.0_f64; n_kkt];
+            spmv(
+                kkt2.as_view(),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(&x_true),
+                VectorViewMut::from_slice(&mut b2),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+            let ldlt2 = ldlt
+                .refactor(kkt2.as_view(), exec, MemStack::new(&mut sbuf_kkt))
+                .expect("refactor KKT");
+            let mut x2 = b2.clone();
+            ldlt2
+                .solve_vec_in_place(
+                    VectorViewMut::from_slice(&mut x2),
+                    exec,
+                    MemStack::new(&mut sbuf_kkt),
+                )
+                .expect("refactor solve KKT");
+            let rr2 = rel_residual(&kkt2, &x2, &b2, ConjTrans::NoTrans);
+
+            println!(
+                "  [LDLT-KKT] real saddle-point (n={n_kkt}, inertia=({pos},{neg},{zero}), 2x2_pivots={n2x2}): rr={rr:.2e}, rr_ref={rr2:.2e}"
+            );
+            if pos == n_primal && neg == n_dual && zero == 0 && rr < 1e-11 && rr2 < 1e-11 {
+                stats.ldlt_pass += 1;
+                stats.ldlt_indef_pass += 1;
+            } else {
+                stats.ldlt_fail += 1;
+                stats.failures.push(format!(
+                    "[LDLT-KKT] inertia=({pos},{neg},{zero}) 2x2={n2x2} rr={rr:.2e} rr2={rr2:.2e}"
+                ));
+            }
+        }
+        Err(e) => {
+            stats.ldlt_fail += 1;
+            stats
+                .failures
+                .push(format!("[LDLT-KKT] factor failed: {e:?}"));
+        }
+    }
+
+    // 1b. Pure zero-diagonal indefinite coupled system (forces Bunch-Kaufman 2x2 pivots!).
+    let n_bk = 64usize;
+    let mut coo_bk = Coo::<f64, u32>::with_capacity(n_bk, n_bk, n_bk * 4);
+    for pair in 0..(n_bk / 2) {
+        let a = 2 * pair;
+        let b_idx = 2 * pair + 1;
+        let w = 2.0 + 0.05 * (pair as f64);
+        coo_bk.push(a, b_idx, w);
+        coo_bk.push(b_idx, a, w);
+        if pair + 1 < n_bk / 2 {
+            let c = 2 * (pair + 1);
+            coo_bk.push(b_idx, c, 0.3);
+            coo_bk.push(c, b_idx, 0.3);
+        }
+    }
+    let (bk_mat, _) = coo_bk.compile_csc().expect("compile zero-diag BK");
+    let mut abuf_bk = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n_bk, exec));
+    let sym_bk = SymbolicCholesky::analyze(
+        bk_mat.pattern(),
+        CholeskyOptions {
+            ordering: Ordering::Natural,
+        },
+        exec,
+        MemStack::new(&mut abuf_bk),
+    )
+    .expect("symbolic zero-diag BK");
+    let req_bk = sym_bk
+        .factor_scratch_req::<f64>(exec)
+        .or(sym_bk.solve_scratch_req::<f64>(1, exec));
+    let mut sbuf_bk = MemBuffer::new(req_bk);
+    match SparseLdlt::factor(bk_mat.as_view(), &sym_bk, exec, MemStack::new(&mut sbuf_bk)) {
+        Ok(ldlt) => {
+            let x_true = make_truth::<f64>(n_bk, false);
+            let mut b = vec![0.0_f64; n_bk];
+            spmv(
+                bk_mat.as_view(),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(&x_true),
+                VectorViewMut::from_slice(&mut b),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+            let mut x = b.clone();
+            ldlt.solve_vec_in_place(
+                VectorViewMut::from_slice(&mut x),
+                exec,
+                MemStack::new(&mut sbuf_bk),
+            )
+            .expect("solve zero-diag BK");
+            let rr = rel_residual(&bk_mat, &x, &b, ConjTrans::NoTrans);
+            let (pos, neg, zero) = ldlt.inertia();
+            let n2x2 = ldlt.num_2x2_pivots();
+            println!(
+                "  [LDLT-BK2X2] zero-diag indefinite (n={n_bk}, inertia=({pos},{neg},{zero}), 2x2_pivots={n2x2}): rr={rr:.2e}"
+            );
+            if pos == n_bk / 2 && neg == n_bk / 2 && zero == 0 && n2x2 > 0 && rr < 1e-11 {
+                stats.ldlt_pass += 1;
+                stats.ldlt_indef_pass += 1;
+            } else {
+                stats.ldlt_fail += 1;
+                stats.failures.push(format!(
+                    "[LDLT-BK2X2] inertia=({pos},{neg},{zero}) 2x2={n2x2} rr={rr:.2e}"
+                ));
+            }
+        }
+        Err(e) => {
+            stats.ldlt_fail += 1;
+            stats
+                .failures
+                .push(format!("[LDLT-BK2X2] factor failed: {e:?}"));
+        }
+    }
+
+    // 2. Complex indefinite Hermitian shifted 2D Helmholtz matrix (`16x16`, `n = 256`).
+    let nx = 16usize;
+    let ny = 16usize;
+    let n_helm = nx * ny;
+    let k2 = 2.35_f64; // Indefinite wave-number shift well inside [0, 8].
+    let mut coo_helm = Coo::<Complex<f64>, u32>::with_capacity(n_helm, n_helm, n_helm * 5);
+    let phase = Complex::new(0.96, 0.28); // unit-modulus magnetic/Bloch Hermitian twist
+
+    for y in 0..ny {
+        for x in 0..nx {
+            let r = y * nx + x;
+            coo_helm.push(r, r, Complex::new(4.0 - k2, 0.0));
+            if x + 1 < nx {
+                let c = y * nx + (x + 1);
+                coo_helm.push(r, c, -phase);
+                coo_helm.push(c, r, -phase.conj());
+            }
+            if y + 1 < ny {
+                let c = (y + 1) * nx + x;
+                coo_helm.push(r, c, Complex::new(-1.0, 0.0));
+                coo_helm.push(c, r, Complex::new(-1.0, 0.0));
+            }
+        }
+    }
+
+    let (helm_mat, _) = coo_helm.compile_csc().expect("compile Helmholtz");
+    let mut abuf_h = MemBuffer::new(SymbolicCholesky::<u32>::analyze_scratch_req(n_helm, exec));
+    let sym_h = SymbolicCholesky::analyze(
+        helm_mat.pattern(),
+        CholeskyOptions {
+            ordering: Ordering::Amd,
+        },
+        exec,
+        MemStack::new(&mut abuf_h),
+    )
+    .expect("symbolic Helmholtz");
+    let req_h = sym_h
+        .factor_scratch_req::<Complex<f64>>(exec)
+        .or(sym_h.solve_scratch_req::<Complex<f64>>(1, exec));
+    let mut sbuf_h = MemBuffer::new(req_h);
+
+    match SparseLdlt::factor(helm_mat.as_view(), &sym_h, exec, MemStack::new(&mut sbuf_h)) {
+        Ok(ldlt) => {
+            let x_true = make_truth_complex(n_helm);
+            let mut b = vec![Complex::new(0.0, 0.0); n_helm];
+            spmv(
+                helm_mat.as_view(),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(&x_true),
+                VectorViewMut::from_slice(&mut b),
+                Accum::Replace,
+                Complex::new(1.0, 0.0),
+            )
+            .unwrap();
+            let mut x = b.clone();
+            ldlt.solve_vec_in_place(
+                VectorViewMut::from_slice(&mut x),
+                exec,
+                MemStack::new(&mut sbuf_h),
+            )
+            .expect("solve Helmholtz");
+            let rr = rel_residual(&helm_mat, &x, &b, ConjTrans::NoTrans);
+            let (pos, neg, zero) = ldlt.inertia();
+
+            println!(
+                "  [LDLT-HELMHOLTZ] complex indefinite Hermitian (n={n_helm}, inertia=({pos},{neg},{zero}), 2x2_pivots={}): rr={rr:.2e}",
+                ldlt.num_2x2_pivots()
+            );
+            if pos > 0 && neg > 0 && zero == 0 && pos + neg == n_helm && rr < 1e-11 {
+                stats.ldlt_pass += 1;
+                stats.ldlt_indef_pass += 1;
+            } else {
+                stats.ldlt_fail += 1;
+                stats.failures.push(format!(
+                    "[LDLT-HELMHOLTZ] inertia=({pos},{neg},{zero}) rr={rr:.2e}"
+                ));
+            }
+        }
+        Err(e) => {
+            stats.ldlt_fail += 1;
+            stats
+                .failures
+                .push(format!("[LDLT-HELMHOLTZ] factor failed: {e:?}"));
+        }
+    }
+}
+
 fn collect_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
@@ -1348,6 +2233,7 @@ fn main() {
     );
     let mut stats = Stats::default();
     let mut square_tested = 0usize;
+    let mut rect_tested = 0usize;
     let mut rect_skipped = 0usize;
 
     for m in matrices {
@@ -1360,7 +2246,42 @@ fn main() {
                 symmetric_hint,
             } => {
                 if nrows != ncols {
-                    rect_skipped += 1;
+                    if nrows.max(ncols) > 2_000 {
+                        println!("  skip large rectangular {name} ({nrows}x{ncols})");
+                        rect_skipped += 1;
+                        continue;
+                    }
+                    // Transpose wide matrices so every rectangular matrix exercises tall SparseQr.
+                    let (qr_rows, qr_cols, transposed) = if nrows >= ncols {
+                        (nrows, ncols, false)
+                    } else {
+                        (ncols, nrows, true)
+                    };
+                    let mut coo_csc =
+                        Coo::<f64, u32>::with_capacity(qr_rows, qr_cols, triplets.len());
+                    let mut valid = true;
+                    for &(r, c, v) in &triplets {
+                        let (rr, cc) = if transposed { (c, r) } else { (r, c) };
+                        if coo_csc.try_push(rr, cc, v).is_err() {
+                            eprintln!(
+                                "skip invalid triplet in {name}: ({rr}, {cc}) for {qr_rows}x{qr_cols}"
+                            );
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid {
+                        rect_skipped += 1;
+                        continue;
+                    }
+                    let (csc, _) = coo_csc.compile_csc().expect("compile_csc rect");
+                    let label = if transposed {
+                        format!("{name}^T")
+                    } else {
+                        name
+                    };
+                    rect_tested += 1;
+                    test_sparse_qr(&label, &csc, false, &mut stats);
                     continue;
                 }
                 // Skip huge >10k SPQR Groebner/arrow augmented matrices that are rectangular/singular anyway
@@ -1403,7 +2324,34 @@ fn main() {
                 hermitian_hint,
             } => {
                 if nrows != ncols {
-                    rect_skipped += 1;
+                    if nrows.max(ncols) > 2_000 {
+                        println!("  skip large rectangular {name} ({nrows}x{ncols})");
+                        rect_skipped += 1;
+                        continue;
+                    }
+                    let (qr_rows, qr_cols, transposed) = if nrows >= ncols {
+                        (nrows, ncols, false)
+                    } else {
+                        (ncols, nrows, true)
+                    };
+                    let mut coo_csc =
+                        Coo::<Complex<f64>, u32>::with_capacity(qr_rows, qr_cols, triplets.len());
+                    for &(r, c, v) in &triplets {
+                        let (rr, cc, val) = if transposed {
+                            (c, r, v.conj())
+                        } else {
+                            (r, c, v)
+                        };
+                        coo_csc.push(rr, cc, val);
+                    }
+                    let (csc, _) = coo_csc.compile_csc().expect("compile_csc rect complex");
+                    let label = if transposed {
+                        format!("{name}^H")
+                    } else {
+                        name
+                    };
+                    rect_tested += 1;
+                    test_sparse_qr(&label, &csc, true, &mut stats);
                     continue;
                 }
                 square_tested += 1;
@@ -1430,8 +2378,14 @@ fn main() {
         }
     }
 
+    // Synthetic 3D PDE supernodal SPD + indefinite KKT & complex Helmholtz LDL^H checks.
+    test_3d_laplacian_supernodal_cholesky(exec, &mut stats);
+    test_indefinite_kkt_and_helmholtz_ldlt(exec, &mut stats);
+
     println!("\n=== SUITESPARSE OPEN-SOURCE MATRIX SUITE SUMMARY ===");
-    println!("Square matrices tested: {square_tested} (rectangular skipped: {rect_skipped})");
+    println!(
+        "Matrices tested: square={square_tested}, rectangular={rect_tested} (large rect skipped: {rect_skipped})"
+    );
     println!(
         "SparseLu (AMD+BTF):    pass={}, singular={}, fail={}",
         stats.lu_amd_pass, stats.lu_amd_sing, stats.lu_amd_fail
@@ -1449,12 +2403,24 @@ fn main() {
         stats.lu_refactor_pass, stats.lu_refactor_fail
     );
     println!(
-        "SparseCholesky (AMD):  pass={}, non-SPD={}, fail={}",
-        stats.chol_pass, stats.chol_nonspd, stats.chol_fail
+        "SparseCholesky (AMD):  pass={}, supernodal={}, refactor={}, non-SPD={}, fail={}",
+        stats.chol_pass,
+        stats.chol_supernodal,
+        stats.chol_refactor_pass,
+        stats.chol_nonspd,
+        stats.chol_fail
     );
     println!(
-        "SparseLdlt (AMD):      pass={}, singular={}, fail={}",
-        stats.ldlt_pass, stats.ldlt_sing, stats.ldlt_fail
+        "SparseLdlt (AMD):      pass={}, indef_kkt_helm={}, singular={}, fail={}",
+        stats.ldlt_pass, stats.ldlt_indef_pass, stats.ldlt_sing, stats.ldlt_fail
+    );
+    println!(
+        "SparseQr (COLAMD+WY):  pass={}, rank_def={}, multi_rhs={}, refactor={}, fail={}",
+        stats.qr_pass,
+        stats.qr_rank_def,
+        stats.qr_multi_rhs_pass,
+        stats.qr_refactor_pass,
+        stats.qr_fail
     );
     println!(
         "CG (Jacobi, SPD):      pass={}, non-conv={}, fail={}",

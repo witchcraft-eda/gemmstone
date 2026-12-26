@@ -1,0 +1,9 @@
+CEV               Data for Single Complex Nonsymmetric Eigenvalue Driver (gemmstone Eigen)
+8                 Number of matrix dimensions
+0 1 2 3 5 10 20 40   Matrix dimensions
+3 3 1 11 4 8 2 0  Parameters NB, NBMIN, NXOVER, INMIN, INWIN, INIBL, ISHFTS, IACC22
+20.0              Threshold for test ratios
+T                 Put T to test the error exits
+2                 Read another line with random number generator seed
+2518 3899 995 397 Seed for random number generator
+CEV 21            Use all matrix types

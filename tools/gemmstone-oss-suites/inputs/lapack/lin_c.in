@@ -16,6 +16,8 @@ T                      Put T to test the driver routines
 T                      Put T to test the error exits
 CGE   11               LU: CGETRF, CGETRS, CGESV, CGECON
 CPO    9               Cholesky: CPOTRF, CPOTRS, CPOSV, CPOCON
+CTR   18               Triangular: CTRTRS, CTRSM
 CQR    9               QR: CGEQRF
+CLQ    8               LQ: CGELQF
 CQP    3               ColPivQR: CGEQP3 (unfixed columns)
 1 2 3

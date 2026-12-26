@@ -193,7 +193,6 @@ pub struct CallCounters {
     pub ztrsm: AtomicUsize,
     // LAPACK LIN
     pub getrf_ours: AtomicUsize,
-    pub getrf_rect_fb: AtomicUsize,
     pub getrs_ours: AtomicUsize,
     pub gesv_ours: AtomicUsize,
     pub gecon_ours: AtomicUsize,
@@ -204,15 +203,25 @@ pub struct CallCounters {
     pub posv_ours: AtomicUsize,
     pub pocon_ours: AtomicUsize,
     pub geqrf_ours: AtomicUsize,
-    pub geqrf_wide_fb: AtomicUsize,
+    pub gelqf_ours: AtomicUsize,
     pub geqp3_ours: AtomicUsize,
     pub geqp3_fixed_fb: AtomicUsize,
+    pub trtrs_ours: AtomicUsize,
+    pub sytrf_rook_ours: AtomicUsize,
+    pub sytrs_rook_ours: AtomicUsize,
+    pub sysv_rook_ours: AtomicUsize,
     // LAPACK EIG
     pub syev_ours: AtomicUsize,
     pub heev_ours: AtomicUsize,
+    pub sygv_ours: AtomicUsize,
+    pub hegv_ours: AtomicUsize,
     pub gesvd_ours: AtomicUsize,
     pub gees_ours: AtomicUsize,
+    pub gees_reorder_ours: AtomicUsize,
     pub gges_ours: AtomicUsize,
+    pub gges_reorder_ours: AtomicUsize,
+    pub geev_ours: AtomicUsize,
+    pub ggev_ours: AtomicUsize,
 }
 
 pub static COUNTERS: CallCounters = CallCounters {
@@ -231,7 +240,6 @@ pub static COUNTERS: CallCounters = CallCounters {
     ctrsm: AtomicUsize::new(0),
     ztrsm: AtomicUsize::new(0),
     getrf_ours: AtomicUsize::new(0),
-    getrf_rect_fb: AtomicUsize::new(0),
     getrs_ours: AtomicUsize::new(0),
     gesv_ours: AtomicUsize::new(0),
     gecon_ours: AtomicUsize::new(0),
@@ -242,14 +250,24 @@ pub static COUNTERS: CallCounters = CallCounters {
     posv_ours: AtomicUsize::new(0),
     pocon_ours: AtomicUsize::new(0),
     geqrf_ours: AtomicUsize::new(0),
-    geqrf_wide_fb: AtomicUsize::new(0),
+    gelqf_ours: AtomicUsize::new(0),
     geqp3_ours: AtomicUsize::new(0),
     geqp3_fixed_fb: AtomicUsize::new(0),
+    trtrs_ours: AtomicUsize::new(0),
+    sytrf_rook_ours: AtomicUsize::new(0),
+    sytrs_rook_ours: AtomicUsize::new(0),
+    sysv_rook_ours: AtomicUsize::new(0),
     syev_ours: AtomicUsize::new(0),
     heev_ours: AtomicUsize::new(0),
+    sygv_ours: AtomicUsize::new(0),
+    hegv_ours: AtomicUsize::new(0),
     gesvd_ours: AtomicUsize::new(0),
     gees_ours: AtomicUsize::new(0),
+    gees_reorder_ours: AtomicUsize::new(0),
     gges_ours: AtomicUsize::new(0),
+    gges_reorder_ours: AtomicUsize::new(0),
+    geev_ours: AtomicUsize::new(0),
+    ggev_ours: AtomicUsize::new(0),
 };
 
 extern "C" fn print_shim_stats() {
@@ -272,10 +290,6 @@ extern "C" fn print_shim_stats() {
         ("ctrsm", COUNTERS.ctrsm.load(Ordering::Relaxed)),
         ("ztrsm", COUNTERS.ztrsm.load(Ordering::Relaxed)),
         ("getrf_ours", COUNTERS.getrf_ours.load(Ordering::Relaxed)),
-        (
-            "getrf_rect_fb",
-            COUNTERS.getrf_rect_fb.load(Ordering::Relaxed),
-        ),
         ("getrs_ours", COUNTERS.getrs_ours.load(Ordering::Relaxed)),
         ("gesv_ours", COUNTERS.gesv_ours.load(Ordering::Relaxed)),
         ("gecon_ours", COUNTERS.gecon_ours.load(Ordering::Relaxed)),
@@ -286,20 +300,42 @@ extern "C" fn print_shim_stats() {
         ("posv_ours", COUNTERS.posv_ours.load(Ordering::Relaxed)),
         ("pocon_ours", COUNTERS.pocon_ours.load(Ordering::Relaxed)),
         ("geqrf_ours", COUNTERS.geqrf_ours.load(Ordering::Relaxed)),
-        (
-            "geqrf_wide_fb",
-            COUNTERS.geqrf_wide_fb.load(Ordering::Relaxed),
-        ),
+        ("gelqf_ours", COUNTERS.gelqf_ours.load(Ordering::Relaxed)),
         ("geqp3_ours", COUNTERS.geqp3_ours.load(Ordering::Relaxed)),
         (
             "geqp3_fixed_fb",
             COUNTERS.geqp3_fixed_fb.load(Ordering::Relaxed),
         ),
+        ("trtrs_ours", COUNTERS.trtrs_ours.load(Ordering::Relaxed)),
+        (
+            "sytrf_rook_ours",
+            COUNTERS.sytrf_rook_ours.load(Ordering::Relaxed),
+        ),
+        (
+            "sytrs_rook_ours",
+            COUNTERS.sytrs_rook_ours.load(Ordering::Relaxed),
+        ),
+        (
+            "sysv_rook_ours",
+            COUNTERS.sysv_rook_ours.load(Ordering::Relaxed),
+        ),
         ("syev_ours", COUNTERS.syev_ours.load(Ordering::Relaxed)),
         ("heev_ours", COUNTERS.heev_ours.load(Ordering::Relaxed)),
+        ("sygv_ours", COUNTERS.sygv_ours.load(Ordering::Relaxed)),
+        ("hegv_ours", COUNTERS.hegv_ours.load(Ordering::Relaxed)),
         ("gesvd_ours", COUNTERS.gesvd_ours.load(Ordering::Relaxed)),
         ("gees_ours", COUNTERS.gees_ours.load(Ordering::Relaxed)),
+        (
+            "gees_reorder_ours",
+            COUNTERS.gees_reorder_ours.load(Ordering::Relaxed),
+        ),
         ("gges_ours", COUNTERS.gges_ours.load(Ordering::Relaxed)),
+        (
+            "gges_reorder_ours",
+            COUNTERS.gges_reorder_ours.load(Ordering::Relaxed),
+        ),
+        ("geev_ours", COUNTERS.geev_ours.load(Ordering::Relaxed)),
+        ("ggev_ours", COUNTERS.ggev_ours.load(Ordering::Relaxed)),
     ];
     let mut parts = Vec::new();
     for (name, count) in entries {
