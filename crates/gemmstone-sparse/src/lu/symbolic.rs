@@ -20,7 +20,8 @@ use gemmstone_core::{
 };
 use std::mem::size_of;
 
-/// Maximum panel/supernode width used by frontal `SME2` sparse LU.
+/// Maximum panel/supernode width used by frontal `SME2` sparse LU (aligned with `32`-row
+/// `SME2` micro-panels and compact `256`-byte `f64` L1-resident panel rows).
 pub(crate) const MAX_SUPERNODE_PANEL: usize = 32;
 
 /// Minimum single-block dimension to construct a task-DAG elimination-tree parallel plan.
@@ -1605,7 +1606,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             .and(idx_req)
             .and(idx_req)
             .and(idx_req)
-            .and(idx_req)
+            .and(StackReq::new::<u64>(dim))
             .and(idx_req);
         scalar_req.or(supernodal_req)
     }

@@ -27,6 +27,36 @@ impl DirectBlocks {
         b_stride: usize,
         double: bool,
     ) -> Self {
+        let elem_bytes = if double {
+            size_of::<f64>()
+        } else {
+            size_of::<f32>()
+        };
+        let b_stride_bytes = b_stride.saturating_mul(elem_bytes);
+        // Power-of-2 row strides >= 2 KiB alias L1D/L2 sets on Apple Silicon when reading B directly.
+        let aliasing_b_stride = b_stride_bytes >= 2048 && (b_stride_bytes & 2047) == 0;
+
+        if double {
+            // Deeper f64 panels save passes over C and A repacking while staying inside
+            // Apple M6's 9 MiB L2 working-set cap (`kc * span * 8 <= 9 MiB`).
+            if depth > 512 {
+                const F64_B_ELEMENTS: usize = 9 * 1024 * 1024 / size_of::<f64>();
+                let span = b_stride.max(cols).max(1);
+                let kc = F64_B_ELEMENTS / span / 256 * 256;
+                return Self::direct(depth.min(kc.clamp(512, 1024)), 64);
+            }
+        } else if aliasing_b_stride && rows >= 512 && (512..=1024).contains(&depth) && cols >= 512 {
+            // Avoid L1D/L2 set-associativity conflict aliasing on power-of-2 FP32 row strides
+            // (512/1024) by packing contiguous B strips once per (pc, jc) tile.
+            let nc = cols.min(512).div_ceil(32) * 32;
+
+            return Self {
+                depth,
+                rows: 64,
+                packed_cols: Some(nc),
+            };
+        }
+
         match depth {
             0..=32 => Self::direct(32, 32),
             33..=64 => Self::direct(64, 64),
@@ -60,7 +90,7 @@ impl DirectBlocks {
     pub fn fitting(self, fits: impl Fn(usize) -> bool) -> Option<Self> {
         if fits(self.panels()) {
             Some(self)
-        } else if self.depth > 512 && fits(512 * 2) {
+        } else if (self.depth > 512 || self.packed_cols.is_some()) && fits(512 * 2) {
             Some(Self::direct(512, 64))
         } else if fits(32) {
             Some(Self::direct(32, 32))
@@ -154,6 +184,10 @@ mod tests {
         assert_eq!(depth(2048, usize::MAX), 512);
         assert_eq!(depth(usize::MAX, 0), 1536);
         assert_eq!(
+            DirectBlocks::preferred(1024, 1024, 1024, 1024, true),
+            DirectBlocks::direct(1024, 64)
+        );
+        assert_eq!(
             DirectBlocks::preferred(4096, 4096, 4096, 4096, true),
             DirectBlocks::direct(512, 64)
         );
@@ -169,6 +203,13 @@ mod tests {
         assert_eq!(with_space(1024), Some(DirectBlocks::direct(512, 64)));
         assert_eq!(with_space(32), Some(DirectBlocks::direct(32, 32)));
         assert_eq!(with_space(31), None);
+
+        let aliased = DirectBlocks::preferred(512, 512, 512, 512, false);
+        assert_eq!(aliased.packed_cols, Some(512));
+        assert_eq!(
+            aliased.fitting(|panels| panels <= 1024),
+            Some(DirectBlocks::direct(512, 64))
+        );
     }
 
     fn case() -> Traffic {

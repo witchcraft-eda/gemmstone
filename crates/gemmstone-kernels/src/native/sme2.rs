@@ -253,29 +253,192 @@ pub(in crate::native) unsafe extern "C" fn bf16_f32_kernel(
     core::arch::naked_asm!(include_str!("sme2/sme_bf16_f32.s"), options(raw));
 }
 
-#[repr(C, align(64))]
-struct AlignedU16<const N: usize>([u16; N]);
+#[repr(C, align(128))]
+struct AlignedU16<const N: usize>([core::mem::MaybeUninit<u16>; N]);
 
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 struct AlignedTileF32([[f32; 32]; 32]);
 
 const LOWPREC_MB_PANELS: usize = 2;
-const LOWPREC_NB_PANELS: usize = 2;
-const LOWPREC_KC_PAIRS: usize = 64;
+const LOWPREC_NB_PANELS: usize = 8;
+const LOWPREC_KC_PAIRS: usize = 128;
 const LOWPREC_KC: usize = LOWPREC_KC_PAIRS * 2;
 const LOWPREC_MC: usize = LOWPREC_MB_PANELS * 32;
 const LOWPREC_NC: usize = LOWPREC_NB_PANELS * 32;
 
-fn pack_lowprec_a_panels(
-    a_bits: MatrixView<'_, u16>,
+/// Pack `mc × kc` elements of `mat[ic..ic+mc, pc..pc+kc]` into `ceil(mc/32)` SME2 2-way
+/// widening panels (each `k_pairs * 64` `u16` elements, zero-padded to 32 rows and even `kc`).
+///
+/// Uses NEON 4×4 `u32` transposition for row-contiguous matrices (`cs == 1`) and NEON `vzip`
+/// interleaving for column-contiguous matrices (`rs == 1`), falling back to scalar reads for
+/// general strides. Initializes every element in `out[..ceil(mc/32) * k_pairs * 64]`.
+fn pack_lowprec_panels(
+    mat: MatrixView<'_, u16>,
     ic: usize,
     pc: usize,
     mc: usize,
     kc: usize,
-    pa: &mut [u16],
+    out: &mut [core::mem::MaybeUninit<u16>],
 ) {
+    use core::arch::aarch64::*;
+
     let k_pairs = kc.div_ceil(2);
     let row_panels = mc.div_ceil(32);
+    let (rs_raw, cs_raw) = mat.strides();
+
+    if cs_raw == 1 && rs_raw >= 0 {
+        let rs = rs_raw as usize;
+        let full_pairs = kc / 2;
+        let full_pairs_4 = full_pairs & !3;
+        let base_ptr = mat.as_ptr();
+        let dst_base = out.as_mut_ptr().cast::<u16>();
+
+        for rp in 0..row_panels {
+            let r_base = ic + rp * 32;
+            let mr = (mc - rp * 32).min(32);
+            let mr_4 = mr & !3;
+            let panel_base = rp * k_pairs * 64;
+
+            // SAFETY: `mat` has unit column stride and non-negative row stride `rs`, with
+            // `(r_base + r, pc + k)` strictly in bounds for `r < mr` and `k < kc`. Every
+            // `full_pairs_4` step reads 4 contiguous `u32` (8 `u16`) pairs within `kc`.
+            unsafe {
+                let mut rb = 0usize;
+
+                while rb < mr_4 {
+                    let row0 = base_ptr.add((r_base + rb) * rs + pc);
+                    let row1 = base_ptr.add((r_base + rb + 1) * rs + pc);
+                    let row2 = base_ptr.add((r_base + rb + 2) * rs + pc);
+                    let row3 = base_ptr.add((r_base + rb + 3) * rs + pc);
+
+                    let mut kp = 0usize;
+
+                    while kp < full_pairs_4 {
+                        let off = 2 * kp;
+                        let v0 = vld1q_u32(row0.add(off).cast::<u32>());
+                        let v1 = vld1q_u32(row1.add(off).cast::<u32>());
+                        let v2 = vld1q_u32(row2.add(off).cast::<u32>());
+                        let v3 = vld1q_u32(row3.add(off).cast::<u32>());
+
+                        let t0 = vreinterpretq_u64_u32(vtrn1q_u32(v0, v1));
+                        let t1 = vreinterpretq_u64_u32(vtrn2q_u32(v0, v1));
+                        let t2 = vreinterpretq_u64_u32(vtrn1q_u32(v2, v3));
+                        let t3 = vreinterpretq_u64_u32(vtrn2q_u32(v2, v3));
+
+                        let c0 = vreinterpretq_u32_u64(vzip1q_u64(t0, t2));
+                        let c1 = vreinterpretq_u32_u64(vzip1q_u64(t1, t3));
+                        let c2 = vreinterpretq_u32_u64(vzip2q_u64(t0, t2));
+                        let c3 = vreinterpretq_u32_u64(vzip2q_u64(t1, t3));
+
+                        let dst = dst_base.add(panel_base + kp * 64 + 2 * rb);
+                        vst1q_u32(dst.cast::<u32>(), c0);
+                        vst1q_u32(dst.add(64).cast::<u32>(), c1);
+                        vst1q_u32(dst.add(128).cast::<u32>(), c2);
+                        vst1q_u32(dst.add(192).cast::<u32>(), c3);
+
+                        kp += 4;
+                    }
+
+                    while kp < k_pairs {
+                        let off = 2 * kp;
+                        let has_k1 = off + 1 < kc;
+                        let dst = dst_base.add(panel_base + kp * 64 + 2 * rb);
+
+                        for (lane, row_p) in [row0, row1, row2, row3].into_iter().enumerate() {
+                            dst.add(2 * lane).write(row_p.add(off).read());
+                            dst.add(2 * lane + 1).write(if has_k1 {
+                                row_p.add(off + 1).read()
+                            } else {
+                                0
+                            });
+                        }
+
+                        kp += 1;
+                    }
+
+                    rb += 4;
+                }
+
+                for kp in 0..k_pairs {
+                    let off = 2 * kp;
+                    let has_k1 = off + 1 < kc;
+                    let dst = dst_base.add(panel_base + kp * 64);
+
+                    for r in mr_4..mr {
+                        let row_p = base_ptr.add((r_base + r) * rs + pc);
+                        dst.add(2 * r).write(row_p.add(off).read());
+                        dst.add(2 * r + 1).write(if has_k1 {
+                            row_p.add(off + 1).read()
+                        } else {
+                            0
+                        });
+                    }
+
+                    if mr < 32 {
+                        core::ptr::write_bytes(dst.add(2 * mr), 0, 64 - 2 * mr);
+                    }
+                }
+            }
+        }
+
+        return;
+    }
+
+    if rs_raw == 1 && cs_raw >= 0 {
+        let cs = cs_raw as usize;
+        let base_ptr = mat.as_ptr();
+        let dst_base = out.as_mut_ptr().cast::<u16>();
+
+        for rp in 0..row_panels {
+            let r_base = ic + rp * 32;
+            let mr = (mc - rp * 32).min(32);
+            let mr_8 = mr & !7;
+            let panel_base = rp * k_pairs * 64;
+
+            // SAFETY: `mat` has unit row stride and non-negative column stride `cs`, with
+            // `(r_base + r, pc + k)` strictly in bounds for `r < mr` and `k < kc`.
+            unsafe {
+                let zeros = vdupq_n_u16(0);
+
+                for kp in 0..k_pairs {
+                    let k0 = pc + 2 * kp;
+                    let has_k1 = 2 * kp + 1 < kc;
+                    let src0 = base_ptr.add(r_base + k0 * cs);
+                    let src1 = if has_k1 { src0.add(cs) } else { src0 };
+                    let dst = dst_base.add(panel_base + kp * 64);
+
+                    let mut r = 0usize;
+
+                    while r < mr_8 {
+                        let a0 = vld1q_u16(src0.add(r));
+                        let a1 = if has_k1 {
+                            vld1q_u16(src1.add(r))
+                        } else {
+                            zeros
+                        };
+                        let lo = vzip1q_u16(a0, a1);
+                        let hi = vzip2q_u16(a0, a1);
+                        vst1q_u16(dst.add(2 * r), lo);
+                        vst1q_u16(dst.add(2 * r + 8), hi);
+                        r += 8;
+                    }
+
+                    while r < mr {
+                        dst.add(2 * r).write(src0.add(r).read());
+                        dst.add(2 * r + 1)
+                            .write(if has_k1 { src1.add(r).read() } else { 0 });
+                        r += 1;
+                    }
+
+                    if mr < 32 {
+                        core::ptr::write_bytes(dst.add(2 * mr), 0, 64 - 2 * mr);
+                    }
+                }
+            }
+        }
+
+        return;
+    }
 
     for rp in 0..row_panels {
         let r_base = ic + rp * 32;
@@ -289,49 +452,41 @@ fn pack_lowprec_a_panels(
             let dst = panel_base + kp * 64;
 
             for r in 0..mr {
-                pa[dst + 2 * r] = a_bits[(r_base + r, k0)];
-                pa[dst + 2 * r + 1] = if has_k1 { a_bits[(r_base + r, k1)] } else { 0 };
+                out[dst + 2 * r].write(mat[(r_base + r, k0)]);
+                out[dst + 2 * r + 1].write(if has_k1 { mat[(r_base + r, k1)] } else { 0 });
             }
 
             if mr < 32 {
-                pa[dst + 2 * mr..dst + 64].fill(0);
+                for slot in &mut out[dst + 2 * mr..dst + 64] {
+                    slot.write(0);
+                }
             }
         }
     }
 }
 
+#[inline]
+fn pack_lowprec_a_panels(
+    a_bits: MatrixView<'_, u16>,
+    ic: usize,
+    pc: usize,
+    mc: usize,
+    kc: usize,
+    pa: &mut [core::mem::MaybeUninit<u16>],
+) {
+    pack_lowprec_panels(a_bits, ic, pc, mc, kc, pa);
+}
+
+#[inline]
 fn pack_lowprec_b_panels(
     b_bits: MatrixView<'_, u16>,
     pc: usize,
     jc: usize,
     kc: usize,
     nc: usize,
-    pb: &mut [u16],
+    pb: &mut [core::mem::MaybeUninit<u16>],
 ) {
-    let k_pairs = kc.div_ceil(2);
-    let col_panels = nc.div_ceil(32);
-
-    for cp in 0..col_panels {
-        let c_base = jc + cp * 32;
-        let nr = (nc - cp * 32).min(32);
-        let panel_base = cp * k_pairs * 64;
-
-        for kp in 0..k_pairs {
-            let k0 = pc + 2 * kp;
-            let has_k1 = 2 * kp + 1 < kc;
-            let k1 = k0 + 1;
-            let dst = panel_base + kp * 64;
-
-            for j in 0..nr {
-                pb[dst + 2 * j] = b_bits[(k0, c_base + j)];
-                pb[dst + 2 * j + 1] = if has_k1 { b_bits[(k1, c_base + j)] } else { 0 };
-            }
-
-            if nr < 32 {
-                pb[dst + 2 * nr..dst + 64].fill(0);
-            }
-        }
-    }
+    pack_lowprec_panels(b_bits.transpose(), jc, pc, nc, kc, pb);
 }
 
 type LowPrecKernelFn = unsafe extern "C" fn(
@@ -363,8 +518,10 @@ fn run_lowprec_direct(
         return false;
     };
 
-    let mut pa = AlignedU16([0u16; LOWPREC_MB_PANELS * LOWPREC_KC_PAIRS * 64]);
-    let mut pb = AlignedU16([0u16; LOWPREC_NB_PANELS * LOWPREC_KC_PAIRS * 64]);
+    let mut pa =
+        AlignedU16([core::mem::MaybeUninit::uninit(); LOWPREC_MB_PANELS * LOWPREC_KC_PAIRS * 64]);
+    let mut pb =
+        AlignedU16([core::mem::MaybeUninit::uninit(); LOWPREC_NB_PANELS * LOWPREC_KC_PAIRS * 64]);
     let mut wrote_output = false;
 
     for pc in (0..k).step_by(LOWPREC_KC) {
@@ -390,8 +547,8 @@ fn run_lowprec_direct(
                 // panels of `k_pairs * 64` u16 elements each.
                 let ok = unsafe {
                     kernel(
-                        pa.0.as_ptr(),
-                        pb.0.as_ptr(),
+                        pa.0.as_ptr().cast::<u16>(),
+                        pb.0.as_ptr().cast::<u16>(),
                         c.as_mut_ptr().add(ic * c_rs + jc),
                         k_pairs,
                         nc,
@@ -443,8 +600,8 @@ fn run_lowprec_strided(
     let (m, k) = a_bits.shape();
     let n = b_bits.ncols();
 
-    let mut pa = AlignedU16([0u16; LOWPREC_KC_PAIRS * 64]);
-    let mut pb = AlignedU16([0u16; LOWPREC_KC_PAIRS * 64]);
+    let mut pa = AlignedU16([core::mem::MaybeUninit::uninit(); LOWPREC_KC_PAIRS * 64]);
+    let mut pb = AlignedU16([core::mem::MaybeUninit::uninit(); LOWPREC_KC_PAIRS * 64]);
     let mut tile = AlignedTileF32([[0.0_f32; 32]; 32]);
     let mut wrote_output = false;
 
@@ -464,8 +621,8 @@ fn run_lowprec_strided(
                 // and `pa`/`pb` contain one initialized 32-lane panel of `k_pairs * 64` u16 elements.
                 let ok = unsafe {
                     kernel(
-                        pa.0.as_ptr(),
-                        pb.0.as_ptr(),
+                        pa.0.as_ptr().cast::<u16>(),
+                        pb.0.as_ptr().cast::<u16>(),
                         tile.0.as_mut_ptr().cast::<f32>(),
                         k_pairs,
                         nc,
@@ -1423,8 +1580,10 @@ mod tests {
                         let b_view = super::MatrixView::from_row_major(&b_raw, k, n).unwrap();
 
                         let k_pairs = k.div_ceil(2);
-                        let mut pa = vec![0u16; m.div_ceil(32) * k_pairs * 64];
-                        let mut pb = vec![0u16; n.div_ceil(32) * k_pairs * 64];
+                        let mut pa =
+                            vec![core::mem::MaybeUninit::uninit(); m.div_ceil(32) * k_pairs * 64];
+                        let mut pb =
+                            vec![core::mem::MaybeUninit::uninit(); n.div_ceil(32) * k_pairs * 64];
                         super::pack_lowprec_a_panels(a_view, 0, 0, m, k, &mut pa);
                         super::pack_lowprec_b_panels(b_view, 0, 0, k, n, &mut pb);
 
@@ -1437,8 +1596,8 @@ mod tests {
                             // m rows with stride ld >= n, surrounded by canaries.
                             let status = unsafe {
                                 kernel(
-                                    pa.as_ptr(),
-                                    pb.as_ptr(),
+                                    pa.as_ptr().cast::<u16>(),
+                                    pb.as_ptr().cast::<u16>(),
                                     c_buf[1..].as_mut_ptr(),
                                     k_pairs,
                                     n,

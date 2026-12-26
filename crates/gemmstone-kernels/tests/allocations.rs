@@ -1,10 +1,15 @@
 //! Verify zero heap allocations in the `gemmstone-kernels` hot path (real, complex, and multi-lane).
 #![cfg(not(miri))]
 use cauldrun_scheduler::ThreadPool;
-use gemmstone_core::{Complex, Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack};
+use gemmstone_core::{
+    Complex, ConjTrans, Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack, VectorView,
+    VectorViewMut,
+};
 use gemmstone_kernels::{
-    Accum, HerkTrans, Side, SyrkTrans, gemm, gemm_scratch_req, herk, herk_scratch_req, syrk,
-    syrk_scratch_req,
+    Accum, Conj, HerkTrans, Side, SyrkTrans, f32_to_bf16_bits, f32_to_f16_bits, gemm,
+    gemm_bf16_to_f32, gemm_f16_to_f32, gemm_scratch_req, herk, herk_scratch_req,
+    panel::{axpy_contiguous, gemv, ger, scal},
+    syrk, syrk_scratch_req,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -80,6 +85,24 @@ fn gemm_hot_path_zero_heap_allocations() {
     let mut hc32 = vec![Complex::from_cartesian(0.0_f32, 0.0); hn * hn];
     let mut herk_c32_buf = MemBuffer::new(herk_scratch_req::<Complex<f32>>(hn, hk, exec));
 
+    // Low-precision FP16/BF16 widening SME2 GEMM fixtures.
+    let (lm, lk, ln) = (64, 64, 64);
+    let a_f16 = vec![f32_to_f16_bits(0.5); lm * lk];
+    let b_f16 = vec![f32_to_f16_bits(0.25); lk * ln];
+    let a_bf16 = vec![f32_to_bf16_bits(0.5); lm * lk];
+    let b_bf16 = vec![f32_to_bf16_bits(0.25); lk * ln];
+    let mut c_lp = vec![0.0_f32; lm * ln];
+
+    // NEON panel BLAS-1 / BLAS-2 fixtures.
+    let pn = 64usize;
+    let p_a64 = vec![0.25_f64; pn * pn];
+    let p_x64 = vec![1.0_f64; pn];
+    let mut p_y64 = vec![0.5_f64; pn];
+    let mut p_g64 = vec![0.0_f64; pn * pn];
+    let p_a32 = vec![0.25_f32; pn * pn];
+    let p_x32 = vec![1.0_f32; pn];
+    let mut p_y32 = vec![0.5_f32; pn];
+
     // Warm up once before enabling allocation tracking (initializes SME feature OnceLock).
     gemm(
         MatrixView::from_row_major(&a, m, k).unwrap(),
@@ -89,6 +112,15 @@ fn gemm_hot_path_zero_heap_allocations() {
         1.0,
         exec,
         MemStack::new(&mut real_buf),
+    )
+    .unwrap();
+    gemm_f16_to_f32(
+        MatrixView::from_row_major(&a_f16, lm, lk).unwrap(),
+        MatrixView::from_row_major(&b_f16, lk, ln).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_lp, lm, ln).unwrap(),
+        Accum::Replace,
+        1.0,
+        Executor::Seq,
     )
     .unwrap();
 
@@ -203,6 +235,76 @@ fn gemm_hot_path_zero_heap_allocations() {
             1.0,
             exec,
             MemStack::new(&mut herk_c32_buf),
+        )
+        .unwrap();
+
+        // Low-precision SME2 FP16/BF16 widening GEMM (row & column layouts, Replace & Add):
+        gemm_f16_to_f32(
+            MatrixView::from_row_major(&a_f16, lm, lk).unwrap(),
+            MatrixView::from_row_major(&b_f16, lk, ln).unwrap(),
+            MatrixViewMut::from_row_major(&mut c_lp, lm, ln).unwrap(),
+            Accum::Replace,
+            1.0,
+            Executor::Seq,
+        )
+        .unwrap();
+        gemm_bf16_to_f32(
+            MatrixView::from_col_major(&a_bf16, lm, lk).unwrap(),
+            MatrixView::from_col_major(&b_bf16, lk, ln).unwrap(),
+            MatrixViewMut::from_col_major(&mut c_lp, lm, ln).unwrap(),
+            Accum::Add,
+            0.5,
+            Executor::Seq,
+        )
+        .unwrap();
+
+        // NEON panel BLAS-1 / BLAS-2 kernels:
+        axpy_contiguous(1.5, &p_x64, &mut p_y64).unwrap();
+        scal(0.5, VectorViewMut::from_slice(&mut p_y64));
+        axpy_contiguous(1.5, &p_x32, &mut p_y32).unwrap();
+        scal(0.5, VectorViewMut::from_slice(&mut p_y32));
+        gemv(
+            MatrixView::from_col_major(&p_a64, pn, pn).unwrap(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&p_x64),
+            VectorViewMut::from_slice(&mut p_y64),
+            Accum::Replace,
+            1.0,
+        )
+        .unwrap();
+        gemv(
+            MatrixView::from_row_major(&p_a64, pn, pn).unwrap(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&p_x64),
+            VectorViewMut::from_slice(&mut p_y64),
+            Accum::Add,
+            1.0,
+        )
+        .unwrap();
+        gemv(
+            MatrixView::from_col_major(&p_a32, pn, pn).unwrap(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&p_x32),
+            VectorViewMut::from_slice(&mut p_y32),
+            Accum::Replace,
+            1.0,
+        )
+        .unwrap();
+        gemv(
+            MatrixView::from_row_major(&p_a32, pn, pn).unwrap(),
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&p_x32),
+            VectorViewMut::from_slice(&mut p_y32),
+            Accum::Add,
+            1.0,
+        )
+        .unwrap();
+        ger(
+            1.0,
+            VectorView::from_slice(&p_x64),
+            VectorView::from_slice(&p_x64),
+            Conj::No,
+            MatrixViewMut::from_row_major(&mut p_g64, pn, pn).unwrap(),
         )
         .unwrap();
     }

@@ -21,9 +21,12 @@ pub(super) fn solve_unit_lower_tile<T: KernelScalar>(
     u_tile: &mut [T],
     active_pw: usize,
 ) {
+    let use_simd = active_pw >= 8;
+
     for c in 0..sw {
         let (head, tail) = u_tile.split_at_mut((c + 1) * active_pw);
         let row_c = &head[c * active_pw..(c + 1) * active_pw];
+
         for r in (c + 1)..sw {
             let lrc = l_dense[r * sw + c];
             if lrc == T::ZERO {
@@ -31,9 +34,14 @@ pub(super) fn solve_unit_lower_tile<T: KernelScalar>(
             }
             let neg_l = -lrc;
             let row_r = &mut tail[(r - c - 1) * active_pw..(r - c) * active_pw];
-            for a_idx in 0..active_pw {
-                row_r[a_idx] =
-                    gemmstone_core::Arithmetic::mul_add(neg_l, row_c[a_idx], row_r[a_idx]);
+
+            if use_simd {
+                let _ = gemmstone_kernels::panel::axpy_contiguous(neg_l, row_c, row_r);
+            } else {
+                for a_idx in 0..active_pw {
+                    row_r[a_idx] =
+                        gemmstone_core::Arithmetic::mul_add(neg_l, row_c[a_idx], row_r[a_idx]);
+                }
             }
         }
     }
@@ -84,8 +92,8 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         let (mut touched_rows, stack) = stack.make_with::<usize>(n, |_| 0);
         // Bit pc tracks structural reach in panel column pc, even when the value
         // is zero or an update cancels. Reuse needs every such L/U position.
-        const { assert!(MAX_SUPERNODE_PANEL <= usize::BITS as usize) };
-        let (mut row_mask, gemm_stack) = stack.make_with::<usize>(n, |_| 0);
+        const { assert!(MAX_SUPERNODE_PANEL <= u64::BITS as usize) };
+        let (mut row_mask, gemm_stack) = stack.make_with::<u64>(n, |_| 0);
 
         let piv_tol = T::Real::from_f64(options.pivot_tolerance);
         let min_piv = T::Real::from_f64(options.min_pivot_abs);
@@ -205,7 +213,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                     let s0 = snode.col_start;
                     let h_sub = snode.rows.len() - sw;
 
-                    let mut active_mask = 0;
+                    let mut active_mask = 0u64;
                     for c in s0..s0 + sw {
                         let mask = row_mask[self.row_perm[c]];
                         if mask == 0 {
@@ -281,8 +289,16 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                 let dst = &mut p_work[orig_r * pw..(orig_r + 1) * pw];
                                 let t_row = &t_tile[r * active_pw..(r + 1) * active_pw];
                                 if active_pw == pw {
-                                    for pc in 0..pw {
-                                        dst[pc] -= t_row[pc];
+                                    if pw >= 8 {
+                                        let _ = gemmstone_kernels::panel::axpy_contiguous(
+                                            -T::ONE,
+                                            t_row,
+                                            dst,
+                                        );
+                                    } else {
+                                        for pc in 0..pw {
+                                            dst[pc] -= t_row[pc];
+                                        }
                                     }
                                 } else {
                                     for a_idx in 0..active_pw {
@@ -292,6 +308,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                 }
                             }
                         } else {
+                            let use_axpy = active_pw == pw && pw >= 8;
                             for r in 0..h_sub {
                                 let orig_r = snode.rows[sw + r] as usize;
                                 let l_row = &l21[r * sw..(r + 1) * sw];
@@ -303,13 +320,19 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                     }
                                     let neg_l = -lrc;
                                     let u_row = &u_tile[c * active_pw..(c + 1) * active_pw];
-                                    for a_idx in 0..active_pw {
-                                        let pc = active_cols[a_idx];
-                                        dst[pc] = gemmstone_core::Arithmetic::mul_add(
-                                            neg_l,
-                                            u_row[a_idx],
-                                            dst[pc],
+                                    if use_axpy {
+                                        let _ = gemmstone_kernels::panel::axpy_contiguous(
+                                            neg_l, u_row, dst,
                                         );
+                                    } else {
+                                        for a_idx in 0..active_pw {
+                                            let pc = active_cols[a_idx];
+                                            dst[pc] = gemmstone_core::Arithmetic::mul_add(
+                                                neg_l,
+                                                u_row[a_idx],
+                                                dst[pc],
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -860,8 +883,16 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                     let dst = &mut p_work[piv_r * pw..(piv_r + 1) * pw];
                                     let t_row = &t_tile[r * active_pw..(r + 1) * active_pw];
                                     if active_pw == pw {
-                                        for pc in 0..pw {
-                                            dst[pc] -= t_row[pc];
+                                        if pw >= 8 {
+                                            let _ = gemmstone_kernels::panel::axpy_contiguous(
+                                                -T::ONE,
+                                                t_row,
+                                                dst,
+                                            );
+                                        } else {
+                                            for pc in 0..pw {
+                                                dst[pc] -= t_row[pc];
+                                            }
                                         }
                                     } else {
                                         for (a_idx, &pc_u16) in active_cols.iter().enumerate() {
@@ -871,6 +902,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                     }
                                 }
                             } else {
+                                let use_axpy = active_pw == pw && pw >= 8;
                                 for r in 0..h_sub {
                                     let piv_r = snode.rows[sw + r] as usize;
                                     if row_mark[piv_r] != panel_id {
@@ -887,7 +919,11 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                         }
                                         let neg_l = -lrc;
                                         let u_row = &u_tile[c * active_pw..(c + 1) * active_pw];
-                                        if active_pw == pw {
+                                        if use_axpy {
+                                            let _ = gemmstone_kernels::panel::axpy_contiguous(
+                                                neg_l, u_row, dst,
+                                            );
+                                        } else if active_pw == pw {
                                             for pc in 0..pw {
                                                 dst[pc] = gemmstone_core::Arithmetic::mul_add(
                                                     neg_l, u_row[pc], dst[pc],

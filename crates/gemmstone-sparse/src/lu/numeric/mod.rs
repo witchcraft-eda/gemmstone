@@ -208,7 +208,12 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         }
 
         if !supernodes.is_empty() {
-            let pw_cap = MAX_SUPERNODE_PANEL;
+            let pw_cap = supernodes
+                .iter()
+                .map(|&(s0, s1)| s1.saturating_sub(s0))
+                .max()
+                .unwrap_or(1)
+                .clamp(1, MAX_SUPERNODE_PANEL);
             let need = StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN)
                 .and(StackReq::new_aligned::<T>(pw_cap * pw_cap, LANE_ALIGN))
                 .and(StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN))
@@ -217,7 +222,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 .and(StackReq::new::<usize>(n))
                 .and(StackReq::new::<usize>(n))
                 .and(StackReq::new::<usize>(n))
-                .and(StackReq::new::<usize>(n));
+                .and(StackReq::new::<u64>(n));
             if stack.can_hold(need) {
                 return self.factor_block_supernodal(
                     col_ptrs,

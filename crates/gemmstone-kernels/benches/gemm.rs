@@ -4,8 +4,15 @@
 //! `GEMM_LAYOUTS` defaults to `row,column,padded,both`. Set `GEMM_ALPHAS=1,0.75`
 //! to compare unit and scaled products. The benchmark checks the result and
 //! padding before timing each case.
-use gemmstone_core::{Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack};
-use gemmstone_kernels::{Accum, gemm, gemm_scratch_req};
+use gemmstone_core::{
+    Complex, ConjTrans, Executor, MatrixView, MatrixViewMut, MemBuffer, MemStack, VectorView,
+    VectorViewMut,
+};
+use gemmstone_kernels::{
+    Accum, Conj, f32_to_bf16_bits, f32_to_f16_bits, gemm, gemm_bf16_to_f32, gemm_f16_to_f32,
+    gemm_scratch_req,
+    panel::{axpy_contiguous, gemv, ger, scal},
+};
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -173,6 +180,226 @@ macro_rules! precision {
 precision!(run32, f32);
 precision!(run64, f64);
 
+fn run_lowprec((m, k, n): (usize, usize, usize), layout: &str, is_bf16: bool) {
+    let encode = if is_bf16 {
+        f32_to_bf16_bits
+    } else {
+        f32_to_f16_bits
+    };
+    let a = fixture(m, k, layout, 0u16, |r, p| {
+        encode(((r * 7 + p * 13) % 47) as f32 / 32.0 - 0.5)
+    });
+    let b = fixture(k, n, layout, 0u16, |p, j| {
+        encode(((p * 3 + j * 11) % 43) as f32 / 32.0 - 0.5)
+    });
+    let mut c = fixture(m, n, layout, -12345.0_f32, |_, _| 0.0_f32);
+
+    let av = MatrixView::from_strided(&a.values, m, k, a.strides.0, a.strides.1).unwrap();
+    let bv = MatrixView::from_strided(&b.values, k, n, b.strides.0, b.strides.1).unwrap();
+
+    let (median, min, max) = measure(|| {
+        let cv =
+            MatrixViewMut::from_strided(black_box(&mut c.values), m, n, c.strides.0, c.strides.1)
+                .unwrap();
+
+        if is_bf16 {
+            gemm_bf16_to_f32(
+                black_box(av),
+                black_box(bv),
+                cv,
+                Accum::Replace,
+                1.0,
+                Executor::Seq,
+            )
+            .unwrap();
+        } else {
+            gemm_f16_to_f32(
+                black_box(av),
+                black_box(bv),
+                cv,
+                Accum::Replace,
+                1.0,
+                Executor::Seq,
+            )
+            .unwrap();
+        }
+
+        black_box(&c.values);
+    });
+
+    let label = if is_bf16 { "bf16" } else { "f16" };
+    println!(
+        "{label},{layout},{m},{n},{k},sme2_lowprec,{median:.3},{min:.3},{max:.3},{:.3}",
+        2.0 * m as f64 * n as f64 * k as f64 / median
+    );
+}
+
+fn bench_panel() {
+    println!("\npanel_op,precision,shape,median_ns,gb_s,gflops");
+
+    for &len in &[4096usize, 65536] {
+        let x64 = vec![1.25_f64; len];
+        let mut y64 = vec![0.5_f64; len];
+        let (med, _, _) = measure(|| {
+            axpy_contiguous(1.5_f64, black_box(&x64), black_box(&mut y64)).unwrap();
+        });
+        println!(
+            "axpy,f64,{len},{med:.1},{:.2},{:.2}",
+            (3.0 * (len * 8) as f64) / med,
+            (2.0 * len as f64) / med
+        );
+
+        let (med, _, _) = measure(|| {
+            scal(1.0001_f64, VectorViewMut::from_slice(black_box(&mut y64)));
+        });
+        println!(
+            "scal,f64,{len},{med:.1},{:.2},{:.2}",
+            (2.0 * (len * 8) as f64) / med,
+            (len as f64) / med
+        );
+
+        let x32 = vec![1.25_f32; len];
+        let mut y32 = vec![0.5_f32; len];
+        let (med, _, _) = measure(|| {
+            axpy_contiguous(1.5_f32, black_box(&x32), black_box(&mut y32)).unwrap();
+        });
+        println!(
+            "axpy,f32,{len},{med:.1},{:.2},{:.2}",
+            (3.0 * (len * 4) as f64) / med,
+            (2.0 * len as f64) / med
+        );
+
+        let (med, _, _) = measure(|| {
+            scal(1.0001_f32, VectorViewMut::from_slice(black_box(&mut y32)));
+        });
+        println!(
+            "scal,f32,{len},{med:.1},{:.2},{:.2}",
+            (2.0 * (len * 4) as f64) / med,
+            (len as f64) / med
+        );
+    }
+
+    for &n in &[512usize, 1024] {
+        let a64 = vec![0.25_f64; n * n];
+        let x64 = vec![1.0_f64; n];
+        let mut y64 = vec![0.0_f64; n];
+
+        let av_col = MatrixView::from_col_major(&a64, n, n).unwrap();
+        let (med, _, _) = measure(|| {
+            gemv(
+                black_box(av_col),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(black_box(&x64)),
+                VectorViewMut::from_slice(black_box(&mut y64)),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+        });
+        println!(
+            "gemv_col,f64,{n}x{n},{med:.1},{:.2},{:.2}",
+            ((n * n + 2 * n) * 8) as f64 / med,
+            (2.0 * (n * n) as f64) / med
+        );
+
+        let av_row = MatrixView::from_row_major(&a64, n, n).unwrap();
+        let (med, _, _) = measure(|| {
+            gemv(
+                black_box(av_row),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(black_box(&x64)),
+                VectorViewMut::from_slice(black_box(&mut y64)),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+        });
+        println!(
+            "gemv_row,f64,{n}x{n},{med:.1},{:.2},{:.2}",
+            ((n * n + 2 * n) * 8) as f64 / med,
+            (2.0 * (n * n) as f64) / med
+        );
+
+        let a32 = vec![0.25_f32; n * n];
+        let x32 = vec![1.0_f32; n];
+        let mut y32 = vec![0.0_f32; n];
+
+        let av32_col = MatrixView::from_col_major(&a32, n, n).unwrap();
+        let (med, _, _) = measure(|| {
+            gemv(
+                black_box(av32_col),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(black_box(&x32)),
+                VectorViewMut::from_slice(black_box(&mut y32)),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+        });
+        println!(
+            "gemv_col,f32,{n}x{n},{med:.1},{:.2},{:.2}",
+            ((n * n + 2 * n) * 4) as f64 / med,
+            (2.0 * (n * n) as f64) / med
+        );
+
+        let av32_row = MatrixView::from_row_major(&a32, n, n).unwrap();
+        let (med, _, _) = measure(|| {
+            gemv(
+                black_box(av32_row),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(black_box(&x32)),
+                VectorViewMut::from_slice(black_box(&mut y32)),
+                Accum::Replace,
+                1.0,
+            )
+            .unwrap();
+        });
+        println!(
+            "gemv_row,f32,{n}x{n},{med:.1},{:.2},{:.2}",
+            ((n * n + 2 * n) * 4) as f64 / med,
+            (2.0 * (n * n) as f64) / med
+        );
+
+        let ac64 = vec![Complex::from_cartesian(0.25_f64, -0.125); n * n];
+        let xc64 = vec![Complex::from_cartesian(1.0_f64, 0.5); n];
+        let mut yc64 = vec![Complex::from_cartesian(0.0_f64, 0.0); n];
+        let avc_col = MatrixView::from_col_major(&ac64, n, n).unwrap();
+        let (med, _, _) = measure(|| {
+            gemv(
+                black_box(avc_col),
+                ConjTrans::NoTrans,
+                VectorView::from_slice(black_box(&xc64)),
+                VectorViewMut::from_slice(black_box(&mut yc64)),
+                Accum::Replace,
+                Complex::from_cartesian(1.0, 0.0),
+            )
+            .unwrap();
+        });
+        println!(
+            "gemv_col,c64,{n}x{n},{med:.1},{:.2},{:.2}",
+            ((n * n + 2 * n) * 16) as f64 / med,
+            (8.0 * (n * n) as f64) / med
+        );
+
+        let mut g64 = vec![0.0_f64; n * n];
+        let (med, _, _) = measure(|| {
+            ger(
+                1.0_f64,
+                VectorView::from_slice(black_box(&x64)),
+                VectorView::from_slice(black_box(&x64)),
+                Conj::No,
+                MatrixViewMut::from_row_major(black_box(&mut g64), n, n).unwrap(),
+            )
+            .unwrap();
+        });
+        println!(
+            "ger_row,f64,{n}x{n},{med:.1},{:.2},{:.2}",
+            (2.0 * (n * n) as f64 * 8.0) / med,
+            (2.0 * (n * n) as f64) / med
+        );
+    }
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     {
@@ -185,7 +412,14 @@ fn main() {
     let sizes = std::env::var("GEMM_SIZES").unwrap_or_else(|_| "3,32,128,512".into());
     let layouts = std::env::var("GEMM_LAYOUTS").unwrap_or_else(|_| "row,column,padded,both".into());
     let alphas = std::env::var("GEMM_ALPHAS").unwrap_or_else(|_| "1".into());
-    println!("precision,layout,m,n,k,kernel,median_ns,min_ns,max_ns,gflops");
+    let lowprec = std::env::var("GEMM_LOWPREC").is_ok_and(|v| v == "1");
+    let panel = std::env::var("GEMM_PANEL").is_ok_and(|v| v == "1");
+    let skip_fp = std::env::var("GEMM_SKIP_FP").is_ok_and(|v| v == "1");
+
+    if !skip_fp || lowprec {
+        println!("precision,layout,m,n,k,kernel,median_ns,min_ns,max_ns,gflops");
+    }
+
     for value in sizes.split(',') {
         let dims: Vec<usize> = value
             .split('x')
@@ -196,11 +430,23 @@ fn main() {
             [m, k, n] => (*m, *k, *n),
             _ => panic!("invalid size {value}"),
         };
+
         for layout in layouts.split(',') {
-            for value in alphas.split(',') {
-                run32(shape, layout, value.parse().expect("f32 scale"));
-                run64(shape, layout, value.parse().expect("f64 scale"));
+            if !skip_fp {
+                for value in alphas.split(',') {
+                    run32(shape, layout, value.parse().expect("f32 scale"));
+                    run64(shape, layout, value.parse().expect("f64 scale"));
+                }
+            }
+
+            if lowprec {
+                run_lowprec(shape, layout, false);
+                run_lowprec(shape, layout, true);
             }
         }
+    }
+
+    if panel {
+        bench_panel();
     }
 }

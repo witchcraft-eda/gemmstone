@@ -150,7 +150,13 @@ fn factor_range_into<T: KernelScalar, I: SparseIndex>(
 
     if !ctx.supernodes.is_empty() {
         let n = ctx.n;
-        let pw_cap = MAX_SUPERNODE_PANEL;
+        let pw_cap = ctx
+            .supernodes
+            .iter()
+            .map(|&(s0, s1)| s1.saturating_sub(s0))
+            .max()
+            .unwrap_or(1)
+            .clamp(1, MAX_SUPERNODE_PANEL);
         let need = StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN)
             .and(StackReq::new_aligned::<T>(pw_cap * pw_cap, LANE_ALIGN))
             .and(StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN))
@@ -159,7 +165,7 @@ fn factor_range_into<T: KernelScalar, I: SparseIndex>(
             .and(StackReq::new::<usize>(n))
             .and(StackReq::new::<usize>(n))
             .and(StackReq::new::<usize>(n))
-            .and(StackReq::new::<usize>(n));
+            .and(StackReq::new::<u64>(n));
 
         if stack.can_hold(need) {
             return factor_range_supernodal_into(
@@ -444,8 +450,8 @@ fn factor_range_supernodal_into<T: KernelScalar, I: SparseIndex>(
     let (mut dfs_ptr, stack) = stack.make_with::<usize>(n, |_| 0);
     let (mut reach, stack) = stack.make_with::<usize>(n, |_| 0);
     let (mut touched_rows, stack) = stack.make_with::<usize>(n, |_| 0);
-    const { assert!(MAX_SUPERNODE_PANEL <= usize::BITS as usize) };
-    let (mut row_mask, gemm_stack) = stack.make_with::<usize>(n, |_| 0);
+    const { assert!(MAX_SUPERNODE_PANEL <= u64::BITS as usize) };
+    let (mut row_mask, gemm_stack) = stack.make_with::<u64>(n, |_| 0);
 
     // Clip symbolic supernodes to `[col_begin..col_end)`.
     let mut panels: Vec<(usize, usize)> = Vec::new();
@@ -602,7 +608,7 @@ fn factor_range_supernodal_into<T: KernelScalar, I: SparseIndex>(
                 let s0 = snode.col_start;
                 let h_sub = snode.rows.len() - sw;
 
-                let mut active_mask = 0usize;
+                let mut active_mask = 0u64;
 
                 for c in s0..s0 + sw {
                     let mask = row_mask[row_perm[c - base_start]];

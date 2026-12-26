@@ -774,12 +774,20 @@ macro_rules! scalar {
                                     };
                                     // The first successful row block packs B before computing. Later
                                     // blocks reuse those panels until the next (pc, jc) rectangle.
+                                    let sme2_load_flag = if $double && sme::sme2_available() {
+                                        64
+                                    } else {
+                                        0
+                                    };
                                     let (right_pointer, flags) = if blocks.packed_cols.is_none() {
                                         (b_descriptor.source, b_flags)
                                     } else if !b_packed {
-                                        ((&b_descriptor as *const SourceB<$ty>).cast::<$ty>(), 16)
+                                        (
+                                            (&b_descriptor as *const SourceB<$ty>).cast::<$ty>(),
+                                            16 | sme2_load_flag,
+                                        )
                                     } else {
-                                        (b_descriptor.packed.cast_const(), 0)
+                                        (b_descriptor.packed.cast_const(), sme2_load_flag)
                                     };
                                     // SAFETY: A and B have disjoint panel storage, rounded up to
                                     // whole 32-lane panels. Direct B and C have unit column stride.

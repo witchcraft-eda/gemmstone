@@ -19,6 +19,7 @@
 //
 // Decline active/dormant SME state or SVL != 512 before touching inputs or output.
 .arch_extension sme
+.arch_extension sme2
 .arch_extension bf16
     rdsvl x9, #1
     cmp x9, #64
@@ -50,6 +51,7 @@
     smstart
     ptrue p0.s
     ptrue p5.h
+    ptrue pn12.h
     dup z31.s, w15
     mov w17, #0x3f800000
     eor w15, w15, w17
@@ -72,11 +74,30 @@
     cbz x3, 2f
     cmp x13, #16
     b.le 70f
+    cmp x3, #2
+    b.lo 1f
+10:
+    ld1h {z0.h-z1.h}, pn12/z, [x0]
+    ld1h {z2.h-z3.h}, pn12/z, [x1]
+    ld1h {z4.h-z5.h}, pn12/z, [x0, #2, mul vl]
+    ld1h {z6.h-z7.h}, pn12/z, [x1, #2, mul vl]
+    bfmopa za0.s, p5/m, p5/m, z0.h, z2.h
+    bfmopa za1.s, p5/m, p5/m, z0.h, z3.h
+    bfmopa za2.s, p5/m, p5/m, z1.h, z2.h
+    bfmopa za3.s, p5/m, p5/m, z1.h, z3.h
+    bfmopa za0.s, p5/m, p5/m, z4.h, z6.h
+    bfmopa za1.s, p5/m, p5/m, z4.h, z7.h
+    bfmopa za2.s, p5/m, p5/m, z5.h, z6.h
+    bfmopa za3.s, p5/m, p5/m, z5.h, z7.h
+    addvl x0, x0, #4
+    addvl x1, x1, #4
+    sub x3, x3, #2
+    cmp x3, #2
+    b.hs 10b
+    cbz x3, 2f
 1:
-    ld1h {z0.h}, p5/z, [x0]
-    ld1h {z1.h}, p5/z, [x0, #1, mul vl]
-    ld1h {z2.h}, p5/z, [x1]
-    ld1h {z3.h}, p5/z, [x1, #1, mul vl]
+    ld1h {z0.h-z1.h}, pn12/z, [x0]
+    ld1h {z2.h-z3.h}, pn12/z, [x1]
     bfmopa za0.s, p5/m, p5/m, z0.h, z2.h
     bfmopa za1.s, p5/m, p5/m, z0.h, z3.h
     bfmopa za2.s, p5/m, p5/m, z1.h, z2.h
@@ -88,8 +109,7 @@
     b 2f
 70:
     ld1h {z0.h}, p5/z, [x0]
-    ld1h {z2.h}, p5/z, [x1]
-    ld1h {z3.h}, p5/z, [x1, #1, mul vl]
+    ld1h {z2.h-z3.h}, pn12/z, [x1]
     bfmopa za0.s, p5/m, p5/m, z0.h, z2.h
     bfmopa za1.s, p5/m, p5/m, z0.h, z3.h
     addvl x0, x0, #2

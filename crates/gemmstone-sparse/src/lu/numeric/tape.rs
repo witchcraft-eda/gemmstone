@@ -136,8 +136,8 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.snode_plan.enabled = false;
         self.snode_plan.panels.clear();
         // With pivots resolved, the scalar tape is competitive on moderate
-        // fill. Reserve packed updates for the denser realized factors.
-        if self.l_values.len().saturating_add(self.u_values.len()) < n.saturating_mul(40) {
+        // fill. Reserve packed updates for denser factors with SME2-viable supernodes.
+        if self.l_values.len().saturating_add(self.u_values.len()) < n.saturating_mul(48) {
             self.snode_plan.snodes.clear();
             return;
         }
@@ -152,7 +152,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             let h_sub = s.rows.len().saturating_sub(s.width);
             max_sw = max_sw.max(s.width);
             max_h_sub = max_h_sub.max(h_sub);
-            if s.width >= 4 && h_sub >= 16 {
+            if s.width >= 16 && h_sub >= 16 {
                 has_sme2_snode = true;
             }
         }
