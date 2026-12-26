@@ -94,9 +94,22 @@ pub mod dense {
 #[cfg(feature = "dense")]
 pub use dense::{
     BatchedLu, Cholesky, CholeskyOptions, CholeskyWorkspace, ColPivQr, DenseSolve, Eigen,
-    ExpmWorkspace, GeneralizedEigen, HermitianDiagPolicy, HermitianEigen, Lq, LqWorkspace, Lu,
-    LuOptions, LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
-    SingularValues, Svd, SvdJob, expm, solve_lyapunov, solve_sylvester,
+    ExpmWorkspace, GeneralizedEigen, HermitianDiagPolicy, HermitianEigen, LogmWorkspace, Lq,
+    LqWorkspace, Lu, LuOptions, LuWorkspace, PivotedLdlt, PivotedLdltWorkspace, Qr,
+    SaddleWorkspace, Schur, SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual,
+    dare_residual, expm, logm, powm, powm_int, signm, solve_care, solve_dare, solve_lyapunov,
+    solve_sylvester, sqrtm,
+};
+
+#[cfg(feature = "lowrank")]
+#[doc(inline)]
+pub use gemmstone_lowrank as lowrank;
+
+#[cfg(feature = "lowrank")]
+pub use lowrank::{
+    AcaOptions, Admissibility, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix,
+    LowRankBlock, NystromApprox, NystromOptions, NystromPreconditioner, RandomizedSvd, RsvdOptions,
+    aca_plus, randomized_range_finder, rsvd,
 };
 
 #[cfg(feature = "fixed")]

@@ -1,0 +1,29 @@
+#![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
+pub mod aca;
+pub mod hmatrix;
+pub mod hss;
+pub mod nystrom;
+pub mod rng;
+pub mod rsvd;
+mod util;
+
+pub use aca::{AcaOptions, LowRankBlock, aca_plus, aca_plus_matrix};
+pub use hmatrix::{Admissibility, ClusterNode, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions};
+pub use hss::HssMatrix;
+pub use nystrom::{NystromApprox, NystromOptions, NystromPreconditioner};
+pub use rng::{DEFAULT_SEED, DeterministicRng};
+pub use rsvd::{
+    RandomizedSvd, RsvdOptions, randomized_range_finder, randomized_range_finder_op, rsvd,
+    rsvd_with_options,
+};
+
+#[cfg(test)]
+mod tests;

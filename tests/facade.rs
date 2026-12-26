@@ -754,3 +754,80 @@ fn facade_interoperates_with_cauldrun_parallel_backend() {
 
     assert_eq!(l + r, 42);
 }
+
+#[cfg(all(feature = "dense", feature = "lowrank"))]
+#[test]
+fn facade_gm07_matfun_riccati_and_lowrank() -> Result<(), gemmstone::SolveError> {
+    use gemmstone::{
+        AcaOptions, ClusterTree, HMatrix, HMatrixOptions, Mat, care_residual, dare_residual, expm,
+        logm, powm, rsvd, signm, solve_care, solve_dare, sqrtm,
+    };
+
+    let a = Mat::from_row_major_vec(2, 2, vec![4.0_f64, 1.0, 0.0, 9.0])?;
+    let s = sqrtm(a.view())?;
+    let l = logm(a.view())?;
+    let e = expm(l.view())?;
+    let p = powm(a.view(), 0.5)?;
+    let sg = signm(a.view())?;
+
+    for i in 0..2 {
+        for j in 0..2 {
+            assert!((e[(i, j)] - a[(i, j)]).abs() < 1e-12);
+            assert!((p[(i, j)] - s[(i, j)]).abs() < 1e-12);
+            let expected_sign = if i == j { 1.0 } else { 0.0 };
+            assert!((sg[(i, j)] - expected_sign).abs() < 1e-12);
+        }
+    }
+
+    let ca = Mat::from_row_major_vec(2, 2, vec![0.0_f64, 1.0, 0.0, 0.0])?;
+    let cb = Mat::from_row_major_vec(2, 1, vec![0.0_f64, 1.0])?;
+    let cq = Mat::identity(2);
+    let cr = Mat::identity(1);
+    let x_care = solve_care(ca.view(), cb.view(), cq.view(), cr.view())?;
+    assert!(
+        care_residual(ca.view(), cb.view(), cq.view(), cr.view(), x_care.view())?.norm_frobenius()
+            < 1e-12
+    );
+
+    let da = Mat::from_row_major_vec(2, 2, vec![0.0_f64, 1.0, 0.0, 0.0])?;
+    let x_dare = solve_dare(da.view(), cb.view(), cq.view(), cr.view())?;
+    assert!(
+        dare_residual(da.view(), cb.view(), cq.view(), cr.view(), x_dare.view())?.norm_frobenius()
+            < 1e-12
+    );
+
+    let low = Mat::from_fn(24, 16, |i, j| {
+        ((i + 1) as f64) * 0.1 * ((j + 1) as f64) + ((i as f64).sin()) * ((j as f64).cos())
+    });
+    let svd = rsvd(low.view(), 2)?;
+    let rec = svd.reconstruct();
+    for i in 0..24 {
+        for j in 0..16 {
+            assert!((rec[(i, j)] - low[(i, j)]).abs() < 1e-11);
+        }
+    }
+
+    let pts: Vec<[f64; 3]> = (0..32).map(|k| [k as f64 * 0.25, 0.0, 0.0]).collect();
+    let tree = ClusterTree::from_points_3d(&pts, 8)?;
+    let hmat = HMatrix::assemble_symmetric_kernel(
+        tree,
+        |i, j| {
+            if i == j {
+                2.0_f64
+            } else {
+                let d = (pts[i][0] - pts[j][0]).abs();
+                1.0 / (1.0 + d)
+            }
+        },
+        HMatrixOptions {
+            aca: AcaOptions {
+                tolerance: 1e-8,
+                max_rank: 16,
+            },
+            ..HMatrixOptions::default()
+        },
+    )?;
+    assert_eq!(hmat.nrows(), 32);
+
+    Ok(())
+}

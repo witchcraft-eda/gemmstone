@@ -65,6 +65,7 @@ pub mod ldlt;
 pub mod least_squares;
 pub mod lq;
 pub mod lu;
+pub mod matfun;
 #[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
 mod owned;
@@ -105,6 +106,10 @@ pub use least_squares::{
 pub use lq::{Lq, LqRef, LqWorkspace, solve_min_norm_raw};
 pub use lu::{DenseSolve, Lu, LuOptions, LuRef, LuWorkspace, solve_with_factors_in_place};
 pub use mat::Mat;
+pub use matfun::{
+    LogmWorkspace, SqrtmWorkspace, logm, logm_into, logm_scratch_req, powm, powm_int, signm,
+    signm_into, signm_scratch_req, sqrtm, sqrtm_into, sqrtm_scratch_req,
+};
 #[cfg(feature = "mixed-lu")]
 pub use mixed_lu::{
     MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedPrecisionScalar, MixedSolveMode,
@@ -122,7 +127,10 @@ pub use refine::{
     RefinementReport, RefinementStatus, componentwise_backward_error,
     componentwise_backward_error_trans, validate_backward_error,
 };
+pub use riccati::{care_residual, dare_residual, solve_care, solve_dare};
 pub use schur::{Schur, SchurRef, SchurWorkspace};
-pub use spectral::{Eigen, GeneralizedEigen, eigen, hermitian_eigen, qz, schur, svd, sylvester};
+pub use spectral::{
+    Eigen, GeneralizedEigen, eigen, hermitian_eigen, qz, riccati, schur, svd, sylvester,
+};
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};

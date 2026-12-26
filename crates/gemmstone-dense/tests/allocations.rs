@@ -7,9 +7,10 @@
 //!   iterative refinement, Hager–Higham `rcond_1`, and non-allocating eigenvalue iterators/writers.
 use gemmstone_dense::{
     Cholesky, Col, ColPivQr, Complex, ConjTrans, Equilibration, Executor, GeneralizedSchur,
-    HermitianEigen, Lu, Mat, MemBuffer, MemStack, MixedLu, MixedLuOptions, Qr, Schur, Side, Svd,
-    SvdJob, VectorView, VectorViewMut, matrix_norm_1, solve_col_piv_qr_least_squares_raw,
-    solve_least_squares_raw, solve_with_cholesky_in_place, solve_with_factors_in_place,
+    HermitianEigen, LogmWorkspace, Lu, Mat, MemBuffer, MemStack, MixedLu, MixedLuOptions, Qr,
+    Schur, Side, SqrtmWorkspace, Svd, SvdJob, VectorView, VectorViewMut, logm_scratch_req,
+    matrix_norm_1, solve_col_piv_qr_least_squares_raw, solve_least_squares_raw,
+    solve_with_cholesky_in_place, solve_with_factors_in_place, sqrtm_scratch_req,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -1274,4 +1275,117 @@ fn warm_lq_expm_and_pivoted_ldlt_workspaces_zero_heap_allocations() {
 
     assert!(exp_out_r[(0, 0)].is_finite());
     assert!(exp_out_c[(0, 0)].re.is_finite());
+}
+
+#[test]
+fn warm_sqrtm_and_logm_workspaces_zero_heap_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let exec = Executor::Seq;
+    let n = 8;
+
+    // Real matrix with `2×2` complex-conjugate Schur blocks and positive real eigenvalues.
+    let a_real = Mat::from_fn(n, n, |r, c| {
+        if r == c {
+            4.0 + 0.5 * (r as f64)
+        } else if r + 1 == c && r % 2 == 0 {
+            -2.0
+        } else if c + 1 == r && c % 2 == 0 {
+            2.0
+        } else if r < c {
+            0.15 * (((r * 5 + c * 3) % 7) as f64 - 3.0)
+        } else {
+            0.05 * (((r * 7 + c * 2) % 5) as f64 - 2.0)
+        }
+    });
+
+    let a_cplx = Mat::from_fn(n, n, |r, c| {
+        if r == c {
+            Complex::from_cartesian(3.5 + 0.4 * (r as f64), if r % 2 == 0 { 1.2 } else { -0.9 })
+        } else {
+            Complex::from_cartesian(
+                0.08 * (((r * 7 + c * 3) % 9) as f64 - 4.0),
+                0.06 * (((r * 5 + c * 11) % 7) as f64 - 3.0),
+            )
+        }
+    });
+
+    let req = sqrtm_scratch_req::<f64>(n, exec)
+        .or(logm_scratch_req::<f64>(n, exec))
+        .or(sqrtm_scratch_req::<Complex<f64>>(n, exec))
+        .or(logm_scratch_req::<Complex<f64>>(n, exec));
+    let mut buf = MemBuffer::new(req);
+
+    let mut sqrt_r = SqrtmWorkspace::<f64>::new();
+    let mut log_r = LogmWorkspace::<f64>::new();
+    let mut sqrt_c = SqrtmWorkspace::<Complex<f64>>::new();
+    let mut log_c = LogmWorkspace::<Complex<f64>>::new();
+
+    let mut out_r = Mat::<f64>::zeros(n, n);
+    let mut out_c = Mat::<Complex<f64>>::zeros(n, n);
+
+    // Cold warmup populates all internal buffers.
+    sqrt_r
+        .compute_into(
+            a_real.view(),
+            out_r.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    log_r
+        .compute_into(
+            a_real.view(),
+            out_r.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    sqrt_c
+        .compute_into(
+            a_cplx.view(),
+            out_c.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+    log_c
+        .compute_into(
+            a_cplx.view(),
+            out_c.view_mut(),
+            (exec, MemStack::new(&mut buf)),
+        )
+        .unwrap();
+
+    assert_zero_allocations("warm_sqrtm_and_logm_hot_loop", || {
+        for _ in 0..3 {
+            sqrt_r
+                .compute_into(
+                    a_real.view(),
+                    out_r.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            log_r
+                .compute_into(
+                    a_real.view(),
+                    out_r.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            sqrt_c
+                .compute_into(
+                    a_cplx.view(),
+                    out_c.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+            log_c
+                .compute_into(
+                    a_cplx.view(),
+                    out_c.view_mut(),
+                    (exec, MemStack::new(&mut buf)),
+                )
+                .unwrap();
+        }
+    });
+
+    assert!(out_r[(0, 0)].is_finite());
+    assert!(out_c[(0, 0)].re.is_finite());
 }

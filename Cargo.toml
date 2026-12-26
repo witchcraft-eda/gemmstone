@@ -35,6 +35,7 @@ gemmstone-hip = { path = "crates/gemmstone-hip", version = "0.3.0" }
 gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.3.0", default-features = false }
 gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.3.0", default-features = false }
 gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.3.0", default-features = false }
+gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.3.0", default-features = false }
 gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.3.0", default-features = false }
 gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.3.0", default-features = false }
 dyn-stack = { version = "0.13.2", default-features = false }
@@ -69,6 +70,7 @@ alloc = [
     "gemmstone-matrix?/alloc",
     "gemmstone-kernels?/alloc",
     "gemmstone-dense?/alloc",
+    "gemmstone-lowrank?/alloc",
     "gemmstone-krylov?/alloc",
 ]
 std = [
@@ -80,6 +82,7 @@ std = [
     "gemmstone-matrix?/std",
     "gemmstone-kernels?/std",
     "gemmstone-dense?/std",
+    "gemmstone-lowrank?/std",
     "gemmstone-krylov?/std",
 ]
 fixed = ["dep:gemmstone-fixed", "gemmstone-fixed/core"]
@@ -94,6 +97,7 @@ dense = [
     "gemmstone-sparse?/dense",
     "gemmstone-hip?/dense",
 ]
+lowrank = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-lowrank"]
 iterative = ["alloc", "dep:gemmstone-krylov"]
 sparse = [
     "std",
@@ -106,7 +110,7 @@ sparse = [
 ]
 metal = ["std", "dep:gemmstone-metal"]
 hip = ["std", "dep:gemmstone-hip"]
-full = ["std", "fixed", "dense", "sparse", "metal", "hip"]
+full = ["std", "fixed", "dense", "lowrank", "sparse", "metal", "hip"]
 serde = [
     "gemmstone-core/serde",
     "gemmstone-matrix?/serde",
@@ -124,6 +128,7 @@ gemmstone-fixed = { workspace = true, optional = true }
 gemmstone-matrix = { workspace = true, optional = true }
 gemmstone-kernels = { workspace = true, optional = true }
 gemmstone-dense = { workspace = true, optional = true }
+gemmstone-lowrank = { workspace = true, optional = true }
 gemmstone-krylov = { workspace = true, optional = true }
 gemmstone-sparse = { workspace = true, optional = true }
 gemmstone-metal = { workspace = true, optional = true }

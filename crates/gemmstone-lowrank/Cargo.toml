@@ -1,0 +1,42 @@
+[package]
+repository.workspace = true
+name = "gemmstone-lowrank"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+readme = "README.md"
+keywords = ["linear-algebra", "rsvd", "nystrom", "hmatrix", "hss"]
+description = "Randomized SVD, Nyström approximation, ACA+, hierarchical matrices (H-LU), and HSS compression"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+alloc = [
+    "gemmstone-core/alloc",
+    "gemmstone-matrix/alloc",
+    "gemmstone-kernels/alloc",
+    "gemmstone-dense/alloc",
+]
+std = [
+    "alloc",
+    "gemmstone-core/std",
+    "gemmstone-matrix/std",
+    "gemmstone-kernels/std",
+    "gemmstone-dense/std",
+]
+
+[dependencies]
+gemmstone-core = { workspace = true, features = ["alloc"] }
+gemmstone-matrix = { workspace = true, features = ["alloc", "kernels"] }
+gemmstone-kernels.workspace = true
+gemmstone-dense = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+gemmstone-krylov = { workspace = true, features = ["alloc"] }
