@@ -1,6 +1,8 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod batched_harness;
+
 pub mod batched_dense_lu;
 pub mod frontal;
 pub mod kernels;
