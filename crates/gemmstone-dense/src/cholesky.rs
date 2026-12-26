@@ -5,9 +5,9 @@ use crate::col::Col;
 use crate::{ConjTrans, Diag, Givens, Mat, OpSide, Side, SolveError};
 use alloc::{vec, vec::Vec};
 use gemmstone_core::{
-    Arithmetic, Elementary, Executor, Float, KernelScalar, Magnitude, MatrixView, MatrixViewMut,
-    MemStack, One, Scaled, ScaledSum, Scratch, ShapeError, StackReq, VectorView, VectorViewMut,
-    Zero, div_entry_scale,
+    Arithmetic, Elementary, Executor, Float, KernelScalar, LANE_ALIGN, Magnitude, MatrixView,
+    MatrixViewMut, MemStack, One, Scaled, ScaledSum, Scratch, ShapeError, StackReq, VectorView,
+    VectorViewMut, Zero, div_entry_scale,
 };
 use gemmstone_kernels::{Accum, HerkTrans, herk, herk_scratch_req, trsm, trsm_scratch_req};
 
@@ -99,6 +99,32 @@ impl<T: KernelScalar> Cholesky<T> {
     #[inline]
     pub fn solve_scratch_req(&self, nrhs: usize, exec: Executor<'_>) -> StackReq {
         Self::solve_scratch_req_for(self.nrows(), nrhs, exec)
+    }
+
+    /// Scratch memory required for [`Cholesky::rank1_update_with_scratch`] at dimension `n`.
+    pub fn rank1_update_scratch_req(n: usize) -> StackReq {
+        if n == 0 {
+            return StackReq::EMPTY;
+        }
+
+        StackReq::new_aligned::<T>(n, LANE_ALIGN)
+            .and(StackReq::new_aligned::<T::Real>(n, LANE_ALIGN))
+            .and(StackReq::new_aligned::<T>(n, LANE_ALIGN))
+    }
+
+    /// Scratch memory required for [`Cholesky::rank1_downdate_with_scratch`] and
+    /// [`Cholesky::rank1_downdate_with_options_and_scratch`] at dimension `n`.
+    pub fn rank1_downdate_scratch_req(n: usize) -> StackReq {
+        if n == 0 {
+            return StackReq::EMPTY;
+        }
+
+        let vec_t = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+
+        vec_t
+            .and(StackReq::new_aligned::<T::Real>(n, LANE_ALIGN))
+            .and(vec_t)
+            .and(vec_t)
     }
 
     /// Factorize the selected triangle (`side`) of `mat` into an owned [`Cholesky<T>`].
@@ -580,6 +606,26 @@ impl<T: KernelScalar> Cholesky<T> {
     /// Returns [`SolveError`] if `v.len() != self.nrows()`, `alpha` is negative or non-finite,
     /// `v` contains a non-finite entry, allocation fails, or an intermediate rotation overflows.
     pub fn rank1_update(&mut self, v: VectorView<'_, T>, alpha: T::Real) -> Result<(), SolveError> {
+        self.rank1_update_with_scratch(v, alpha, &mut crate::owned::scratch())
+    }
+
+    /// Apply an `O(n²)` Hermitian rank-1 Cholesky update `A ← A + α v vᴴ` (`α ≥ 0`) using
+    /// caller-provided `scratch` with **zero heap allocations** on the normal path.
+    ///
+    /// Size `scratch` via [`Cholesky::rank1_update_scratch_req`]. This operation is strictly
+    /// atomic: if validation, scratch sizing, or arithmetic fails, `self` is left completely
+    /// unchanged.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `v.len() != self.nrows()`, `alpha` is negative or non-finite,
+    /// `v` contains a non-finite entry, `scratch` is insufficient, allocation fails on extreme
+    /// near-overflow inputs, or an intermediate rotation overflows.
+    pub fn rank1_update_with_scratch<'s>(
+        &mut self,
+        v: VectorView<'_, T>,
+        alpha: T::Real,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
         let n = self.dim;
         if v.len() != n {
             return Err(SolveError::DimensionMismatch {
@@ -601,13 +647,15 @@ impl<T: KernelScalar> Cholesky<T> {
             }
         }
 
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::rank1_update_scratch_req(n))?;
+
         if n == 0 || alpha == T::Real::ZERO {
             return Ok(());
         }
 
         let sqrt_alpha = alpha.sqrt();
-        let mut w = Vec::new();
-        crate::owned::reserve(&mut w, n)?;
+        let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
         let mut max_w = T::Real::ZERO;
         for i in 0..n {
@@ -620,7 +668,7 @@ impl<T: KernelScalar> Cholesky<T> {
             if mag > max_w {
                 max_w = mag;
             }
-            w.push(scaled);
+            w[i] = scaled;
         }
 
         if max_w == T::Real::ZERO {
@@ -643,13 +691,13 @@ impl<T: KernelScalar> Cholesky<T> {
         if max_w > safe_limit || max_diag > safe_limit {
             let mut staged = Mat::<T>::try_zeros(n, n)?;
             copy_triangle_into(self.factors(), staged.view_mut(), side, n);
-            rank1_update_factors_checked(staged.view_mut(), side, &mut w)?;
+            rank1_update_factors_checked(staged.view_mut(), side, &mut w, stack)?;
             copy_triangle_into(staged.view(), self.factors_mut(), side, n);
 
             return Ok(());
         }
 
-        rank1_update_factors_fast(self.factors_mut(), side, &mut w)
+        rank1_update_factors_fast(self.factors_mut(), side, &mut w, stack)
     }
 
     /// Apply an `O(n²)` Hermitian rank-1 Cholesky downdate `A ← A − α v vᴴ` (`α ≥ 0`) using the
@@ -671,6 +719,31 @@ impl<T: KernelScalar> Cholesky<T> {
         self.rank1_downdate_with_options(v, alpha, CholeskyDowndateOptions::default())
     }
 
+    /// Apply an `O(n²)` Hermitian rank-1 Cholesky downdate `A ← A − α v vᴴ` (`α ≥ 0`) using
+    /// caller-provided `scratch` with **zero heap allocations**.
+    ///
+    /// Size `scratch` via [`Cholesky::rank1_downdate_scratch_req`]. This operation is strictly
+    /// atomic: if validation, scratch sizing, or positive definiteness fails, `self` is left
+    /// completely unchanged.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `v.len() != self.nrows()`, `alpha` is negative or non-finite,
+    /// `v` contains a non-finite entry, `scratch` is insufficient, or `A − α v vᴴ` fails positive
+    /// definiteness.
+    pub fn rank1_downdate_with_scratch<'s>(
+        &mut self,
+        v: VectorView<'_, T>,
+        alpha: T::Real,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.rank1_downdate_with_options_and_scratch(
+            v,
+            alpha,
+            CholeskyDowndateOptions::default(),
+            scratch,
+        )
+    }
+
     /// Apply an `O(n²)` Hermitian rank-1 Cholesky downdate `A ← A − α v vᴴ` (`α ≥ 0`) with
     /// explicit [`CholeskyDowndateOptions`] controlling diagonal floor and roundoff jitter.
     ///
@@ -686,6 +759,28 @@ impl<T: KernelScalar> Cholesky<T> {
         v: VectorView<'_, T>,
         alpha: T::Real,
         opts: CholeskyDowndateOptions,
+    ) -> Result<(), SolveError> {
+        self.rank1_downdate_with_options_and_scratch(v, alpha, opts, &mut crate::owned::scratch())
+    }
+
+    /// Apply an `O(n²)` Hermitian rank-1 Cholesky downdate `A ← A − α v vᴴ` (`α ≥ 0`) with
+    /// explicit [`CholeskyDowndateOptions`] and caller-provided `scratch` with **zero heap
+    /// allocations**.
+    ///
+    /// Size `scratch` via [`Cholesky::rank1_downdate_scratch_req`]. This operation is strictly
+    /// atomic: if validation, scratch sizing, or positive definiteness fails, `self` is left
+    /// completely unchanged.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `v.len() != self.nrows()`, `alpha` or any option is invalid,
+    /// `v` contains a non-finite entry, `scratch` is insufficient, or `A − α v vᴴ` fails positive
+    /// definiteness.
+    pub fn rank1_downdate_with_options_and_scratch<'s>(
+        &mut self,
+        v: VectorView<'_, T>,
+        alpha: T::Real,
+        opts: CholeskyDowndateOptions,
+        scratch: impl Into<Scratch<'s>>,
     ) -> Result<(), SolveError> {
         let n = self.dim;
         if v.len() != n {
@@ -750,6 +845,9 @@ impl<T: KernelScalar> Cholesky<T> {
             }
         }
 
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(Self::rank1_downdate_scratch_req(n))?;
+
         if n == 0 {
             return Ok(());
         }
@@ -768,15 +866,14 @@ impl<T: KernelScalar> Cholesky<T> {
         }
 
         let sqrt_alpha = alpha.sqrt();
-        let mut p = Vec::new();
-        crate::owned::reserve(&mut p, n)?;
+        let (mut p, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
         for i in 0..n {
             let scaled = v[i].scale(sqrt_alpha);
             if !scaled.is_finite() {
                 return Err(SolveError::OutOfRange);
             }
-            p.push(scaled);
+            p[i] = scaled;
         }
 
         // Step 1: Solve L p = w (Lower) or U^H p = w (Upper) without mutating `self`.
@@ -802,12 +899,8 @@ impl<T: KernelScalar> Cholesky<T> {
             )));
         };
 
-        let mut cs = Vec::new();
-        let mut sn = Vec::new();
-        crate::owned::reserve(&mut cs, n)?;
-        crate::owned::reserve(&mut sn, n)?;
-        cs.resize(n, T::Real::ZERO);
-        sn.resize(n, T::ZERO);
+        let (mut cs, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+        let (mut sn, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
         let diag_ok =
             build_downdate_rotations(self.factors(), &p, rho_sq, min_diag, &mut cs, &mut sn);
@@ -832,9 +925,7 @@ impl<T: KernelScalar> Cholesky<T> {
         let side = self.side;
         match side {
             Side::Lower => {
-                let mut z = Vec::new();
-                crate::owned::reserve(&mut z, n)?;
-                z.resize(n, T::ZERO);
+                let (mut z, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
                 let mut factors = self.factors_mut();
                 if factors.layout().row_stride() == 1 {
@@ -1611,12 +1702,12 @@ fn apply_upper_downdate_entry<T: KernelScalar>(u: &mut T, y: &mut T, c: T::Real,
 fn finish_upper_update_diag<T: KernelScalar>(
     diag_slot: &mut T,
     yj: T,
-    cs: &mut Vec<T::Real>,
-    sn: &mut Vec<T>,
+    c_slot: &mut T::Real,
+    s_slot: &mut T,
 ) -> Result<(T::Real, T), SolveError> {
     if yj == T::ZERO {
-        cs.push(T::Real::ONE);
-        sn.push(T::ZERO);
+        *c_slot = T::Real::ONE;
+        *s_slot = T::ZERO;
 
         return Ok((T::Real::ONE, T::ZERO));
     }
@@ -1629,8 +1720,8 @@ fn finish_upper_update_diag<T: KernelScalar>(
     }
 
     *diag_slot = T::from_real(r_real);
-    cs.push(rot.c);
-    sn.push(rot.s);
+    *c_slot = rot.c;
+    *s_slot = rot.s;
 
     Ok((rot.c, rot.s))
 }
@@ -1677,6 +1768,7 @@ fn rank1_update_factors_fast<T: KernelScalar>(
     mut factors: MatrixViewMut<'_, T>,
     side: Side,
     w: &mut [T],
+    stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let n = w.len();
 
@@ -1739,10 +1831,9 @@ fn rank1_update_factors_fast<T: KernelScalar>(
             }
         }
         Side::Upper => {
-            let mut cs = Vec::<T::Real>::new();
-            let mut sn = Vec::<T>::new();
-            crate::owned::reserve(&mut cs, n)?;
-            crate::owned::reserve(&mut sn, n)?;
+            let (mut cs, stack) =
+                stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+            let (mut sn, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
             if factors.layout().row_stride() == 1 {
                 let mut j0 = 0usize;
@@ -1789,21 +1880,35 @@ fn rank1_update_factors_fast<T: KernelScalar>(
                         y3 = Arithmetic::mul_add(neg_sk_conj, u3, y3.scale(ck));
                     }
 
-                    let (ck0, sk0) = finish_upper_update_diag(&mut c0[j0], y0, &mut cs, &mut sn)?;
+                    let (ck0, sk0) =
+                        finish_upper_update_diag(&mut c0[j0], y0, &mut cs[j0], &mut sn[j0])?;
                     apply_upper_update_entry(&mut c1[j0], &mut y1, ck0, sk0);
                     apply_upper_update_entry(&mut c2[j0], &mut y2, ck0, sk0);
                     apply_upper_update_entry(&mut c3[j0], &mut y3, ck0, sk0);
 
-                    let (ck1, sk1) =
-                        finish_upper_update_diag(&mut c1[j0 + 1], y1, &mut cs, &mut sn)?;
+                    let (ck1, sk1) = finish_upper_update_diag(
+                        &mut c1[j0 + 1],
+                        y1,
+                        &mut cs[j0 + 1],
+                        &mut sn[j0 + 1],
+                    )?;
                     apply_upper_update_entry(&mut c2[j0 + 1], &mut y2, ck1, sk1);
                     apply_upper_update_entry(&mut c3[j0 + 1], &mut y3, ck1, sk1);
 
-                    let (ck2, sk2) =
-                        finish_upper_update_diag(&mut c2[j0 + 2], y2, &mut cs, &mut sn)?;
+                    let (ck2, sk2) = finish_upper_update_diag(
+                        &mut c2[j0 + 2],
+                        y2,
+                        &mut cs[j0 + 2],
+                        &mut sn[j0 + 2],
+                    )?;
                     apply_upper_update_entry(&mut c3[j0 + 2], &mut y3, ck2, sk2);
 
-                    let _ = finish_upper_update_diag(&mut c3[j0 + 3], y3, &mut cs, &mut sn)?;
+                    let _ = finish_upper_update_diag(
+                        &mut c3[j0 + 3],
+                        y3,
+                        &mut cs[j0 + 3],
+                        &mut sn[j0 + 3],
+                    )?;
 
                     j0 += 4;
                 }
@@ -1817,7 +1922,7 @@ fn rank1_update_factors_fast<T: KernelScalar>(
                         apply_upper_update_entry(ukj_slot, &mut yj, ck, sk);
                     }
 
-                    let _ = finish_upper_update_diag(&mut col[j], yj, &mut cs, &mut sn)?;
+                    let _ = finish_upper_update_diag(&mut col[j], yj, &mut cs[j], &mut sn[j])?;
                 }
             } else {
                 for j in 0..n {
@@ -1832,8 +1937,8 @@ fn rank1_update_factors_fast<T: KernelScalar>(
                     }
 
                     if yj == T::ZERO {
-                        cs.push(T::Real::ONE);
-                        sn.push(T::ZERO);
+                        cs[j] = T::Real::ONE;
+                        sn[j] = T::ZERO;
                     } else {
                         let ujj = factors[(j, j)].real();
                         let (rot, r) = Givens::lartg(T::from_real(ujj), yj);
@@ -1842,8 +1947,8 @@ fn rank1_update_factors_fast<T: KernelScalar>(
                             return Err(SolveError::OutOfRange);
                         }
                         factors[(j, j)] = T::from_real(r_real);
-                        cs.push(rot.c);
-                        sn.push(rot.s);
+                        cs[j] = rot.c;
+                        sn[j] = rot.s;
                     }
                 }
             }
@@ -1857,6 +1962,7 @@ fn rank1_update_factors_checked<T: KernelScalar>(
     mut factors: MatrixViewMut<'_, T>,
     side: Side,
     w: &mut [T],
+    stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let n = w.len();
 
@@ -1934,10 +2040,9 @@ fn rank1_update_factors_checked<T: KernelScalar>(
             }
         }
         Side::Upper => {
-            let mut cs = Vec::new();
-            let mut sn = Vec::new();
-            crate::owned::reserve(&mut cs, n)?;
-            crate::owned::reserve(&mut sn, n)?;
+            let (mut cs, stack) =
+                stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+            let (mut sn, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
             if factors.layout().row_stride() == 1 {
                 for j in 0..n {
@@ -1963,8 +2068,8 @@ fn rank1_update_factors_checked<T: KernelScalar>(
                     }
 
                     if yj == T::ZERO {
-                        cs.push(T::Real::ONE);
-                        sn.push(T::ZERO);
+                        cs[j] = T::Real::ONE;
+                        sn[j] = T::ZERO;
                     } else {
                         let ujj = col[j].real();
                         let (rot, r) = Givens::lartg(T::from_real(ujj), yj);
@@ -1973,8 +2078,8 @@ fn rank1_update_factors_checked<T: KernelScalar>(
                             return Err(SolveError::OutOfRange);
                         }
                         col[j] = T::from_real(r_real);
-                        cs.push(rot.c);
-                        sn.push(rot.s);
+                        cs[j] = rot.c;
+                        sn[j] = rot.s;
                     }
                 }
             } else {
@@ -1999,8 +2104,8 @@ fn rank1_update_factors_checked<T: KernelScalar>(
                     }
 
                     if yj == T::ZERO {
-                        cs.push(T::Real::ONE);
-                        sn.push(T::ZERO);
+                        cs[j] = T::Real::ONE;
+                        sn[j] = T::ZERO;
                     } else {
                         let ujj = factors[(j, j)].real();
                         let (rot, r) = Givens::lartg(T::from_real(ujj), yj);
@@ -2009,8 +2114,8 @@ fn rank1_update_factors_checked<T: KernelScalar>(
                             return Err(SolveError::OutOfRange);
                         }
                         factors[(j, j)] = T::from_real(r_real);
-                        cs.push(rot.c);
-                        sn.push(rot.s);
+                        cs[j] = rot.c;
+                        sn[j] = rot.s;
                     }
                 }
             }

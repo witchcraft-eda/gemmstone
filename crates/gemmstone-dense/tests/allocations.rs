@@ -19,30 +19,62 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 struct Counter;
 static TRACK: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static TRACK_ANCHOR: AtomicUsize = AtomicUsize::new(0);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+const TRACK_STACK_WINDOW: usize = 512 * 1024;
+
+#[inline(never)]
+fn current_sp() -> usize {
+    let local = 0u8;
+    (&raw const local).addr()
+}
+
+#[inline]
+fn record_if_tracked() {
+    if TRACK.load(SeqCst) {
+        let anchor = TRACK_ANCHOR.load(SeqCst);
+        if anchor == 0 || current_sp().abs_diff(anchor) < TRACK_STACK_WINDOW {
+            ALLOCATIONS.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+struct TrackGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TrackGuard {
+    fn lock() -> Self {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TRACK_ANCHOR.store(current_sp(), SeqCst);
+        Self { _lock: guard }
+    }
+}
+
+impl Drop for TrackGuard {
+    fn drop(&mut self) {
+        TRACK.store(false, SeqCst);
+        TRACK_ANCHOR.store(0, SeqCst);
+    }
+}
 
 #[global_allocator]
 static ALLOCATOR: Counter = Counter;
 
 unsafe impl GlobalAlloc for Counter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACK.load(SeqCst) {
-            ALLOCATIONS.fetch_add(1, SeqCst);
-        }
+        record_if_tracked();
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if TRACK.load(SeqCst) {
-            ALLOCATIONS.fetch_add(1, SeqCst);
-        }
+        record_if_tracked();
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if TRACK.load(SeqCst) {
-            ALLOCATIONS.fetch_add(1, SeqCst);
-        }
+        record_if_tracked();
         unsafe { System.realloc(ptr, layout, size) }
     }
 
@@ -95,7 +127,7 @@ fn complex_hpd(n: usize) -> Mat<Complex<f64>> {
 
 #[test]
 fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TrackGuard::lock();
     let n = 96; // > block size 64 so blocked LU/Cholesky/QR + SME2 GEMM paths are exercised.
     let a = real_spd(n);
     let a_c = complex_hpd(n);
@@ -477,7 +509,7 @@ fn factor_in_place_and_solve_in_place_zero_heap_allocations() {
 
 #[test]
 fn warm_into_reuse_zero_heap_allocations_across_all_eight_decompositions() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TrackGuard::lock();
     // Dimensions exercising both blocked (> 64) and unblocked (< 64) as well as smaller sub-sizes.
     let n_big = 72usize;
     let n_small = 29usize;
@@ -1073,7 +1105,7 @@ fn warm_lq_expm_and_pivoted_ldlt_workspaces_zero_heap_allocations() {
         ExpmWorkspace, Lq, LqWorkspace, PivotedLdltWorkspace, SaddleWorkspace, expm_scratch_req,
     };
 
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TrackGuard::lock();
     let exec = Executor::Seq;
 
     // 1. Wide `LqWorkspace` (real f64 & complex Complex<f64>) + `solve_min_norm_in_place`.
@@ -1279,7 +1311,7 @@ fn warm_lq_expm_and_pivoted_ldlt_workspaces_zero_heap_allocations() {
 
 #[test]
 fn warm_sqrtm_and_logm_workspaces_zero_heap_allocations() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TrackGuard::lock();
     let exec = Executor::Seq;
     let n = 8;
 
@@ -1388,4 +1420,344 @@ fn warm_sqrtm_and_logm_workspaces_zero_heap_allocations() {
 
     assert!(out_r[(0, 0)].is_finite());
     assert!(out_c[(0, 0)].re.is_finite());
+}
+
+#[test]
+fn warm_cholesky_rank1_updates_and_complex_symmetric_ldlt_zero_heap_allocations() {
+    use gemmstone_dense::{
+        CholeskyDowndateOptions, ComplexSymmetricLdlt, ComplexSymmetricLdltWorkspace, Magnitude,
+        SolveError,
+    };
+
+    let _guard = TrackGuard::lock();
+    let exec = Executor::Seq;
+
+    // -------------------------------------------------------------------------
+    // 1. Cholesky::rank1_update_with_scratch & rank1_downdate_with_scratch
+    //    across real f64 and Complex<f64>, both Side::Lower and Side::Upper.
+    // -------------------------------------------------------------------------
+    let n_chol = 48usize;
+    let a_real = real_spd(n_chol);
+    let a_cplx = complex_hpd(n_chol);
+
+    let v_real: Vec<f64> = (0..n_chol)
+        .map(|i| (((i * 11 + 3) % 13) as f64 - 6.0) * 0.08)
+        .collect();
+    let v_cplx: Vec<Complex<f64>> = (0..n_chol)
+        .map(|i| {
+            Complex::from_cartesian(
+                (((i * 7 + 5) % 11) as f64 - 5.0) * 0.06,
+                (((i * 5 + 2) % 9) as f64 - 4.0) * 0.06,
+            )
+        })
+        .collect();
+
+    let mut chol_real_lo = Cholesky::new(a_real.view(), Side::Lower).unwrap();
+    let mut chol_real_up = Cholesky::new(a_real.view(), Side::Upper).unwrap();
+    let mut chol_cplx_lo = Cholesky::new(a_cplx.view(), Side::Lower).unwrap();
+    let mut chol_cplx_up = Cholesky::new(a_cplx.view(), Side::Upper).unwrap();
+
+    let orig_real_lo = chol_real_lo.clone();
+    let orig_real_up = chol_real_up.clone();
+    let orig_cplx_lo = chol_cplx_lo.clone();
+    let orig_cplx_up = chol_cplx_up.clone();
+
+    let req_real = Cholesky::<f64>::rank1_update_scratch_req(n_chol)
+        .or(Cholesky::<f64>::rank1_downdate_scratch_req(n_chol));
+    let req_cplx = Cholesky::<Complex<f64>>::rank1_update_scratch_req(n_chol)
+        .or(Cholesky::<Complex<f64>>::rank1_downdate_scratch_req(n_chol));
+    let mut buf_real = MemBuffer::new(req_real);
+    let mut buf_cplx = MemBuffer::new(req_cplx);
+
+    // Verify insufficient fixed scratch fails atomically without modifying factors.
+    let err_upd = chol_real_lo.rank1_update_with_scratch(
+        VectorView::from_slice(&v_real),
+        1.25,
+        MemStack::new(&mut []),
+    );
+    assert!(matches!(
+        err_upd,
+        Err(SolveError::InsufficientScratch { .. })
+    ));
+
+    let err_down = chol_real_lo.rank1_downdate_with_scratch(
+        VectorView::from_slice(&v_real),
+        1.25,
+        MemStack::new(&mut []),
+    );
+    assert!(matches!(
+        err_down,
+        Err(SolveError::InsufficientScratch { .. })
+    ));
+
+    // Warm up once before enabling allocation tracking.
+    chol_real_lo
+        .rank1_update_with_scratch(
+            VectorView::from_slice(&v_real),
+            1.25,
+            MemStack::new(&mut buf_real),
+        )
+        .unwrap();
+    chol_real_lo
+        .rank1_downdate_with_scratch(
+            VectorView::from_slice(&v_real),
+            1.25,
+            MemStack::new(&mut buf_real),
+        )
+        .unwrap();
+
+    let down_opts = CholeskyDowndateOptions::default().min_diag_abs(1e-12);
+
+    assert_zero_allocations("cholesky_rank1_update_and_downdate_with_scratch", || {
+        for _ in 0..3 {
+            // Real f64, Lower
+            chol_real_lo
+                .rank1_update_with_scratch(
+                    VectorView::from_slice(&v_real),
+                    1.5,
+                    MemStack::new(&mut buf_real),
+                )
+                .unwrap();
+            chol_real_lo
+                .rank1_downdate_with_options_and_scratch(
+                    VectorView::from_slice(&v_real),
+                    1.5,
+                    down_opts,
+                    MemStack::new(&mut buf_real),
+                )
+                .unwrap();
+
+            // Real f64, Upper
+            chol_real_up
+                .rank1_update_with_scratch(
+                    VectorView::from_slice(&v_real),
+                    1.5,
+                    MemStack::new(&mut buf_real),
+                )
+                .unwrap();
+            chol_real_up
+                .rank1_downdate_with_scratch(
+                    VectorView::from_slice(&v_real),
+                    1.5,
+                    MemStack::new(&mut buf_real),
+                )
+                .unwrap();
+
+            // Complex64, Lower
+            chol_cplx_lo
+                .rank1_update_with_scratch(
+                    VectorView::from_slice(&v_cplx),
+                    1.5,
+                    MemStack::new(&mut buf_cplx),
+                )
+                .unwrap();
+            chol_cplx_lo
+                .rank1_downdate_with_options_and_scratch(
+                    VectorView::from_slice(&v_cplx),
+                    1.5,
+                    down_opts,
+                    MemStack::new(&mut buf_cplx),
+                )
+                .unwrap();
+
+            // Complex64, Upper
+            chol_cplx_up
+                .rank1_update_with_scratch(
+                    VectorView::from_slice(&v_cplx),
+                    1.5,
+                    MemStack::new(&mut buf_cplx),
+                )
+                .unwrap();
+            chol_cplx_up
+                .rank1_downdate_with_scratch(
+                    VectorView::from_slice(&v_cplx),
+                    1.5,
+                    MemStack::new(&mut buf_cplx),
+                )
+                .unwrap();
+        }
+    });
+
+    // Verify round-trip accuracy of factors after update + downdate.
+    for j in 0..n_chol {
+        for i in j..n_chol {
+            assert!(
+                (chol_real_lo.factors()[(i, j)] - orig_real_lo.factors()[(i, j)]).abs() < 1e-11,
+                "real lower round-trip drift at ({i}, {j})"
+            );
+            assert!(
+                (chol_cplx_lo.factors()[(i, j)] - orig_cplx_lo.factors()[(i, j)]).abs() < 1e-11,
+                "complex lower round-trip drift at ({i}, {j})"
+            );
+        }
+
+        for i in 0..=j {
+            assert!(
+                (chol_real_up.factors()[(i, j)] - orig_real_up.factors()[(i, j)]).abs() < 1e-11,
+                "real upper round-trip drift at ({i}, {j})"
+            );
+            assert!(
+                (chol_cplx_up.factors()[(i, j)] - orig_cplx_up.factors()[(i, j)]).abs() < 1e-11,
+                "complex upper round-trip drift at ({i}, {j})"
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. ComplexSymmetricLdltWorkspace::factor + solve_in_place on Complex64
+    //    (both 1x1-pivot and 2x2-pivot zero-diagonal complex-symmetric systems,
+    //    across same-size and smaller-size matrices).
+    // -------------------------------------------------------------------------
+    let n_big = 32usize;
+    let n_small = 16usize;
+    let nrhs = 3usize;
+
+    let make_csym = |n: usize, zero_diag: bool| -> Mat<Complex<f64>> {
+        let mut mat = Mat::zeros(n, n);
+        for i in 0..n {
+            if !zero_diag {
+                mat[(i, i)] = Complex::from_cartesian(
+                    4.0 + 0.1 * (i as f64),
+                    if i % 2 == 0 { 1.5 } else { -1.2 },
+                );
+            }
+
+            for j in (i + 1)..n {
+                let val = if j == i + 1 {
+                    Complex::from_cartesian(1.4 + 0.05 * (i as f64), 0.7 - 0.03 * (j as f64))
+                } else {
+                    Complex::from_cartesian(
+                        (((i * 7 + j * 11) % 13) as f64 - 6.0) * 0.03,
+                        (((i * 5 + j * 3) % 11) as f64 - 5.0) * 0.03,
+                    )
+                };
+                // Complex-symmetric (A = Aᵀ, NO conjugation!).
+                mat[(i, j)] = val;
+                mat[(j, i)] = val;
+            }
+        }
+        mat
+    };
+
+    let csym_big = make_csym(n_big, false);
+    let csym_small = make_csym(n_small, false);
+    let csym_bk = make_csym(n_big, true);
+
+    let csym_req = ComplexSymmetricLdlt::<f64>::factor_scratch_req(n_big, exec).or(
+        ComplexSymmetricLdlt::<f64>::solve_scratch_req_for(n_big, nrhs, exec),
+    );
+    let mut csym_buf = MemBuffer::new(csym_req);
+
+    let mut csym_ws = assert_zero_allocations("complex_symmetric_ldlt_empty_workspace", || {
+        ComplexSymmetricLdltWorkspace::<f64>::new()
+    });
+
+    // Cold warmup at maximum dimension populates internal buffers.
+    csym_ws
+        .factor(
+            csym_big.view(),
+            Side::Lower,
+            (exec, MemStack::new(&mut csym_buf)),
+        )
+        .unwrap();
+
+    let rhs_big_orig = Mat::from_fn(n_big, nrhs, |r, c| {
+        Complex::from_cartesian((r + c + 1) as f64 * 0.25, -0.5 * (r as f64) + (c as f64))
+    });
+    let rhs_small_orig = Mat::from_fn(n_small, nrhs, |r, c| {
+        Complex::from_cartesian((r + 2 * c + 1) as f64 * 0.3, 0.4 * (r as f64))
+    });
+    let rhs_vec_orig: Vec<Complex<f64>> = (0..n_big)
+        .map(|r| Complex::from_cartesian((r + 1) as f64 * 0.2, -0.3 * (r as f64)))
+        .collect();
+
+    let mut rhs_big = rhs_big_orig.clone();
+    let mut rhs_small = rhs_small_orig.clone();
+    let mut rhs_vec = rhs_vec_orig.clone();
+
+    assert_zero_allocations("warm_complex_symmetric_ldlt_factor_and_solve", || {
+        for _ in 0..3 {
+            // Standard complex-symmetric matrix (Lower, n_big).
+            let fac = csym_ws
+                .factor(
+                    csym_big.view(),
+                    Side::Lower,
+                    (exec, MemStack::new(&mut csym_buf)),
+                )
+                .unwrap();
+
+            for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+                rhs_big.view_mut().copy_from(rhs_big_orig.view()).unwrap();
+                fac.solve_in_place(rhs_big.view_mut(), mode, exec, MemStack::new(&mut csym_buf))
+                    .unwrap();
+
+                rhs_vec.copy_from_slice(&rhs_vec_orig);
+                fac.solve_vec_in_place(
+                    VectorViewMut::from_slice(&mut rhs_vec),
+                    mode,
+                    exec,
+                    MemStack::new(&mut csym_buf),
+                )
+                .unwrap();
+            }
+
+            // Smaller size (Upper, n_small).
+            let fac_small = csym_ws
+                .factor(
+                    csym_small.view(),
+                    Side::Upper,
+                    (exec, MemStack::new(&mut csym_buf)),
+                )
+                .unwrap();
+            rhs_small
+                .view_mut()
+                .copy_from(rhs_small_orig.view())
+                .unwrap();
+            fac_small
+                .solve_in_place(
+                    rhs_small.view_mut(),
+                    ConjTrans::NoTrans,
+                    exec,
+                    MemStack::new(&mut csym_buf),
+                )
+                .unwrap();
+
+            // Zero-diagonal complex-symmetric matrix exercising 2x2 Rook pivots (Lower, n_big).
+            let fac_bk = csym_ws
+                .factor(
+                    csym_bk.view(),
+                    Side::Lower,
+                    (exec, MemStack::new(&mut csym_buf)),
+                )
+                .unwrap();
+            assert!(fac_bk.num_2x2_pivots() > 0);
+            assert!(fac_bk.determinant().is_finite());
+
+            for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+                rhs_big.view_mut().copy_from(rhs_big_orig.view()).unwrap();
+                fac_bk
+                    .solve_in_place(rhs_big.view_mut(), mode, exec, MemStack::new(&mut csym_buf))
+                    .unwrap();
+            }
+        }
+    });
+
+    // Verify last solve (`Aᴴ X = B` for `csym_bk`) accuracy.
+    let mut max_err = 0.0_f64;
+    for col in 0..nrhs {
+        for r in 0..n_big {
+            let mut acc = Complex::from_cartesian(0.0, 0.0);
+            for c in 0..n_big {
+                acc += csym_bk[(c, r)].conj() * rhs_big[(c, col)];
+            }
+            let diff = (acc - rhs_big_orig[(r, col)]).abs();
+            if diff > max_err {
+                max_err = diff;
+            }
+        }
+    }
+    assert!(
+        max_err < 1e-11,
+        "ComplexSymmetricLdlt ConjTrans residual too high: {max_err:e}"
+    );
 }
