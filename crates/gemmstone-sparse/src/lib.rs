@@ -44,6 +44,7 @@ pub mod kron;
 pub mod lu;
 pub mod memory;
 pub mod mor;
+pub mod ooc;
 pub mod op;
 pub mod order;
 pub mod qr;
@@ -116,6 +117,10 @@ pub use memory::{FrontMemoryTelemetry, MemoryBudget};
 #[cfg(feature = "dense")]
 pub use mor::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
 pub use mor::{PrimaModel, PrimaOptions, SprimModel, SprimOptions, prima_reduce, sprim_reduce};
+pub use ooc::{
+    BudgetGuard, OocCholesky, OocFactorStore, OocLu, OocOptions, OocScalar, OocTelemetry,
+    PinnedBlock,
+};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
 };

@@ -23,6 +23,7 @@ verified = ["dep:broomstick-interval", "dep:broomstick-core"]
 serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmstone-matrix/serde"]
 
 [dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 broomstick-core = { workspace = true, optional = true, features = ["std"] }
 broomstick-interval = { workspace = true, optional = true, features = ["std"] }

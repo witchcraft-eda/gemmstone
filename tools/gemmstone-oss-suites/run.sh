@@ -70,6 +70,13 @@ mkdir -p "$OUT_DIR"
 
 NCPU="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
+SYS_LDFLAGS=()
+SYS_LDFLAGS_STR=""
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  SYS_LDFLAGS=(-Wl,-framework,CoreGraphics -Wl,-framework,Foundation -lobjc)
+  SYS_LDFLAGS_STR="-Wl,-framework,CoreGraphics -Wl,-framework,Foundation -lobjc"
+fi
+
 CARGO_FLAGS=(--release)
 if [[ $OFFLINE -eq 1 ]]; then
   CARGO_FLAGS+=(--offline)
@@ -185,7 +192,7 @@ run_blas3_suite() {
   for p in s d c z; do
     local bin="$blas3_dir/xblat3$p"
     if [[ ! -f "$bin" || "$SHIM_LIB" -nt "$bin" ]]; then
-      "$FC" -O2 -o "$bin" "$LAPACK_DIR/BLAS/TESTING/${p}blat3.f" "$SHIM_LIB" "$LAPACK_DIR/liblapack.a" "$LAPACK_DIR/librefblas.a"
+      "$FC" -O2 -o "$bin" "$LAPACK_DIR/BLAS/TESTING/${p}blat3.f" "$SHIM_LIB" "$LAPACK_DIR/liblapack.a" "$LAPACK_DIR/librefblas.a" "${SYS_LDFLAGS[@]}"
     fi
   done
 
@@ -286,6 +293,7 @@ run_lapack_suite() {
   if [[ $need_lin -eq 1 ]]; then
     echo "  Linking LAPACK TESTING/LIN executables with gemmstone-fortran-shim..."
     make -C "$LAPACK_DIR/TESTING/LIN" -j"$NCPU" \
+      LDFLAGS="$SYS_LDFLAGS_STR" \
       LAPACKLIB="$SHIM_LIB $LAPACK_DIR/liblapack.a" \
       BLASLIB="$SHIM_LIB $LAPACK_DIR/librefblas.a" \
       xlintsts xlintstd xlintstc xlintstz >/dev/null
@@ -301,6 +309,7 @@ run_lapack_suite() {
   if [[ $need_eig -eq 1 ]]; then
     echo "  Linking LAPACK TESTING/EIG executables with gemmstone-fortran-shim..."
     make -C "$LAPACK_DIR/TESTING/EIG" -j"$NCPU" \
+      LDFLAGS="$SYS_LDFLAGS_STR" \
       LAPACKLIB="$SHIM_LIB $LAPACK_DIR/liblapack.a" \
       BLASLIB="$SHIM_LIB $LAPACK_DIR/librefblas.a" \
       xeigtsts xeigtstd xeigtstc xeigtstz >/dev/null
@@ -340,6 +349,7 @@ run_mixed_diagnostic() {
     if [[ ! -f "$LAPACK_DIR/TESTING/LIN/xlintst$p" || "$SHIM_LIB" -nt "$LAPACK_DIR/TESTING/LIN/xlintst$p" ]]; then
       rm -f "$LAPACK_DIR/TESTING/LIN/xlintst$p"
       make -C "$LAPACK_DIR/TESTING/LIN" -j"$NCPU" \
+        LDFLAGS="$SYS_LDFLAGS_STR" \
         LAPACKLIB="$SHIM_LIB $LAPACK_DIR/liblapack.a" \
         BLASLIB="$SHIM_LIB $LAPACK_DIR/librefblas.a" \
         "xlintst$p" >/dev/null

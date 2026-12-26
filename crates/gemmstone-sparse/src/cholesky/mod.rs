@@ -15,7 +15,7 @@
 pub(crate) mod numeric;
 mod workspace;
 pub use workspace::*;
-mod symbolic;
+pub(crate) mod symbolic;
 
 pub use crate::lu::{
     compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,

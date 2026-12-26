@@ -19,7 +19,7 @@ pub use btf_qz::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};
 pub mod ordering;
 mod staged;
-mod symbolic;
+pub(crate) mod symbolic;
 
 pub use btf::{
     BtfDecomposition, WeightedTransversal, btf_decompose, max_product_transversal,

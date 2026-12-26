@@ -23,8 +23,8 @@ accelerate = []
 openblas = []
 
 [dependencies]
-cauldrun-metal = { path = "../../../cauldrun/crates/cauldrun-metal", version = "0.3.0" }
-cauldrun-scheduler = { path = "../../../cauldrun/crates/cauldrun-scheduler", version = "0.3.0" }
+cauldrun-metal = "0.3.0"
+cauldrun-scheduler = "0.3.0"
 gemmstone = { path = "../..", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
