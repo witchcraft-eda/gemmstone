@@ -216,6 +216,10 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
     use_supernodal: bool,
     /// Full supernodal panel metadata, populated whenever `use_supernodal` is active.
     supernodal: Option<Arc<SupernodalSymbolic>>,
+    /// Whether `perm` deferred zero-diagonal vertices behind primal vertices.
+    is_partitioned: bool,
+    /// Number of vertices classified as zero-diagonal / dual constraints during analysis.
+    dual_count: usize,
 }
 
 impl<I: SparseIndex> SymbolicCholesky<I> {
@@ -285,6 +289,33 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         Self::analyze_with_dual_mask(pattern, None, options, exec, stack)
     }
 
+    /// Analyze a square `CSC` or `CSR` sparsity pattern using joint fill-reducing ordering over
+    /// all variables without deferring zero-diagonal vertices behind primal vertices.
+    ///
+    /// Designed for large indefinite saddle-point KKT systems solved by [`crate::SparseLdlt`]'s
+    /// sparse `1 × 1` / `2 × 2` Bunch–Kaufman pivoting, where local primal-dual ordering avoids
+    /// forming a dense trailing Schur complement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::NonSquare`] if
+    /// `pattern` is not square, [`SolveError::NotHermitian`] if a mixed-triangle pattern is
+    /// structurally asymmetric, or [`SolveError::Structure`] wrapping
+    /// [`StructureError::IndexOverflow`] if factor index counts overflow `I`.
+    pub fn analyze_indefinite(
+        pattern: &CompressedPattern<I>,
+        options: CholeskyOptions,
+        exec: Executor<'_>,
+        _stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+        if pattern.nrows() != pattern.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+
+        Self::analyze_raw(pattern.clone(), None, options, None, false, exec)
+    }
+
     /// Analyze a square `CSC` or `CSR` sparsity pattern with an explicit supernodal dispatch
     /// override (`None` = automatic heuristic `n >= 16 && avg_supernode_width >= 3.0`,
     /// `Some(true)` = force BLAS-3 supernodal whenever `n > 0`, `Some(false)` = force simplicial).
@@ -307,7 +338,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             return Err(SolveError::NonSquare);
         }
 
-        Self::analyze_raw(pattern.clone(), None, options, supernodal, exec)
+        Self::analyze_raw(pattern.clone(), None, options, supernodal, true, exec)
     }
 
     /// Analyze a square `CSC` or `CSR` sparsity pattern with an optional explicit `dual_mask`
@@ -341,7 +372,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 actual: (mask.len(), 1),
             });
         }
-        Self::analyze_raw(pattern.clone(), dual_mask, options, None, exec)
+        Self::analyze_raw(pattern.clone(), dual_mask, options, None, true, exec)
     }
 
     /// Analyze a square `CSC` or `CSR` matrix view, automatically treating both structurally
@@ -406,6 +437,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             Some(&dual_mask),
             options,
             supernodal,
+            true,
             exec,
         )
     }
@@ -451,6 +483,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         dual_mask: Option<&[bool]>,
         options: CholeskyOptions,
         supernodal_override: Option<bool>,
+        defer_zero_diag: bool,
         exec: Executor<'_>,
     ) -> Result<Self, SolveError> {
         let major = coordinates.major();
@@ -486,6 +519,8 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 avg_supernode_width: 0.0,
                 use_supernodal: false,
                 supernodal: None,
+                is_partitioned: false,
+                dual_count: 0,
             });
         }
 
@@ -509,10 +544,13 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             }
         }
 
+        let dual_count = n - primal_count;
+        let partition_dual = defer_zero_diag && primal_count > 0 && primal_count < n;
+
         let mut perm = match options.ordering {
             Ordering::Natural => (0..n).collect::<Vec<usize>>(),
             Ordering::Amd | Ordering::Colamd | Ordering::Markowitz => {
-                if primal_count == n || primal_count == 0 {
+                if !partition_dual {
                     amd_order_raw(n, ptrs, indices)
                 } else {
                     partitioned_amd_order(n, ptrs, indices, &is_primal)
@@ -520,7 +558,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             }
             Ordering::Rcm => {
                 let raw = rcm_order_raw(n, ptrs, indices);
-                if primal_count == n || primal_count == 0 {
+                if !partition_dual {
                     raw
                 } else {
                     // Keep primal vertices ordered by RCM ahead of deferred dual constraints.
@@ -531,7 +569,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             }
             Ordering::NestedDissection => {
                 let raw = nested_dissection_order_raw(n, ptrs, indices);
-                if primal_count == n || primal_count == 0 {
+                if !partition_dual {
                     raw
                 } else {
                     let mut p: Vec<usize> = raw.iter().copied().filter(|&v| is_primal[v]).collect();
@@ -541,10 +579,10 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             }
         };
 
-        // When using AMD or Nested Dissection on a full-primal graph, post-order the elimination
-        // tree so every subtree of `L` occupies contiguous columns for cache-optimal traversal.
+        // When using joint AMD or Nested Dissection, post-order the elimination tree so every
+        // subtree of `L` occupies contiguous columns for cache-optimal traversal.
         if matches!(ordering, Ordering::Amd | Ordering::NestedDissection)
-            && (primal_count == n || primal_count == 0)
+            && !partition_dual
             && n > 2
         {
             let post = compute_permuted_etree_postorder(n, ptrs, indices, &perm);
@@ -709,7 +747,13 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             0.0
         };
 
-        let use_supernodal = match supernodal_override {
+        let effective_snode_override = if !defer_zero_diag && dual_count > 0 {
+            supernodal_override.or(Some(false))
+        } else {
+            supernodal_override
+        };
+
+        let use_supernodal = match effective_snode_override {
             Some(forced) => forced,
             None => n >= MIN_SUPERNODAL_DIM && avg_supernode_width >= MIN_SUPERNODAL_AVG_WIDTH,
         };
@@ -750,7 +794,19 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             avg_supernode_width,
             use_supernodal,
             supernodal,
+            is_partitioned: partition_dual,
+            dual_count,
         })
+    }
+
+    #[inline]
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.is_partitioned
+    }
+
+    #[inline]
+    pub(crate) fn dual_count(&self) -> usize {
+        self.dual_count
     }
 
     /// Coordinates used to build this ordering.

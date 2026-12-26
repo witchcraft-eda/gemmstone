@@ -7,6 +7,8 @@ use crate::cholesky::symbolic::{
 };
 use crate::compressed::CompressedView;
 use crate::index::SparseIndex;
+use crate::lu::Ordering;
+use crate::lu::ordering::amd_order_raw;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
@@ -160,6 +162,115 @@ pub struct SparseCholesky<T: KernelScalar, I: SparseIndex = usize> {
     _marker: std::marker::PhantomData<I>,
 }
 
+/// Pre-resolved lower-triangle input scatter entry in Bunch–Kaufman elimination coordinates
+/// mapping `mat.values()` directly to `A_bk[row, col]` (`row >= col`).
+#[derive(Clone, Copy, Debug)]
+struct LowerBkEntry {
+    row: usize,
+    src_offset: usize,
+    mirror_offset: usize,
+    conj: bool,
+    transpose_conj: bool,
+    is_diag: bool,
+}
+
+#[inline]
+fn gather_lower_bk_entry_value<T: KernelScalar>(vals: &[T], entry: &LowerBkEntry) -> T {
+    let raw = vals[entry.src_offset];
+    let v0 = if entry.conj { raw.conj() } else { raw };
+
+    let b_upper = if entry.mirror_offset != NONE {
+        let m_conj = vals[entry.mirror_offset].conj();
+        if v0 == m_conj {
+            v0
+        } else {
+            let half = T::Real::from_f64(0.5);
+            v0.scale(half) + m_conj.scale(half)
+        }
+    } else {
+        v0
+    };
+
+    if entry.transpose_conj {
+        b_upper.conj()
+    } else {
+        b_upper
+    }
+}
+
+/// Reusable workspace owned by [`DynamicBkFactor`] for zero-allocation fixed-pattern
+/// Bunch–Kaufman left-looking refactorization.
+#[derive(Clone, Debug)]
+struct BkRefactorScratch<T: KernelScalar> {
+    acc0: Vec<T>,
+    acc1: Vec<T>,
+    touched0: Vec<usize>,
+    touched1: Vec<usize>,
+    touch_mark0: Vec<usize>,
+    touch_mark1: Vec<usize>,
+    col_head: Vec<usize>,
+    col_next: Vec<usize>,
+    col_cur: Vec<usize>,
+    block_start: Vec<usize>,
+    block_mark: Vec<usize>,
+    contrib_blocks: Vec<usize>,
+    l_at_k0: Vec<T>,
+    l_at_k1: Vec<T>,
+    col_start_after_k0: Vec<usize>,
+    col_start_after_k1: Vec<usize>,
+}
+
+impl<T: KernelScalar> BkRefactorScratch<T> {
+    fn new(n: usize) -> Self {
+        Self {
+            acc0: vec![T::ZERO; n],
+            acc1: vec![T::ZERO; n],
+            touched0: Vec::new(),
+            touched1: Vec::new(),
+            touch_mark0: vec![0; n],
+            touch_mark1: vec![0; n],
+            col_head: vec![NONE; n],
+            col_next: vec![NONE; n],
+            col_cur: vec![0; n],
+            block_start: vec![0; n],
+            block_mark: vec![NONE; n],
+            contrib_blocks: Vec::new(),
+            l_at_k0: vec![T::ZERO; n],
+            l_at_k1: vec![T::ZERO; n],
+            col_start_after_k0: vec![0; n],
+            col_start_after_k1: vec![0; n],
+        }
+    }
+
+    fn reset_for_pivot_sizes(&mut self, n: usize, pivot_size: &[u8]) {
+        self.acc0.resize(n, T::ZERO);
+        self.acc1.resize(n, T::ZERO);
+        self.touch_mark0.resize(n, 0);
+        self.touch_mark1.resize(n, 0);
+        self.col_head.resize(n, NONE);
+        self.col_next.resize(n, NONE);
+        self.col_cur.resize(n, 0);
+        self.block_start.resize(n, 0);
+        self.block_mark.resize(n, NONE);
+        self.l_at_k0.resize(n, T::ZERO);
+        self.l_at_k1.resize(n, T::ZERO);
+        self.col_start_after_k0.resize(n, 0);
+        self.col_start_after_k1.resize(n, 0);
+
+        let mut k = 0usize;
+        while k < n {
+            if pivot_size[k] == 2 {
+                self.block_start[k] = k;
+                self.block_start[k + 1] = k;
+                k += 2;
+            } else {
+                self.block_start[k] = k;
+                k += 1;
+            }
+        }
+    }
+}
+
 /// Dynamic sparse symmetric/Hermitian Bunch–Kaufman `P A Pᵀ = L D Lᴴ` factor with
 /// `1 × 1` and `2 × 2` Hermitian diagonal blocks, used automatically by [`SparseLdlt`]
 /// whenever a zero or numerically unstable `1 × 1` pivot is encountered.
@@ -173,6 +284,27 @@ struct DynamicBkFactor<T: KernelScalar> {
     d_off: Vec<T>,
     pivot_size: Vec<u8>,
     num_2x2: usize,
+    a_lower_ptrs: Vec<usize>,
+    a_lower_entries: Vec<LowerBkEntry>,
+    scratch: BkRefactorScratch<T>,
+}
+
+impl<T: KernelScalar> DynamicBkFactor<T> {
+    fn empty(n: usize) -> Self {
+        Self {
+            perm: Vec::with_capacity(n),
+            l_col_ptrs: Vec::with_capacity(n + 1),
+            l_row_indices: Vec::new(),
+            l_values: Vec::new(),
+            d: vec![T::Real::ZERO; n],
+            d_off: vec![T::ZERO; n],
+            pivot_size: vec![1u8; n],
+            num_2x2: 0,
+            a_lower_ptrs: Vec::with_capacity(n + 1),
+            a_lower_entries: Vec::new(),
+            scratch: BkRefactorScratch::new(n),
+        }
+    }
 }
 
 /// Direct sparse symmetric/Hermitian `P A Pᵀ = L D Lᴴ` factorization with unit
@@ -697,6 +829,21 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         let imag_scale = T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
         let eps_imag_scale = T::Real::EPSILON * imag_scale;
         let tiny_pivot_tol = T::Real::EPSILON * T::Real::from_f64(1e4);
+
+        // When a previous factorization already established a Bunch–Kaufman pivot pattern,
+        // attempt fast zero-allocation left-looking refactorization on that exact pattern first,
+        // falling back to dynamic BK re-pivoting (reusing buffers) only if a pivot becomes unstable.
+        if let Some(bk) = self.bk.as_mut() {
+            self.state.valid = false;
+            if refactor_bk_fixed_pattern(vals, bk, eps_imag_scale, exec)? {
+                self.state.valid = true;
+                return Ok(());
+            }
+
+            factor_sparse_bunch_kaufman_into(vals, symbolic, eps_imag_scale, exec, bk)?;
+            self.state.valid = true;
+            return Ok(());
+        }
 
         if let Some(sn) = symbolic.supernodal_data() {
             let (mut local_a_scale, stack) =
@@ -1405,14 +1552,1014 @@ fn solve_bk_in_place<T: KernelScalar>(
     Ok(())
 }
 
+/// Compact an active symmetric adjacency list in place, removing eliminated vertices while
+/// preserving structural fill positions so fixed-pattern `refactor` stays structurally closed
+/// even across exact numerical cancellations.
+#[inline]
+fn compact_adj_active<T: KernelScalar>(adj_u: &mut Vec<(usize, T)>, eliminated: &[bool]) {
+    let mut write = 0usize;
+    for read in 0..adj_u.len() {
+        let entry = adj_u[read];
+        if !eliminated[entry.0] {
+            adj_u[write] = entry;
+            write += 1;
+        }
+    }
+    adj_u.truncate(write);
+}
+
+/// Exact Duff–Reid (1983) / HSL MA27 `2 × 2` Hermitian threshold stability test guaranteeing
+/// `|L_{i, k}| <= 1 / u_thresh` and `|L_{i, k+1}| <= 1 / u_thresh` without determinant
+/// cancellation or intermediate overflow.
+#[inline]
+fn is_stable_2x2_duff_reid<R: Float>(
+    d_u: R,
+    d_r: R,
+    e_abs: R,
+    omega_u_ext: R,
+    omega_r_ext: R,
+    u_thresh: R,
+    det_cancel_guard: R,
+) -> bool {
+    let scale = d_u.abs().max(d_r.abs()).max(e_abs);
+    if scale == R::ZERO || !scale.is_finite() {
+        return false;
+    }
+
+    let inv_s = R::ONE / scale;
+    if !inv_s.is_finite() {
+        return false;
+    }
+
+    let a_s = d_u * inv_s;
+    let b_s = d_r * inv_s;
+    let e_s = e_abs * inv_s;
+    let ab_mag = a_s.abs() * b_s.abs();
+    let e2 = e_s * e_s;
+    let det_s = (a_s * b_s - e2).abs();
+    if !det_s.is_finite() || det_s <= det_cancel_guard * ab_mag.max(e2) {
+        return false;
+    }
+
+    let rhs = det_s * scale;
+    let row0 = b_s.abs() * omega_u_ext + e_s * omega_r_ext;
+    let row1 = e_s * omega_u_ext + a_s.abs() * omega_r_ext;
+    let bound = row0.max(row1);
+
+    bound.is_finite() && u_thresh * bound <= rhs
+}
+
+#[derive(Clone, Copy)]
+enum RookPivot {
+    One(usize),
+    Two(usize, usize),
+}
+
+/// Ashcraft–Grimes–Lewis (1998) sparse Rook pivot search fallback.
+///
+/// Guaranteed to terminate on any finite active graph with either a `1 × 1` pivot (`|L| <= 1.56`)
+/// or a mutual-maximum `2 × 2` pivot (`|L| <= 2.78`), or report exact singularity.
+fn find_rook_pivot<T: KernelScalar>(
+    seed: usize,
+    diag: &[T::Real],
+    adj: &mut [Vec<(usize, T)>],
+    eliminated: &[bool],
+    alpha_rook: T::Real,
+    sym_perm: &[usize],
+) -> Result<RookPivot, SolveError> {
+    let mut cur = seed;
+    compact_adj_active(&mut adj[cur], eliminated);
+
+    let mut omega_cur = T::Real::ZERO;
+    let mut r_best = NONE;
+    for &(v, val) in &adj[cur] {
+        let a = val.abs();
+        if a > omega_cur {
+            omega_cur = a;
+            r_best = v;
+        }
+    }
+
+    if diag[cur] == T::Real::ZERO && omega_cur == T::Real::ZERO {
+        return Err(SolveError::singular(sym_perm[cur]));
+    }
+    if omega_cur == T::Real::ZERO || diag[cur].abs() >= alpha_rook * omega_cur {
+        return Ok(RookPivot::One(cur));
+    }
+
+    let tie_tol = T::Real::ONE - T::Real::from_f64(1e-6);
+    let max_steps = diag.len().saturating_add(1);
+
+    for _ in 0..max_steps {
+        compact_adj_active(&mut adj[r_best], eliminated);
+        let mut omega_r = T::Real::ZERO;
+        let mut s_best = NONE;
+        for &(v, val) in &adj[r_best] {
+            let a = val.abs();
+            if a > omega_r {
+                omega_r = a;
+                s_best = v;
+            }
+        }
+
+        if diag[r_best].abs() >= alpha_rook * omega_r {
+            return Ok(RookPivot::One(r_best));
+        }
+
+        if omega_cur >= tie_tol * omega_r || s_best == NONE {
+            return Ok(RookPivot::Two(cur, r_best));
+        }
+
+        cur = r_best;
+        omega_cur = omega_r;
+        r_best = s_best;
+    }
+
+    Ok(RookPivot::Two(cur, r_best))
+}
+
+#[inline]
+fn clear_touched<T: KernelScalar>(acc: &mut [T], touched: &[usize]) {
+    for &r in touched {
+        acc[r] = T::ZERO;
+    }
+}
+
+/// Fast zero-allocation left-looking `L D Lᴴ` refactorization reusing the exact `1 × 1` / `2 × 2`
+/// pivot sequence and CSC sparsity pattern cached in `bk`.
+///
+/// Returns `Ok(true)` if refactorization succeeded within stability and structural-closure bounds,
+/// `Ok(false)` to request full dynamic Bunch–Kaufman re-pivoting, or `Err(...)` on cancellation
+/// or non-Hermitian diagonal entries.
+fn refactor_bk_fixed_pattern<T: KernelScalar>(
+    vals: &[T],
+    bk: &mut DynamicBkFactor<T>,
+    eps_imag_scale: T::Real,
+    exec: Executor<'_>,
+) -> Result<bool, SolveError> {
+    let n = bk.d.len();
+    if n == 0 {
+        return Ok(true);
+    }
+
+    let DynamicBkFactor {
+        l_col_ptrs,
+        l_row_indices,
+        l_values,
+        d,
+        d_off,
+        pivot_size,
+        a_lower_ptrs,
+        a_lower_entries,
+        scratch,
+        ..
+    } = bk;
+
+    let BkRefactorScratch {
+        acc0,
+        acc1,
+        touched0,
+        touched1,
+        touch_mark0,
+        touch_mark1,
+        col_head,
+        col_next,
+        col_cur,
+        block_start,
+        block_mark,
+        contrib_blocks,
+        l_at_k0,
+        l_at_k1,
+        col_start_after_k0,
+        col_start_after_k1,
+    } = scratch;
+
+    acc0.fill(T::ZERO);
+    acc1.fill(T::ZERO);
+    touch_mark0.fill(0);
+    touch_mark1.fill(0);
+    col_head.fill(NONE);
+    col_next.fill(NONE);
+    block_mark.fill(NONE);
+
+    col_cur[..n].copy_from_slice(&l_col_ptrs[..n]);
+
+    let inv_sqrt_eps = KernelScalar::div_fast(T::Real::ONE, T::Real::EPSILON.sqrt());
+    let growth_cap = inv_sqrt_eps.min(T::Real::from_f64(1e4));
+    let tiny_det_tol = T::Real::EPSILON * T::Real::from_f64(1e4);
+
+    let mut stamp = 0usize;
+    let mut k = 0usize;
+
+    while k < n {
+        if k.is_multiple_of(64) {
+            exec.check_cancelled()?;
+        }
+
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            touch_mark0.fill(0);
+            touch_mark1.fill(0);
+            stamp = 1;
+        }
+        touched0.clear();
+        touched1.clear();
+        contrib_blocks.clear();
+
+        if pivot_size[k] == 1 {
+            let mut diag_imag = T::Real::ZERO;
+            let mut col_scale = T::Real::ZERO;
+
+            for entry in &a_lower_entries[a_lower_ptrs[k]..a_lower_ptrs[k + 1]] {
+                let v = gather_lower_bk_entry_value(vals, entry);
+                let mag = v.abs();
+                if mag > col_scale {
+                    col_scale = mag;
+                }
+                if entry.is_diag {
+                    diag_imag = v.imag();
+                    let r = entry.row;
+                    if touch_mark0[r] != stamp {
+                        touch_mark0[r] = stamp;
+                        touched0.push(r);
+                    }
+                    acc0[r] += T::from_real(v.real());
+                } else if v != T::ZERO {
+                    let r = entry.row;
+                    if touch_mark0[r] != stamp {
+                        touch_mark0[r] = stamp;
+                        touched0.push(r);
+                    }
+                    acc0[r] += v;
+                }
+            }
+
+            if diag_imag != T::Real::ZERO && diag_imag.abs() > eps_imag_scale * col_scale {
+                clear_touched(acc0, touched0);
+                return Err(SolveError::NotHermitian);
+            }
+
+            // Collect all previously factored pivot blocks contributing to row `k`.
+            let mut j = col_head[k];
+            col_head[k] = NONE;
+            while j != NONE {
+                let next_j = col_next[j];
+                let pos = col_cur[j];
+                debug_assert_eq!(l_row_indices[pos], k);
+
+                let b = block_start[j];
+                if block_mark[b] != k {
+                    block_mark[b] = k;
+                    contrib_blocks.push(b);
+                    l_at_k0[b] = T::ZERO;
+                    col_start_after_k0[b] = col_cur[b];
+                    if pivot_size[b] == 2 {
+                        l_at_k0[b + 1] = T::ZERO;
+                        col_start_after_k0[b + 1] = col_cur[b + 1];
+                    }
+                }
+
+                l_at_k0[j] = l_values[pos];
+                col_start_after_k0[j] = pos;
+
+                let next_pos = pos + 1;
+                col_cur[j] = next_pos;
+                if next_pos < l_col_ptrs[j + 1] {
+                    let next_r = l_row_indices[next_pos];
+                    col_next[j] = col_head[next_r];
+                    col_head[next_r] = j;
+                }
+
+                j = next_j;
+            }
+
+            // Subtract left-looking updates `L[:, b] * D_b * L[k, b]^H` into `acc0`.
+            for &b in contrib_blocks.iter() {
+                if pivot_size[b] == 1 {
+                    let neg_w0 = -l_at_k0[b].conj().scale(d[b]);
+                    if neg_w0 != T::ZERO {
+                        for pos in col_start_after_k0[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w0, acc0[r]);
+                        }
+                    }
+                } else {
+                    let c0 = l_at_k0[b].conj();
+                    let c1 = l_at_k0[b + 1].conj();
+                    let neg_w0 = -Arithmetic::mul_add(d_off[b].conj(), c1, c0.scale(d[b]));
+                    let neg_w1 = -Arithmetic::mul_add(d_off[b], c0, c1.scale(d[b + 1]));
+
+                    if neg_w0 != T::ZERO {
+                        for pos in col_start_after_k0[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w0, acc0[r]);
+                        }
+                    }
+
+                    if neg_w1 != T::ZERO {
+                        for pos in col_start_after_k0[b + 1]..l_col_ptrs[b + 2] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w1, acc0[r]);
+                        }
+                    }
+                }
+            }
+
+            let d_k = acc0[k].real();
+            acc0[k] = T::ZERO;
+            if d_k == T::Real::ZERO || !d_k.is_finite() {
+                clear_touched(acc0, touched0);
+                return Ok(false);
+            }
+
+            d[k] = d_k;
+            d_off[k] = T::ZERO;
+            let dk_t = T::from_real(d_k);
+
+            let c_start = l_col_ptrs[k];
+            let c_end = l_col_ptrs[k + 1];
+            for pos in c_start..c_end {
+                let r = l_row_indices[pos];
+                let a_rk = acc0[r];
+                acc0[r] = T::ZERO;
+                let l_rk = KernelScalar::div_fast(a_rk, dk_t);
+                if !l_rk.is_finite() || l_rk.abs() > growth_cap {
+                    clear_touched(acc0, touched0);
+                    return Ok(false);
+                }
+                l_values[pos] = l_rk;
+            }
+
+            // Ensure no fill occurred outside the cached CSC pattern of column `k`.
+            for &r in touched0.iter() {
+                if acc0[r] != T::ZERO {
+                    clear_touched(acc0, touched0);
+                    return Ok(false);
+                }
+            }
+
+            if c_start < c_end {
+                let r0 = l_row_indices[c_start];
+                col_next[k] = col_head[r0];
+                col_head[r0] = k;
+            }
+
+            k += 1;
+        } else {
+            // 2x2 Hermitian block at `(k, k + 1)`.
+            let mut diag_imag0 = T::Real::ZERO;
+            let mut diag_imag1 = T::Real::ZERO;
+            let mut col_scale0 = T::Real::ZERO;
+            let mut col_scale1 = T::Real::ZERO;
+
+            for entry in &a_lower_entries[a_lower_ptrs[k]..a_lower_ptrs[k + 1]] {
+                let v = gather_lower_bk_entry_value(vals, entry);
+                let mag = v.abs();
+                if mag > col_scale0 {
+                    col_scale0 = mag;
+                }
+                if entry.is_diag {
+                    diag_imag0 = v.imag();
+                    let r = entry.row;
+                    if touch_mark0[r] != stamp {
+                        touch_mark0[r] = stamp;
+                        touched0.push(r);
+                    }
+                    acc0[r] += T::from_real(v.real());
+                } else if v != T::ZERO {
+                    let r = entry.row;
+                    if touch_mark0[r] != stamp {
+                        touch_mark0[r] = stamp;
+                        touched0.push(r);
+                    }
+                    acc0[r] += v;
+                }
+            }
+
+            for entry in &a_lower_entries[a_lower_ptrs[k + 1]..a_lower_ptrs[k + 2]] {
+                let v = gather_lower_bk_entry_value(vals, entry);
+                let mag = v.abs();
+                if mag > col_scale1 {
+                    col_scale1 = mag;
+                }
+                if entry.is_diag {
+                    diag_imag1 = v.imag();
+                    let r = entry.row;
+                    if touch_mark1[r] != stamp {
+                        touch_mark1[r] = stamp;
+                        touched1.push(r);
+                    }
+                    acc1[r] += T::from_real(v.real());
+                } else if v != T::ZERO {
+                    let r = entry.row;
+                    if touch_mark1[r] != stamp {
+                        touch_mark1[r] = stamp;
+                        touched1.push(r);
+                    }
+                    acc1[r] += v;
+                }
+            }
+
+            if (diag_imag0 != T::Real::ZERO && diag_imag0.abs() > eps_imag_scale * col_scale0)
+                || (diag_imag1 != T::Real::ZERO && diag_imag1.abs() > eps_imag_scale * col_scale1)
+            {
+                clear_touched(acc0, touched0);
+                clear_touched(acc1, touched1);
+                return Err(SolveError::NotHermitian);
+            }
+
+            // 1. Pop all previously factored columns touching row `k`.
+            let mut j = col_head[k];
+            col_head[k] = NONE;
+            while j != NONE {
+                let next_j = col_next[j];
+                let pos = col_cur[j];
+                debug_assert_eq!(l_row_indices[pos], k);
+
+                let b = block_start[j];
+                if block_mark[b] != k {
+                    block_mark[b] = k;
+                    contrib_blocks.push(b);
+                    l_at_k0[b] = T::ZERO;
+                    l_at_k1[b] = T::ZERO;
+                    col_start_after_k0[b] = col_cur[b];
+                    if pivot_size[b] == 2 {
+                        l_at_k0[b + 1] = T::ZERO;
+                        l_at_k1[b + 1] = T::ZERO;
+                        col_start_after_k0[b + 1] = col_cur[b + 1];
+                    }
+                }
+
+                l_at_k0[j] = l_values[pos];
+                col_start_after_k0[j] = pos;
+
+                let next_pos = pos + 1;
+                col_cur[j] = next_pos;
+                if next_pos < l_col_ptrs[j + 1] {
+                    let next_r = l_row_indices[next_pos];
+                    col_next[j] = col_head[next_r];
+                    col_head[next_r] = j;
+                }
+
+                j = next_j;
+            }
+
+            // Snapshot `col_start_after_k1` for blocks already marked at row `k`.
+            for &b in contrib_blocks.iter() {
+                col_start_after_k1[b] = col_cur[b];
+                if pivot_size[b] == 2 {
+                    col_start_after_k1[b + 1] = col_cur[b + 1];
+                }
+            }
+
+            // 2. Pop all previously factored columns touching row `k + 1`.
+            let mut j = col_head[k + 1];
+            col_head[k + 1] = NONE;
+            while j != NONE {
+                let next_j = col_next[j];
+                let pos = col_cur[j];
+                debug_assert_eq!(l_row_indices[pos], k + 1);
+
+                let b = block_start[j];
+                if block_mark[b] != k {
+                    block_mark[b] = k;
+                    contrib_blocks.push(b);
+                    l_at_k0[b] = T::ZERO;
+                    l_at_k1[b] = T::ZERO;
+                    col_start_after_k0[b] = col_cur[b];
+                    col_start_after_k1[b] = col_cur[b];
+                    if pivot_size[b] == 2 {
+                        l_at_k0[b + 1] = T::ZERO;
+                        l_at_k1[b + 1] = T::ZERO;
+                        col_start_after_k0[b + 1] = col_cur[b + 1];
+                        col_start_after_k1[b + 1] = col_cur[b + 1];
+                    }
+                }
+
+                l_at_k1[j] = l_values[pos];
+                col_start_after_k1[j] = pos;
+
+                let next_pos = pos + 1;
+                col_cur[j] = next_pos;
+                if next_pos < l_col_ptrs[j + 1] {
+                    let next_r = l_row_indices[next_pos];
+                    col_next[j] = col_head[next_r];
+                    col_head[next_r] = j;
+                }
+
+                j = next_j;
+            }
+
+            // Subtract left-looking updates into both `acc0` (col `k`) and `acc1` (col `k + 1`).
+            for &b in contrib_blocks.iter() {
+                if pivot_size[b] == 1 {
+                    let db = d[b];
+                    let neg_w0 = -l_at_k0[b].conj().scale(db);
+                    if neg_w0 != T::ZERO {
+                        for pos in col_start_after_k0[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w0, acc0[r]);
+                        }
+                    }
+
+                    let neg_w1 = -l_at_k1[b].conj().scale(db);
+                    if neg_w1 != T::ZERO {
+                        for pos in col_start_after_k1[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark1[r] != stamp {
+                                touch_mark1[r] = stamp;
+                                touched1.push(r);
+                            }
+                            acc1[r] = Arithmetic::mul_add(l_values[pos], neg_w1, acc1[r]);
+                        }
+                    }
+                } else {
+                    let db0 = d[b];
+                    let db1 = d[b + 1];
+                    let eb = d_off[b];
+                    let eb_c = eb.conj();
+
+                    let c00 = l_at_k0[b].conj();
+                    let c01 = l_at_k0[b + 1].conj();
+                    let neg_w00 = -Arithmetic::mul_add(eb_c, c01, c00.scale(db0));
+                    let neg_w01 = -Arithmetic::mul_add(eb, c00, c01.scale(db1));
+
+                    if neg_w00 != T::ZERO {
+                        for pos in col_start_after_k0[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w00, acc0[r]);
+                        }
+                    }
+                    if neg_w01 != T::ZERO {
+                        for pos in col_start_after_k0[b + 1]..l_col_ptrs[b + 2] {
+                            let r = l_row_indices[pos];
+                            if touch_mark0[r] != stamp {
+                                touch_mark0[r] = stamp;
+                                touched0.push(r);
+                            }
+                            acc0[r] = Arithmetic::mul_add(l_values[pos], neg_w01, acc0[r]);
+                        }
+                    }
+
+                    let c10 = l_at_k1[b].conj();
+                    let c11 = l_at_k1[b + 1].conj();
+                    let neg_w10 = -Arithmetic::mul_add(eb_c, c11, c10.scale(db0));
+                    let neg_w11 = -Arithmetic::mul_add(eb, c10, c11.scale(db1));
+
+                    if neg_w10 != T::ZERO {
+                        for pos in col_start_after_k1[b]..l_col_ptrs[b + 1] {
+                            let r = l_row_indices[pos];
+                            if touch_mark1[r] != stamp {
+                                touch_mark1[r] = stamp;
+                                touched1.push(r);
+                            }
+                            acc1[r] = Arithmetic::mul_add(l_values[pos], neg_w10, acc1[r]);
+                        }
+                    }
+                    if neg_w11 != T::ZERO {
+                        for pos in col_start_after_k1[b + 1]..l_col_ptrs[b + 2] {
+                            let r = l_row_indices[pos];
+                            if touch_mark1[r] != stamp {
+                                touch_mark1[r] = stamp;
+                                touched1.push(r);
+                            }
+                            acc1[r] = Arithmetic::mul_add(l_values[pos], neg_w11, acc1[r]);
+                        }
+                    }
+                }
+            }
+
+            let d0 = acc0[k].real();
+            let e_wu = acc0[k + 1];
+            let d1 = acc1[k + 1].real();
+            acc0[k] = T::ZERO;
+            acc0[k + 1] = T::ZERO;
+            acc1[k + 1] = T::ZERO;
+
+            let scale = d0.abs().max(d1.abs()).max(e_wu.abs());
+            if scale == T::Real::ZERO || !scale.is_finite() {
+                clear_touched(acc0, touched0);
+                clear_touched(acc1, touched1);
+                return Ok(false);
+            }
+
+            let inv_s = KernelScalar::div_fast(T::Real::ONE, scale);
+            if !inv_s.is_finite() {
+                clear_touched(acc0, touched0);
+                clear_touched(acc1, touched1);
+                return Ok(false);
+            }
+
+            let a_s = d0 * inv_s;
+            let b_s = d1 * inv_s;
+            let e_s = e_wu.scale(inv_s);
+            let ab_mag = a_s.abs() * b_s.abs();
+            let e2 = e_s.abs_sq();
+            let det_s = a_s * b_s - e2;
+            if !det_s.is_finite() || det_s.abs() <= tiny_det_tol * ab_mag.max(e2) {
+                clear_touched(acc0, touched0);
+                clear_touched(acc1, touched1);
+                return Ok(false);
+            }
+
+            d[k] = d0;
+            d[k + 1] = d1;
+            d_off[k] = e_wu;
+            d_off[k + 1] = T::ZERO;
+
+            let det_t = T::from_real(det_s);
+            let scale_t = T::from_real(scale);
+
+            let c0_start = l_col_ptrs[k];
+            let c0_end = l_col_ptrs[k + 1];
+            let c1_start = l_col_ptrs[k + 1];
+            let c1_end = l_col_ptrs[k + 2];
+
+            let mut p0 = c0_start;
+            let mut p1 = c1_start;
+
+            while p0 < c0_end || p1 < c1_end {
+                let r0 = if p0 < c0_end {
+                    l_row_indices[p0]
+                } else {
+                    usize::MAX
+                };
+                let r1 = if p1 < c1_end {
+                    l_row_indices[p1]
+                } else {
+                    usize::MAX
+                };
+                let r = r0.min(r1);
+                let in0 = r0 == r;
+                let in1 = r1 == r;
+
+                let a0 = acc0[r];
+                let a1 = acc1[r];
+                acc0[r] = T::ZERO;
+                acc1[r] = T::ZERO;
+
+                let num0 = Arithmetic::mul_add(-e_s, a1, a0.scale(b_s));
+                let num1 = Arithmetic::mul_add(-e_s.conj(), a0, a1.scale(a_s));
+                let l0 = KernelScalar::div_fast(KernelScalar::div_fast(num0, det_t), scale_t);
+                let l1 = KernelScalar::div_fast(KernelScalar::div_fast(num1, det_t), scale_t);
+
+                if !l0.is_finite()
+                    || !l1.is_finite()
+                    || l0.abs() > growth_cap
+                    || l1.abs() > growth_cap
+                {
+                    clear_touched(acc0, touched0);
+                    clear_touched(acc1, touched1);
+                    return Ok(false);
+                }
+
+                if in0 {
+                    l_values[p0] = l0;
+                    p0 += 1;
+                } else if l0 != T::ZERO {
+                    clear_touched(acc0, touched0);
+                    clear_touched(acc1, touched1);
+                    return Ok(false);
+                }
+
+                if in1 {
+                    l_values[p1] = l1;
+                    p1 += 1;
+                } else if l1 != T::ZERO {
+                    clear_touched(acc0, touched0);
+                    clear_touched(acc1, touched1);
+                    return Ok(false);
+                }
+            }
+
+            // Ensure no fill occurred outside the cached CSC patterns of columns `k` and `k + 1`.
+            for &r in touched0.iter() {
+                if acc0[r] != T::ZERO {
+                    clear_touched(acc0, touched0);
+                    clear_touched(acc1, touched1);
+                    return Ok(false);
+                }
+            }
+            for &r in touched1.iter() {
+                if acc1[r] != T::ZERO {
+                    clear_touched(acc1, touched1);
+                    return Ok(false);
+                }
+            }
+
+            if c0_start < c0_end {
+                let r0 = l_row_indices[c0_start];
+                col_next[k] = col_head[r0];
+                col_head[r0] = k;
+            }
+            if c1_start < c1_end {
+                let r1 = l_row_indices[c1_start];
+                col_next[k + 1] = col_head[r1];
+                col_head[r1] = k + 1;
+            }
+
+            k += 2;
+        }
+    }
+
+    Ok(true)
+}
+
 /// Sparse symmetric/Hermitian threshold Bunch–Kaufman factorization `P A Pᵀ = L D Lᴴ`
-/// starting from `symbolic`'s fill-reducing ordering.
+/// returning a fresh [`DynamicBkFactor`].
 fn factor_sparse_bunch_kaufman<T: KernelScalar, I: SparseIndex>(
     vals: &[T],
     symbolic: &SymbolicCholesky<I>,
     eps_imag_scale: T::Real,
     exec: Executor<'_>,
 ) -> Result<DynamicBkFactor<T>, SolveError> {
+    let mut bk = DynamicBkFactor::empty(symbolic.nrows());
+    factor_sparse_bunch_kaufman_into(vals, symbolic, eps_imag_scale, exec, &mut bk)?;
+    Ok(bk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bk_apply_1x1<T: KernelScalar>(
+    piv_u: usize,
+    k: usize,
+    sym_perm: &[usize],
+    diag: &mut [T::Real],
+    adj: &mut [Vec<(usize, T)>],
+    eliminated: &mut [bool],
+    mark: &mut [usize],
+    final_order: &mut Vec<usize>,
+    inv_order: &mut [usize],
+    front: &mut Vec<(usize, T, T)>,
+    bk: &mut DynamicBkFactor<T>,
+) -> Result<(), SolveError> {
+    eliminated[piv_u] = true;
+    final_order.push(piv_u);
+    inv_order[piv_u] = k;
+
+    let du = diag[piv_u];
+    if du == T::Real::ZERO || !du.is_finite() {
+        return Err(SolveError::singular(sym_perm[piv_u]));
+    }
+
+    bk.d[k] = du;
+    bk.d_off[k] = T::ZERO;
+    bk.pivot_size[k] = 1;
+
+    let col_entries = std::mem::take(&mut adj[piv_u]);
+    front.clear();
+    let du_t = T::from_real(du);
+
+    for (v, a_vu) in col_entries {
+        if eliminated[v] {
+            continue;
+        }
+        let l_vu = KernelScalar::div_fast(a_vu, du_t);
+        if !l_vu.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+        bk.l_row_indices.push(v);
+        bk.l_values.push(l_vu);
+        front.push((v, a_vu, l_vu));
+    }
+    bk.l_col_ptrs.push(bk.l_values.len());
+
+    // Rank-1 Hermitian Schur update: A[vi, vj] -= l_vi * conj(a_vj).
+    for &(vi, a_vi, l_vi) in front.iter() {
+        diag[vi] -= KernelScalar::mul_fast(l_vi, a_vi.conj()).real();
+        if !diag[vi].is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+    }
+
+    for (j_idx, &(vj, a_vj, _)) in front.iter().enumerate() {
+        let adj_vj = &mut adj[vj];
+        let mut write = 0usize;
+        for read in 0..adj_vj.len() {
+            let entry = adj_vj[read];
+            if !eliminated[entry.0] {
+                adj_vj[write] = entry;
+                mark[entry.0] = write;
+                write += 1;
+            }
+        }
+        adj_vj.truncate(write);
+
+        let neg_a_vj_conj = -a_vj.conj();
+        for (i_idx, &(vi, _, l_vi)) in front.iter().enumerate() {
+            if i_idx == j_idx {
+                continue;
+            }
+            let delta = KernelScalar::mul_fast(l_vi, neg_a_vj_conj);
+            let slot = mark[vi];
+            if slot != NONE {
+                adj_vj[slot].1 += delta;
+            } else {
+                mark[vi] = adj_vj.len();
+                adj_vj.push((vi, delta));
+            }
+        }
+
+        for &(v, _) in adj_vj.iter() {
+            mark[v] = NONE;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bk_apply_2x2<T: KernelScalar>(
+    piv_u: usize,
+    piv_w: usize,
+    k: usize,
+    sym_perm: &[usize],
+    diag: &mut [T::Real],
+    adj: &mut [Vec<(usize, T)>],
+    eliminated: &mut [bool],
+    mark: &mut [usize],
+    final_order: &mut Vec<usize>,
+    inv_order: &mut [usize],
+    union_front: &mut Vec<(usize, bool, T, T, T, T)>,
+    bk: &mut DynamicBkFactor<T>,
+) -> Result<(), SolveError> {
+    eliminated[piv_u] = true;
+    eliminated[piv_w] = true;
+    final_order.push(piv_u);
+    final_order.push(piv_w);
+    inv_order[piv_u] = k;
+    inv_order[piv_w] = k + 1;
+
+    let d0 = diag[piv_u];
+    let d1 = diag[piv_w];
+    let mut e_wu = T::ZERO;
+    let col_u = std::mem::take(&mut adj[piv_u]);
+    let col_w = std::mem::take(&mut adj[piv_w]);
+
+    for &(v, val) in &col_u {
+        if v == piv_w {
+            e_wu = val;
+            break;
+        }
+    }
+
+    let scale = d0.abs().max(d1.abs()).max(e_wu.abs());
+    if scale == T::Real::ZERO {
+        return Err(SolveError::singular(sym_perm[piv_u]));
+    }
+
+    let inv_s = KernelScalar::div_fast(T::Real::ONE, scale);
+    let a_s = d0 * inv_s;
+    let b_s = d1 * inv_s;
+    let e_s = e_wu.scale(inv_s);
+    let det_s = a_s * b_s - e_s.abs_sq();
+    if det_s == T::Real::ZERO || !det_s.is_finite() {
+        return Err(SolveError::singular(sym_perm[piv_u]));
+    }
+
+    bk.d[k] = d0;
+    bk.d[k + 1] = d1;
+    bk.d_off[k] = e_wu;
+    bk.d_off[k + 1] = T::ZERO;
+    bk.pivot_size[k] = 2;
+    bk.pivot_size[k + 1] = 0;
+    bk.num_2x2 += 1;
+
+    // Collect union of active neighbors of `piv_u` and `piv_w` with `(in_u, a_vu, a_vw)`.
+    union_front.clear();
+    for (v, val) in col_u {
+        if eliminated[v] {
+            continue;
+        }
+        mark[v] = union_front.len();
+        union_front.push((v, true, val, T::ZERO, T::ZERO, T::ZERO));
+    }
+    for (v, val) in col_w {
+        if eliminated[v] {
+            continue;
+        }
+        let slot = mark[v];
+        if slot != NONE {
+            union_front[slot].3 = val;
+        } else {
+            mark[v] = union_front.len();
+            union_front.push((v, false, T::ZERO, val, T::ZERO, T::ZERO));
+        }
+    }
+    for &(v, _, _, _, _, _) in union_front.iter() {
+        mark[v] = NONE;
+    }
+
+    // Compute `[L_{v, k}, L_{v, k+1}] = [a_vu, a_vw] * D^{-1}` and store the shared union
+    // row structure across both columns of the `2 × 2` block so fixed-pattern `refactor`
+    // stays closed across interior-point diagonal updates.
+    let det_t = T::from_real(det_s);
+    let scale_t = T::from_real(scale);
+    for &mut (_, _, a_vu, a_vw, ref mut l0, ref mut l1) in union_front.iter_mut() {
+        let num0 = Arithmetic::mul_add(-e_s, a_vw, a_vu.scale(b_s));
+        let num1 = Arithmetic::mul_add(-e_s.conj(), a_vu, a_vw.scale(a_s));
+        *l0 = KernelScalar::div_fast(KernelScalar::div_fast(num0, det_t), scale_t);
+        *l1 = KernelScalar::div_fast(KernelScalar::div_fast(num1, det_t), scale_t);
+        if !l0.is_finite() || !l1.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+    }
+
+    for &(v, _, _, _, l0, _) in union_front.iter() {
+        bk.l_row_indices.push(v);
+        bk.l_values.push(l0);
+    }
+    bk.l_col_ptrs.push(bk.l_values.len());
+
+    for &(v, _, _, _, _, l1) in union_front.iter() {
+        bk.l_row_indices.push(v);
+        bk.l_values.push(l1);
+    }
+    bk.l_col_ptrs.push(bk.l_values.len());
+
+    // Rank-2 Hermitian Schur update: A[vi, vj] -= a_vi_u * conj(l_vj_0) + a_vi_w * conj(l_vj_1).
+    for &(vi, _, a_vi_u, a_vi_w, l_vi_0, l_vi_1) in union_front.iter() {
+        let upd = KernelScalar::mul_fast(a_vi_u, l_vi_0.conj()).real()
+            + KernelScalar::mul_fast(a_vi_w, l_vi_1.conj()).real();
+        diag[vi] -= upd;
+        if !diag[vi].is_finite() {
+            return Err(SolveError::NonFinite);
+        }
+    }
+
+    let has_d0 = d0 != T::Real::ZERO;
+    for (j_idx, &(vj, vj_in_u, _, _, l_vj_0, l_vj_1)) in union_front.iter().enumerate() {
+        let adj_vj = &mut adj[vj];
+        let mut write = 0usize;
+        for read in 0..adj_vj.len() {
+            let entry = adj_vj[read];
+            if !eliminated[entry.0] {
+                adj_vj[write] = entry;
+                mark[entry.0] = write;
+                write += 1;
+            }
+        }
+        adj_vj.truncate(write);
+
+        let neg_l0_c = -l_vj_0.conj();
+        let neg_l1_c = -l_vj_1.conj();
+        for (i_idx, &(vi, vi_in_u, a_vi_u, a_vi_w, _, _)) in union_front.iter().enumerate() {
+            if i_idx == j_idx {
+                continue;
+            }
+            // Preserve exact structural fill: only `(vi, vj)` strictly outside `adj[piv_u]`
+            // when `d0 == 0` are structurally zero for all numerical values.
+            if !has_d0 && !vi_in_u && !vj_in_u {
+                continue;
+            }
+            let delta =
+                Arithmetic::mul_add(a_vi_u, neg_l0_c, KernelScalar::mul_fast(a_vi_w, neg_l1_c));
+            let slot = mark[vi];
+            if slot != NONE {
+                adj_vj[slot].1 += delta;
+            } else {
+                mark[vi] = adj_vj.len();
+                adj_vj.push((vi, delta));
+            }
+        }
+
+        for &(v, _) in adj_vj.iter() {
+            mark[v] = NONE;
+        }
+    }
+
+    Ok(())
+}
+
+/// Sparse symmetric/Hermitian threshold Bunch–Kaufman factorization `P A Pᵀ = L D Lᴴ`
+/// with Duff–Reid local fill-minimizing `2 × 2` pairing, AMD-preserving delayed queue,
+/// and exact Ashcraft–Grimes–Lewis Rook fallback, writing into `bk` to reuse buffers.
+fn factor_sparse_bunch_kaufman_into<T: KernelScalar, I: SparseIndex>(
+    vals: &[T],
+    symbolic: &SymbolicCholesky<I>,
+    eps_imag_scale: T::Real,
+    exec: Executor<'_>,
+    bk: &mut DynamicBkFactor<T>,
+) -> Result<(), SolveError> {
     let n = symbolic.nrows();
     let sym_perm = symbolic.perm();
 
@@ -1456,306 +2603,384 @@ fn factor_sparse_bunch_kaufman<T: KernelScalar, I: SparseIndex>(
         }
     }
 
-    // Logical elimination order over initial AMD vertex IDs `0..n`.
-    let mut order: Vec<usize> = (0..n).collect();
-    let mut inv_order: Vec<usize> = (0..n).collect();
+    // If `symbolic` used partitioned primal-before-dual AMD on a large saddle-point system,
+    // compute joint AMD over the full symmetric graph so zero-diagonal constraints pair locally
+    // with adjacent primal variables rather than forming a dense trailing Schur complement.
+    let initial_order: Vec<usize> = if symbolic.is_partitioned()
+        && n >= 64
+        && symbolic.dual_count() >= 16
+        && symbolic.ordering() == Ordering::Amd
+    {
+        let mut g_ptrs = Vec::with_capacity(n + 1);
+        let mut g_rows = Vec::new();
+        g_ptrs.push(0usize);
+        for adj_u in &adj {
+            for &(v, _) in adj_u {
+                g_rows.push(v);
+            }
+            g_ptrs.push(g_rows.len());
+        }
+        amd_order_raw(n, &g_ptrs, &g_rows)
+    } else {
+        (0..n).collect()
+    };
+
+    let mut initial_pos = vec![0usize; n];
+    for (pos, &u) in initial_order.iter().enumerate() {
+        initial_pos[u] = pos;
+    }
+
+    let mut final_order: Vec<usize> = Vec::with_capacity(n);
+    let mut inv_order = vec![NONE; n];
     let mut eliminated = vec![false; n];
     let mut mark = vec![NONE; n];
 
-    let mut raw_l: Vec<Vec<(usize, T)>> = vec![Vec::new(); n];
-    let mut d = vec![T::Real::ZERO; n];
-    let mut d_off = vec![T::ZERO; n];
-    let mut pivot_size = vec![1u8; n];
-    let mut num_2x2 = 0usize;
+    bk.l_col_ptrs.clear();
+    bk.l_col_ptrs.reserve(n + 1);
+    bk.l_col_ptrs.push(0usize);
+    bk.l_row_indices.clear();
+    bk.l_values.clear();
+    bk.d.resize(n, T::Real::ZERO);
+    bk.d.fill(T::Real::ZERO);
+    bk.d_off.resize(n, T::ZERO);
+    bk.d_off.fill(T::ZERO);
+    bk.pivot_size.resize(n, 1u8);
+    bk.pivot_size.fill(1u8);
+    bk.num_2x2 = 0;
 
-    // Sparse threshold parameter u ∈ (0, 1): preserves fill-reducing ordering when diagonals
-    // are reasonable while guaranteeing |det| > (1 - u^2) * omega_1^2 for every 2x2 pivot.
+    let mut pass_queue = initial_order;
+    let mut next_queue: Vec<usize> = Vec::with_capacity(n);
+    let mut cand_buf: Vec<(usize, usize, usize, T)> = Vec::new();
+    let mut front_1x1: Vec<(usize, T, T)> = Vec::new();
+    let mut front_2x2: Vec<(usize, bool, T, T, T, T)> = Vec::new();
+
+    // Threshold parameters:
+    // - `u_thresh = 0.01` keeps fill-reducing AMD order while bounding `|L| <= 100`.
+    // - `alpha_rook = (1 + sqrt(17)) / 8` guarantees Rook fallback terminates with `|L| <= 2.78`.
     let u_thresh = T::Real::from_f64(0.01);
+    let partner_rel_min = T::Real::from_f64(0.1);
+    let det_cancel_guard = T::Real::from_f64(0.1);
+    let alpha_rook = T::Real::from_f64(0.640_388_203_202_207_6);
+
     let mut k = 0usize;
-
     while k < n {
-        if k.is_multiple_of(64) {
-            exec.check_cancelled()?;
-        }
+        next_queue.clear();
+        let k_start_of_pass = k;
 
-        let u = order[k];
-        adj[u].retain(|&(v, val)| !eliminated[v] && val != T::ZERO);
-
-        let mut omega1 = T::Real::ZERO;
-        let mut r_vert = NONE;
-        for &(v, val) in &adj[u] {
-            let a = val.abs();
-            if a > omega1 {
-                omega1 = a;
-                r_vert = v;
+        for &u in &pass_queue {
+            if eliminated[u] {
+                continue;
             }
-        }
+            if k.is_multiple_of(64) {
+                exec.check_cancelled()?;
+            }
 
-        let d_u = diag[u];
-        if d_u == T::Real::ZERO && omega1 == T::Real::ZERO {
-            return Err(SolveError::singular(sym_perm[u]));
-        }
+            compact_adj_active(&mut adj[u], &eliminated);
 
-        let mut use_2x2 = false;
-        let mut piv_u = u;
-        let mut piv_w = NONE;
-
-        if omega1 > T::Real::ZERO && d_u.abs() < u_thresh * omega1 {
-            adj[r_vert].retain(|&(v, val)| !eliminated[v] && val != T::ZERO);
-            let mut omega_r = T::Real::ZERO;
-            for &(_, val) in &adj[r_vert] {
+            let mut omega1 = T::Real::ZERO;
+            let mut r_max = NONE;
+            let mut e_max = T::ZERO;
+            for &(v, val) in &adj[u] {
                 let a = val.abs();
-                if a > omega_r {
-                    omega_r = a;
+                if a > omega1 {
+                    omega1 = a;
+                    r_max = v;
+                    e_max = val;
                 }
             }
 
-            let d_r = diag[r_vert];
-            if d_u.abs() * omega_r >= u_thresh * omega1 * omega1 {
-                // Accept 1x1 pivot at `u`.
-            } else if d_r.abs() >= u_thresh * omega_r {
-                // Swap step `k` with vertex `r_vert` and accept 1x1 pivot at `r_vert`.
-                let pos_r = inv_order[r_vert];
-                order.swap(k, pos_r);
-                inv_order[order[k]] = k;
-                inv_order[order[pos_r]] = pos_r;
-                piv_u = r_vert;
+            let d_u = diag[u];
+            if d_u == T::Real::ZERO && omega1 == T::Real::ZERO {
+                return Err(SolveError::singular(sym_perm[u]));
+            }
+
+            // 1. Accept 1x1 threshold pivot `u` when well-conditioned.
+            if omega1 == T::Real::ZERO || d_u.abs() >= u_thresh * omega1 {
+                bk_apply_1x1(
+                    u,
+                    k,
+                    sym_perm,
+                    &mut diag,
+                    &mut adj,
+                    &mut eliminated,
+                    &mut mark,
+                    &mut final_order,
+                    &mut inv_order,
+                    &mut front_1x1,
+                    bk,
+                )?;
+                k += 1;
+                continue;
+            }
+
+            // 2. Search strong local neighbors of `u` for a fill-minimizing Duff–Reid `2 × 2`
+            //    pivot `(u, r)` that guarantees `|L| <= 1 / u_thresh`.
+            let partner_min = omega1 * partner_rel_min;
+            cand_buf.clear();
+            for &(r, e_ru) in &adj[u] {
+                if e_ru.abs() >= partner_min {
+                    cand_buf.push((adj[r].len(), initial_pos[r], r, e_ru));
+                }
+            }
+            cand_buf.sort_unstable_by_key(|&(deg, pos, _, _)| (deg, pos));
+
+            let max_checks = cand_buf.len().min(12);
+            let mut checked_r_max = false;
+            let mut best_2x2: Option<(usize, usize, usize)> = None;
+
+            for &(_, init_p, r, e_ru) in &cand_buf[..max_checks] {
+                if r == r_max {
+                    checked_r_max = true;
+                }
+                compact_adj_active(&mut adj[r], &eliminated);
+
+                let mut omega_u_ext = T::Real::ZERO;
+                for &(v, val) in &adj[u] {
+                    if v != r {
+                        let a = val.abs();
+                        if a > omega_u_ext {
+                            omega_u_ext = a;
+                        }
+                    }
+                }
+                let mut omega_r_ext = T::Real::ZERO;
+                for &(v, val) in &adj[r] {
+                    if v != u {
+                        let a = val.abs();
+                        if a > omega_r_ext {
+                            omega_r_ext = a;
+                        }
+                    }
+                }
+
+                if is_stable_2x2_duff_reid(
+                    d_u,
+                    diag[r],
+                    e_ru.abs(),
+                    omega_u_ext,
+                    omega_r_ext,
+                    u_thresh,
+                    det_cancel_guard,
+                ) {
+                    let key = (adj[r].len(), init_p, r);
+                    if best_2x2.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
+                        best_2x2 = Some(key);
+                    }
+                }
+            }
+
+            if !checked_r_max && r_max != NONE {
+                compact_adj_active(&mut adj[r_max], &eliminated);
+                let mut omega_u_ext = T::Real::ZERO;
+                for &(v, val) in &adj[u] {
+                    if v != r_max {
+                        let a = val.abs();
+                        if a > omega_u_ext {
+                            omega_u_ext = a;
+                        }
+                    }
+                }
+                let mut omega_r_ext = T::Real::ZERO;
+                for &(v, val) in &adj[r_max] {
+                    if v != u {
+                        let a = val.abs();
+                        if a > omega_r_ext {
+                            omega_r_ext = a;
+                        }
+                    }
+                }
+
+                if is_stable_2x2_duff_reid(
+                    d_u,
+                    diag[r_max],
+                    e_max.abs(),
+                    omega_u_ext,
+                    omega_r_ext,
+                    u_thresh,
+                    det_cancel_guard,
+                ) {
+                    let key = (adj[r_max].len(), initial_pos[r_max], r_max);
+                    if best_2x2.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
+                        best_2x2 = Some(key);
+                    }
+                }
+            }
+
+            if let Some((_, _, piv_w)) = best_2x2 {
+                bk_apply_2x2(
+                    u,
+                    piv_w,
+                    k,
+                    sym_perm,
+                    &mut diag,
+                    &mut adj,
+                    &mut eliminated,
+                    &mut mark,
+                    &mut final_order,
+                    &mut inv_order,
+                    &mut front_2x2,
+                    bk,
+                )?;
+                k += 2;
+                continue;
+            }
+
+            // 3. Delay `u` so neighboring primal variables can eliminate in their AMD order.
+            next_queue.push(u);
+        }
+
+        if k == n {
+            break;
+        }
+
+        if k > k_start_of_pass {
+            std::mem::swap(&mut pass_queue, &mut next_queue);
+            continue;
+        }
+
+        // 4. Stalled pass: invoke guaranteed Ashcraft–Grimes–Lewis Rook search from the
+        //    lowest-degree active vertex.
+        let mut seed = NONE;
+        let mut seed_deg = usize::MAX;
+        for &v in &next_queue {
+            if !eliminated[v] {
+                compact_adj_active(&mut adj[v], &eliminated);
+                if adj[v].len() < seed_deg {
+                    seed_deg = adj[v].len();
+                    seed = v;
+                }
+            }
+        }
+        debug_assert_ne!(seed, NONE);
+
+        match find_rook_pivot(seed, &diag, &mut adj, &eliminated, alpha_rook, sym_perm)? {
+            RookPivot::One(piv_u) => {
+                bk_apply_1x1(
+                    piv_u,
+                    k,
+                    sym_perm,
+                    &mut diag,
+                    &mut adj,
+                    &mut eliminated,
+                    &mut mark,
+                    &mut final_order,
+                    &mut inv_order,
+                    &mut front_1x1,
+                    bk,
+                )?;
+                k += 1;
+            }
+            RookPivot::Two(piv_u, piv_w) => {
+                bk_apply_2x2(
+                    piv_u,
+                    piv_w,
+                    k,
+                    sym_perm,
+                    &mut diag,
+                    &mut adj,
+                    &mut eliminated,
+                    &mut mark,
+                    &mut final_order,
+                    &mut inv_order,
+                    &mut front_2x2,
+                    bk,
+                )?;
+                k += 2;
+            }
+        }
+
+        std::mem::swap(&mut pass_queue, &mut next_queue);
+    }
+
+    // Finalize total permutation `perm[k] = sym_perm[final_order[k]]`.
+    bk.perm.clear();
+    bk.perm.reserve(n);
+    for &v in &final_order {
+        bk.perm.push(sym_perm[v]);
+    }
+
+    // Remap L row indices into finalized BK coordinates and sort each column in place.
+    let mut sort_buf: Vec<(usize, T)> = Vec::new();
+    for j in 0..n {
+        let start = bk.l_col_ptrs[j];
+        let end = bk.l_col_ptrs[j + 1];
+        if start == end {
+            continue;
+        }
+        sort_buf.clear();
+        for pos in start..end {
+            sort_buf.push((inv_order[bk.l_row_indices[pos]], bk.l_values[pos]));
+        }
+        sort_buf.sort_unstable_by_key(|&(row, _)| row);
+        for (offset, &(row, val)) in sort_buf.iter().enumerate() {
+            bk.l_row_indices[start + offset] = row;
+            bk.l_values[start + offset] = val;
+        }
+    }
+
+    // Build pre-resolved lower-triangle input gather table in BK coordinates so subsequent
+    // `refactor` calls run left-looking `L D Lᴴ` with zero heap allocations.
+    let mut lower_counts = vec![0usize; n];
+    for col in 0..n {
+        let bk_c = inv_order[col];
+        for entry in &symbolic.b_entries[symbolic.b_col_ptrs[col]..symbolic.b_col_ptrs[col + 1]] {
+            let bk_r = inv_order[entry.row.to_usize()];
+            let dst_col = bk_r.min(bk_c);
+            lower_counts[dst_col] += 1;
+        }
+    }
+
+    bk.a_lower_ptrs.clear();
+    bk.a_lower_ptrs.reserve(n + 1);
+    bk.a_lower_ptrs.push(0usize);
+    let mut total_lower = 0usize;
+    for &cnt in &lower_counts {
+        total_lower += cnt;
+        bk.a_lower_ptrs.push(total_lower);
+    }
+
+    bk.a_lower_entries.resize(
+        total_lower,
+        LowerBkEntry {
+            row: 0,
+            src_offset: 0,
+            mirror_offset: NONE,
+            conj: false,
+            transpose_conj: false,
+            is_diag: false,
+        },
+    );
+    let mut lower_cur = bk.a_lower_ptrs[..n].to_vec();
+
+    for col in 0..n {
+        let bk_c = inv_order[col];
+        for entry in &symbolic.b_entries[symbolic.b_col_ptrs[col]..symbolic.b_col_ptrs[col + 1]] {
+            let bk_r = inv_order[entry.row.to_usize()];
+            let (dst_row, dst_col, transpose_conj, is_diag) = if bk_r == bk_c {
+                (bk_r, bk_c, false, true)
+            } else if bk_r > bk_c {
+                (bk_r, bk_c, false, false)
             } else {
-                // Accept 2x2 pivot `(u, r_vert)` at steps `(k, k + 1)`.
-                let pos_r = inv_order[r_vert];
-                order.swap(k + 1, pos_r);
-                inv_order[order[k + 1]] = k + 1;
-                inv_order[order[pos_r]] = pos_r;
-                piv_u = u;
-                piv_w = r_vert;
-                use_2x2 = true;
-            }
-        }
+                (bk_c, bk_r, true, false)
+            };
 
-        if !use_2x2 {
-            // 1x1 elimination of `piv_u`.
-            eliminated[piv_u] = true;
-            let du = diag[piv_u];
-            if du == T::Real::ZERO || !du.is_finite() {
-                return Err(SolveError::singular(sym_perm[piv_u]));
-            }
-            d[k] = du;
-            pivot_size[k] = 1;
-
-            let col_entries = std::mem::take(&mut adj[piv_u]);
-            let mut front: Vec<(usize, T, T)> = Vec::with_capacity(col_entries.len());
-            let du_t = T::from_real(du);
-
-            for (v, a_vu) in col_entries {
-                if eliminated[v] || a_vu == T::ZERO {
-                    continue;
-                }
-                let l_vu = KernelScalar::div_fast(a_vu, du_t);
-                if !l_vu.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-                raw_l[k].push((v, l_vu));
-                front.push((v, a_vu, l_vu));
-            }
-
-            // Rank-1 Hermitian Schur update: A[vi, vj] -= l_vi * conj(a_vj).
-            for &(vi, a_vi, l_vi) in &front {
-                diag[vi] -= KernelScalar::mul_fast(l_vi, a_vi.conj()).real();
-                if !diag[vi].is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-            }
-            for (j_idx, &(vj, a_vj, _)) in front.iter().enumerate() {
-                let adj_vj = &mut adj[vj];
-                adj_vj.retain(|&(v, _)| !eliminated[v]);
-                for (slot, &(v, _)) in adj_vj.iter().enumerate() {
-                    mark[v] = slot;
-                }
-
-                let neg_a_vj_conj = -a_vj.conj();
-                for (i_idx, &(vi, _, l_vi)) in front.iter().enumerate() {
-                    if i_idx == j_idx {
-                        continue;
-                    }
-                    let delta = KernelScalar::mul_fast(l_vi, neg_a_vj_conj);
-                    let slot = mark[vi];
-                    if slot != NONE {
-                        adj_vj[slot].1 += delta;
-                    } else if delta != T::ZERO {
-                        mark[vi] = adj_vj.len();
-                        adj_vj.push((vi, delta));
-                    }
-                }
-
-                for &(v, _) in adj_vj.iter() {
-                    mark[v] = NONE;
-                }
-            }
-
-            k += 1;
-        } else {
-            // 2x2 Hermitian elimination of `(piv_u, piv_w)` at steps `(k, k + 1)`.
-            eliminated[piv_u] = true;
-            eliminated[piv_w] = true;
-
-            let d0 = diag[piv_u];
-            let d1 = diag[piv_w];
-            let mut e_wu = T::ZERO;
-            let col_u = std::mem::take(&mut adj[piv_u]);
-            let col_w = std::mem::take(&mut adj[piv_w]);
-
-            for &(v, val) in &col_u {
-                if v == piv_w {
-                    e_wu = val;
-                    break;
-                }
-            }
-
-            let scale = d0.abs().max(d1.abs()).max(e_wu.abs());
-            if scale == T::Real::ZERO {
-                return Err(SolveError::singular(sym_perm[piv_u]));
-            }
-            let inv_s = KernelScalar::div_fast(T::Real::ONE, scale);
-            let a_s = d0 * inv_s;
-            let b_s = d1 * inv_s;
-            let e_s = e_wu.scale(inv_s);
-            let det_s = a_s * b_s - e_s.abs_sq();
-            if det_s == T::Real::ZERO || !det_s.is_finite() {
-                return Err(SolveError::singular(sym_perm[piv_u]));
-            }
-
-            d[k] = d0;
-            d[k + 1] = d1;
-            d_off[k] = e_wu;
-            pivot_size[k] = 2;
-            pivot_size[k + 1] = 0;
-            num_2x2 += 1;
-
-            // Collect union of active neighbors of `piv_u` and `piv_w` with (a_v_u, a_v_w).
-            let mut union_front: Vec<(usize, T, T, T, T)> =
-                Vec::with_capacity(col_u.len() + col_w.len());
-            for (v, val) in col_u {
-                if eliminated[v] || val == T::ZERO {
-                    continue;
-                }
-                mark[v] = union_front.len();
-                union_front.push((v, val, T::ZERO, T::ZERO, T::ZERO));
-            }
-            for (v, val) in col_w {
-                if eliminated[v] || val == T::ZERO {
-                    continue;
-                }
-                let slot = mark[v];
-                if slot != NONE {
-                    union_front[slot].2 = val;
-                } else {
-                    mark[v] = union_front.len();
-                    union_front.push((v, T::ZERO, val, T::ZERO, T::ZERO));
-                }
-            }
-            for &(v, _, _, _, _) in &union_front {
-                mark[v] = NONE;
-            }
-
-            // Compute [L_{v, k}, L_{v, k+1}] = [a_vu, a_vw] * D^{-1}:
-            // L_{v, k}   = (b_s * a_vu - e_s * a_vw) / (scale * det_s)
-            // L_{v, k+1} = (-conj(e_s) * a_vu + a_s * a_vw) / (scale * det_s)
-            let det_t = T::from_real(det_s);
-            let scale_t = T::from_real(scale);
-            for &mut (v, a_vu, a_vw, ref mut l0, ref mut l1) in &mut union_front {
-                let num0 = Arithmetic::mul_add(-e_s, a_vw, a_vu.scale(b_s));
-                let num1 = Arithmetic::mul_add(-e_s.conj(), a_vu, a_vw.scale(a_s));
-                *l0 = KernelScalar::div_fast(KernelScalar::div_fast(num0, det_t), scale_t);
-                *l1 = KernelScalar::div_fast(KernelScalar::div_fast(num1, det_t), scale_t);
-                if !l0.is_finite() || !l1.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-                if *l0 != T::ZERO {
-                    raw_l[k].push((v, *l0));
-                }
-                if *l1 != T::ZERO {
-                    raw_l[k + 1].push((v, *l1));
-                }
-            }
-
-            // Rank-2 Hermitian Schur update: A[vi, vj] -= a_vi_u * conj(l_vj_0) + a_vi_w * conj(l_vj_1).
-            for &(vi, a_vi_u, a_vi_w, l_vi_0, l_vi_1) in &union_front {
-                let upd = KernelScalar::mul_fast(a_vi_u, l_vi_0.conj()).real()
-                    + KernelScalar::mul_fast(a_vi_w, l_vi_1.conj()).real();
-                diag[vi] -= upd;
-                if !diag[vi].is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-            }
-            for (j_idx, &(vj, _, _, l_vj_0, l_vj_1)) in union_front.iter().enumerate() {
-                let adj_vj = &mut adj[vj];
-                adj_vj.retain(|&(v, _)| !eliminated[v]);
-                for (slot, &(v, _)) in adj_vj.iter().enumerate() {
-                    mark[v] = slot;
-                }
-
-                let neg_l0_c = -l_vj_0.conj();
-                let neg_l1_c = -l_vj_1.conj();
-                for (i_idx, &(vi, a_vi_u, a_vi_w, _, _)) in union_front.iter().enumerate() {
-                    if i_idx == j_idx {
-                        continue;
-                    }
-                    let delta = Arithmetic::mul_add(
-                        a_vi_u,
-                        neg_l0_c,
-                        KernelScalar::mul_fast(a_vi_w, neg_l1_c),
-                    );
-                    let slot = mark[vi];
-                    if slot != NONE {
-                        adj_vj[slot].1 += delta;
-                    } else if delta != T::ZERO {
-                        mark[vi] = adj_vj.len();
-                        adj_vj.push((vi, delta));
-                    }
-                }
-
-                for &(v, _) in adj_vj.iter() {
-                    mark[v] = NONE;
-                }
-            }
-
-            k += 2;
+            let dst = lower_cur[dst_col];
+            bk.a_lower_entries[dst] = LowerBkEntry {
+                row: dst_row,
+                src_offset: entry.src_offset,
+                mirror_offset: entry.mirror_offset,
+                conj: entry.conj,
+                transpose_conj,
+                is_diag,
+            };
+            lower_cur[dst_col] = dst + 1;
         }
     }
+    debug_assert_eq!(lower_cur, bk.a_lower_ptrs[1..]);
 
-    // Assemble final permuted CSC factor L in finalized elimination coordinates.
-    let mut total_perm = Vec::with_capacity(n);
-    for &v in &order {
-        total_perm.push(sym_perm[v]);
-    }
+    bk.scratch.reset_for_pivot_sizes(n, &bk.pivot_size);
 
-    let mut l_col_ptrs = Vec::with_capacity(n + 1);
-    let mut l_row_indices = Vec::new();
-    let mut l_values = Vec::new();
-    l_col_ptrs.push(0usize);
-
-    for col_entries in &mut raw_l {
-        for (v, _) in col_entries.iter_mut() {
-            *v = inv_order[*v];
-        }
-        col_entries.sort_unstable_by_key(|&(row, _)| row);
-        for &(row, val) in col_entries.iter() {
-            l_row_indices.push(row);
-            l_values.push(val);
-        }
-        l_col_ptrs.push(l_values.len());
-    }
-
-    Ok(DynamicBkFactor {
-        perm: total_perm,
-        l_col_ptrs,
-        l_row_indices,
-        l_values,
-        d,
-        d_off,
-        pivot_size,
-        num_2x2,
-    })
+    Ok(())
 }
 
 /// Factor a closed contiguous column range `[col_start..col_end)` of `SparseCholesky` inside
@@ -3210,6 +4435,92 @@ mod tests {
                 MemStack::new(&mut sbuf),
             ),
             Err(SolveError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn bk_fixed_pattern_refactor_reuses_pivots_without_repivoting_on_stokes() {
+        let make_stokes = |visc: f64, div: f64| {
+            let (nx, ny) = (20usize, 10usize);
+            let m = nx * ny;
+            let n = 3 * m;
+            let total = n + m;
+            let mut coo = Coo::<f64>::new(total, total);
+
+            for field in 0..3 {
+                let base = field * m;
+                let boost = [0.15, 0.2, 1.5][field];
+                for py in 0..ny {
+                    for px in 0..nx {
+                        let u = base + py * nx + px;
+                        coo.push(u, u, visc * (4.0 + boost));
+                        if px + 1 < nx {
+                            coo.push(u, u + 1, -visc);
+                            coo.push(u + 1, u, -visc);
+                        }
+                        if py + 1 < ny {
+                            coo.push(u, u + nx, -visc);
+                            coo.push(u + nx, u, -visc);
+                        }
+                    }
+                }
+            }
+
+            let couple = -0.1 * visc;
+            for cell in 0..m {
+                coo.push(cell, 2 * m + cell, couple);
+                coo.push(2 * m + cell, cell, couple);
+                coo.push(m + cell, 2 * m + cell, couple);
+                coo.push(2 * m + cell, m + cell, couple);
+            }
+
+            for py in 0..ny {
+                for px in 0..nx {
+                    let p = py * nx + px;
+                    let dp = n + p;
+                    coo.push(dp, p, div);
+                    coo.push(p, dp, div);
+                    if px > 0 {
+                        coo.push(dp, p - 1, -div);
+                        coo.push(p - 1, dp, -div);
+                    }
+                    coo.push(dp, m + p, div);
+                    coo.push(m + p, dp, div);
+                    if py > 0 {
+                        coo.push(dp, m + p - nx, -div);
+                        coo.push(m + p - nx, dp, -div);
+                    }
+                    coo.push(dp, 2 * m + p, 0.5 * div);
+                    coo.push(2 * m + p, dp, 0.5 * div);
+                }
+            }
+
+            coo.compile_csc().unwrap().0
+        };
+
+        let k1 = make_stokes(1.25, 1.0);
+        let k2 = make_stokes(2.75, 1.4);
+        let sym = SymbolicCholesky::analyze_indefinite(
+            k1.pattern(),
+            crate::CholeskyOptions::default(),
+            Executor::Seq,
+            MemStack::new(&mut []),
+        )
+        .unwrap();
+
+        let mut fbuf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));
+        let mut ldlt =
+            SparseLdlt::<f64>::factor(k1.as_view(), &sym, Executor::Seq, MemStack::new(&mut fbuf))
+                .unwrap();
+        assert!(ldlt.bk.is_some());
+
+        let bk = ldlt.bk.as_mut().unwrap();
+        let eps_imag_scale = f64::EPSILON * ((k1.nrows() * 16) as f64);
+        let reused =
+            refactor_bk_fixed_pattern(k2.values(), bk, eps_imag_scale, Executor::Seq).unwrap();
+        assert!(
+            reused,
+            "expected refactor_bk_fixed_pattern to reuse exact BK pattern on updated 600+200 Stokes values"
         );
     }
 }

@@ -56,6 +56,7 @@ extern crate std;
 pub mod batch;
 pub mod cholesky;
 pub mod col_piv_qr;
+pub mod complex_symmetric;
 #[cfg(feature = "double-double")]
 pub mod double_double;
 pub mod equilibrate;
@@ -83,12 +84,15 @@ pub mod verified;
 
 pub use batch::{BatchError, BatchedLu};
 pub use cholesky::{
-    Cholesky, CholeskyOptions, CholeskyRef, CholeskyWorkspace, HermitianDiagPolicy,
-    PivotedCholesky, solve_with_cholesky_in_place,
+    Cholesky, CholeskyDowndateOptions, CholeskyOptions, CholeskyRef, CholeskyWorkspace,
+    HermitianDiagPolicy, PivotedCholesky, solve_with_cholesky_in_place,
 };
 pub use col::Col;
 pub use col_piv_qr::{
     ColPivQr, ColPivQrRef, ColPivQrWorkspace, solve_col_piv_qr_least_squares_raw,
+};
+pub use complex_symmetric::{
+    ComplexSymmetricLdlt, ComplexSymmetricLdltRef, ComplexSymmetricLdltWorkspace,
 };
 #[cfg(feature = "double-double")]
 pub use double_double::{

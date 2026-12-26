@@ -218,12 +218,30 @@ macro_rules! symmetric_workspace {
                 exec: Executor<'_>,
                 scratch: impl Into<Scratch<'s>>,
             ) -> Result<Self, SolveError> {
+                self.refactor_in_place(mat, exec, scratch)?;
+                Ok(self)
+            }
+
+            /// Recompute numeric factors in place for an updated matrix sharing the same pattern,
+            /// reusing both symbolic analysis and factor/Bunch–Kaufman buffers.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] or [`SolveError::Structure`] if `mat` does not
+            /// match the symbolic pattern, [`SolveError::InsufficientScratch`] if fixed scratch is
+            /// too small, or [`SolveError::Numeric`] if numeric refactorization fails.
+            pub fn refactor_in_place<'s>(
+                &mut self,
+                mat: CompressedView<'_, T, I>,
+                exec: Executor<'_>,
+                scratch: impl Into<Scratch<'s>>,
+            ) -> Result<(), SolveError> {
                 exec.check_cancelled()?;
                 mat.check_pattern(self.symbolic.pattern())?;
                 let mut scratch = scratch.into();
                 let stack = scratch.try_as_stack(self.symbolic.refactor_scratch_req::<T>(exec))?;
-                self.numeric.refactor(mat, &self.symbolic, exec, stack)?;
-                Ok(self)
+                self.numeric.refactor(mat, &self.symbolic, exec, stack)
             }
 
             /// The matching symbolic ordering.

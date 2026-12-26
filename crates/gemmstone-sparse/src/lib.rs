@@ -32,12 +32,14 @@
 mod band_lu;
 mod banded;
 pub mod cholesky;
+pub mod complex_symmetric;
 pub mod compressed;
 pub mod constraints;
 pub mod coo;
 pub mod index;
 pub mod io;
 pub mod iterative;
+pub mod kkt;
 pub mod kron;
 pub mod lu;
 pub mod memory;
@@ -57,6 +59,10 @@ pub use cholesky::{
     CholeskyOptions, SparseCholesky, SparseCholeskyRef, SparseCholeskyWorkspace, SparseLdlt,
     SparseLdltRef, SparseLdltWorkspace, SymbolicCholesky, compressed_hermitian_norm_1,
     compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
+};
+pub use complex_symmetric::{
+    ComplexSymmetricOptions, SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace,
+    SymbolicComplexSymmetric,
 };
 pub use compressed::{
     CompressedIter, CompressedMat, CompressedPattern, CompressedView, Major, PatternValues,
@@ -84,6 +90,10 @@ pub use iterative::{
     MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, NonsymAmgCycle, NonsymAmgOptions,
     NonsymAmgPreconditioner, PreparedMixedPcg, RasOptions, RasPreconditioner, SpdMethod,
     SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
+};
+pub use kkt::{
+    KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,
+    KktPreconditionerOptions, SparseKktOptions, SparseKktSolver, SparseSaddleSystem,
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
