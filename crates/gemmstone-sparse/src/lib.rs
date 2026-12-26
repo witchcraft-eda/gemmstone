@@ -40,8 +40,11 @@ pub mod io;
 pub mod iterative;
 pub mod kron;
 pub mod lu;
+pub mod memory;
+pub mod mor;
 pub mod op;
 pub mod qr;
+pub mod schur_border;
 pub mod spmv;
 pub mod triangular;
 
@@ -74,7 +77,8 @@ pub use io::{
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
     Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
-    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg, SpdMethod,
+    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, NonsymAmgCycle, NonsymAmgOptions,
+    NonsymAmgPreconditioner, PreparedMixedPcg, RasOptions, RasPreconditioner, SpdMethod,
     SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
 };
 pub use kron::{KronRef, KronWorkspace};
@@ -93,10 +97,17 @@ pub use lu::{
 };
 #[cfg(feature = "dense")]
 pub use lu::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
+pub use memory::{FrontMemoryTelemetry, MemoryBudget};
+#[cfg(feature = "dense")]
+pub use mor::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
+pub use mor::{PrimaModel, PrimaOptions, SprimModel, SprimOptions, prima_reduce, sprim_reduce};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
 };
 pub use qr::{SparseQr, SparseQrOptions, SparseQrWorkspace, SymbolicSparseQr};
+pub use schur_border::{
+    SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SymbolicSchurBorder,
+};
 pub use spmv::{
     spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, spmv, spmv_real_complex,
     spmv_real_complex_with_executor, spmv_with_executor,

@@ -2,6 +2,7 @@
 
 use crate::index::SparseIndex;
 use crate::lu::NumericLuOptions;
+use crate::lu::symbolic::LuEtreeParallelPlan;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
 use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, Zero};
@@ -236,6 +237,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         src_indices: &[usize],
         source_id: u64,
         supernodes: &[(usize, usize)],
+        etree_plan: &LuEtreeParallelPlan,
         mat_values: &[T],
         options: NumericLuOptions,
         exec: Executor<'_>,
@@ -262,6 +264,35 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         let refac_tol = T::Real::from_f64(options.refactor_pivot_tolerance);
         let min_piv = T::Real::from_f64(options.min_pivot_abs);
 
+        // Fast Path 0: Zero-allocation parallel elimination-tree fixed-pivot refactorization.
+        if exec.lanes() > 1
+            && self.etree_pivots_isolated
+            && etree_plan.has_parallelism()
+            && self.tape.valid
+        {
+            let needs_repivot = self.refactor_block_etree_parallel(
+                col_ptrs, etree_plan, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
+            )?;
+
+            if needs_repivot {
+                self.factor_block(
+                    col_ptrs,
+                    local_rows,
+                    src_indices,
+                    source_id,
+                    supernodes,
+                    etree_plan,
+                    mat_values,
+                    options,
+                    exec,
+                    stack,
+                )?;
+                return Ok(true);
+            }
+
+            return Ok(false);
+        }
+
         // Fast Path A: Supernodal `SME2` frontal refactor (zero DFS, zero heap allocs).
         if self.snode_plan.enabled && self.tape.valid {
             let max_pw = self.snode_plan.max_pw;
@@ -283,6 +314,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                         src_indices,
                         source_id,
                         supernodes,
+                        etree_plan,
                         mat_values,
                         options,
                         exec,
@@ -335,6 +367,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 src_indices,
                 source_id,
                 supernodes,
+                etree_plan,
                 mat_values,
                 options,
                 exec,

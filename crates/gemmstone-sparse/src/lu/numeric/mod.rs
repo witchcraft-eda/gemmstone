@@ -4,6 +4,7 @@
 //! and composable sparse `ProductAccumulator` backward error / iterative refinement.
 
 mod diagnostics;
+mod etree_par;
 mod scalar;
 mod solve;
 mod supernodal;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use crate::compressed::CompressedView;
 use crate::coo::PatternSlots;
 use crate::index::SparseIndex;
-use crate::lu::symbolic::{BlockSymbolic, MAX_SUPERNODE_PANEL};
+use crate::lu::symbolic::{BlockSymbolic, LuEtreeParallelPlan, MAX_SUPERNODE_PANEL};
 use crate::lu::{NumericLuOptions, RefactorStatus, SymbolicLu};
 use gemmstone_core::SolveError;
 use gemmstone_core::{
@@ -128,6 +129,8 @@ struct BlockFactor<T: KernelScalar, I: SparseIndex> {
     tape: RefactorTape,
     /// Supernodal `SME2` frontal plan for large 2D/3D PEX & coupled blocks.
     snode_plan: SupernodalRefactorPlan<T>,
+    /// True when current pivots stay strictly inside their `LuEtreeParallelPlan` subtrees.
+    etree_pivots_isolated: bool,
 }
 
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
@@ -146,6 +149,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             inv_row_perm: vec![UNPIVOTED; size],
             tape: RefactorTape::default(),
             snode_plan: SupernodalRefactorPlan::default(),
+            etree_pivots_isolated: false,
         }
     }
 
@@ -165,6 +169,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.tape.source_id = src.tape.source_id;
         self.tape.valid = src.tape.valid;
         self.snode_plan.clone_from(&src.snode_plan);
+        self.etree_pivots_isolated = src.etree_pivots_isolated;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,12 +180,33 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         src_indices: &[usize],
         source_id: u64,
         supernodes: &[(usize, usize)],
+        etree_plan: &LuEtreeParallelPlan,
         mat_values: &[T],
         options: NumericLuOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         let n = self.size;
+        self.etree_pivots_isolated = false;
+
+        if exec.lanes() > 1
+            && etree_plan.has_parallelism()
+            && self.try_factor_block_etree_parallel(
+                col_ptrs,
+                local_rows,
+                src_indices,
+                source_id,
+                supernodes,
+                etree_plan,
+                mat_values,
+                options,
+                exec,
+                stack,
+            )?
+        {
+            return Ok(());
+        }
+
         if !supernodes.is_empty() {
             let pw_cap = MAX_SUPERNODE_PANEL;
             let need = StackReq::new_aligned::<T>(n * pw_cap, LANE_ALIGN)
@@ -578,6 +604,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         local_rows,
                         src_indices,
                         supernodes,
+                        etree_plan,
                         ..
                     },
                     BlockNumeric::Factor(bf),
@@ -587,8 +614,8 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         _ => src_indices,
                     };
                     bf.factor_block(
-                        col_ptrs, local_rows, active_src, source_id, supernodes, vals, options,
-                        block_exec, s,
+                        col_ptrs, local_rows, active_src, source_id, supernodes, etree_plan, vals,
+                        options, block_exec, s,
                     )
                     .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))?;
                     Ok(false)
@@ -705,6 +732,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         local_rows,
                         src_indices,
                         supernodes,
+                        etree_plan,
                         ..
                     },
                     BlockNumeric::Factor(bf),
@@ -714,8 +742,8 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         _ => src_indices,
                     };
                     bf.refactor_block(
-                        col_ptrs, local_rows, active_src, source_id, supernodes, vals, options,
-                        block_exec, s,
+                        col_ptrs, local_rows, active_src, source_id, supernodes, etree_plan, vals,
+                        options, block_exec, s,
                     )
                     .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))
                 }

@@ -14,8 +14,8 @@ use crate::compressed::{CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::{LuOptions, NumericLuOptions, SparseLu, SymbolicLu};
 use gemmstone_core::{
-    Complex, Executor, KernelScalar, LANE_ALIGN, MatrixView, MemBuffer, MemStack, Scratch,
-    SolveError, StackReq, StructureError,
+    Complex, ConjTrans, Executor, KernelScalar, LANE_ALIGN, MatrixView, MemBuffer, MemStack,
+    Scratch, SolveError, StackReq, StructureError,
 };
 
 /// Default minimum pivot magnitude below which a taped lane is flagged for full-pivoting fallback.
@@ -773,6 +773,72 @@ impl BatchRefactorTape {
         Ok(())
     }
 
+    /// Permute original-order RHS vectors into pivoted order for `op(A) x = b`:
+    /// `P b` for [`ConjTrans::NoTrans`] and `Qᵀ b` for [`ConjTrans::Trans`] /
+    /// [`ConjTrans::ConjTrans`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or either slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
+    pub fn permute_rhs_soa_trans(
+        &self,
+        mode: ConjTrans,
+        rhs_orig: &[f64],
+        rhs_piv: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+    ) -> Result<(), SolveError> {
+        match mode {
+            ConjTrans::NoTrans => self.permute_rhs_soa(rhs_orig, rhs_piv, batch_size, stride),
+            ConjTrans::Trans | ConjTrans::ConjTrans => {
+                validate_vec_soa(self.n, batch_size, stride, rhs_orig.len(), rhs_piv.len())?;
+
+                for (piv_c, &orig_c) in self.col_perm.iter().enumerate() {
+                    let src = orig_c as usize * stride;
+                    let dst = piv_c * stride;
+                    rhs_piv[dst..dst + batch_size]
+                        .copy_from_slice(&rhs_orig[src..src + batch_size]);
+                }
+
+                Ok(())
+            }
+        }
+    }
+
+    /// Unpermute pivoted-order solutions back into original unknown order for `op(A) x = b`:
+    /// `Q w` for [`ConjTrans::NoTrans`] and `Pᵀ y` for [`ConjTrans::Trans`] /
+    /// [`ConjTrans::ConjTrans`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or either slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
+    pub fn unpermute_sol_soa_trans(
+        &self,
+        mode: ConjTrans,
+        sol_piv: &[f64],
+        sol_orig: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+    ) -> Result<(), SolveError> {
+        match mode {
+            ConjTrans::NoTrans => self.unpermute_sol_soa(sol_piv, sol_orig, batch_size, stride),
+            ConjTrans::Trans | ConjTrans::ConjTrans => {
+                validate_vec_soa(self.n, batch_size, stride, sol_piv.len(), sol_orig.len())?;
+
+                for (piv_r, &orig_r) in self.row_perm.iter().enumerate() {
+                    let src = piv_r * stride;
+                    let dst = orig_r as usize * stride;
+                    sol_orig[dst..dst + batch_size]
+                        .copy_from_slice(&sol_piv[src..src + batch_size]);
+                }
+
+                Ok(())
+            }
+        }
+    }
+
     /// Zero all tape slots for `lane` and scatter complex `mat_values` into planar-SoA buffers
     /// `(slots_re, slots_im)` (`slots_re[slot * stride + lane]`, `slots_im[slot * stride + lane]`).
     ///
@@ -916,6 +982,48 @@ impl BatchRefactorTape {
     ) -> Result<(), SolveError> {
         self.unpermute_sol_soa(sol_piv_re, sol_orig_re, batch_size, stride)?;
         self.unpermute_sol_soa(sol_piv_im, sol_orig_im, batch_size, stride)
+    }
+
+    /// Permute planar-SoA complex RHS vectors into pivoted order for `op(A) x = b`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn permute_rhs_soa_complex_trans(
+        &self,
+        mode: ConjTrans,
+        rhs_orig_re: &[f64],
+        rhs_orig_im: &[f64],
+        rhs_piv_re: &mut [f64],
+        rhs_piv_im: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+    ) -> Result<(), SolveError> {
+        self.permute_rhs_soa_trans(mode, rhs_orig_re, rhs_piv_re, batch_size, stride)?;
+        self.permute_rhs_soa_trans(mode, rhs_orig_im, rhs_piv_im, batch_size, stride)
+    }
+
+    /// Unpermute planar-SoA complex solutions back into original unknown order for `op(A) x = b`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
+    /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn unpermute_sol_soa_complex_trans(
+        &self,
+        mode: ConjTrans,
+        sol_piv_re: &[f64],
+        sol_piv_im: &[f64],
+        sol_orig_re: &mut [f64],
+        sol_orig_im: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+    ) -> Result<(), SolveError> {
+        self.unpermute_sol_soa_trans(mode, sol_piv_re, sol_orig_re, batch_size, stride)?;
+        self.unpermute_sol_soa_trans(mode, sol_piv_im, sol_orig_im, batch_size, stride)
     }
 
     /// Factor a single lane's compacted `slots` in place.
@@ -1078,6 +1186,150 @@ impl BatchRefactorTape {
         Ok(true)
     }
 
+    /// Solve `op(L U) z = rhs_piv` in place for a single lane with **zero heap allocations**.
+    ///
+    /// For [`ConjTrans::NoTrans`], solves `L U z = rhs_piv`. For [`ConjTrans::Trans`] and
+    /// [`ConjTrans::ConjTrans`], solves `Uᵀ Lᵀ y = rhs_piv` reusing the existing `L`/`U` tape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()` or
+    /// `rhs_piv.len() < self.nrows()`.
+    #[inline]
+    pub fn solve_pivoted_single_trans(
+        &self,
+        mode: ConjTrans,
+        slots: &[f64],
+        rhs_piv: &mut [f64],
+        min_pivot: f64,
+    ) -> Result<bool, SolveError> {
+        match mode {
+            ConjTrans::NoTrans => self.solve_pivoted_single(slots, rhs_piv, min_pivot),
+            ConjTrans::Trans | ConjTrans::ConjTrans => {
+                validate_min_pivot(min_pivot)?;
+
+                if slots.len() < self.num_slots {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.num_slots, 1),
+                        actual: (slots.len(), 1),
+                    });
+                }
+
+                if rhs_piv.len() < self.n {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.n, 1),
+                        actual: (rhs_piv.len(), 1),
+                    });
+                }
+
+                Ok(self.solve_pivoted_single_trans_unchecked(slots, rhs_piv, min_pivot))
+            }
+        }
+    }
+
+    /// Solve `op(A) x = rhs_orig` in original coordinates for a single lane reusing factored
+    /// `slots`, with zero heap allocations for `n <= 256` (or any `n` via
+    /// [`Self::solve_single_trans_with_work`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if `slots.len() < self.num_slots()`,
+    /// `rhs_orig.len() != self.nrows()`, or `sol_orig.len() != self.nrows()`.
+    pub fn solve_single_trans(
+        &self,
+        mode: ConjTrans,
+        slots: &[f64],
+        rhs_orig: &[f64],
+        sol_orig: &mut [f64],
+        min_pivot: f64,
+    ) -> Result<bool, SolveError> {
+        if self.n <= 256 {
+            let mut work = [0.0_f64; 256];
+            self.solve_single_trans_with_work(
+                mode,
+                slots,
+                rhs_orig,
+                sol_orig,
+                &mut work[..self.n],
+                min_pivot,
+            )
+        } else {
+            let mut work = vec![0.0_f64; self.n];
+            self.solve_single_trans_with_work(mode, slots, rhs_orig, sol_orig, &mut work, min_pivot)
+        }
+    }
+
+    /// Zero-allocation single-lane solve of `op(A) x = rhs_orig` using caller-supplied `work`
+    /// of length `>= self.nrows()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite, or
+    /// [`SolveError::DimensionMismatch`] if any slice length is incompatible.
+    pub fn solve_single_trans_with_work(
+        &self,
+        mode: ConjTrans,
+        slots: &[f64],
+        rhs_orig: &[f64],
+        sol_orig: &mut [f64],
+        work: &mut [f64],
+        min_pivot: f64,
+    ) -> Result<bool, SolveError> {
+        match mode {
+            ConjTrans::NoTrans => {
+                self.solve_single_with_work(slots, rhs_orig, sol_orig, work, min_pivot)
+            }
+            ConjTrans::Trans | ConjTrans::ConjTrans => {
+                validate_min_pivot(min_pivot)?;
+
+                if slots.len() < self.num_slots {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.num_slots, 1),
+                        actual: (slots.len(), 1),
+                    });
+                }
+
+                if rhs_orig.len() != self.n {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.n, 1),
+                        actual: (rhs_orig.len(), 1),
+                    });
+                }
+
+                if sol_orig.len() != self.n {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.n, 1),
+                        actual: (sol_orig.len(), 1),
+                    });
+                }
+
+                if work.len() < self.n {
+                    return Err(SolveError::DimensionMismatch {
+                        expected: (self.n, 1),
+                        actual: (work.len(), 1),
+                    });
+                }
+
+                for (piv_c, &orig_c) in self.col_perm.iter().enumerate() {
+                    work[piv_c] = rhs_orig[orig_c as usize];
+                }
+
+                if !self.solve_pivoted_single_trans_unchecked(slots, &mut work[..self.n], min_pivot)
+                {
+                    return Ok(false);
+                }
+
+                for (piv_r, &orig_r) in self.row_perm.iter().enumerate() {
+                    sol_orig[orig_r as usize] = work[piv_r];
+                }
+
+                Ok(true)
+            }
+        }
+    }
+
     /// Factor `batch_size` matrices in place in SoA layout (`slots[slot * stride + lane]`),
     /// processing 8 lanes per L1-resident SIMD tile.
     ///
@@ -1225,6 +1477,106 @@ impl BatchRefactorTape {
 
         while base < batch_size {
             let ok = self.solve_lane_strided(slots, rhs_piv, stride, base, min_pivot);
+            ok_lanes[base] = ok;
+            ok_count += usize::from(ok);
+            base += 1;
+        }
+
+        Ok(ok_count)
+    }
+
+    /// Solve `op(L U) z = rhs_piv` in place for `batch_size` real lanes in SoA layout
+    /// (`slots[slot * stride + lane]`, `rhs_piv[piv_idx * stride + lane]`) with **zero heap
+    /// allocations**, reusing the existing taped `L` and `U` factors.
+    ///
+    /// - [`ConjTrans::NoTrans`]: solves `L U z = rhs_piv` (where `rhs_piv = P b`, `x = Q z`).
+    /// - [`ConjTrans::Trans`] / [`ConjTrans::ConjTrans`]: solves `Uᵀ Lᵀ y = rhs_piv` (where
+    ///   `rhs_piv = Qᵀ b`, `x = Pᵀ y`).
+    ///
+    /// Pair with [`Self::permute_rhs_soa_trans`] and [`Self::unpermute_sol_soa_trans`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `slots`, `rhs_piv`, or
+    /// `ok_lanes` is too short, or [`SolveError::OutOfRange`] on size overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_pivoted_soa_trans(
+        &self,
+        mode: ConjTrans,
+        slots: &[f64],
+        rhs_piv: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<usize, SolveError> {
+        if mode == ConjTrans::NoTrans {
+            return self.solve_pivoted_soa(slots, rhs_piv, batch_size, stride, min_pivot, ok_lanes);
+        }
+
+        validate_min_pivot(min_pivot)?;
+        validate_slots_soa(
+            self.num_slots,
+            batch_size,
+            stride,
+            slots.len(),
+            ok_lanes.len(),
+        )?;
+        validate_single_vec_soa(self.n, batch_size, stride, rhs_piv.len())?;
+
+        if batch_size == 0 {
+            return Ok(0);
+        }
+
+        if self.n == 0 {
+            ok_lanes[..batch_size].fill(true);
+            return Ok(batch_size);
+        }
+
+        let mut ok_count = 0usize;
+        let mut base = 0usize;
+
+        while base + SOA_TILE_WIDE <= batch_size {
+            let mut chunk_ok = [true; SOA_TILE_WIDE];
+            self.solve_tile_trans::<SOA_TILE_WIDE>(
+                slots,
+                rhs_piv,
+                stride,
+                base,
+                min_pivot,
+                &mut chunk_ok,
+            );
+
+            for j in 0..SOA_TILE_WIDE {
+                ok_lanes[base + j] = chunk_ok[j];
+                ok_count += usize::from(chunk_ok[j]);
+            }
+
+            base += SOA_TILE_WIDE;
+        }
+
+        while base + SOA_TILE <= batch_size {
+            let mut chunk_ok = [true; SOA_TILE];
+            self.solve_tile_trans::<SOA_TILE>(
+                slots,
+                rhs_piv,
+                stride,
+                base,
+                min_pivot,
+                &mut chunk_ok,
+            );
+
+            for j in 0..SOA_TILE {
+                ok_lanes[base + j] = chunk_ok[j];
+                ok_count += usize::from(chunk_ok[j]);
+            }
+
+            base += SOA_TILE;
+        }
+
+        while base < batch_size {
+            let ok = self.solve_lane_strided_trans(slots, rhs_piv, stride, base, min_pivot);
             ok_lanes[base] = ok;
             ok_count += usize::from(ok);
             base += 1;
@@ -2044,6 +2396,135 @@ impl BatchRefactorTape {
         Ok(ok_count)
     }
 
+    /// Solve `op(L U) z = rhs_piv` in place for `batch_size` complex lanes in planar-SoA layout
+    /// with **zero heap allocations**, reusing the existing taped `L` and `U` factors.
+    ///
+    /// - [`ConjTrans::NoTrans`]: solves `L U z = rhs_piv` (`rhs_piv = P b`, `x = Q z`).
+    /// - [`ConjTrans::Trans`]: solves `Uᵀ Lᵀ y = rhs_piv` (`rhs_piv = Qᵀ b`, `x = Pᵀ y`).
+    /// - [`ConjTrans::ConjTrans`]: solves `Uᴴ Lᴴ y = rhs_piv` (`rhs_piv = Qᵀ b`, `x = Pᵀ y`).
+    ///
+    /// Pair with [`Self::permute_rhs_soa_complex_trans`] and
+    /// [`Self::unpermute_sol_soa_complex_trans`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
+    /// [`SolveError::DimensionMismatch`] if `stride < batch_size` or any slot, RHS, or status
+    /// slice is too short, or [`SolveError::OutOfRange`] on size overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_pivoted_soa_complex_trans(
+        &self,
+        mode: ConjTrans,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_re: &mut [f64],
+        rhs_im: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<usize, SolveError> {
+        match mode {
+            ConjTrans::NoTrans => self.solve_pivoted_soa_complex(
+                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
+            ),
+            ConjTrans::Trans => self.solve_pivoted_soa_complex_trans_impl::<false>(
+                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
+            ),
+            ConjTrans::ConjTrans => self.solve_pivoted_soa_complex_trans_impl::<true>(
+                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pivoted_soa_complex_trans_impl<const CONJ: bool>(
+        &self,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_re: &mut [f64],
+        rhs_im: &mut [f64],
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f64,
+        ok_lanes: &mut [bool],
+    ) -> Result<usize, SolveError> {
+        validate_min_pivot(min_pivot)?;
+        validate_slots_soa(
+            self.num_slots,
+            batch_size,
+            stride,
+            slots_re.len().min(slots_im.len()),
+            ok_lanes.len(),
+        )?;
+        validate_single_vec_soa(self.n, batch_size, stride, rhs_re.len().min(rhs_im.len()))?;
+
+        if batch_size == 0 {
+            return Ok(0);
+        }
+
+        if self.n == 0 {
+            ok_lanes[..batch_size].fill(true);
+            return Ok(batch_size);
+        }
+
+        let mut ok_count = 0usize;
+        let mut base = 0usize;
+
+        while base + SOA_TILE_WIDE <= batch_size {
+            let mut chunk_ok = [true; SOA_TILE_WIDE];
+            self.solve_tile_complex_trans::<SOA_TILE_WIDE, CONJ>(
+                slots_re,
+                slots_im,
+                rhs_re,
+                rhs_im,
+                stride,
+                base,
+                min_pivot,
+                &mut chunk_ok,
+            );
+
+            for j in 0..SOA_TILE_WIDE {
+                ok_lanes[base + j] = chunk_ok[j];
+                ok_count += usize::from(chunk_ok[j]);
+            }
+
+            base += SOA_TILE_WIDE;
+        }
+
+        while base + SOA_TILE <= batch_size {
+            let mut chunk_ok = [true; SOA_TILE];
+            self.solve_tile_complex_trans::<SOA_TILE, CONJ>(
+                slots_re,
+                slots_im,
+                rhs_re,
+                rhs_im,
+                stride,
+                base,
+                min_pivot,
+                &mut chunk_ok,
+            );
+
+            for j in 0..SOA_TILE {
+                ok_lanes[base + j] = chunk_ok[j];
+                ok_count += usize::from(chunk_ok[j]);
+            }
+
+            base += SOA_TILE;
+        }
+
+        while base < batch_size {
+            let ok = self.solve_lane_strided_complex_trans::<CONJ>(
+                slots_re, slots_im, rhs_re, rhs_im, stride, base, min_pivot,
+            );
+            ok_lanes[base] = ok;
+            ok_count += usize::from(ok);
+            base += 1;
+        }
+
+        Ok(ok_count)
+    }
+
     /// Fused planar-SoA complex factorization + pivoted triangular solve over `batch_size` lanes.
     ///
     /// # Errors
@@ -2633,6 +3114,58 @@ impl BatchRefactorTape {
     }
 
     #[inline]
+    fn solve_pivoted_single_trans_unchecked(
+        &self,
+        slots: &[f64],
+        rhs: &mut [f64],
+        min_pivot: f64,
+    ) -> bool {
+        // 1. Forward solve `Uᵀ z = w` (`k = 0..n`, scatter-updating `c > k` via `back_ops`).
+        for k in 0..self.n {
+            let diag = slots[self.diag_slots[k] as usize];
+
+            if !pivot_ok(diag, min_pivot) {
+                return false;
+            }
+
+            let zk = rhs[k] / diag;
+
+            if !zk.is_finite() {
+                return false;
+            }
+
+            rhs[k] = zk;
+            let step = self.n - 1 - k;
+            let bs = self.back_ptr[step] as usize;
+            let be = self.back_ptr[step + 1] as usize;
+
+            for op in &self.back_ops[bs..be] {
+                let c = op.src_row as usize;
+                rhs[c] = (-slots[op.slot as usize]).mul_add(zk, rhs[c]);
+            }
+        }
+
+        // 2. Unit upper-triangular backward solve `Lᵀ y = z` (`r = n - 1` down to `1`).
+        for r in (1..self.n).rev() {
+            let fs = self.fwd_ptr[r] as usize;
+            let fe = self.fwd_ptr[r + 1] as usize;
+
+            if fs == fe {
+                continue;
+            }
+
+            let yr = rhs[r];
+
+            for op in &self.fwd_ops[fs..fe] {
+                let c = op.src_row as usize;
+                rhs[c] = (-slots[op.slot as usize]).mul_add(yr, rhs[c]);
+            }
+        }
+
+        true
+    }
+
+    #[inline]
     fn factor_tile<const TILE: usize>(
         &self,
         slots: &mut [f64],
@@ -2909,6 +3442,147 @@ impl BatchRefactorTape {
             }
             rhs[k * stride + lane] = xk;
         }
+        true
+    }
+
+    #[inline]
+    fn solve_tile_trans<const TILE: usize>(
+        &self,
+        slots: &[f64],
+        rhs: &mut [f64],
+        stride: usize,
+        base: usize,
+        min_pivot: f64,
+        ok: &mut [bool; TILE],
+    ) {
+        // 1. Forward solve `Uᵀ z = w` across `TILE` contiguous lanes.
+        for k in 0..self.n {
+            let k_off = k * stride + base;
+            let d_off = self.diag_slots[k] as usize * stride + base;
+            let diag: &[f64; TILE] = slots[d_off..d_off + TILE].try_into().expect("checked tile");
+            let mut zk = [0.0_f64; TILE];
+
+            {
+                let dst: &mut [f64; TILE] = (&mut rhs[k_off..k_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                for j in 0..TILE {
+                    if ok[j] {
+                        let d = diag[j];
+                        let val = dst[j] / d;
+
+                        if pivot_ok(d, min_pivot) && val.is_finite() {
+                            dst[j] = val;
+                            zk[j] = val;
+                        } else {
+                            ok[j] = false;
+                            dst[j] = 0.0;
+                            zk[j] = 0.0;
+                        }
+                    } else {
+                        dst[j] = 0.0;
+                    }
+                }
+            }
+
+            let step = self.n - 1 - k;
+            let bs = self.back_ptr[step] as usize;
+            let be = self.back_ptr[step + 1] as usize;
+
+            for op in &self.back_ops[bs..be] {
+                let s_off = op.slot as usize * stride + base;
+                let c_off = op.src_row as usize * stride + base;
+                let uv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
+                let dst: &mut [f64; TILE] = (&mut rhs[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                for j in 0..TILE {
+                    dst[j] = (-uv[j]).mul_add(zk[j], dst[j]);
+                }
+            }
+        }
+
+        // 2. Backward solve `Lᵀ y = z` across `TILE` contiguous lanes.
+        for r in (1..self.n).rev() {
+            let fs = self.fwd_ptr[r] as usize;
+            let fe = self.fwd_ptr[r + 1] as usize;
+
+            if fs == fe {
+                continue;
+            }
+
+            let r_off = r * stride + base;
+            let yr: [f64; TILE] = rhs[r_off..r_off + TILE].try_into().expect("checked tile");
+
+            for op in &self.fwd_ops[fs..fe] {
+                let s_off = op.slot as usize * stride + base;
+                let c_off = op.src_row as usize * stride + base;
+                let lv: &[f64; TILE] = slots[s_off..s_off + TILE].try_into().expect("checked tile");
+                let dst: &mut [f64; TILE] = (&mut rhs[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                for j in 0..TILE {
+                    dst[j] = (-lv[j]).mul_add(yr[j], dst[j]);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn solve_lane_strided_trans(
+        &self,
+        slots: &[f64],
+        rhs: &mut [f64],
+        stride: usize,
+        lane: usize,
+        min_pivot: f64,
+    ) -> bool {
+        for k in 0..self.n {
+            let diag = slots[self.diag_slots[k] as usize * stride + lane];
+
+            if !pivot_ok(diag, min_pivot) {
+                return false;
+            }
+
+            let k_idx = k * stride + lane;
+            let zk = rhs[k_idx] / diag;
+
+            if !zk.is_finite() {
+                return false;
+            }
+
+            rhs[k_idx] = zk;
+            let step = self.n - 1 - k;
+            let bs = self.back_ptr[step] as usize;
+            let be = self.back_ptr[step + 1] as usize;
+
+            for op in &self.back_ops[bs..be] {
+                let uv = slots[op.slot as usize * stride + lane];
+                let dst = &mut rhs[op.src_row as usize * stride + lane];
+                *dst = (-uv).mul_add(zk, *dst);
+            }
+        }
+
+        for r in (1..self.n).rev() {
+            let fs = self.fwd_ptr[r] as usize;
+            let fe = self.fwd_ptr[r + 1] as usize;
+
+            if fs == fe {
+                continue;
+            }
+
+            let yr = rhs[r * stride + lane];
+
+            for op in &self.fwd_ops[fs..fe] {
+                let lv = slots[op.slot as usize * stride + lane];
+                let dst = &mut rhs[op.src_row as usize * stride + lane];
+                *dst = (-lv).mul_add(yr, *dst);
+            }
+        }
+
         true
     }
 
@@ -3309,6 +3983,241 @@ impl BatchRefactorTape {
 
             rhs_re[k_idx] = xr;
             rhs_im[k_idx] = xi;
+        }
+
+        true
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_tile_complex_trans<const TILE: usize, const CONJ: bool>(
+        &self,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_re: &mut [f64],
+        rhs_im: &mut [f64],
+        stride: usize,
+        base: usize,
+        min_pivot: f64,
+        ok: &mut [bool; TILE],
+    ) {
+        // 1. Forward solve `op(U) z = w` (`op = Trans` or `ConjTrans`).
+        for k in 0..self.n {
+            let k_off = k * stride + base;
+            let d_off = self.diag_slots[k] as usize * stride + base;
+            let diag_re: &[f64; TILE] = slots_re[d_off..d_off + TILE]
+                .try_into()
+                .expect("checked tile");
+            let diag_im: &[f64; TILE] = slots_im[d_off..d_off + TILE]
+                .try_into()
+                .expect("checked tile");
+            let mut z_re = [0.0_f64; TILE];
+            let mut z_im = [0.0_f64; TILE];
+
+            {
+                let dst_re: &mut [f64; TILE] = (&mut rhs_re[k_off..k_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+                let dst_im: &mut [f64; TILE] = (&mut rhs_im[k_off..k_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                for j in 0..TILE {
+                    if ok[j] {
+                        let di = if CONJ { -diag_im[j] } else { diag_im[j] };
+
+                        if let Some((xr, xi)) =
+                            complex_div_checked(dst_re[j], dst_im[j], diag_re[j], di, min_pivot)
+                        {
+                            dst_re[j] = xr;
+                            dst_im[j] = xi;
+                            z_re[j] = xr;
+                            z_im[j] = xi;
+                        } else {
+                            ok[j] = false;
+                            dst_re[j] = 0.0;
+                            dst_im[j] = 0.0;
+                        }
+                    } else {
+                        dst_re[j] = 0.0;
+                        dst_im[j] = 0.0;
+                    }
+                }
+            }
+
+            let step = self.n - 1 - k;
+            let bs = self.back_ptr[step] as usize;
+            let be = self.back_ptr[step + 1] as usize;
+
+            for op in &self.back_ops[bs..be] {
+                let s_off = op.slot as usize * stride + base;
+                let c_off = op.src_row as usize * stride + base;
+                let ur: &[f64; TILE] = slots_re[s_off..s_off + TILE]
+                    .try_into()
+                    .expect("checked tile");
+                let ui: &[f64; TILE] = slots_im[s_off..s_off + TILE]
+                    .try_into()
+                    .expect("checked tile");
+                let dst_re: &mut [f64; TILE] = (&mut rhs_re[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+                let dst_im: &mut [f64; TILE] = (&mut rhs_im[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                if CONJ {
+                    for j in 0..TILE {
+                        let tr = (-ur[j]).mul_add(z_re[j], dst_re[j]);
+                        dst_re[j] = (-ui[j]).mul_add(z_im[j], tr);
+                        let ti = (-ur[j]).mul_add(z_im[j], dst_im[j]);
+                        dst_im[j] = ui[j].mul_add(z_re[j], ti);
+                    }
+                } else {
+                    for j in 0..TILE {
+                        let tr = (-ur[j]).mul_add(z_re[j], dst_re[j]);
+                        dst_re[j] = ui[j].mul_add(z_im[j], tr);
+                        let ti = (-ur[j]).mul_add(z_im[j], dst_im[j]);
+                        dst_im[j] = (-ui[j]).mul_add(z_re[j], ti);
+                    }
+                }
+            }
+        }
+
+        // 2. Unit upper-triangular backward solve `op(L) y = z`.
+        for r in (1..self.n).rev() {
+            let fs = self.fwd_ptr[r] as usize;
+            let fe = self.fwd_ptr[r + 1] as usize;
+
+            if fs == fe {
+                continue;
+            }
+
+            let r_off = r * stride + base;
+            let y_re: [f64; TILE] = rhs_re[r_off..r_off + TILE]
+                .try_into()
+                .expect("checked tile");
+            let y_im: [f64; TILE] = rhs_im[r_off..r_off + TILE]
+                .try_into()
+                .expect("checked tile");
+
+            for op in &self.fwd_ops[fs..fe] {
+                let s_off = op.slot as usize * stride + base;
+                let c_off = op.src_row as usize * stride + base;
+                let lr: &[f64; TILE] = slots_re[s_off..s_off + TILE]
+                    .try_into()
+                    .expect("checked tile");
+                let li: &[f64; TILE] = slots_im[s_off..s_off + TILE]
+                    .try_into()
+                    .expect("checked tile");
+                let dst_re: &mut [f64; TILE] = (&mut rhs_re[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+                let dst_im: &mut [f64; TILE] = (&mut rhs_im[c_off..c_off + TILE])
+                    .try_into()
+                    .expect("checked tile");
+
+                if CONJ {
+                    for j in 0..TILE {
+                        let tr = (-lr[j]).mul_add(y_re[j], dst_re[j]);
+                        dst_re[j] = (-li[j]).mul_add(y_im[j], tr);
+                        let ti = (-lr[j]).mul_add(y_im[j], dst_im[j]);
+                        dst_im[j] = li[j].mul_add(y_re[j], ti);
+                    }
+                } else {
+                    for j in 0..TILE {
+                        let tr = (-lr[j]).mul_add(y_re[j], dst_re[j]);
+                        dst_re[j] = li[j].mul_add(y_im[j], tr);
+                        let ti = (-lr[j]).mul_add(y_im[j], dst_im[j]);
+                        dst_im[j] = (-li[j]).mul_add(y_re[j], ti);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_lane_strided_complex_trans<const CONJ: bool>(
+        &self,
+        slots_re: &[f64],
+        slots_im: &[f64],
+        rhs_re: &mut [f64],
+        rhs_im: &mut [f64],
+        stride: usize,
+        lane: usize,
+        min_pivot: f64,
+    ) -> bool {
+        for k in 0..self.n {
+            let k_idx = k * stride + lane;
+            let d_idx = self.diag_slots[k] as usize * stride + lane;
+            let di = if CONJ {
+                -slots_im[d_idx]
+            } else {
+                slots_im[d_idx]
+            };
+
+            let Some((zr, zi)) =
+                complex_div_checked(rhs_re[k_idx], rhs_im[k_idx], slots_re[d_idx], di, min_pivot)
+            else {
+                return false;
+            };
+
+            rhs_re[k_idx] = zr;
+            rhs_im[k_idx] = zi;
+            let step = self.n - 1 - k;
+            let bs = self.back_ptr[step] as usize;
+            let be = self.back_ptr[step + 1] as usize;
+
+            for op in &self.back_ops[bs..be] {
+                let s_idx = op.slot as usize * stride + lane;
+                let c_idx = op.src_row as usize * stride + lane;
+                let ur = slots_re[s_idx];
+                let ui = slots_im[s_idx];
+
+                if CONJ {
+                    let tr = (-ur).mul_add(zr, rhs_re[c_idx]);
+                    rhs_re[c_idx] = (-ui).mul_add(zi, tr);
+                    let ti = (-ur).mul_add(zi, rhs_im[c_idx]);
+                    rhs_im[c_idx] = ui.mul_add(zr, ti);
+                } else {
+                    let tr = (-ur).mul_add(zr, rhs_re[c_idx]);
+                    rhs_re[c_idx] = ui.mul_add(zi, tr);
+                    let ti = (-ur).mul_add(zi, rhs_im[c_idx]);
+                    rhs_im[c_idx] = (-ui).mul_add(zr, ti);
+                }
+            }
+        }
+
+        for r in (1..self.n).rev() {
+            let fs = self.fwd_ptr[r] as usize;
+            let fe = self.fwd_ptr[r + 1] as usize;
+
+            if fs == fe {
+                continue;
+            }
+
+            let r_idx = r * stride + lane;
+            let yr = rhs_re[r_idx];
+            let yi = rhs_im[r_idx];
+
+            for op in &self.fwd_ops[fs..fe] {
+                let s_idx = op.slot as usize * stride + lane;
+                let c_idx = op.src_row as usize * stride + lane;
+                let lr = slots_re[s_idx];
+                let li = slots_im[s_idx];
+
+                if CONJ {
+                    let tr = (-lr).mul_add(yr, rhs_re[c_idx]);
+                    rhs_re[c_idx] = (-li).mul_add(yi, tr);
+                    let ti = (-lr).mul_add(yi, rhs_im[c_idx]);
+                    rhs_im[c_idx] = li.mul_add(yr, ti);
+                } else {
+                    let tr = (-lr).mul_add(yr, rhs_re[c_idx]);
+                    rhs_re[c_idx] = li.mul_add(yi, tr);
+                    let ti = (-lr).mul_add(yi, rhs_im[c_idx]);
+                    rhs_im[c_idx] = (-li).mul_add(yr, ti);
+                }
+            }
         }
 
         true

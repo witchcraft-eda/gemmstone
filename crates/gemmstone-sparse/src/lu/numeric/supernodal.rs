@@ -15,7 +15,7 @@ use super::{
 
 /// Solve unit-lower triangular `L_11 * U_tile = U_tile` in place (`sw × active_pw`).
 #[inline]
-fn solve_unit_lower_tile<T: KernelScalar>(
+pub(super) fn solve_unit_lower_tile<T: KernelScalar>(
     l_dense: &[T],
     sw: usize,
     u_tile: &mut [T],

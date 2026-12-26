@@ -4,6 +4,8 @@ mod amg;
 mod ic0;
 mod ilu;
 mod mixed_pcg;
+pub mod nonsym_amg;
+pub mod ras;
 mod spd;
 mod spd_solver;
 
@@ -13,5 +15,7 @@ pub use ilu::{
     Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
 };
 pub use mixed_pcg::{MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, PreparedMixedPcg};
+pub use nonsym_amg::{NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner};
+pub use ras::{RasOptions, RasPreconditioner};
 pub use spd::equilibrate_spd_fp32;
 pub use spd_solver::{SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions};

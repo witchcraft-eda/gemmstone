@@ -13,12 +13,56 @@ use crate::lu::ordering::{
     rcm_order_raw,
 };
 use crate::lu::{Ordering, SymbolicLuOptions};
+use crate::memory::{FrontMemoryTelemetry, MemoryBudget};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemBuffer, MemStack, SolveError, StackReq, StructureError,
 };
+use std::mem::size_of;
 
 /// Maximum panel/supernode width used by frontal `SME2` sparse LU.
 pub(crate) const MAX_SUPERNODE_PANEL: usize = 32;
+
+/// Minimum single-block dimension to construct a task-DAG elimination-tree parallel plan.
+const MIN_LU_ETREE_BLOCK_DIM: usize = 256;
+
+/// Minimum columns per leaf subtree in an LU elimination-tree parallel fork.
+const MIN_LU_ETREE_COLS: usize = 64;
+
+/// Maximum fork depth (`2^6 = 64` leaf subtrees) for parallel multifrontal LU.
+const MAX_LU_ETREE_DEPTH: usize = 6;
+
+/// Static binary fork-join task node over contiguous post-ordered elimination-tree column ranges
+/// inside a single BTF diagonal block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LuEtreeTask {
+    /// Factor columns `start..end` sequentially.
+    Seq { start: usize, end: usize },
+    /// Factor disjoint independent subtrees `[start..mid)` and `[mid..sep)` concurrently via
+    /// `Executor::join` (each restricting pivots to its own interior rows), then factor separator
+    /// columns `sep..end` sequentially.
+    Fork {
+        left: usize,
+        right: usize,
+        start: usize,
+        mid: usize,
+        sep: usize,
+        end: usize,
+    },
+}
+
+/// Precomputed static elimination-tree task-DAG plan for parallel intra-block [`crate::SparseLu`]
+/// factorization and zero-allocation refactorization.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LuEtreeParallelPlan {
+    pub(crate) nodes: Vec<LuEtreeTask>,
+}
+
+impl LuEtreeParallelPlan {
+    #[inline]
+    pub(crate) fn has_parallelism(&self) -> bool {
+        matches!(self.nodes.first(), Some(LuEtreeTask::Fork { .. }))
+    }
+}
 
 fn etree_scratch_req(n: usize) -> StackReq {
     if n <= 2 {
@@ -258,8 +302,285 @@ pub(crate) enum BlockSymbolic<I: SparseIndex> {
         src_indices: Vec<usize>,
         /// Relaxed spans covering the block, empty for scalar Gilbert-Peierls.
         supernodes: Vec<(usize, usize)>,
+        /// Static elimination-tree binary fork-join plan for intra-block multi-core parallelism.
+        etree_plan: LuEtreeParallelPlan,
         est_nnz: usize,
     },
+}
+
+/// Build a static binary elimination-tree task-DAG plan for a finalized `bs × bs` diagonal block.
+fn build_lu_etree_parallel_plan<I: SparseIndex>(
+    bs: usize,
+    col_ptrs: &[usize],
+    local_rows: &[I],
+) -> LuEtreeParallelPlan {
+    const NONE: usize = usize::MAX;
+
+    if bs < MIN_LU_ETREE_BLOCK_DIM {
+        return LuEtreeParallelPlan::default();
+    }
+
+    // Build upper-triangular adjacency of the symmetrized block graph `B + B^T` in final
+    // post-ordered coordinates and compute its elimination tree via Liu's path compression.
+    let mut upper_counts = vec![0usize; bs];
+
+    for j in 0..bs {
+        for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
+            let i = r_i.to_usize();
+
+            if i < j {
+                upper_counts[j] += 1;
+            } else if i > j {
+                upper_counts[i] += 1;
+            }
+        }
+    }
+
+    let mut upper_ptrs = vec![0usize; bs + 1];
+
+    for j in 0..bs {
+        upper_ptrs[j + 1] = upper_ptrs[j] + upper_counts[j];
+    }
+
+    let mut fill = upper_ptrs[..bs].to_vec();
+    let mut upper_rows = vec![0usize; upper_ptrs[bs]];
+
+    for j in 0..bs {
+        for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
+            let i = r_i.to_usize();
+
+            if i < j {
+                upper_rows[fill[j]] = i;
+                fill[j] += 1;
+            } else if i > j {
+                upper_rows[fill[i]] = j;
+                fill[i] += 1;
+            }
+        }
+    }
+
+    let mut parent = vec![NONE; bs];
+    let mut ancestor = vec![NONE; bs];
+
+    for j in 0..bs {
+        for &i in &upper_rows[upper_ptrs[j]..upper_ptrs[j + 1]] {
+            let mut r = i;
+
+            while r != NONE && r < j {
+                let next = ancestor[r];
+                ancestor[r] = j;
+
+                if next == NONE {
+                    parent[r] = j;
+                    break;
+                }
+
+                r = next;
+            }
+        }
+    }
+
+    let mut col_work_prefix = Vec::with_capacity(bs + 1);
+    col_work_prefix.push(0usize);
+
+    for j in 0..bs {
+        let w = (col_ptrs[j + 1] - col_ptrs[j]).saturating_add(1);
+        col_work_prefix.push(col_work_prefix[j].saturating_add(w));
+    }
+
+    let mut nodes = Vec::new();
+    build_lu_etree_node(
+        0,
+        bs,
+        0,
+        &parent,
+        col_ptrs,
+        local_rows,
+        &col_work_prefix,
+        &mut nodes,
+    );
+
+    LuEtreeParallelPlan { nodes }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lu_etree_node<I: SparseIndex>(
+    start: usize,
+    end: usize,
+    depth: usize,
+    parent: &[usize],
+    col_ptrs: &[usize],
+    local_rows: &[I],
+    col_work_prefix: &[usize],
+    nodes: &mut Vec<LuEtreeTask>,
+) -> usize {
+    const NONE: usize = usize::MAX;
+
+    let my_idx = nodes.len();
+    nodes.push(LuEtreeTask::Seq { start, end });
+
+    let len = end - start;
+
+    if depth >= MAX_LU_ETREE_DEPTH || len < 2 * MIN_LU_ETREE_COLS {
+        return my_idx;
+    }
+
+    let min_sep = start + 2 * MIN_LU_ETREE_COLS;
+    let sep_floor = (start + len / 2).max(min_sep);
+
+    // Count intra-range children so we can jump straight to branching separator nodes.
+    let mut child_count = vec![0usize; len];
+
+    for &p in parent.iter().take(end).skip(start) {
+        if p != NONE && p < end {
+            child_count[p - start] += 1;
+        }
+    }
+
+    let mut best_split: Option<(usize, usize)> = None;
+
+    // 1. Check disconnected components first (`sep = end`).
+    if let Some(mid) = find_lu_balanced_cut(start, end, parent, col_work_prefix)
+        && lu_subtrees_structurally_isolated(start, mid, end, col_ptrs, local_rows)
+    {
+        best_split = Some((mid, end));
+    }
+
+    // 2. Walk down from `end - 1` to `sep_floor`, probing every branching node (`child_count >= 2`)
+    //    so we peel the exact minimal top separator (e.g. the 16x16 separator of a 3D grid).
+    if best_split.is_none() {
+        let mut checked = 0usize;
+        let stride = ((end - sep_floor) / 32).max(1);
+
+        for u in (sep_floor..end).rev() {
+            let is_branch = child_count[u - start] >= 2;
+            let is_sample = (end - u).is_multiple_of(stride);
+
+            if !is_branch && !is_sample {
+                continue;
+            }
+
+            checked += 1;
+
+            if let Some(mid) = find_lu_balanced_cut(start, u, parent, col_work_prefix)
+                && lu_subtrees_structurally_isolated(start, mid, u, col_ptrs, local_rows)
+            {
+                best_split = Some((mid, u));
+                break;
+            }
+
+            if checked >= 64 {
+                break;
+            }
+        }
+    }
+
+    let Some((mid, sep)) = best_split else {
+        return my_idx;
+    };
+
+    let left = build_lu_etree_node(
+        start,
+        mid,
+        depth + 1,
+        parent,
+        col_ptrs,
+        local_rows,
+        col_work_prefix,
+        nodes,
+    );
+    let right = build_lu_etree_node(
+        mid,
+        sep,
+        depth + 1,
+        parent,
+        col_ptrs,
+        local_rows,
+        col_work_prefix,
+        nodes,
+    );
+
+    nodes[my_idx] = LuEtreeTask::Fork {
+        left,
+        right,
+        start,
+        mid,
+        sep,
+        end,
+    };
+
+    my_idx
+}
+
+/// Find the most work-balanced cut `mid` in `[start + MIN_LU_ETREE_COLS ..= sep - MIN_LU_ETREE_COLS]`
+/// such that no column in `[start..mid)` has an elimination-tree parent inside `[mid..sep)`.
+fn find_lu_balanced_cut(
+    start: usize,
+    sep: usize,
+    parent: &[usize],
+    col_work_prefix: &[usize],
+) -> Option<usize> {
+    const NONE: usize = usize::MAX;
+
+    let total_work = col_work_prefix[sep] - col_work_prefix[start];
+    let mut running_max = start;
+    let mut best_mid: Option<usize> = None;
+    let mut best_imbalance = usize::MAX;
+
+    for (j, &p) in parent.iter().enumerate().take(sep).skip(start) {
+        let target = if p != NONE && p < sep { p } else { j };
+
+        if target > running_max {
+            running_max = target;
+        }
+
+        let mid = j + 1;
+
+        if mid >= start + MIN_LU_ETREE_COLS && sep - mid >= MIN_LU_ETREE_COLS && running_max < mid {
+            let left_work = col_work_prefix[mid] - col_work_prefix[start];
+            let right_work = total_work.saturating_sub(left_work);
+            let imbalance = left_work.abs_diff(right_work);
+
+            if imbalance < best_imbalance {
+                best_imbalance = imbalance;
+                best_mid = Some(mid);
+            }
+        }
+    }
+
+    best_mid
+}
+
+/// Explicitly verify that unsymmetric block columns in `[start..mid)` and `[mid..sep)` have
+/// zero direct coupling to each other or to earlier rows `< start`.
+fn lu_subtrees_structurally_isolated<I: SparseIndex>(
+    start: usize,
+    mid: usize,
+    sep: usize,
+    col_ptrs: &[usize],
+    local_rows: &[I],
+) -> bool {
+    for c in start..mid {
+        for &r_i in &local_rows[col_ptrs[c]..col_ptrs[c + 1]] {
+            let r = r_i.to_usize();
+
+            if r < start || (r >= mid && r < sep) {
+                return false;
+            }
+        }
+    }
+
+    for c in mid..sep {
+        for &r_i in &local_rows[col_ptrs[c]..col_ptrs[c + 1]] {
+            let r = r_i.to_usize();
+
+            if r < mid {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 impl<I: SparseIndex> BlockSymbolic<I> {
@@ -303,6 +624,7 @@ pub struct SymbolicLu<I: SparseIndex = usize> {
     max_panel_block: usize,
     num_supernodes: usize,
     max_supernode_width: usize,
+    has_etree_parallelism: bool,
     pub(crate) blocks: Arc<[BlockSymbolic<I>]>,
     /// Upper off-diagonal block entries in ordered coordinates (CSC across all `n` ordered columns).
     pub(crate) off_ptrs: Arc<[usize]>,
@@ -596,6 +918,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             max_panel_block: 0,
             num_supernodes: 0,
             max_supernode_width: 0,
+            has_etree_parallelism: false,
             blocks: Vec::new().into(),
             off_ptrs: vec![0].into(),
             off_rows: Vec::new().into(),
@@ -933,6 +1256,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         let mut max_panel_block = 0;
         let mut num_supernodes = 0usize;
         let mut max_supernode_width = 0usize;
+        let mut has_etree_parallelism = false;
 
         for b in 0..num_blocks {
             let start = block_offsets[b];
@@ -1003,6 +1327,8 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 for &(s0, s1) in &supernodes {
                     max_supernode_width = max_supernode_width.max(s1 - s0);
                 }
+                let etree_plan = build_lu_etree_parallel_plan(bs, &col_ptrs, &local_rows);
+                has_etree_parallelism |= etree_plan.has_parallelism();
                 blocks.push(BlockSymbolic::Block {
                     offset: start,
                     size: bs,
@@ -1010,6 +1336,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                     local_rows,
                     src_indices,
                     supernodes,
+                    etree_plan,
                     est_nnz,
                 });
             }
@@ -1035,6 +1362,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             max_panel_block,
             num_supernodes,
             max_supernode_width,
+            has_etree_parallelism,
             blocks: blocks.into(),
             off_ptrs: off_ptrs.into(),
             off_rows: off_rows.into(),
@@ -1172,6 +1500,13 @@ impl<I: SparseIndex> SymbolicLu<I> {
         self.max_supernode_width
     }
 
+    /// Whether at least one diagonal block contains an intra-block elimination-tree task-DAG
+    /// parallel schedule for multi-core factorization and refactorization.
+    #[inline]
+    pub fn has_etree_parallelism(&self) -> bool {
+        self.has_etree_parallelism
+    }
+
     /// Boundaries of the diagonal blocks in permutation order, including the final size.
     #[inline]
     pub fn block_offsets(&self) -> &[usize] {
@@ -1272,7 +1607,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         }
         let per_lane =
             Self::block_factor_scratch_req::<T>(self.max_block_size, self.max_panel_block);
-        if self.blocks.len() <= 1 {
+        if self.blocks.len() <= 1 && !self.has_etree_parallelism {
             per_lane
         } else {
             exec.fission_scratch_req(per_lane)
@@ -1285,7 +1620,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
             return StackReq::EMPTY;
         }
         let per_lane = Self::block_factor_scratch_req::<T>(self.max_block_size, 0);
-        if self.blocks.len() <= 1 {
+        if self.blocks.len() <= 1 && !self.has_etree_parallelism {
             per_lane
         } else {
             exec.fission_scratch_req(per_lane)
@@ -1339,5 +1674,96 @@ impl<I: SparseIndex> SymbolicLu<I> {
             self.n,
             self.solve_scratch_req::<T>(1, exec),
         )
+    }
+
+    /// Estimate persistent factor storage, peak dense front panel size, and single-lane scratch
+    /// memory in bytes for scalar type `T` prior to numeric factorization.
+    pub fn memory_telemetry<T: KernelScalar>(&self) -> FrontMemoryTelemetry {
+        if self.n == 0 {
+            return FrontMemoryTelemetry::default();
+        }
+
+        let t_size = size_of::<T>();
+        let i_size = size_of::<I>();
+        let u_size = size_of::<usize>();
+
+        let mut estimated_factor_bytes = self.off_src_indices.len().saturating_mul(t_size);
+
+        for block in self.blocks.iter() {
+            match block {
+                BlockSymbolic::Singleton { .. } => {
+                    estimated_factor_bytes =
+                        estimated_factor_bytes.saturating_add(t_size.saturating_mul(2));
+                }
+                BlockSymbolic::Block {
+                    size,
+                    est_nnz,
+                    src_indices,
+                    ..
+                } => {
+                    let val_bytes = est_nnz
+                        .saturating_mul(2)
+                        .saturating_add(size.saturating_mul(2))
+                        .saturating_mul(t_size);
+                    let idx_bytes = est_nnz.saturating_mul(2).saturating_mul(i_size);
+                    let ptr_bytes = size
+                        .saturating_mul(4)
+                        .saturating_add(2)
+                        .saturating_mul(u_size);
+                    let tape_bytes = src_indices.len().saturating_mul(size_of::<(u32, u32)>());
+
+                    estimated_factor_bytes = estimated_factor_bytes
+                        .saturating_add(val_bytes)
+                        .saturating_add(idx_bytes)
+                        .saturating_add(ptr_bytes)
+                        .saturating_add(tape_bytes);
+                }
+            }
+        }
+
+        let peak_scratch_bytes = self.factor_scratch_req::<T>(Executor::Seq).size_bytes();
+
+        let (max_front_dim, peak_front_bytes) = if self.max_panel_block > 0 {
+            let pw = self.max_supernode_width.clamp(1, MAX_SUPERNODE_PANEL);
+            (
+                self.max_panel_block,
+                self.max_panel_block
+                    .saturating_mul(pw)
+                    .saturating_mul(t_size),
+            )
+        } else if self.max_block_size > 1 {
+            (
+                self.max_block_size,
+                self.max_block_size.saturating_mul(t_size),
+            )
+        } else {
+            (1, t_size)
+        };
+
+        let estimated_total_bytes = estimated_factor_bytes.saturating_add(peak_scratch_bytes);
+
+        FrontMemoryTelemetry {
+            estimated_factor_bytes,
+            peak_front_bytes,
+            peak_scratch_bytes,
+            estimated_total_bytes,
+            num_supernodes: self.num_supernodes,
+            max_front_dim,
+        }
+    }
+
+    /// Compute [`Self::memory_telemetry`] for scalar type `T` and verify it fits within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if any configured ceiling in `budget` is
+    /// exceeded by the estimated factor, peak front, or total memory footprint.
+    pub fn check_memory_budget<T: KernelScalar>(
+        &self,
+        budget: MemoryBudget,
+    ) -> Result<FrontMemoryTelemetry, SolveError> {
+        let telemetry = self.memory_telemetry::<T>();
+        telemetry.check_budget(budget)?;
+        Ok(telemetry)
     }
 }

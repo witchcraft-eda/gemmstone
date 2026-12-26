@@ -250,6 +250,39 @@ macro_rules! symmetric_workspace {
                 gemmstone_matrix::solve::solve(self, rhs)
             }
 
+            /// Solve `op(A) * X = rhs`, reusing existing factors and allocating only output and
+            /// scratch.
+            ///
+            /// For Hermitian `A = Aᴴ`, `ConjTrans::NoTrans` and `ConjTrans::ConjTrans` solve
+            /// `A X = rhs`, while `ConjTrans::Trans` solves `Aᵀ X = conj(A) X = rhs`.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output matrix fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_trans(
+                &self,
+                mode: ConjTrans,
+                rhs: crate::MatrixView<'_, T>,
+            ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+                gemmstone_matrix::solve::solve_trans(self, mode, rhs)
+            }
+
+            /// Solve the adjoint system `Aᴴ * X = rhs`, allocating output and scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output matrix fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_conj_trans(
+                &self,
+                rhs: crate::MatrixView<'_, T>,
+            ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+                self.solve_trans(ConjTrans::ConjTrans, rhs)
+            }
+
             /// Solve a vector, allocating output and scratch.
             ///
             /// # Errors
@@ -262,6 +295,35 @@ macro_rules! symmetric_workspace {
                 rhs: crate::VectorView<'_, T>,
             ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
                 gemmstone_matrix::solve::solve_vec(self, rhs)
+            }
+
+            /// Solve `op(A) * x = rhs` for a single vector, reusing existing factors.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output vector fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_vec_trans(
+                &self,
+                mode: ConjTrans,
+                rhs: crate::VectorView<'_, T>,
+            ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+                gemmstone_matrix::solve::solve_vec_trans(self, mode, rhs)
+            }
+
+            /// Solve `Aᴴ * x = rhs` for a single vector, allocating output and scratch.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::DimensionMismatch`] if `rhs.len()` does not match
+            /// [`Self::nrows`], [`SolveError::Shape`] if allocating the output vector fails, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_vec_conj_trans(
+                &self,
+                rhs: crate::VectorView<'_, T>,
+            ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+                self.solve_vec_trans(ConjTrans::ConjTrans, rhs)
             }
 
             /// Solve a block with checked scratch.
@@ -281,6 +343,24 @@ macro_rules! symmetric_workspace {
                 self.solve_with_scratch(rhs, ConjTrans::NoTrans, exec, scratch.into())
             }
 
+            /// Solve `op(A) * X = rhs` in place with checked scratch and **zero heap allocations**.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] if `rhs.nrows()` does not match [`Self::nrows`],
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_trans_in_place<'s>(
+                &self,
+                rhs: MatrixViewMut<'_, T>,
+                mode: ConjTrans,
+                exec: Executor<'_>,
+                scratch: impl Into<Scratch<'s>>,
+            ) -> Result<(), SolveError> {
+                self.solve_with_scratch(rhs, mode, exec, scratch.into())
+            }
+
             /// Solve a vector with checked scratch.
             ///
             /// # Errors
@@ -296,6 +376,49 @@ macro_rules! symmetric_workspace {
                 scratch: impl Into<Scratch<'s>>,
             ) -> Result<(), SolveError> {
                 self.solve_vec_with_scratch(rhs, ConjTrans::NoTrans, exec, scratch.into())
+            }
+
+            /// Solve `op(A) * x = rhs` in place for a vector with checked scratch and **zero heap
+            /// allocations**.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] if `rhs.len()` does not match [`Self::nrows`],
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_vec_trans_in_place<'s>(
+                &self,
+                rhs: crate::VectorViewMut<'_, T>,
+                mode: ConjTrans,
+                exec: Executor<'_>,
+                scratch: impl Into<Scratch<'s>>,
+            ) -> Result<(), SolveError> {
+                self.solve_vec_with_scratch(rhs, mode, exec, scratch.into())
+            }
+
+            /// Solve `op(A) * x = rhs` in place on a contiguous slice with checked scratch and
+            /// **zero heap allocations**.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::DimensionMismatch`] if `rhs.len()` does not match [`Self::nrows`],
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if `rhs` or triangular substitution fails numerically.
+            pub fn solve_slice_trans_in_place<'s>(
+                &self,
+                rhs: &mut [T],
+                mode: ConjTrans,
+                exec: Executor<'_>,
+                scratch: impl Into<Scratch<'s>>,
+            ) -> Result<(), SolveError> {
+                self.solve_vec_with_scratch(
+                    crate::VectorViewMut::from_slice(rhs),
+                    mode,
+                    exec,
+                    scratch.into(),
+                )
             }
 
             /// Strictly lower entries of the triangular factor in symbolic order.

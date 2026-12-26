@@ -1001,14 +1001,21 @@ impl<'de, T: serde::Deserialize<'de>, I: SparseIndex + serde::Deserialize<'de>>
             return Err(serde::de::Error::custom(StructureError::IndexOverflow));
         }
         for (&r, &c) in raw.rows.iter().zip(&raw.cols) {
-            let ru = r.to_usize();
+            let ru = r
+                .try_to_usize()
+                .ok_or_else(|| serde::de::Error::custom(StructureError::IndexOverflow))?;
+
             if ru >= raw.nrows {
                 return Err(serde::de::Error::custom(StructureError::IndexOutOfBounds {
                     index: ru,
                     bound: raw.nrows,
                 }));
             }
-            let cu = c.to_usize();
+
+            let cu = c
+                .try_to_usize()
+                .ok_or_else(|| serde::de::Error::custom(StructureError::IndexOverflow))?;
+
             if cu >= raw.ncols {
                 return Err(serde::de::Error::custom(StructureError::IndexOutOfBounds {
                     index: cu,

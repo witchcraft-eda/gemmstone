@@ -393,6 +393,98 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
         self.solve_with_scratch(rhs.into_matrix(), mode, exec, scratch.into())
     }
 
+    /// Solve a block of right-hand sides (`A * X = rhs`), allocating output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve(
+        &self,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        gemmstone_matrix::solve::solve(self, rhs)
+    }
+
+    /// Solve `op(A) * X = rhs` reusing existing static and Schur factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        gemmstone_matrix::solve::solve_trans(self, mode, rhs)
+    }
+
+    /// Solve the adjoint system `Aᴴ * X = rhs` reusing existing static and Schur factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_conj_trans(
+        &self,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        self.solve_trans(ConjTrans::ConjTrans, rhs)
+    }
+
+    /// Solve `A * x = rhs` for a single vector, allocating output and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_vec(
+        &self,
+        rhs: VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        gemmstone_matrix::solve::solve_vec(self, rhs)
+    }
+
+    /// Solve `op(A) * x = rhs` for a single vector reusing existing static and Schur factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_vec_trans(
+        &self,
+        mode: ConjTrans,
+        rhs: VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        gemmstone_matrix::solve::solve_vec_trans(self, mode, rhs)
+    }
+
+    /// Solve the adjoint vector system `Aᴴ * x = rhs` reusing existing static and Schur factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_vec_conj_trans(
+        &self,
+        rhs: VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        self.solve_vec_trans(ConjTrans::ConjTrans, rhs)
+    }
+
     /// Solve `A * x = b` on a contiguous slice with **zero heap allocations**.
     ///
     /// # Errors
@@ -408,12 +500,26 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
         exec: Executor<'_>,
         scratch: impl Into<Scratch<'s>>,
     ) -> Result<(), SolveError> {
-        self.solve_vec_in_place(
-            VectorViewMut::from_slice(rhs),
-            ConjTrans::NoTrans,
-            exec,
-            scratch,
-        )
+        self.solve_slice_trans_in_place(rhs, ConjTrans::NoTrans, exec, scratch)
+    }
+
+    /// Solve `op(A) * x = b` on a contiguous slice with **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors are
+    /// invalid, [`SolveError::InsufficientScratch`] if fixed scratch is smaller than
+    /// [`Self::solve_scratch_req`], [`SolveError::NonFinite`] if `rhs` is non-finite, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
+    pub fn solve_slice_trans_in_place<'s>(
+        &self,
+        rhs: &mut [T],
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_vec_in_place(VectorViewMut::from_slice(rhs), mode, exec, scratch)
     }
 
     /// Solve `A * x = rhs` into `x` using a temporary growable buffer.
@@ -426,6 +532,41 @@ impl<T: KernelScalar, I: SparseIndex> StagedSparseLu<T, I> {
     /// numeric overflow.
     pub fn solve_into(&self, rhs: &[T], x: &mut [T]) -> Result<(), SolveError> {
         gemmstone_core::SolveWorkspace::growable(Executor::Seq).solve_into(self, rhs, x)
+    }
+
+    /// Solve `op(A) * x = rhs` into `x` using a temporary growable buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` length does not match
+    /// `self.nrows()`, [`SolveError::InvalidFactorization`] if internal factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_trans_into(
+        &self,
+        mode: ConjTrans,
+        rhs: &[T],
+        x: &mut [T],
+    ) -> Result<(), SolveError> {
+        let n = self.nrows();
+
+        if rhs.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+
+        if x.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (x.len(), 1),
+            });
+        }
+
+        x.copy_from_slice(rhs);
+        let mut buf = MemBuffer::new(self.solve_scratch_req(Executor::Seq));
+        self.solve_slice_trans_in_place(x, mode, Executor::Seq, &mut buf)
     }
 }
 

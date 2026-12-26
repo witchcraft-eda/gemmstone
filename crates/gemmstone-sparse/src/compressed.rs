@@ -237,12 +237,14 @@ impl<I: SparseIndex> CompressedPattern<I> {
     ///
     /// # Errors
     ///
-    /// Returns [`StructureError::IndexOverflow`] if dimensions exceed `I::MAX_USIZE` or
-    /// `major_dim + 1` overflows `usize`, [`StructureError::InvalidPointerLength`] if
-    /// `ptrs.len() != major_dim + 1`, [`StructureError::FirstPointerNotZero`] if `ptrs[0] != 0`,
-    /// [`StructureError::NonMonotonicPointers`] if `ptrs` decreases,
+    /// Returns [`StructureError::IndexOverflow`] if dimensions exceed `I::MAX_USIZE`,
+    /// `major_dim + 1` overflows `usize`, or any pointer/minor index is negative (for signed
+    /// [`SparseIndex`] such as `i64`) or exceeds `usize::MAX`;
+    /// [`StructureError::InvalidPointerLength`] if `ptrs.len() != major_dim + 1`;
+    /// [`StructureError::FirstPointerNotZero`] if `ptrs[0] != 0`;
+    /// [`StructureError::NonMonotonicPointers`] if `ptrs` decreases;
     /// [`StructureError::PointerIndexMismatch`] if pointers exceed or disagree with
-    /// `indices.len()`, [`StructureError::IndexOutOfBounds`] if a minor index is `>= minor_dim`,
+    /// `indices.len()`; [`StructureError::IndexOutOfBounds`] if a minor index is `>= minor_dim`;
     /// or [`StructureError::DuplicateIndex`] / [`StructureError::UnsortedIndices`] if indices in a
     /// lane are not strictly ascending.
     pub fn new(
@@ -259,6 +261,7 @@ impl<I: SparseIndex> CompressedPattern<I> {
         {
             return Err(StructureError::IndexOverflow);
         }
+
         let (major_dim, minor_dim) = match major {
             Major::Col => (ncols, nrows),
             Major::Row => (nrows, ncols),
@@ -266,21 +269,30 @@ impl<I: SparseIndex> CompressedPattern<I> {
         let expected_ptrs = major_dim
             .checked_add(1)
             .ok_or(StructureError::IndexOverflow)?;
+
         if ptrs.len() != expected_ptrs {
             return Err(StructureError::InvalidPointerLength {
                 expected: expected_ptrs,
                 actual: ptrs.len(),
             });
         }
-        if ptrs[0].to_usize() != 0 {
-            return Err(StructureError::FirstPointerNotZero {
-                actual: ptrs[0].to_usize(),
-            });
+
+        let first_ptr = ptrs[0]
+            .try_to_usize()
+            .ok_or(StructureError::IndexOverflow)?;
+
+        if first_ptr != 0 {
+            return Err(StructureError::FirstPointerNotZero { actual: first_ptr });
         }
 
         for lane in 0..major_dim {
-            let start = ptrs[lane].to_usize();
-            let end = ptrs[lane + 1].to_usize();
+            let start = ptrs[lane]
+                .try_to_usize()
+                .ok_or(StructureError::IndexOverflow)?;
+            let end = ptrs[lane + 1]
+                .try_to_usize()
+                .ok_or(StructureError::IndexOverflow)?;
+
             if end < start {
                 return Err(StructureError::NonMonotonicPointers {
                     lane,
@@ -288,21 +300,26 @@ impl<I: SparseIndex> CompressedPattern<I> {
                     next: end,
                 });
             }
+
             if end > indices.len() {
                 return Err(StructureError::PointerIndexMismatch {
                     ptr_nnz: end,
                     indices_len: indices.len(),
                 });
             }
+
             let mut prev: Option<usize> = None;
+
             for &idx in &indices[start..end] {
-                let minor = idx.to_usize();
+                let minor = idx.try_to_usize().ok_or(StructureError::IndexOverflow)?;
+
                 if minor >= minor_dim {
                     return Err(StructureError::IndexOutOfBounds {
                         index: minor,
                         bound: minor_dim,
                     });
                 }
+
                 if let Some(p) = prev {
                     match minor.cmp(&p) {
                         std::cmp::Ordering::Equal => {
@@ -314,11 +331,15 @@ impl<I: SparseIndex> CompressedPattern<I> {
                         std::cmp::Ordering::Greater => {}
                     }
                 }
+
                 prev = Some(minor);
             }
         }
 
-        let ptr_nnz = ptrs[major_dim].to_usize();
+        let ptr_nnz = ptrs[major_dim]
+            .try_to_usize()
+            .ok_or(StructureError::IndexOverflow)?;
+
         if ptr_nnz != indices.len() {
             return Err(StructureError::PointerIndexMismatch {
                 ptr_nnz,
@@ -327,6 +348,7 @@ impl<I: SparseIndex> CompressedPattern<I> {
         }
 
         let pattern_hash = compute_pattern_hash(&ptrs, &indices);
+
         Ok(Self {
             major,
             nrows,

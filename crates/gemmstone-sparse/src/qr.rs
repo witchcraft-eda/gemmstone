@@ -5,6 +5,7 @@
 //! multi-RHS solves, and rank-deficiency detection.
 
 use crate::lu::ordering::colamd_order_raw;
+use crate::memory::{FrontMemoryTelemetry, MemoryBudget};
 use crate::{CompressedMat, CompressedPattern, CompressedView, Major, SolveError, SparseIndex};
 use gemmstone_core::{
     Arithmetic, Elementary, Executor, Float, KernelScalar, MatrixView, MatrixViewMut, MemBuffer,
@@ -12,8 +13,45 @@ use gemmstone_core::{
 };
 use gemmstone_kernels::{Accum, Conj, gemm_conj, gemm_scratch_req, panel::axpy_contiguous};
 use gemmstone_matrix::Mat;
+use std::mem::size_of;
 
 const NONE: usize = usize::MAX;
+
+/// Minimum pivot columns per leaf front-subtree to fork a parallel QR task.
+const MIN_QR_PARALLEL_COLS: usize = 32;
+
+/// Maximum binary fork depth (`2^6 = 64` leaf subtrees) for parallel multifrontal QR.
+const MAX_QR_PARALLEL_DEPTH: usize = 6;
+
+/// Static binary fork-join task node over contiguous post-ordered supernodal QR front ranges.
+#[derive(Clone, Copy, Debug)]
+enum QrFrontTask {
+    /// Factor fronts `f_start..f_end` sequentially.
+    Seq { f_start: usize, f_end: usize },
+    /// Factor disjoint front subtrees `[f_start..f_mid)` and `[f_mid..f_sep)` concurrently via
+    /// `Executor::join`, then factor separator fronts `f_sep..f_end`.
+    Fork {
+        left: usize,
+        right: usize,
+        f_start: usize,
+        f_mid: usize,
+        f_sep: usize,
+        f_end: usize,
+    },
+}
+
+/// Precomputed static fork-join schedule for parallel elimination-tree [`SparseQr`] factorization.
+#[derive(Clone, Debug, Default)]
+struct QrFrontParallelPlan {
+    nodes: Vec<QrFrontTask>,
+}
+
+impl QrFrontParallelPlan {
+    #[inline]
+    fn has_parallelism(&self) -> bool {
+        matches!(self.nodes.first(), Some(QrFrontTask::Fork { .. }))
+    }
+}
 
 /// Maximum pivot columns amalgamated into a single column front.
 const MAX_FRONT_PIVOTS: usize = 64;
@@ -148,6 +186,226 @@ pub struct SymbolicSparseQr {
     in_local_cols: Vec<usize>,
     /// Direct offset into `CompressedView::values()` for each entry.
     in_src_offsets: Vec<usize>,
+    /// Static fork-join schedule over disjoint column-elimination-tree front subtrees.
+    front_plan: QrFrontParallelPlan,
+}
+
+/// Build a static binary fork-join schedule over disjoint supernodal QR front subtrees.
+fn build_qr_front_parallel_plan(
+    ncols: usize,
+    fronts: &[FrontPlan],
+    front_children: &[usize],
+) -> QrFrontParallelPlan {
+    let num_fronts = fronts.len();
+
+    if num_fronts < 2 || ncols < 2 * MIN_QR_PARALLEL_COLS {
+        return QrFrontParallelPlan::default();
+    }
+
+    let mut col_prefix = Vec::with_capacity(num_fronts + 1);
+
+    for f in fronts {
+        col_prefix.push(f.col_start);
+    }
+
+    col_prefix.push(ncols);
+
+    let mut work_prefix = Vec::with_capacity(num_fronts + 1);
+    work_prefix.push(0usize);
+
+    for (idx, plan) in fronts.iter().enumerate() {
+        let w = plan
+            .max_rows
+            .saturating_mul(plan.width)
+            .saturating_mul(plan.pivot_cols.max(1))
+            .max(1);
+        work_prefix.push(work_prefix[idx].saturating_add(w));
+    }
+
+    let mut nodes = Vec::new();
+    build_qr_front_node(
+        0,
+        num_fronts,
+        0,
+        fronts,
+        front_children,
+        &col_prefix,
+        &work_prefix,
+        &mut nodes,
+    );
+
+    QrFrontParallelPlan { nodes }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_qr_front_node(
+    f_start: usize,
+    f_end: usize,
+    depth: usize,
+    fronts: &[FrontPlan],
+    front_children: &[usize],
+    col_prefix: &[usize],
+    work_prefix: &[usize],
+    nodes: &mut Vec<QrFrontTask>,
+) -> usize {
+    let my_idx = nodes.len();
+    nodes.push(QrFrontTask::Seq { f_start, f_end });
+
+    let col_start = col_prefix[f_start];
+    let col_end = col_prefix[f_end];
+    let col_len = col_end - col_start;
+
+    if depth >= MAX_QR_PARALLEL_DEPTH || col_len < 2 * MIN_QR_PARALLEL_COLS || f_end - f_start < 2 {
+        return my_idx;
+    }
+
+    let min_cols = (col_len / 2).max(2 * MIN_QR_PARALLEL_COLS);
+    let f_sep_floor = (f_start..=f_end)
+        .find(|&f| col_prefix[f] - col_start >= min_cols)
+        .unwrap_or(f_end);
+
+    let mut best_split: Option<(usize, usize)> = None;
+
+    if let Some(f_mid) = find_balanced_qr_front_cut(f_start, f_end, fronts, col_prefix, work_prefix)
+        && qr_front_subtrees_closed(f_start, f_mid, f_end, fronts, front_children)
+    {
+        best_split = Some((f_mid, f_end));
+    }
+
+    if best_split.is_none() {
+        let mut checked = 0usize;
+        let stride = ((f_end - f_sep_floor) / 32).max(1);
+
+        for f_sep in (f_sep_floor..f_end).rev() {
+            let plan = &fronts[f_sep];
+            let is_branch = plan.child_end.saturating_sub(plan.child_ptr) >= 2;
+            let is_sample = (f_end - f_sep).is_multiple_of(stride);
+
+            if !is_branch && !is_sample {
+                continue;
+            }
+
+            checked += 1;
+
+            if let Some(f_mid) =
+                find_balanced_qr_front_cut(f_start, f_sep, fronts, col_prefix, work_prefix)
+                && qr_front_subtrees_closed(f_start, f_mid, f_sep, fronts, front_children)
+            {
+                best_split = Some((f_mid, f_sep));
+                break;
+            }
+
+            if checked >= 64 {
+                break;
+            }
+        }
+    }
+
+    let Some((f_mid, f_sep)) = best_split else {
+        return my_idx;
+    };
+
+    let left = build_qr_front_node(
+        f_start,
+        f_mid,
+        depth + 1,
+        fronts,
+        front_children,
+        col_prefix,
+        work_prefix,
+        nodes,
+    );
+    let right = build_qr_front_node(
+        f_mid,
+        f_sep,
+        depth + 1,
+        fronts,
+        front_children,
+        col_prefix,
+        work_prefix,
+        nodes,
+    );
+
+    nodes[my_idx] = QrFrontTask::Fork {
+        left,
+        right,
+        f_start,
+        f_mid,
+        f_sep,
+        f_end,
+    };
+
+    my_idx
+}
+
+fn find_balanced_qr_front_cut(
+    f_start: usize,
+    f_sep: usize,
+    fronts: &[FrontPlan],
+    col_prefix: &[usize],
+    work_prefix: &[usize],
+) -> Option<usize> {
+    let c_start = col_prefix[f_start];
+    let c_sep = col_prefix[f_sep];
+    let total_work = work_prefix[f_sep] - work_prefix[f_start];
+
+    let mut running_max = f_start;
+    let mut best_mid: Option<usize> = None;
+    let mut best_imbalance = usize::MAX;
+
+    for (f, plan) in fronts.iter().enumerate().take(f_sep).skip(f_start) {
+        let p = plan.parent_front;
+        let target = if p != NONE && p < f_sep { p } else { f };
+
+        if target > running_max {
+            running_max = target;
+        }
+
+        let f_mid = f + 1;
+
+        if f_mid < f_sep
+            && col_prefix[f_mid] - c_start >= MIN_QR_PARALLEL_COLS
+            && c_sep - col_prefix[f_mid] >= MIN_QR_PARALLEL_COLS
+            && running_max < f_mid
+        {
+            let left_work = work_prefix[f_mid] - work_prefix[f_start];
+            let right_work = total_work.saturating_sub(left_work);
+            let imbalance = left_work.abs_diff(right_work);
+
+            if imbalance < best_imbalance {
+                best_imbalance = imbalance;
+                best_mid = Some(f_mid);
+            }
+        }
+    }
+
+    best_mid
+}
+
+fn qr_front_subtrees_closed(
+    f_start: usize,
+    f_mid: usize,
+    f_sep: usize,
+    fronts: &[FrontPlan],
+    front_children: &[usize],
+) -> bool {
+    for (f, p) in fronts.iter().enumerate().take(f_mid).skip(f_start) {
+        for &child in &front_children[p.child_ptr..p.child_end] {
+            if child < f_start || child >= f {
+                return false;
+            }
+        }
+    }
+
+    for (f, p) in fronts.iter().enumerate().take(f_sep).skip(f_mid) {
+        for &child in &front_children[p.child_ptr..p.child_end] {
+            if child < f_mid || child >= f {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Decompose the unpermutation `out[orig] = y[inv_col_perm[orig]]` into `< n` in-place swaps.
@@ -255,6 +513,7 @@ impl SymbolicSparseQr {
                 in_cols: Vec::new(),
                 in_local_cols: Vec::new(),
                 in_src_offsets: Vec::new(),
+                front_plan: QrFrontParallelPlan::default(),
             });
         }
 
@@ -304,6 +563,7 @@ impl SymbolicSparseQr {
                 in_cols: Vec::new(),
                 in_local_cols: Vec::new(),
                 in_src_offsets: Vec::new(),
+                front_plan: QrFrontParallelPlan::default(),
             });
         }
 
@@ -724,6 +984,8 @@ impl SymbolicSparseQr {
             }
         }
 
+        let front_plan = build_qr_front_parallel_plan(n, &fronts, &front_children);
+
         Ok(Self {
             rows: m,
             cols: n,
@@ -743,6 +1005,7 @@ impl SymbolicSparseQr {
             in_cols,
             in_local_cols,
             in_src_offsets,
+            front_plan,
         })
     }
 
@@ -792,6 +1055,131 @@ impl SymbolicSparseQr {
     #[inline]
     pub fn etree(&self) -> &[usize] {
         &self.etree
+    }
+
+    /// Whether the column elimination tree exposes independent front subtrees for multi-core
+    /// factorization via [`SparseQr::factor_with_executor`].
+    #[inline]
+    pub fn has_parallel_fronts(&self) -> bool {
+        self.front_plan.has_parallelism()
+    }
+
+    /// Estimate persistent factor storage (`R` + frontal Householder reflectors), peak dense
+    /// frontal matrix size, and single-lane transient scratch memory in bytes for scalar type `T`.
+    pub fn memory_telemetry<T: KernelScalar>(&self) -> FrontMemoryTelemetry {
+        if self.cols == 0 || self.fronts.is_empty() {
+            return FrontMemoryTelemetry::default();
+        }
+
+        let t_size = size_of::<T>();
+        let r_size = size_of::<T::Real>();
+        let u_size = size_of::<usize>();
+
+        let mut total_r_nnz = 0usize;
+        let mut total_v_elems = 0usize;
+        let mut total_tau = 0usize;
+        let mut total_contrib_elems = 0usize;
+        let mut max_front_elems = 0usize;
+        let mut max_front_dim = 0usize;
+        let mut max_front_rows = 0usize;
+        let mut max_front_width = 0usize;
+
+        for plan in &self.fronts {
+            let m_c = plan.max_rows;
+            let width_c = plan.width;
+            let w_c = plan.pivot_cols;
+            let t_c = width_c.saturating_sub(w_c);
+
+            let front_elems = m_c.saturating_mul(width_c);
+
+            if front_elems > max_front_elems {
+                max_front_elems = front_elems;
+            }
+
+            let fdim = m_c.max(width_c);
+
+            if fdim > max_front_dim {
+                max_front_dim = fdim;
+            }
+
+            if m_c > max_front_rows {
+                max_front_rows = m_c;
+            }
+
+            if width_c > max_front_width {
+                max_front_width = width_c;
+            }
+
+            let piv_rows = w_c.min(m_c);
+            let r_front = piv_rows
+                .saturating_mul(t_c)
+                .saturating_add(piv_rows.saturating_mul(piv_rows.saturating_add(1)) / 2);
+            total_r_nnz = total_r_nnz.saturating_add(r_front);
+
+            let k_max = m_c.min(width_c);
+            let v_front = k_max.saturating_mul(
+                m_c.saturating_mul(2)
+                    .saturating_sub(k_max)
+                    .saturating_sub(1),
+            ) / 2;
+            total_v_elems = total_v_elems.saturating_add(v_front);
+            total_tau = total_tau.saturating_add(k_max);
+
+            if plan.parent_front != NONE && t_c > 0 {
+                let c_rows = m_c.saturating_sub(piv_rows).min(t_c);
+                total_contrib_elems =
+                    total_contrib_elems.saturating_add(c_rows.saturating_mul(t_c));
+            }
+        }
+
+        let estimated_factor_bytes = total_r_nnz
+            .saturating_add(total_v_elems)
+            .saturating_add(total_tau)
+            .saturating_mul(t_size)
+            .saturating_add(
+                total_r_nnz
+                    .saturating_add(self.cols)
+                    .saturating_add(1)
+                    .saturating_mul(u_size),
+            );
+
+        let peak_front_bytes = max_front_elems.saturating_mul(t_size);
+
+        let kb = QR_FRONT_BLOCK.min(max_front_width);
+        let wy_elems = max_front_rows
+            .saturating_mul(kb)
+            .saturating_add(kb.saturating_mul(kb))
+            .saturating_add(kb.saturating_mul(max_front_width).saturating_mul(2));
+        let peak_scratch_bytes = peak_front_bytes
+            .saturating_add(total_contrib_elems.saturating_mul(t_size))
+            .saturating_add(wy_elems.saturating_mul(t_size))
+            .saturating_add(self.cols.saturating_mul(2).saturating_mul(r_size));
+
+        let estimated_total_bytes = estimated_factor_bytes.saturating_add(peak_scratch_bytes);
+
+        FrontMemoryTelemetry {
+            estimated_factor_bytes,
+            peak_front_bytes,
+            peak_scratch_bytes,
+            estimated_total_bytes,
+            num_supernodes: self.fronts.len(),
+            max_front_dim,
+        }
+    }
+
+    /// Compute [`Self::memory_telemetry`] for scalar type `T` and verify it fits within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if any configured ceiling in `budget` is
+    /// exceeded by the estimated factor, peak front, or total memory footprint.
+    pub fn check_memory_budget<T: KernelScalar>(
+        &self,
+        budget: MemoryBudget,
+    ) -> Result<FrontMemoryTelemetry, SolveError> {
+        let telemetry = self.memory_telemetry::<T>();
+        telemetry.check_budget(budget)?;
+        Ok(telemetry)
     }
 }
 
@@ -1424,11 +1812,34 @@ impl<T: KernelScalar> SparseQrWorkspace<T> {
         symbolic: &SymbolicSparseQr,
         options: SparseQrOptions,
     ) -> Result<&SparseQr<T>, SolveError> {
+        self.factor_with_symbolic_executor(a, symbolic, options, Executor::Seq)
+    }
+
+    /// Factor `a` against a precomputed [`SymbolicSparseQr`] using explicit [`SparseQrOptions`]
+    /// and a parallel [`Executor`], executing disjoint column-elimination-tree front subtrees
+    /// concurrently via `Executor::join` when `exec.lanes() > 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `options.rank_tolerance` is negative or non-finite, [`SolveError::DimensionMismatch`] or
+    /// [`SolveError::SymbolicMismatch`] if `a` does not match `symbolic`,
+    /// [`SolveError::NonFinite`] if `a` contains a non-finite entry, [`SolveError::OutOfRange`]
+    /// on numerical overflow, or [`SolveError::Numeric`] wrapping [`NumericError::RankDeficient`]
+    /// if `a` lacks full column rank and `!options.allow_rank_deficient`.
+    pub fn factor_with_symbolic_executor<I: SparseIndex>(
+        &mut self,
+        a: CompressedView<'_, T, I>,
+        symbolic: &SymbolicSparseQr,
+        options: SparseQrOptions,
+        exec: Executor<'_>,
+    ) -> Result<&SparseQr<T>, SolveError> {
         self.valid = false;
         factor_qr_into(
             a,
             symbolic,
             options,
+            exec,
             &mut self.factor,
             &mut self.front_buf,
             &mut self.contrib_pool,
@@ -1444,6 +1855,21 @@ impl<T: KernelScalar> SparseQrWorkspace<T> {
         )?;
         self.valid = true;
         Ok(&self.factor)
+    }
+
+    /// Analyze and factor `a` into this workspace in one call using `exec` for parallel
+    /// elimination-tree front execution.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the same errors as [`Self::factor_with_symbolic_executor`].
+    pub fn factor_with_executor<I: SparseIndex>(
+        &mut self,
+        a: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+    ) -> Result<&SparseQr<T>, SolveError> {
+        let sym = SymbolicSparseQr::from_matrix(a)?;
+        self.factor_with_symbolic_executor(a, &sym, SparseQrOptions::default(), exec)
     }
 
     /// Analyze and factor `a` into this workspace in one call.
@@ -1496,11 +1922,371 @@ impl<T: KernelScalar> SparseQrWorkspace<T> {
     }
 }
 
+/// Local outputs produced by a closed front subtree `[f_start..f_end)` during parallel QR.
+struct QrSubtreeOut<T: KernelScalar> {
+    r_row_lens: Vec<usize>,
+    r_cols: Vec<usize>,
+    r_vals: Vec<T>,
+    v_data: Vec<T>,
+    tau: Vec<T>,
+    front_metas: Vec<FrontFactorMeta>,
+    contrib_pool: Vec<T>,
+    child_contrib_offset: Vec<usize>,
+    child_contrib_rows: Vec<usize>,
+    rank: usize,
+}
+
+impl<T: KernelScalar> QrSubtreeOut<T> {
+    fn new(num_fronts: usize, num_cols: usize) -> Self {
+        Self {
+            r_row_lens: Vec::with_capacity(num_cols),
+            r_cols: Vec::new(),
+            r_vals: Vec::new(),
+            v_data: Vec::new(),
+            tau: Vec::new(),
+            front_metas: Vec::with_capacity(num_fronts),
+            contrib_pool: Vec::new(),
+            child_contrib_offset: Vec::with_capacity(num_fronts),
+            child_contrib_rows: Vec::with_capacity(num_fronts),
+            rank: 0,
+        }
+    }
+
+    fn merge(&mut self, right: Self) {
+        let v_shift = self.v_data.len();
+        let tau_shift = self.tau.len();
+        let c_shift = self.contrib_pool.len();
+
+        self.r_row_lens.extend_from_slice(&right.r_row_lens);
+        self.r_cols.extend_from_slice(&right.r_cols);
+        self.r_vals.extend_from_slice(&right.r_vals);
+        self.v_data.extend_from_slice(&right.v_data);
+        self.tau.extend_from_slice(&right.tau);
+        self.contrib_pool.extend_from_slice(&right.contrib_pool);
+        self.child_contrib_rows
+            .extend_from_slice(&right.child_contrib_rows);
+
+        for off in right.child_contrib_offset {
+            self.child_contrib_offset.push(off + c_shift);
+        }
+
+        for mut meta in right.front_metas {
+            meta.v_start += v_shift;
+            meta.tau_start += tau_shift;
+            self.front_metas.push(meta);
+        }
+
+        self.rank += right.rank;
+    }
+}
+
+/// Factor fronts `f_begin..f_end` sequentially into `sub` (whose base front is `base_front` and
+/// whose base ordered column is `base_col`).
+#[allow(clippy::too_many_arguments)]
+fn factor_qr_fronts_into<T: KernelScalar>(
+    vals: &[T],
+    symbolic: &SymbolicSparseQr,
+    col_tols: &[T::Real],
+    base_front: usize,
+    base_col: usize,
+    f_begin: usize,
+    f_end: usize,
+    pivot_rows: &mut [usize],
+    sub: &mut QrSubtreeOut<T>,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let mut front_buf: Vec<T> = Vec::new();
+    let mut wy_t: Vec<T> = Vec::new();
+    let mut wy_y: Vec<T> = Vec::new();
+    let mut wy_w: Vec<T> = Vec::new();
+    let mut wy_w2: Vec<T> = Vec::new();
+    let mut gemm_scratch = MemBuffer::new(StackReq::EMPTY);
+
+    for f in f_begin..f_end {
+        exec.check_cancelled()?;
+        let plan = &symbolic.fronts[f];
+        let w_c = plan.pivot_cols;
+        let width_c = plan.width;
+        let t_c = width_c - w_c;
+        let n_orig = plan.orig_row_end - plan.orig_row_start;
+
+        let mut m_c = n_orig;
+
+        for &child in &symbolic.front_children[plan.child_ptr..plan.child_end] {
+            m_c += sub.child_contrib_rows[child - base_front];
+        }
+
+        let v_start = sub.v_data.len();
+        let tau_start = sub.tau.len();
+        let local_col_start = plan.col_start - base_col;
+
+        if m_c == 0 {
+            pivot_rows[local_col_start..local_col_start + w_c].fill(NONE);
+            sub.r_row_lens.resize(sub.r_row_lens.len() + w_c, 0);
+            sub.child_contrib_offset.push(0);
+            sub.child_contrib_rows.push(0);
+            sub.front_metas.push(FrontFactorMeta {
+                col_start: plan.col_start,
+                pivot_cols: w_c,
+                m_c: 0,
+                r_piv_end: 0,
+                num_reflectors: 0,
+                contrib_rows: 0,
+                orig_row_start: plan.orig_row_start,
+                orig_row_end: plan.orig_row_end,
+                child_ptr: plan.child_ptr,
+                child_end: plan.child_end,
+                v_start,
+                tau_start,
+            });
+            continue;
+        }
+
+        front_buf.clear();
+        front_buf.resize(m_c * width_c, T::ZERO);
+
+        for (local_r, row_idx) in (plan.orig_row_start..plan.orig_row_end).enumerate() {
+            let start = symbolic.in_ptrs[row_idx];
+            let end = symbolic.in_ptrs[row_idx + 1];
+
+            for p in start..end {
+                let v = vals[symbolic.in_src_offsets[p]];
+
+                if v != T::ZERO {
+                    let lc = symbolic.in_local_cols[p];
+                    front_buf[lc * m_c + local_r] = v;
+                }
+            }
+        }
+
+        let mut row_off = n_orig;
+
+        for &child in &symbolic.front_children[plan.child_ptr..plan.child_end] {
+            let cr = sub.child_contrib_rows[child - base_front];
+
+            if cr == 0 {
+                continue;
+            }
+
+            let c_plan = &symbolic.fronts[child];
+            let c_tc = c_plan.width - c_plan.pivot_cols;
+            let c_off = sub.child_contrib_offset[child - base_front];
+            let map_ptr = c_plan.parent_col_map_ptr;
+
+            for k in 0..c_tc {
+                let dst_col = symbolic.child_to_parent_col[map_ptr + k];
+                let src = &sub.contrib_pool[c_off + k * cr..c_off + (k + 1) * cr];
+                front_buf[dst_col * m_c + row_off..dst_col * m_c + row_off + cr]
+                    .copy_from_slice(src);
+            }
+
+            row_off += cr;
+        }
+
+        let mut r_cur = 0usize;
+        factor_front_columns(
+            &mut front_buf,
+            m_c,
+            width_c,
+            0,
+            w_c,
+            &mut r_cur,
+            Some(&col_tols[plan.col_start..plan.col_start + w_c]),
+            Some(&mut pivot_rows[local_col_start..local_col_start + w_c]),
+            &mut sub.v_data,
+            &mut sub.tau,
+            &mut wy_t,
+            &mut wy_y,
+            &mut wy_w,
+            &mut wy_w2,
+            &mut gemm_scratch,
+        )?;
+
+        let r_piv_end = r_cur;
+        let f_cols = &symbolic.front_cols[plan.col_ptr..plan.col_ptr + width_c];
+
+        for k in 0..w_c {
+            let pr = pivot_rows[local_col_start + k];
+            let before = sub.r_vals.len();
+
+            if pr != NONE {
+                sub.rank += 1;
+                let diag_val = front_buf[k * m_c + pr];
+                sub.r_cols.push(f_cols[k]);
+                sub.r_vals.push(diag_val);
+
+                for c in (k + 1)..width_c {
+                    let v = front_buf[c * m_c + pr];
+
+                    if v != T::ZERO {
+                        sub.r_cols.push(f_cols[c]);
+                        sub.r_vals.push(v);
+                    }
+                }
+            }
+
+            sub.r_row_lens.push(sub.r_vals.len() - before);
+        }
+
+        let rem = m_c - r_piv_end;
+        let contrib_rows = if plan.parent_front != NONE && t_c > 0 && rem > 0 {
+            if rem > t_c {
+                factor_front_columns(
+                    &mut front_buf,
+                    m_c,
+                    width_c,
+                    w_c,
+                    width_c,
+                    &mut r_cur,
+                    None,
+                    None,
+                    &mut sub.v_data,
+                    &mut sub.tau,
+                    &mut wy_t,
+                    &mut wy_y,
+                    &mut wy_w,
+                    &mut wy_w2,
+                    &mut gemm_scratch,
+                )?;
+                r_cur - r_piv_end
+            } else {
+                rem
+            }
+        } else {
+            0
+        };
+
+        let num_reflectors = r_cur;
+
+        if contrib_rows > 0 {
+            let off = sub.contrib_pool.len();
+
+            for k in 0..t_c {
+                let col_idx = w_c + k;
+                let slice =
+                    &front_buf[col_idx * m_c + r_piv_end..col_idx * m_c + r_piv_end + contrib_rows];
+                sub.contrib_pool.extend_from_slice(slice);
+            }
+
+            sub.child_contrib_offset.push(off);
+            sub.child_contrib_rows.push(contrib_rows);
+        } else {
+            sub.child_contrib_offset.push(0);
+            sub.child_contrib_rows.push(0);
+        }
+
+        sub.front_metas.push(FrontFactorMeta {
+            col_start: plan.col_start,
+            pivot_cols: w_c,
+            m_c,
+            r_piv_end,
+            num_reflectors,
+            contrib_rows,
+            orig_row_start: plan.orig_row_start,
+            orig_row_end: plan.orig_row_end,
+            child_ptr: plan.child_ptr,
+            child_end: plan.child_end,
+            v_start,
+            tau_start,
+        });
+    }
+
+    Ok(())
+}
+
+fn factor_qr_parallel_node<T: KernelScalar>(
+    node_idx: usize,
+    vals: &[T],
+    symbolic: &SymbolicSparseQr,
+    col_tols: &[T::Real],
+    pivot_rows: &mut [usize],
+    exec: Executor<'_>,
+) -> Result<QrSubtreeOut<T>, SolveError> {
+    let front_col_start = |f: usize| {
+        if f < symbolic.fronts.len() {
+            symbolic.fronts[f].col_start
+        } else {
+            symbolic.cols
+        }
+    };
+
+    match symbolic.front_plan.nodes[node_idx] {
+        QrFrontTask::Seq { f_start, f_end } => {
+            let base_col = front_col_start(f_start);
+            let end_col = front_col_start(f_end);
+            let mut sub = QrSubtreeOut::new(f_end - f_start, end_col - base_col);
+            factor_qr_fronts_into(
+                vals, symbolic, col_tols, f_start, base_col, f_start, f_end, pivot_rows, &mut sub,
+                exec,
+            )?;
+            Ok(sub)
+        }
+        QrFrontTask::Fork {
+            left,
+            right,
+            f_start,
+            f_mid,
+            f_sep,
+            f_end,
+        } => {
+            let base_col = front_col_start(f_start);
+            let end_col = front_col_start(f_end);
+
+            if exec.lanes() <= 1 {
+                let mut sub = QrSubtreeOut::new(f_end - f_start, end_col - base_col);
+                factor_qr_fronts_into(
+                    vals, symbolic, col_tols, f_start, base_col, f_start, f_end, pivot_rows,
+                    &mut sub, exec,
+                )?;
+                return Ok(sub);
+            }
+
+            let mid_col = front_col_start(f_mid);
+            let sep_col = front_col_start(f_sep);
+            let left_cols = mid_col - base_col;
+            let right_cols = sep_col - mid_col;
+
+            let (mut merged, right_sub) = {
+                let (piv_l, rem) = pivot_rows.split_at_mut(left_cols);
+                let (piv_r, _) = rem.split_at_mut(right_cols);
+
+                let (res_l, res_r) = exec.join(
+                    MemStack::new(&mut []),
+                    |el, _| factor_qr_parallel_node(left, vals, symbolic, col_tols, piv_l, el),
+                    |er, _| factor_qr_parallel_node(right, vals, symbolic, col_tols, piv_r, er),
+                );
+
+                (res_l?, res_r?)
+            };
+
+            merged.merge(right_sub);
+
+            if f_sep < f_end {
+                factor_qr_fronts_into(
+                    vals,
+                    symbolic,
+                    col_tols,
+                    f_start,
+                    base_col,
+                    f_sep,
+                    f_end,
+                    pivot_rows,
+                    &mut merged,
+                    exec,
+                )?;
+            }
+
+            Ok(merged)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn factor_qr_into<T: KernelScalar, I: SparseIndex>(
     a: CompressedView<'_, T, I>,
     symbolic: &SymbolicSparseQr,
     options: SparseQrOptions,
+    exec: Executor<'_>,
     out: &mut SparseQr<T>,
     front_buf: &mut Vec<T>,
     contrib_pool: &mut Vec<T>,
@@ -1514,6 +2300,7 @@ fn factor_qr_into<T: KernelScalar, I: SparseIndex>(
     wy_w2: &mut Vec<T>,
     gemm_scratch: &mut MemBuffer,
 ) -> Result<(), SolveError> {
+    exec.check_cancelled()?;
     if let Some(tol) = options.rank_tolerance
         && (!tol.is_finite() || tol < 0.0)
     {
@@ -1655,6 +2442,33 @@ fn factor_qr_into<T: KernelScalar, I: SparseIndex>(
     }
 
     let num_fronts = symbolic.fronts.len();
+
+    if exec.lanes() > 1 && symbolic.front_plan.has_parallelism() {
+        let root = factor_qr_parallel_node(0, vals, symbolic, col_tols, &mut out.pivot_rows, exec)?;
+
+        out.r_ptrs.reserve(n + 1);
+        out.r_ptrs.push(0usize);
+        let mut acc = 0usize;
+
+        for &len in &root.r_row_lens {
+            acc += len;
+            out.r_ptrs.push(acc);
+        }
+
+        out.r_cols = root.r_cols;
+        out.r_vals = root.r_vals;
+        out.v_data = root.v_data;
+        out.tau = root.tau;
+        out.front_metas = root.front_metas;
+        out.rank = root.rank;
+
+        if out.rank < n && !options.allow_rank_deficient {
+            return Err(SolveError::rank_deficient(out.rank, n));
+        }
+
+        return Ok(());
+    }
+
     contrib_pool.clear();
     child_contrib_offset.clear();
     child_contrib_offset.resize(num_fronts, 0);
@@ -1976,6 +2790,45 @@ impl<T: KernelScalar> SparseQr<T> {
         Ok(qr)
     }
 
+    /// Factor `a` using `exec` to execute independent column-elimination-tree front subtrees in
+    /// parallel when `exec.lanes() > 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `a.nrows() < a.ncols()`, [`SolveError::NonFinite`] if `a` contains a non-finite entry,
+    /// [`SolveError::OutOfRange`] on numerical overflow, or [`SolveError::Numeric`] wrapping
+    /// [`NumericError::RankDeficient`] if `a` lacks full column rank.
+    pub fn factor_with_executor<I: SparseIndex>(
+        a: CompressedView<'_, T, I>,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        let sym = SymbolicSparseQr::from_matrix(a)?;
+        Self::factor_with_symbolic_executor(a, &sym, SparseQrOptions::default(), exec)
+    }
+
+    /// Factor `a` using a precomputed [`SymbolicSparseQr`] analysis, explicit [`SparseQrOptions`],
+    /// and a parallel [`Executor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `options.rank_tolerance` is invalid, [`SolveError::DimensionMismatch`] or
+    /// [`SolveError::SymbolicMismatch`] if `a` does not match `symbolic`,
+    /// [`SolveError::NonFinite`] if `a` contains a non-finite entry, [`SolveError::OutOfRange`]
+    /// on numerical overflow, or [`SolveError::Numeric`] wrapping [`NumericError::RankDeficient`]
+    /// if `a` lacks full column rank and `!options.allow_rank_deficient`.
+    pub fn factor_with_symbolic_executor<I: SparseIndex>(
+        a: CompressedView<'_, T, I>,
+        symbolic: &SymbolicSparseQr,
+        options: SparseQrOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        let mut qr = Self::empty();
+        qr.refactor_with_executor(a, symbolic, options, exec)?;
+        Ok(qr)
+    }
+
     /// Recompute numeric frontal reflectors and flat CSR `R` in place for a matrix matching
     /// `symbolic`, requiring full column rank.
     ///
@@ -2010,6 +2863,27 @@ impl<T: KernelScalar> SparseQr<T> {
         symbolic: &SymbolicSparseQr,
         options: SparseQrOptions,
     ) -> Result<(), SolveError> {
+        self.refactor_with_executor(a, symbolic, options, Executor::Seq)
+    }
+
+    /// Recompute numeric frontal reflectors and flat CSR `R` in place for a matrix matching
+    /// `symbolic` using explicit [`SparseQrOptions`] and a parallel [`Executor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::InvalidOption`] if
+    /// `options.rank_tolerance` is invalid, [`SolveError::DimensionMismatch`] or
+    /// [`SolveError::SymbolicMismatch`] if `a` does not match `symbolic`,
+    /// [`SolveError::NonFinite`] if `a` contains a non-finite entry, [`SolveError::OutOfRange`]
+    /// on numerical overflow, or [`SolveError::Numeric`] wrapping [`NumericError::RankDeficient`]
+    /// if `a` lacks full column rank and `!options.allow_rank_deficient`.
+    pub fn refactor_with_executor<I: SparseIndex>(
+        &mut self,
+        a: CompressedView<'_, T, I>,
+        symbolic: &SymbolicSparseQr,
+        options: SparseQrOptions,
+        exec: Executor<'_>,
+    ) -> Result<(), SolveError> {
         let mut front_buf = Vec::new();
         let mut contrib_pool = Vec::new();
         let mut child_contrib_offset = Vec::new();
@@ -2026,6 +2900,7 @@ impl<T: KernelScalar> SparseQr<T> {
             a,
             symbolic,
             options,
+            exec,
             self,
             &mut front_buf,
             &mut contrib_pool,

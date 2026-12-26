@@ -23,7 +23,7 @@ needless_bool = "warn"
 cauldrun-core = { version = "0.2.0", default-features = false }
 cauldrun-scheduler = "0.2.0"
 cauldrun-metal = "0.2.0"
-cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.2.0" }
+cauldrun-hip = { path = "../cauldrun/crates/cauldrun-hip", version = "0.3.0" }
 broomstick-core = { version = "0.3.0", default-features = false }
 broomstick-sum = { version = "0.3.0", default-features = false }
 broomstick-complex = { version = "0.3.0", default-features = false }

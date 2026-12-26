@@ -577,6 +577,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
                 self.solve_in_place(symbolic, rhs, exec, stack)
             }
             ConjTrans::Trans => {
+                if T::IS_REAL {
+                    return self.solve_in_place(symbolic, rhs, exec, stack);
+                }
+
                 let n = self.n;
                 exec.check_cancelled()?;
                 self.state.check(symbolic)?;
@@ -1222,6 +1226,10 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 self.solve_in_place(symbolic, rhs, exec, stack)
             }
             ConjTrans::Trans => {
+                if T::IS_REAL {
+                    return self.solve_in_place(symbolic, rhs, exec, stack);
+                }
+
                 let n = self.n;
                 exec.check_cancelled()?;
                 self.state.check(symbolic)?;

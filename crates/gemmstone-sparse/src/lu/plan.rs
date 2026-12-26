@@ -550,6 +550,21 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         gemmstone_matrix::solve::solve_trans(self, mode, rhs)
     }
 
+    /// Solve the adjoint system (`Aᴴ * X = rhs`), reusing existing factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.nrows() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
+    pub fn solve_conj_trans(
+        &self,
+        rhs: crate::MatrixView<'_, T>,
+    ) -> Result<gemmstone_matrix::Mat<T>, SolveError> {
+        self.solve_trans(ConjTrans::ConjTrans, rhs)
+    }
+
     /// Solve a vector (`A * x = rhs`), allocating the output and scratch.
     ///
     /// # Errors
@@ -579,6 +594,21 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         rhs: crate::VectorView<'_, T>,
     ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
         gemmstone_matrix::solve::solve_vec_trans(self, mode, rhs)
+    }
+
+    /// Solve the adjoint vector system (`Aᴴ * x = rhs`), reusing existing factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.nrows()`,
+    /// [`SolveError::InvalidFactorization`] if the stored factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` contains NaN or infinity, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
+    pub fn solve_vec_conj_trans(
+        &self,
+        rhs: crate::VectorView<'_, T>,
+    ) -> Result<gemmstone_matrix::Col<T>, SolveError> {
+        self.solve_vec_trans(ConjTrans::ConjTrans, rhs)
     }
 
     /// Solve a matrix in place with checked scratch.
@@ -739,6 +769,41 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         gemmstone_core::SolveWorkspace::growable(Executor::Seq).solve_into(self, rhs, x)
     }
 
+    /// Solve `op(A) * x = rhs` into a separate output slice with temporary scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs` or `x` length does not match
+    /// `self.nrows()`, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_trans_into(
+        &self,
+        mode: ConjTrans,
+        rhs: &[T],
+        x: &mut [T],
+    ) -> Result<(), SolveError> {
+        let n = self.nrows();
+
+        if rhs.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+
+        if x.len() != n {
+            return Err(SolveError::DimensionMismatch {
+                expected: (n, 1),
+                actual: (x.len(), 1),
+            });
+        }
+
+        x.copy_from_slice(rhs);
+        let mut buf = MemBuffer::new(self.solve_scratch_req(1, Executor::Seq));
+        self.solve_slice_trans_in_place(x, mode, Executor::Seq, &mut buf)
+    }
+
     /// Solve a contiguous right-hand side with checked caller-provided scratch.
     ///
     /// # Errors
@@ -754,12 +819,27 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         exec: Executor<'_>,
         scratch: impl Into<Scratch<'s>>,
     ) -> Result<(), SolveError> {
-        self.solve_vec_with_scratch(
-            VectorViewMut::from_slice(rhs),
-            ConjTrans::NoTrans,
-            exec,
-            scratch.into(),
-        )
+        self.solve_slice_trans_in_place(rhs, ConjTrans::NoTrans, exec, scratch)
+    }
+
+    /// Solve `op(A) * x = rhs` in place on a contiguous slice with checked caller-provided
+    /// scratch and **zero heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::DimensionMismatch`] if
+    /// `rhs.len() != self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is too
+    /// small, [`SolveError::InvalidFactorization`] if factors are invalid,
+    /// [`SolveError::NonFinite`] if `rhs` is non-finite, or [`SolveError::OutOfRange`] on
+    /// numeric overflow.
+    pub fn solve_slice_trans_in_place<'s>(
+        &self,
+        rhs: &mut [T],
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<(), SolveError> {
+        self.solve_vec_with_scratch(VectorViewMut::from_slice(rhs), mode, exec, scratch.into())
     }
 }
 

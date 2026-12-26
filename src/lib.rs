@@ -149,9 +149,16 @@ pub mod sparse {
 #[cfg(feature = "sparse")]
 pub use sparse::{
     BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, CompressedMat,
-    CompressedPattern, CompressedView, Coo, PatternBuilder, PatternValues, SparseCholesky,
-    SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace,
-    SptrsvLevelSchedule, SymbolicSparseQr, spmm, spmm_scaled, spmm_scaled_with_executor,
-    spmm_with_executor, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
-    sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch,
+    CompressedPattern, CompressedView, Coo, FrontMemoryTelemetry, MemoryBudget, NonsymAmgCycle,
+    NonsymAmgOptions, NonsymAmgPreconditioner, PatternBuilder, PatternValues, PrimaModel,
+    PrimaOptions, RasOptions, RasPreconditioner, SchurBorderOptions, SchurBorderSolver,
+    SchurBorderStats, SparseCholesky, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
+    SparseQrOptions, SparseQrWorkspace, SprimModel, SprimOptions, SptrsvLevelSchedule,
+    SymbolicSchurBorder, SymbolicSparseQr, prima_reduce, spmm, spmm_scaled,
+    spmm_scaled_with_executor, spmm_with_executor, sprim_reduce, sptrsv, sptrsv_levels,
+    sptrsv_parallel, sptrsv_parallel_multi, sptrsv_parallel_scratch_req,
+    sptrsv_parallel_with_scratch,
 };
+
+#[cfg(all(feature = "sparse", feature = "dense"))]
+pub use sparse::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};

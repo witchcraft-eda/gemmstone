@@ -6,17 +6,19 @@ use crate::compressed::{CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::Ordering;
 use crate::lu::ordering::{amd_order_raw, nested_dissection_order_raw, rcm_order_raw};
+use crate::memory::{FrontMemoryTelemetry, MemoryBudget};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemStack, OpSide, SolveError, StackReq, StructureError,
 };
+use std::mem::size_of;
 use std::sync::Arc;
 
 pub(crate) const NONE: usize = usize::MAX;
 
 /// Minimum columns per leaf subtree to fork an elimination-tree parallel task.
 const MIN_ETREE_PARALLEL_COLS: usize = 64;
-/// Maximum fork depth (`2^4 = 16` leaf subtrees).
-const MAX_ETREE_PARALLEL_DEPTH: usize = 4;
+/// Maximum fork depth (`2^6 = 64` leaf subtrees).
+const MAX_ETREE_PARALLEL_DEPTH: usize = 6;
 /// Maximum columns in one amalgamated supernode (aligned with `potrf` and `trsm` block size `64`).
 pub(crate) const MAX_SUPERNODE_WIDTH: usize = 64;
 /// Deterministic fixed multi-RHS column tile width for BLAS-3 supernodal solves.
@@ -1011,6 +1013,102 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             self.n,
             self.solve_scratch_req::<T>(1, exec),
         )
+    }
+
+    /// Estimate persistent factor storage, peak dense front working set, and single-lane scratch
+    /// memory in bytes for scalar type `T` prior to numeric factorization.
+    pub fn memory_telemetry<T: KernelScalar>(&self) -> FrontMemoryTelemetry {
+        if self.n == 0 {
+            return FrontMemoryTelemetry::default();
+        }
+
+        let t_size = size_of::<T>();
+        let r_size = size_of::<T::Real>();
+        let i_size = size_of::<I>();
+        let u_size = size_of::<usize>();
+        let peak_scratch_bytes = self.factor_scratch_req::<T>(Executor::Seq).size_bytes();
+
+        if let Some(sn) = self.supernodal_data() {
+            let num_snodes = sn.num_supernodes();
+            let panel_bytes = sn.total_panel_len().saturating_mul(t_size);
+            let diag_bytes = self.n.saturating_mul(r_size);
+            let meta_bytes = sn
+                .rows
+                .len()
+                .saturating_add(num_snodes.saturating_add(1).saturating_mul(2))
+                .saturating_mul(u_size);
+            let estimated_factor_bytes = panel_bytes
+                .saturating_add(diag_bytes)
+                .saturating_add(meta_bytes);
+
+            let mut max_panel_elems = 0usize;
+
+            for s in 0..num_snodes {
+                let elems = sn.val_ptrs[s + 1] - sn.val_ptrs[s];
+
+                if elems > max_panel_elems {
+                    max_panel_elems = elems;
+                }
+            }
+
+            let peak_front_bytes = max_panel_elems
+                .saturating_add(sn.max_upd_elems)
+                .saturating_mul(t_size);
+            let estimated_total_bytes = estimated_factor_bytes.saturating_add(peak_scratch_bytes);
+
+            return FrontMemoryTelemetry {
+                estimated_factor_bytes,
+                peak_front_bytes,
+                peak_scratch_bytes,
+                estimated_total_bytes,
+                num_supernodes: num_snodes,
+                max_front_dim: sn.max_panel_rows,
+            };
+        }
+
+        let l_nnz = self.l_nnz();
+        let estimated_factor_bytes = l_nnz
+            .saturating_mul(t_size)
+            .saturating_add(self.n.saturating_mul(r_size))
+            .saturating_add(l_nnz.saturating_mul(i_size))
+            .saturating_add(self.n.saturating_add(1).saturating_mul(u_size));
+
+        let mut max_col_len = 0usize;
+
+        for j in 0..self.n {
+            let col_len = (self.l_col_ptrs[j + 1] - self.l_col_ptrs[j]).saturating_add(1);
+
+            if col_len > max_col_len {
+                max_col_len = col_len;
+            }
+        }
+
+        let peak_front_bytes = max_col_len.saturating_mul(t_size);
+        let estimated_total_bytes = estimated_factor_bytes.saturating_add(peak_scratch_bytes);
+
+        FrontMemoryTelemetry {
+            estimated_factor_bytes,
+            peak_front_bytes,
+            peak_scratch_bytes,
+            estimated_total_bytes,
+            num_supernodes: self.num_supernodes,
+            max_front_dim: max_col_len,
+        }
+    }
+
+    /// Compute [`Self::memory_telemetry`] for scalar type `T` and verify it fits within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if any configured ceiling in `budget` is
+    /// exceeded by the estimated factor, peak front, or total memory footprint.
+    pub fn check_memory_budget<T: KernelScalar>(
+        &self,
+        budget: MemoryBudget,
+    ) -> Result<FrontMemoryTelemetry, SolveError> {
+        let telemetry = self.memory_telemetry::<T>();
+        telemetry.check_budget(budget)?;
+        Ok(telemetry)
     }
 }
 
