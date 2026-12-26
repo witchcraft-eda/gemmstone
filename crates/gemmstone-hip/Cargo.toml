@@ -40,3 +40,8 @@ gemmstone-dense = { workspace = true, features = ["mixed-lu"] }
 gemmstone-krylov.workspace = true
 gemmstone-matrix.workspace = true
 gemmstone-sparse.workspace = true
+
+[[bench]]
+name = "hip_solvers_bench"
+harness = false
+required-features = ["dense", "sparse"]

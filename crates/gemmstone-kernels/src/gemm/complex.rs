@@ -15,6 +15,10 @@ where
     Complex<R>: KernelScalar,
 {
     let port = portable::scratch_req::<Complex<R>>(rows, depth, cols);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::x86::has_avx512f() {
+        return port;
+    }
     if rows < 16 || depth < 16 || cols < 16 {
         return port;
     }
@@ -58,6 +62,24 @@ pub(super) fn multiply<R: NativeScalar>(
     let k = left.ncols();
     let n = right.ncols();
 
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if crate::x86::has_avx512f() {
+        portable::multiply(
+            left,
+            right,
+            output,
+            |x| if conj_left { x.conj() } else { x },
+            |x| if conj_right { x.conj() } else { x },
+            conj_left,
+            conj_right,
+            accum,
+            alpha,
+            backend == GemmBackendPolicy::ForceScalar,
+            stack,
+        );
+        return;
+    }
+
     if backend != GemmBackendPolicy::ForceScalar && m >= 16 && k >= 16 && n >= 16 {
         let mc_max = TILE_M.min(m);
         let kc_max = TILE_K.min(k);
@@ -88,6 +110,8 @@ pub(super) fn multiply<R: NativeScalar>(
         output,
         |x| if conj_left { x.conj() } else { x },
         |x| if conj_right { x.conj() } else { x },
+        conj_left,
+        conj_right,
         accum,
         alpha,
         backend == GemmBackendPolicy::ForceScalar,

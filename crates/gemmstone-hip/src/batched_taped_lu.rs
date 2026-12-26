@@ -1,20 +1,27 @@
 //! AMD HIP GPU lockstep SoA execution engine for [`BatchRefactorTape`] supporting real (`f64`)
 //! and complex (`Complex64`) batched sparse LU refactorization and triangular solves in `Fp32`,
 //! ~48-bit `DoubleSingle` (`ds_float2`), or native `Fp64` (`Auto` picks `DoubleSingle` on RDNA
-//! and `Fp64` on CDNA), overlapped with Zen 5 `FP64` iterative-refinement polish via double-buffered
-//! [`cauldrun_hip::HipFlight`] pipelining and transparent CPU fallback when `CAULDRUN_DISABLE_HIP=1`.
+//! and `Fp64` on CDNA), using [`cauldrun_hip::HipArena`] zero-allocation pooling, 3-stream
+//! triple-buffered [`cauldrun_hip::HipFlight`] pipelining overlapped with Zen 5 `FP64`
+//! iterative-refinement polish, reusable VRAM-resident [`HipBatchedTapedWorkspace`] (with
+//! `HipGraphExec` caching for repeated Monte Carlo / Newton solves), and transparent CPU fallback
+//! when `CAULDRUN_DISABLE_HIP=1`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::{Arc, OnceLock};
 
 use cauldrun_hip::{
-    DS_FLOAT2_HIP_HEADER, Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipKernelArgs,
-    HipPipeline, HipPod, c64_to_dsc, ds_to_f64, dsc_to_c64, f64_to_ds,
+    DS_FLOAT2_HIP_HEADER, Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight,
+    HipGraphExec, HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer, c64_to_dsc, ds_to_f64,
+    dsc_to_c64, f64_to_ds,
 };
 use gemmstone_core::{Complex64, SolveError};
 use gemmstone_sparse::BatchRefactorTape;
 
-use crate::kernels::HipGpuPrecision;
+use crate::kernels::{
+    HipGpuPrecision, PooledFlight, PooledTripleStreams, hip_alloc_guard, hip_graph_capture_guard,
+    lease_arena_device_bytes, lease_arena_pinned_bytes,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -81,51 +88,51 @@ extern "C" __global__ void taped_lu_real_f32(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     float min_piv = p.min_pivot_f32;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float piv = slots[diag_slots[k] * S + tid];
+            float piv = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(piv) || piv == 0.0f || fabsf(piv) < min_piv) { ok = 0u; break; }
             float inv_piv = 1.0f / piv;
             if (!isfinite(inv_piv)) { ok = 0u; break; }
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                slots[div_ops[op].dst_slot * S + tid] *= inv_piv;
+                slots[(unsigned long long)div_ops[op].dst_slot * S + tid] *= inv_piv;
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                float lv = slots[fma_ops[op].l_slot * S + tid];
-                float uv = slots[fma_ops[op].u_slot * S + tid];
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                float lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
+                float uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = fmaf(-lv, uv, slots[dst]);
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            float lv = slots[fwd_ops[op].slot * S + tid];
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            float lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
             rhs[dst] = fmaf(-lv, rhs[src], rhs[dst]);
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            float sum = rhs[k * S + tid];
+            float sum = rhs[(unsigned long long)k * S + tid];
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                float uv = slots[back_ops[op].slot * S + tid];
-                float xv = rhs[back_ops[op].src_row * S + tid];
+                float uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
+                float xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = fmaf(-uv, xv, sum);
             }
-            float diag = slots[diag_slots[k] * S + tid];
+            float diag = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(diag) || diag == 0.0f || fabsf(diag) < min_piv) { ok = 0u; break; }
             float xk = sum / diag;
             if (!isfinite(xk)) { ok = 0u; break; }
-            rhs[k * S + tid] = xk;
+            rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
     status_out[tid] = ok;
@@ -147,51 +154,51 @@ extern "C" __global__ void taped_lu_real_f64(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     double min_piv = p.min_pivot_f64;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            double piv = slots[diag_slots[k] * S + tid];
+            double piv = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(piv) || piv == 0.0 || fabs(piv) < min_piv) { ok = 0u; break; }
             double inv_piv = 1.0 / piv;
             if (!isfinite(inv_piv)) { ok = 0u; break; }
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                slots[div_ops[op].dst_slot * S + tid] *= inv_piv;
+                slots[(unsigned long long)div_ops[op].dst_slot * S + tid] *= inv_piv;
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                double lv = slots[fma_ops[op].l_slot * S + tid];
-                double uv = slots[fma_ops[op].u_slot * S + tid];
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                double lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
+                double uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = fma(-lv, uv, slots[dst]);
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            double lv = slots[fwd_ops[op].slot * S + tid];
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            double lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
             rhs[dst] = fma(-lv, rhs[src], rhs[dst]);
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            double sum = rhs[k * S + tid];
+            double sum = rhs[(unsigned long long)k * S + tid];
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                double uv = slots[back_ops[op].slot * S + tid];
-                double xv = rhs[back_ops[op].src_row * S + tid];
+                double uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
+                double xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = fma(-uv, xv, sum);
             }
-            double diag = slots[diag_slots[k] * S + tid];
+            double diag = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(diag) || diag == 0.0 || fabs(diag) < min_piv) { ok = 0u; break; }
             double xk = sum / diag;
             if (!isfinite(xk)) { ok = 0u; break; }
-            rhs[k * S + tid] = xk;
+            rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
     status_out[tid] = ok;
@@ -202,6 +209,9 @@ __device__ __forceinline__ float2 tc32_mul(float2 a, float2 b) {
 }
 __device__ __forceinline__ float2 tc32_sub(float2 a, float2 b) {
     return make_float2(a.x - b.x, a.y - b.y);
+}
+__device__ __forceinline__ float tc32_abs1(float2 a) {
+    return fabsf(a.x) + fabsf(a.y);
 }
 __device__ __forceinline__ float2 tc32_div(float2 a, float2 b) {
     if (fabsf(b.x) >= fabsf(b.y)) {
@@ -231,50 +241,52 @@ extern "C" __global__ void taped_lu_cplx_f32(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     float min_piv = p.min_pivot_f32;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float2 piv = slots[diag_slots[k] * S + tid];
-            float pm = hypotf(piv.x, piv.y);
+            float2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
+            float pm = tc32_abs1(piv);
             if (!isfinite(pm) || pm < min_piv || pm == 0.0f) { ok = 0u; break; }
+            float2 inv_piv = tc32_div(make_float2(1.0f, 0.0f), piv);
+            bool use_inv = isfinite(inv_piv.x) && isfinite(inv_piv.y);
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                unsigned int d = div_ops[op].dst_slot * S + tid;
-                slots[d] = tc32_div(slots[d], piv);
+                unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
+                slots[d] = use_inv ? tc32_mul(slots[d], inv_piv) : tc32_div(slots[d], piv);
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                float2 lv = slots[fma_ops[op].l_slot * S + tid];
-                float2 uv = slots[fma_ops[op].u_slot * S + tid];
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                float2 lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
+                float2 uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = tc32_sub(slots[dst], tc32_mul(lv, uv));
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            float2 lv = slots[fwd_ops[op].slot * S + tid];
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            float2 lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
             rhs[dst] = tc32_sub(rhs[dst], tc32_mul(lv, rhs[src]));
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            float2 sum = rhs[k * S + tid];
+            float2 sum = rhs[(unsigned long long)k * S + tid];
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                float2 uv = slots[back_ops[op].slot * S + tid];
-                float2 xv = rhs[back_ops[op].src_row * S + tid];
+                float2 uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
+                float2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = tc32_sub(sum, tc32_mul(uv, xv));
             }
-            float2 diag = slots[diag_slots[k] * S + tid];
-            float dm = hypotf(diag.x, diag.y);
+            float2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            float dm = tc32_abs1(diag);
             if (!isfinite(dm) || dm < min_piv || dm == 0.0f) { ok = 0u; break; }
-            rhs[k * S + tid] = tc32_div(sum, diag);
+            rhs[(unsigned long long)k * S + tid] = tc32_div(sum, diag);
         }
     }
     status_out[tid] = ok;
@@ -285,6 +297,9 @@ __device__ __forceinline__ double2 tc64_mul(double2 a, double2 b) {
 }
 __device__ __forceinline__ double2 tc64_sub(double2 a, double2 b) {
     return make_double2(a.x - b.x, a.y - b.y);
+}
+__device__ __forceinline__ double tc64_abs1(double2 a) {
+    return fabs(a.x) + fabs(a.y);
 }
 __device__ __forceinline__ double2 tc64_div(double2 a, double2 b) {
     if (fabs(b.x) >= fabs(b.y)) {
@@ -314,50 +329,52 @@ extern "C" __global__ void taped_lu_cplx_f64(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     double min_piv = p.min_pivot_f64;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            double2 piv = slots[diag_slots[k] * S + tid];
-            double pm = hypot(piv.x, piv.y);
+            double2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
+            double pm = tc64_abs1(piv);
             if (!isfinite(pm) || pm < min_piv || pm == 0.0) { ok = 0u; break; }
+            double2 inv_piv = tc64_div(make_double2(1.0, 0.0), piv);
+            bool use_inv = isfinite(inv_piv.x) && isfinite(inv_piv.y);
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                unsigned int d = div_ops[op].dst_slot * S + tid;
-                slots[d] = tc64_div(slots[d], piv);
+                unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
+                slots[d] = use_inv ? tc64_mul(slots[d], inv_piv) : tc64_div(slots[d], piv);
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                double2 lv = slots[fma_ops[op].l_slot * S + tid];
-                double2 uv = slots[fma_ops[op].u_slot * S + tid];
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                double2 lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
+                double2 uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = tc64_sub(slots[dst], tc64_mul(lv, uv));
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            double2 lv = slots[fwd_ops[op].slot * S + tid];
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            double2 lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
             rhs[dst] = tc64_sub(rhs[dst], tc64_mul(lv, rhs[src]));
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            double2 sum = rhs[k * S + tid];
+            double2 sum = rhs[(unsigned long long)k * S + tid];
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                double2 uv = slots[back_ops[op].slot * S + tid];
-                double2 xv = rhs[back_ops[op].src_row * S + tid];
+                double2 uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
+                double2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = tc64_sub(sum, tc64_mul(uv, xv));
             }
-            double2 diag = slots[diag_slots[k] * S + tid];
-            double dm = hypot(diag.x, diag.y);
+            double2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            double dm = tc64_abs1(diag);
             if (!isfinite(dm) || dm < min_piv || dm == 0.0) { ok = 0u; break; }
-            rhs[k * S + tid] = tc64_div(sum, diag);
+            rhs[(unsigned long long)k * S + tid] = tc64_div(sum, diag);
         }
     }
     status_out[tid] = ok;
@@ -381,14 +398,14 @@ extern "C" __global__ void taped_lu_real_ds(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     float min_piv = p.min_pivot_f32;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float2 piv = slots[diag_slots[k] * S + tid];
+            float2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(piv.x) || !isfinite(piv.y) || piv.x == 0.0f || fabsf(piv.x) < min_piv) {
                 ok = 0u; break;
             }
@@ -396,41 +413,41 @@ extern "C" __global__ void taped_lu_real_ds(
             if (!isfinite(inv_piv.x) || !isfinite(inv_piv.y)) { ok = 0u; break; }
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                unsigned int d = div_ops[op].dst_slot * S + tid;
+                unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
                 slots[d] = ds_mul(slots[d], inv_piv);
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                float2 lv = slots[fma_ops[op].l_slot * S + tid];
-                float2 uv = slots[fma_ops[op].u_slot * S + tid];
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                float2 lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
+                float2 uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = ds_sub(slots[dst], ds_mul(lv, uv));
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            float2 lv = slots[fwd_ops[op].slot * S + tid];
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            float2 lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
             rhs[dst] = ds_sub(rhs[dst], ds_mul(lv, rhs[src]));
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            float2 sum = rhs[k * S + tid];
+            float2 sum = rhs[(unsigned long long)k * S + tid];
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                float2 uv = slots[back_ops[op].slot * S + tid];
-                float2 xv = rhs[back_ops[op].src_row * S + tid];
+                float2 uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
+                float2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = ds_sub(sum, ds_mul(uv, xv));
             }
-            float2 diag = slots[diag_slots[k] * S + tid];
+            float2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
             if (!isfinite(diag.x) || !isfinite(diag.y) || diag.x == 0.0f || fabsf(diag.x) < min_piv) {
                 ok = 0u; break;
             }
             float2 xk = ds_div(sum, diag);
             if (!isfinite(xk.x) || !isfinite(xk.y)) { ok = 0u; break; }
-            rhs[k * S + tid] = xk;
+            rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
     status_out[tid] = ok;
@@ -459,50 +476,53 @@ extern "C" __global__ void taped_lu_cplx_ds(
 {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= p.batch_size) { return; }
-    unsigned int S = p.stride;
+    unsigned long long S = p.stride;
     unsigned int N = p.n;
     float min_piv = p.min_pivot_f32;
     unsigned int ok = 1u;
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            ds_complex piv = tf4_to_dsc(slots[diag_slots[k] * S + tid]);
-            float pm = hypotf(piv.re.x, piv.im.x);
+            ds_complex piv = tf4_to_dsc(slots[(unsigned long long)diag_slots[k] * S + tid]);
+            float pm = fabsf(piv.re.x) + fabsf(piv.im.x);
             if (!isfinite(pm) || pm < min_piv || pm == 0.0f) { ok = 0u; break; }
+            ds_complex inv_piv = dsc_div(dsc_from_f32(1.0f, 0.0f), piv);
+            bool use_inv = isfinite(inv_piv.re.x) && isfinite(inv_piv.im.x);
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
-                unsigned int d = div_ops[op].dst_slot * S + tid;
-                slots[d] = tdsc_to_f4(dsc_div(tf4_to_dsc(slots[d]), piv));
+                unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
+                ds_complex cur = tf4_to_dsc(slots[d]);
+                slots[d] = tdsc_to_f4(use_inv ? dsc_mul(cur, inv_piv) : dsc_div(cur, piv));
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
-                ds_complex lv = tf4_to_dsc(slots[fma_ops[op].l_slot * S + tid]);
-                ds_complex uv = tf4_to_dsc(slots[fma_ops[op].u_slot * S + tid]);
-                unsigned int dst = fma_ops[op].dst_slot * S + tid;
+                ds_complex lv = tf4_to_dsc(slots[(unsigned long long)fma_ops[op].l_slot * S + tid]);
+                ds_complex uv = tf4_to_dsc(slots[(unsigned long long)fma_ops[op].u_slot * S + tid]);
+                unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
                 slots[dst] = tdsc_to_f4(dsc_sub(tf4_to_dsc(slots[dst]), dsc_mul(lv, uv)));
             }
         }
     }
     if (ok == 1u && p.mode != 1u) {
         for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
-            unsigned int dst = fwd_ops[op].dst_row * S + tid;
-            unsigned int src = fwd_ops[op].src_row * S + tid;
-            ds_complex lv = tf4_to_dsc(slots[fwd_ops[op].slot * S + tid]);
+            unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
+            unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
+            ds_complex lv = tf4_to_dsc(slots[(unsigned long long)fwd_ops[op].slot * S + tid]);
             rhs[dst] = tdsc_to_f4(dsc_sub(tf4_to_dsc(rhs[dst]), dsc_mul(lv, tf4_to_dsc(rhs[src]))));
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
-            ds_complex sum = tf4_to_dsc(rhs[k * S + tid]);
+            ds_complex sum = tf4_to_dsc(rhs[(unsigned long long)k * S + tid]);
             unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
             for (unsigned int op = bs; op < be; ++op) {
-                ds_complex uv = tf4_to_dsc(slots[back_ops[op].slot * S + tid]);
-                ds_complex xv = tf4_to_dsc(rhs[back_ops[op].src_row * S + tid]);
+                ds_complex uv = tf4_to_dsc(slots[(unsigned long long)back_ops[op].slot * S + tid]);
+                ds_complex xv = tf4_to_dsc(rhs[(unsigned long long)back_ops[op].src_row * S + tid]);
                 sum = dsc_sub(sum, dsc_mul(uv, xv));
             }
-            ds_complex diag = tf4_to_dsc(slots[diag_slots[k] * S + tid]);
-            float dm = hypotf(diag.re.x, diag.im.x);
+            ds_complex diag = tf4_to_dsc(slots[(unsigned long long)diag_slots[k] * S + tid]);
+            float dm = fabsf(diag.re.x) + fabsf(diag.im.x);
             if (!isfinite(dm) || dm < min_piv || dm == 0.0f) { ok = 0u; break; }
-            rhs[k * S + tid] = tdsc_to_f4(dsc_div(sum, diag));
+            rhs[(unsigned long long)k * S + tid] = tdsc_to_f4(dsc_div(sum, diag));
         }
     }
     status_out[tid] = ok;
@@ -525,7 +545,7 @@ fn taped_lu_pipelines(ctx: &HipContext) -> Result<&'static TapedLuPipelines, Hip
         let fast_src = format!("{TAPED_COMMON_HIP}\n{TAPED_FAST_HIP}");
         let mut fast_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_taped_lu_fast_v1",
+                "gemmstone_hip_batched_taped_lu_fast_v2",
                 &fast_src,
                 &[
                     "taped_lu_real_f32",
@@ -539,7 +559,7 @@ fn taped_lu_pipelines(ctx: &HipContext) -> Result<&'static TapedLuPipelines, Hip
         let ds_src = format!("{DS_FLOAT2_HIP_HEADER}\n{TAPED_COMMON_HIP}\n{TAPED_DS_BODY_HIP}");
         let mut ds_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_taped_lu_ds_v1",
+                "gemmstone_hip_batched_taped_lu_ds_v2",
                 &ds_src,
                 &["taped_lu_real_ds", "taped_lu_cplx_ds"],
                 &HipCompileOptions::strict_ieee(),
@@ -557,6 +577,17 @@ fn taped_lu_pipelines(ctx: &HipContext) -> Result<&'static TapedLuPipelines, Hip
     res.as_ref().map_err(Clone::clone)
 }
 
+#[inline]
+fn taped_elem_bytes(prec: HipGpuPrecision, is_complex: bool) -> usize {
+    match (prec, is_complex) {
+        (HipGpuPrecision::Fp32, false) => 4,
+        (HipGpuPrecision::DoubleSingle | HipGpuPrecision::Fp64, false)
+        | (HipGpuPrecision::Fp32, true) => 8,
+        (HipGpuPrecision::DoubleSingle | HipGpuPrecision::Fp64, true) => 16,
+        (HipGpuPrecision::Auto, _) => unreachable!(),
+    }
+}
+
 /// Execution summary returned by [`HipBatchedTapedLu`] solves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HipBatchedTapedReport {
@@ -570,6 +601,557 @@ pub struct HipBatchedTapedReport {
     pub max_backward_error: Option<f64>,
     /// Cumulative GPU elapsed milliseconds across flights, if measured.
     pub gpu_ms: Option<f32>,
+}
+
+/// Reusable VRAM-resident workspace for [`HipBatchedTapedLu`], keeping SoA factor `slots`, `rhs`,
+/// and `status` buffers permanently resident in GPU VRAM across repeated Newton / Monte Carlo /
+/// transient / AC iterations with zero per-call `hipMalloc` and automatic [`HipGraphExec`] caching.
+pub struct HipBatchedTapedWorkspace {
+    // Cached graph drops strictly BEFORE captured VRAM buffers.
+    cached_graph: Option<(usize, u32, u64, HipGraphExec)>,
+    flight: HipFlight,
+    n: usize,
+    num_slots: usize,
+    capacity_lanes: usize,
+    stride: usize,
+    precision: HipGpuPrecision,
+    is_complex: bool,
+    slots_dev: HipBuffer,
+    rhs_dev: HipBuffer,
+    status_dev: HipBuffer,
+    slots_pin: PinnedHostBuffer,
+    rhs_pin: PinnedHostBuffer,
+    status_pin: PinnedHostBuffer,
+}
+
+impl std::fmt::Debug for HipBatchedTapedWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HipBatchedTapedWorkspace")
+            .field("n", &self.n)
+            .field("num_slots", &self.num_slots)
+            .field("capacity_lanes", &self.capacity_lanes)
+            .field("stride", &self.stride)
+            .field("precision", &self.precision)
+            .field("is_complex", &self.is_complex)
+            .field("cached_graph", &self.cached_graph.is_some())
+            .finish()
+    }
+}
+
+impl HipBatchedTapedWorkspace {
+    /// System dimension `n`.
+    #[must_use]
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.n
+    }
+
+    /// Number of sparse factor slots per lane.
+    #[must_use]
+    #[inline]
+    pub fn num_slots(&self) -> usize {
+        self.num_slots
+    }
+
+    /// Maximum batch lanes allocated in this workspace.
+    #[must_use]
+    #[inline]
+    pub fn capacity_lanes(&self) -> usize {
+        self.capacity_lanes
+    }
+
+    /// SoA lane stride (`>= capacity_lanes`, aligned to `32` for coalesced `wave32` access).
+    #[must_use]
+    #[inline]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Resolved GPU precision stored in this workspace.
+    #[must_use]
+    #[inline]
+    pub fn precision(&self) -> HipGpuPrecision {
+        self.precision
+    }
+
+    /// Return `true` when this workspace holds complex slots and RHS vectors.
+    #[must_use]
+    #[inline]
+    pub fn is_complex(&self) -> bool {
+        self.is_complex
+    }
+
+    /// Return `true` when a replayable [`HipGraphExec`] is currently cached for this workspace.
+    #[must_use]
+    #[inline]
+    pub fn is_using_hip_graph(&self) -> bool {
+        self.cached_graph.is_some()
+    }
+
+    /// Borrow the VRAM-resident SoA factor-slot buffer (`slots[slot * stride + lane]`).
+    #[must_use]
+    #[inline]
+    pub fn slots_buffer(&self) -> &HipBuffer {
+        &self.slots_dev
+    }
+
+    /// Mutably borrow the VRAM-resident SoA factor-slot buffer (e.g. for GPU MNA stamping kernels).
+    #[inline]
+    pub fn slots_buffer_mut(&mut self) -> &mut HipBuffer {
+        &mut self.slots_dev
+    }
+
+    /// Borrow the VRAM-resident SoA RHS/solution buffer (`rhs[row * stride + lane]`).
+    #[must_use]
+    #[inline]
+    pub fn rhs_buffer(&self) -> &HipBuffer {
+        &self.rhs_dev
+    }
+
+    /// Mutably borrow the VRAM-resident SoA RHS/solution buffer.
+    #[inline]
+    pub fn rhs_buffer_mut(&mut self) -> &mut HipBuffer {
+        &mut self.rhs_dev
+    }
+
+    /// Borrow the VRAM-resident per-lane stability status buffer (`1` = stable, `0` = singular).
+    #[must_use]
+    #[inline]
+    pub fn status_buffer(&self) -> &HipBuffer {
+        &self.status_dev
+    }
+
+    /// Borrow the dedicated [`HipFlight`] owned by this workspace.
+    #[must_use]
+    #[inline]
+    pub fn flight(&self) -> &HipFlight {
+        &self.flight
+    }
+
+    /// Upload real SoA factor slots (`slots[slot * host_stride + lane]`) into VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn upload_slots_f64(
+        &mut self,
+        slots: &[f64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || slots.len() < self.num_slots * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::upload_slots_f64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.num_slots == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, false);
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let dst = self.slots_pin.as_mut_slice::<f32>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    let src_row = &slots[slot_i * host_stride..slot_i * host_stride + batch_size];
+                    let dst_row = &mut dst[slot_i * s..slot_i * s + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                        *d = v as f32;
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let dst = self.slots_pin.as_mut_slice::<[f32; 2]>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    let src_row = &slots[slot_i * host_stride..slot_i * host_stride + batch_size];
+                    let dst_row = &mut dst[slot_i * s..slot_i * s + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                        *d = f64_to_ds(v);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let dst = self.slots_pin.as_mut_slice::<f64>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    dst[slot_i * s..slot_i * s + batch_size].copy_from_slice(
+                        &slots[slot_i * host_stride..slot_i * host_stride + batch_size],
+                    );
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight.upload_async(
+                &self.slots_pin,
+                &mut self.slots_dev,
+                self.num_slots * s * elem,
+            )?;
+        }
+        self.flight.synchronize()
+    }
+
+    /// Upload real SoA RHS vectors (`rhs[row * host_stride + lane]`) into VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn upload_rhs_f64(
+        &mut self,
+        rhs: &[f64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || rhs.len() < self.n * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::upload_rhs_f64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.n == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, false);
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let dst = self.rhs_pin.as_mut_slice::<f32>(self.n * s);
+                for r in 0..self.n {
+                    let src_row = &rhs[r * host_stride..r * host_stride + batch_size];
+                    let dst_row = &mut dst[r * s..r * s + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                        *d = v as f32;
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let dst = self.rhs_pin.as_mut_slice::<[f32; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let src_row = &rhs[r * host_stride..r * host_stride + batch_size];
+                    let dst_row = &mut dst[r * s..r * s + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                        *d = f64_to_ds(v);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let dst = self.rhs_pin.as_mut_slice::<f64>(self.n * s);
+                for r in 0..self.n {
+                    dst[r * s..r * s + batch_size]
+                        .copy_from_slice(&rhs[r * host_stride..r * host_stride + batch_size]);
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight
+                .upload_async(&self.rhs_pin, &mut self.rhs_dev, self.n * s * elem)?;
+        }
+        self.flight.synchronize()
+    }
+
+    /// Download real SoA solution vectors from VRAM into `rhs_out[row * host_stride + lane]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn download_rhs_f64(
+        &mut self,
+        rhs_out: &mut [f64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || rhs_out.len() < self.n * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::download_rhs_f64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.n == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, false);
+        // SAFETY: Buffers are owned by `self` and synchronized below before host reads.
+        unsafe {
+            self.flight
+                .download_async(&self.rhs_dev, &mut self.rhs_pin, self.n * s * elem)?;
+        }
+        self.flight.synchronize()?;
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let src = self.rhs_pin.as_slice::<f32>(self.n * s);
+                for r in 0..self.n {
+                    let dst_row = &mut rhs_out[r * host_stride..r * host_stride + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(&src[r * s..r * s + batch_size]) {
+                        *d = f64::from(v);
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let src = self.rhs_pin.as_slice::<[f32; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let dst_row = &mut rhs_out[r * host_stride..r * host_stride + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(&src[r * s..r * s + batch_size]) {
+                        *d = ds_to_f64(v);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let src = self.rhs_pin.as_slice::<f64>(self.n * s);
+                for r in 0..self.n {
+                    rhs_out[r * host_stride..r * host_stride + batch_size]
+                        .copy_from_slice(&src[r * s..r * s + batch_size]);
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Upload complex SoA factor slots (`slots[slot * host_stride + lane]`) into VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn upload_slots_c64(
+        &mut self,
+        slots: &[Complex64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if !self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || slots.len() < self.num_slots * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::upload_slots_c64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.num_slots == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, true);
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let dst = self.slots_pin.as_mut_slice::<[f32; 2]>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    let src_row = &slots[slot_i * host_stride..slot_i * host_stride + batch_size];
+                    let dst_row = &mut dst[slot_i * s..slot_i * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = [v.re as f32, v.im as f32];
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let dst = self.slots_pin.as_mut_slice::<[f32; 4]>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    let src_row = &slots[slot_i * host_stride..slot_i * host_stride + batch_size];
+                    let dst_row = &mut dst[slot_i * s..slot_i * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = c64_to_dsc(v.re, v.im);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let dst = self.slots_pin.as_mut_slice::<[f64; 2]>(self.num_slots * s);
+                for slot_i in 0..self.num_slots {
+                    let src_row = &slots[slot_i * host_stride..slot_i * host_stride + batch_size];
+                    let dst_row = &mut dst[slot_i * s..slot_i * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = [v.re, v.im];
+                    }
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight.upload_async(
+                &self.slots_pin,
+                &mut self.slots_dev,
+                self.num_slots * s * elem,
+            )?;
+        }
+        self.flight.synchronize()
+    }
+
+    /// Upload complex SoA RHS vectors (`rhs[row * host_stride + lane]`) into VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn upload_rhs_c64(
+        &mut self,
+        rhs: &[Complex64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if !self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || rhs.len() < self.n * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::upload_rhs_c64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.n == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, true);
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let dst = self.rhs_pin.as_mut_slice::<[f32; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let src_row = &rhs[r * host_stride..r * host_stride + batch_size];
+                    let dst_row = &mut dst[r * s..r * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = [v.re as f32, v.im as f32];
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let dst = self.rhs_pin.as_mut_slice::<[f32; 4]>(self.n * s);
+                for r in 0..self.n {
+                    let src_row = &rhs[r * host_stride..r * host_stride + batch_size];
+                    let dst_row = &mut dst[r * s..r * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = c64_to_dsc(v.re, v.im);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let dst = self.rhs_pin.as_mut_slice::<[f64; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let src_row = &rhs[r * host_stride..r * host_stride + batch_size];
+                    let dst_row = &mut dst[r * s..r * s + batch_size];
+                    for (d, v) in dst_row.iter_mut().zip(src_row) {
+                        *d = [v.re, v.im];
+                    }
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight
+                .upload_async(&self.rhs_pin, &mut self.rhs_dev, self.n * s * elem)?;
+        }
+        self.flight.synchronize()
+    }
+
+    /// Download complex SoA solution vectors from VRAM into `rhs_out[row * host_stride + lane]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn download_rhs_c64(
+        &mut self,
+        rhs_out: &mut [Complex64],
+        batch_size: usize,
+        host_stride: usize,
+    ) -> Result<(), HipError> {
+        if !self.is_complex
+            || batch_size > self.capacity_lanes
+            || host_stride < batch_size
+            || rhs_out.len() < self.n * host_stride
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::download_rhs_c64 invalid arguments".into(),
+            });
+        }
+        if batch_size == 0 || self.n == 0 {
+            return Ok(());
+        }
+        let s = self.stride;
+        let elem = taped_elem_bytes(self.precision, true);
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight
+                .download_async(&self.rhs_dev, &mut self.rhs_pin, self.n * s * elem)?;
+        }
+        self.flight.synchronize()?;
+        match self.precision {
+            HipGpuPrecision::Fp32 => {
+                let src = self.rhs_pin.as_slice::<[f32; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let dst_row = &mut rhs_out[r * host_stride..r * host_stride + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(&src[r * s..r * s + batch_size]) {
+                        *d = Complex64::new(f64::from(v[0]), f64::from(v[1]));
+                    }
+                }
+            }
+            HipGpuPrecision::DoubleSingle => {
+                let src = self.rhs_pin.as_slice::<[f32; 4]>(self.n * s);
+                for r in 0..self.n {
+                    let dst_row = &mut rhs_out[r * host_stride..r * host_stride + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(&src[r * s..r * s + batch_size]) {
+                        let (re, im) = dsc_to_c64(v);
+                        *d = Complex64::new(re, im);
+                    }
+                }
+            }
+            HipGpuPrecision::Fp64 => {
+                let src = self.rhs_pin.as_slice::<[f64; 2]>(self.n * s);
+                for r in 0..self.n {
+                    let dst_row = &mut rhs_out[r * host_stride..r * host_stride + batch_size];
+                    for (d, &v) in dst_row.iter_mut().zip(&src[r * s..r * s + batch_size]) {
+                        *d = Complex64::new(v[0], v[1]);
+                    }
+                }
+            }
+            HipGpuPrecision::Auto => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Download per-lane pivot-stability flags into `ok_lanes` and return the count of stable lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn download_status(&mut self, ok_lanes: &mut [bool]) -> Result<usize, HipError> {
+        let count = ok_lanes.len();
+        if count > self.capacity_lanes {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedWorkspace::download_status exceeds capacity".into(),
+            });
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        // SAFETY: Buffers are owned by `self` and synchronized below.
+        unsafe {
+            self.flight
+                .download_async(&self.status_dev, &mut self.status_pin, count * 4)?;
+        }
+        self.flight.synchronize()?;
+        let mut stable = 0usize;
+        for (dst, &st) in ok_lanes
+            .iter_mut()
+            .zip(self.status_pin.as_slice::<u32>(count))
+        {
+            let ok = st == 1;
+            *dst = ok;
+            stable += usize::from(ok);
+        }
+        Ok(stable)
+    }
 }
 
 struct UploadedHipTape {
@@ -589,9 +1171,12 @@ struct UploadedHipTape {
 ///
 /// Uploads the compiled elimination & triangular-solve bytecode once into GPU VRAM when HIP is
 /// available, supports `Fp32`, ~48-bit `DoubleSingle`, and native `Fp64` (`Auto` chooses
-/// `DoubleSingle` on RDNA and `Fp64` on CDNA), overlaps GPU execution with Zen 5 `FP64` polish
-/// via double-buffered [`cauldrun_hip::HipFlight`] chunks, and falls back transparently to CPU
-/// when HIP is unavailable or `CAULDRUN_DISABLE_HIP=1`.
+/// `DoubleSingle` on RDNA and `Fp64` on CDNA), pools staging buffers via
+/// [`cauldrun_hip::HipArena`], overlaps H2D / GPU compute / D2H / Zen 5 `FP64` polish across
+/// 3-stream triple-buffered [`cauldrun_hip::HipFlight`] chunks, provides VRAM-resident
+/// [`HipBatchedTapedWorkspace`] execution (with `HipGraphExec` caching for repeated Monte Carlo
+/// and Newton solves), and falls back transparently to CPU when HIP is unavailable or
+/// `CAULDRUN_DISABLE_HIP=1`.
 pub struct HipBatchedTapedLu {
     tape: BatchRefactorTape,
     gpu: Option<UploadedHipTape>,
@@ -627,6 +1212,7 @@ impl HipBatchedTapedLu {
     fn try_upload(tape: &BatchRefactorTape) -> Result<UploadedHipTape, HipError> {
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let pipes = taped_lu_pipelines(ctx)?;
+        let _alloc_guard = hip_alloc_guard();
         let div_words: Vec<[u32; 2]> = tape
             .div_ops()
             .iter()
@@ -673,6 +1259,302 @@ impl HipBatchedTapedLu {
     #[inline]
     pub fn is_using_hip(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    /// Allocate a reusable VRAM-resident real SoA workspace for up to `max_batch` lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is disabled/missing, or allocation errors.
+    pub fn create_real_workspace(
+        &self,
+        max_batch: usize,
+        precision: HipGpuPrecision,
+    ) -> Result<HipBatchedTapedWorkspace, HipError> {
+        self.create_workspace_inner(max_batch, precision, false)
+    }
+
+    /// Allocate a reusable VRAM-resident complex SoA workspace for up to `max_batch` lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is disabled/missing, or allocation errors.
+    pub fn create_complex_workspace(
+        &self,
+        max_batch: usize,
+        precision: HipGpuPrecision,
+    ) -> Result<HipBatchedTapedWorkspace, HipError> {
+        self.create_workspace_inner(max_batch, precision, true)
+    }
+
+    fn create_workspace_inner(
+        &self,
+        max_batch: usize,
+        precision: HipGpuPrecision,
+        is_complex: bool,
+    ) -> Result<HipBatchedTapedWorkspace, HipError> {
+        let gpu = self.gpu.as_ref().ok_or(HipError::Unavailable)?;
+        let _alloc_guard = hip_alloc_guard();
+        let prec = precision.resolve(gpu.ctx);
+        let elem = taped_elem_bytes(prec, is_complex);
+        let stride = max_batch.max(1).next_multiple_of(32);
+        let n = self.tape.nrows();
+        let num_slots = self.tape.num_slots();
+        let slots_bytes = num_slots
+            .max(1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(elem))
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "batched taped workspace slots byte overflow".into(),
+            })?;
+        let rhs_bytes = n
+            .max(1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(elem))
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "batched taped workspace rhs byte overflow".into(),
+            })?;
+        Ok(HipBatchedTapedWorkspace {
+            cached_graph: None,
+            flight: gpu.ctx.create_flight()?,
+            n,
+            num_slots,
+            capacity_lanes: max_batch,
+            stride,
+            precision: prec,
+            is_complex,
+            slots_dev: gpu.ctx.alloc_device_bytes(slots_bytes)?,
+            rhs_dev: gpu.ctx.alloc_device_bytes(rhs_bytes)?,
+            status_dev: gpu.ctx.alloc_device::<u32>(max_batch.max(1))?,
+            slots_pin: gpu.ctx.alloc_pinned_bytes(slots_bytes)?,
+            rhs_pin: gpu.ctx.alloc_pinned_bytes(rhs_bytes)?,
+            status_pin: gpu.ctx.alloc_pinned::<u32>(max_batch.max(1))?,
+        })
+    }
+
+    /// Enqueue batched taped LU (`mode`: `0` = factor & solve, `1` = factor only, `2` = triangular
+    /// solve reusing factored `slots`) onto `flight` operating directly on caller-owned VRAM-resident
+    /// SoA buffers (`slots`, `rhs`, `status`) — suitable for `HipGraph` capture in `ginger-spice`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    ///
+    /// # Safety
+    /// `self` and all three device buffers must remain alive and free of data races until `flight`
+    /// completes, and `slots`/`rhs`/`status` must hold SoA storage matching
+    /// `(num_slots, nrows, batch_size, stride, precision, is_complex)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_device_buffers(
+        &self,
+        flight: &HipFlight,
+        slots: &HipBuffer,
+        rhs: &HipBuffer,
+        status: &HipBuffer,
+        batch_size: usize,
+        stride: usize,
+        precision: HipGpuPrecision,
+        is_complex: bool,
+        mode: u32,
+        min_pivot: f64,
+    ) -> Result<(), HipError> {
+        let gpu = self.gpu.as_ref().ok_or(HipError::Unavailable)?;
+        if batch_size == 0 || self.tape.nrows() == 0 {
+            return Ok(());
+        }
+        if stride < batch_size || mode > 2 {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedTapedLu::enqueue_device_buffers invalid stride or mode".into(),
+            });
+        }
+        let prec = precision.resolve(gpu.ctx);
+        let pipe = match (prec, is_complex) {
+            (HipGpuPrecision::Fp32, false) => &gpu.pipes.real_f32,
+            (HipGpuPrecision::DoubleSingle, false) => &gpu.pipes.real_ds,
+            (HipGpuPrecision::Fp64, false) => &gpu.pipes.real_f64,
+            (HipGpuPrecision::Fp32, true) => &gpu.pipes.cplx_f32,
+            (HipGpuPrecision::DoubleSingle, true) => &gpu.pipes.cplx_ds,
+            (HipGpuPrecision::Fp64, true) => &gpu.pipes.cplx_f64,
+            (HipGpuPrecision::Auto, _) => unreachable!(),
+        };
+        let params = BatchedTapedParams {
+            n: self.tape.nrows() as u32,
+            num_slots: self.tape.num_slots() as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            num_fwd_ops: self.tape.fwd_ops().len() as u32,
+            min_pivot_f32: min_pivot as f32,
+            mode,
+            _pad: 0,
+            min_pivot_f64: min_pivot,
+        };
+        let mut args = HipKernelArgs::with_capacity(12);
+        args.push_buffer(&gpu.diag_slots)
+            .push_buffer(&gpu.div_ptr)
+            .push_buffer(&gpu.div_ops)
+            .push_buffer(&gpu.fma_ptr)
+            .push_buffer(&gpu.fma_ops)
+            .push_buffer(&gpu.fwd_ops)
+            .push_buffer(&gpu.back_ptr)
+            .push_buffer(&gpu.back_ops)
+            .push_buffer(slots)
+            .push_buffer(rhs)
+            .push_buffer(status)
+            .push_pod(&params);
+        let blk = pipe.recommended_1d_block_size(batch_size);
+        // SAFETY: Tape bytecode validated at upload; caller guarantees buffer sizes and lifetimes.
+        unsafe {
+            flight.launch(
+                pipe,
+                Dim3::grid_1d_for(batch_size as u32, blk),
+                Dim3::new_1d(blk),
+                0,
+                &args,
+            )
+        }
+    }
+
+    fn run_device_resident_mode(
+        &self,
+        ws: &mut HipBatchedTapedWorkspace,
+        batch_size: usize,
+        mode: u32,
+        min_pivot: f64,
+    ) -> Result<HipBatchedTapedReport, HipError> {
+        let gpu = self.gpu.as_ref().ok_or(HipError::Unavailable)?;
+        if batch_size > ws.capacity_lanes
+            || ws.n != self.tape.nrows()
+            || ws.num_slots != self.tape.num_slots()
+        {
+            return Err(HipError::InvalidArgument {
+                message:
+                    "HipBatchedTapedLu device-resident workspace mismatch or capacity exceeded"
+                        .into(),
+            });
+        }
+        if batch_size == 0 || ws.n == 0 {
+            return Ok(HipBatchedTapedReport {
+                stable_lanes: batch_size,
+                used_hip: true,
+                precision: ws.precision,
+                max_backward_error: None,
+                gpu_ms: Some(0.0),
+            });
+        }
+
+        let min_piv_bits = min_pivot.to_bits();
+        let needs_capture = gpu.ctx.supports_graphs()
+            && !matches!(
+                ws.cached_graph,
+                Some((b, m, pb, _)) if b == batch_size && m == mode && pb == min_piv_bits
+            );
+        if needs_capture {
+            ws.cached_graph = None;
+            let _cap_guard = hip_graph_capture_guard();
+            if let Ok(exec) = gpu
+                .ctx
+                .capture_graph(|cap| {
+                    // SAFETY: `self` tape buffers and `ws` device buffers remain alive through replay.
+                    unsafe {
+                        self.enqueue_device_buffers(
+                            cap,
+                            &ws.slots_dev,
+                            &ws.rhs_dev,
+                            &ws.status_dev,
+                            batch_size,
+                            ws.stride,
+                            ws.precision,
+                            ws.is_complex,
+                            mode,
+                            min_pivot,
+                        )
+                    }
+                })
+                .and_then(|g| g.instantiate())
+            {
+                let _ = exec.upload(&ws.flight);
+                let _ = ws.flight.synchronize();
+                ws.cached_graph = Some((batch_size, mode, min_piv_bits, exec));
+            }
+        }
+
+        let gpu_ms = if let Some((_, _, _, ref exec)) = ws.cached_graph {
+            // SAFETY: Captured buffers stay live through `launch_and_sync`.
+            unsafe { exec.launch_and_sync(&ws.flight).ok() }
+        } else {
+            ws.flight.record_start()?;
+            // SAFETY: Buffers stay live through `ws.flight.synchronize()`.
+            unsafe {
+                self.enqueue_device_buffers(
+                    &ws.flight,
+                    &ws.slots_dev,
+                    &ws.rhs_dev,
+                    &ws.status_dev,
+                    batch_size,
+                    ws.stride,
+                    ws.precision,
+                    ws.is_complex,
+                    mode,
+                    min_pivot,
+                )?;
+            }
+            ws.flight.record_end()?;
+            ws.flight.synchronize()?;
+            ws.flight.elapsed_ms().ok()
+        };
+
+        Ok(HipBatchedTapedReport {
+            stable_lanes: batch_size,
+            used_hip: true,
+            precision: ws.precision,
+            max_backward_error: None,
+            gpu_ms,
+        })
+    }
+
+    /// Factor `slots_dev` and solve `rhs_dev` in place entirely in GPU VRAM (`mode = 0`), with
+    /// zero per-call `hipMalloc`, zero PCIe transfers, and cached [`HipGraphExec`] replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    pub fn factor_and_solve_device_resident(
+        &self,
+        ws: &mut HipBatchedTapedWorkspace,
+        batch_size: usize,
+        min_pivot: f64,
+    ) -> Result<HipBatchedTapedReport, HipError> {
+        self.run_device_resident_mode(ws, batch_size, 0, min_pivot)
+    }
+
+    /// Factor `slots_dev` in place in GPU VRAM without solving (`mode = 1`), leaving factored `L/U`
+    /// resident for subsequent [`Self::solve_device_resident`] calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    pub fn factor_device_resident(
+        &self,
+        ws: &mut HipBatchedTapedWorkspace,
+        batch_size: usize,
+        min_pivot: f64,
+    ) -> Result<HipBatchedTapedReport, HipError> {
+        self.run_device_resident_mode(ws, batch_size, 1, min_pivot)
+    }
+
+    /// Execute triangular solve (`mode = 2`) in GPU VRAM reusing already-factored `slots_dev`
+    /// in `ws` against newly stamped or uploaded `rhs_dev` with zero re-factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    pub fn solve_device_resident(
+        &self,
+        ws: &mut HipBatchedTapedWorkspace,
+        batch_size: usize,
+        min_pivot: f64,
+    ) -> Result<HipBatchedTapedReport, HipError> {
+        self.run_device_resident_mode(ws, batch_size, 2, min_pivot)
     }
 
     /// Factor and solve `batch_size` real systems in SoA `f64` layout
@@ -833,22 +1715,26 @@ impl HipBatchedTapedLu {
             HipGpuPrecision::Fp64 => &gpu.pipes.real_f64,
             HipGpuPrecision::Auto => unreachable!(),
         };
-        let scalar_bytes = match prec {
-            HipGpuPrecision::Fp32 => 4usize,
-            HipGpuPrecision::DoubleSingle | HipGpuPrecision::Fp64 => 8usize,
-            HipGpuPrecision::Auto => unreachable!(),
-        };
-
+        let scalar_bytes = taped_elem_bytes(prec, false);
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
-        let chunk_lanes = 256usize.min(batch_size).max(1);
-        let num_bufs = if batch_size > chunk_lanes {
-            2usize
-        } else {
-            1usize
-        };
 
-        let mut flights = Vec::with_capacity(num_bufs);
+        // Choose chunking to fill RX 9070 XT wave32s while overlapping H2D/Compute/D2H/CPU polish.
+        let chunk_lanes = if polish_steps == 0 && batch_size <= 4096 {
+            batch_size
+        } else if batch_size > 256 {
+            batch_size.div_ceil(3).next_multiple_of(64).clamp(128, 1024)
+        } else {
+            batch_size
+        };
+        let chunks: Vec<(usize, usize)> = (0..batch_size)
+            .step_by(chunk_lanes)
+            .map(|s| (s, (s + chunk_lanes).min(batch_size)))
+            .collect();
+        let num_bufs = chunks.len().min(3);
+
+        // Lease pinned & VRAM buffers from `HipArena::global()` (declared BEFORE streams so
+        // streams synchronize on drop before any arena lease is returned!).
         let mut pin_s = Vec::with_capacity(num_bufs);
         let mut pin_r = Vec::with_capacity(num_bufs);
         let mut pin_st = Vec::with_capacity(num_bufs);
@@ -856,19 +1742,24 @@ impl HipBatchedTapedLu {
         let mut dev_r = Vec::with_capacity(num_bufs);
         let mut dev_st = Vec::with_capacity(num_bufs);
         for _ in 0..num_bufs {
-            flights.push(gpu.ctx.create_flight()?);
-            pin_s.push(
-                gpu.ctx
-                    .alloc_pinned_bytes(num_slots * chunk_lanes * scalar_bytes)?,
-            );
-            pin_r.push(gpu.ctx.alloc_pinned_bytes(n * chunk_lanes * scalar_bytes)?);
-            pin_st.push(gpu.ctx.alloc_pinned::<u32>(chunk_lanes)?);
-            dev_s.push(
-                gpu.ctx
-                    .alloc_device_bytes(num_slots * chunk_lanes * scalar_bytes)?,
-            );
-            dev_r.push(gpu.ctx.alloc_device_bytes(n * chunk_lanes * scalar_bytes)?);
-            dev_st.push(gpu.ctx.alloc_device::<u32>(chunk_lanes)?);
+            pin_s.push(lease_arena_pinned_bytes(
+                gpu.ctx,
+                num_slots * chunk_lanes * scalar_bytes,
+            )?);
+            pin_r.push(lease_arena_pinned_bytes(
+                gpu.ctx,
+                n * chunk_lanes * scalar_bytes,
+            )?);
+            pin_st.push(lease_arena_pinned_bytes(gpu.ctx, chunk_lanes * 4)?);
+            dev_s.push(lease_arena_device_bytes(
+                gpu.ctx,
+                num_slots * chunk_lanes * scalar_bytes,
+            )?);
+            dev_r.push(lease_arena_device_bytes(
+                gpu.ctx,
+                n * chunk_lanes * scalar_bytes,
+            )?);
+            dev_st.push(lease_arena_device_bytes(gpu.ctx, chunk_lanes * 4)?);
         }
 
         let orig_slots = if polish_steps > 0 {
@@ -881,29 +1772,24 @@ impl HipBatchedTapedLu {
         } else {
             None
         };
+        let mut x_scratch = vec![0.0_f64; n];
+        let mut dx_scratch = vec![0.0_f64; n];
+        let mut x_cand_scratch = vec![0.0_f64; n];
+        let mut stable = 0usize;
+        let mut max_berr = 0.0_f64;
+        let mut total_ms = 0.0_f32;
+        let mut any_ms = false;
 
-        let chunks: Vec<(usize, usize)> = (0..batch_size)
-            .step_by(chunk_lanes)
-            .map(|s| (s, (s + chunk_lanes).min(batch_size)))
-            .collect();
-
-        let launch_chunk = |bi: usize,
-                            start: usize,
-                            end: usize,
-                            slots_in: &[f64],
-                            rhs_in: &[f64],
-                            flights: &[cauldrun_hip::HipFlight],
-                            pin_s: &mut [cauldrun_hip::PinnedHostBuffer],
-                            pin_r: &mut [cauldrun_hip::PinnedHostBuffer],
-                            pin_st: &mut [cauldrun_hip::PinnedHostBuffer],
-                            dev_s: &mut [HipBuffer],
-                            dev_r: &mut [HipBuffer],
-                            dev_st: &mut [HipBuffer]|
-         -> Result<(), HipError> {
+        let pack_real = |start: usize,
+                         end: usize,
+                         slots_in: &[f64],
+                         rhs_in: &[f64],
+                         ps: &mut PinnedHostBuffer,
+                         pr: &mut PinnedHostBuffer| {
             let count = end - start;
             match prec {
                 HipGpuPrecision::Fp32 => {
-                    let ds = pin_s[bi].as_mut_slice::<f32>(num_slots * count);
+                    let ds = ps.as_mut_slice::<f32>(num_slots * count);
                     for s_idx in 0..num_slots {
                         let src_row = &slots_in[s_idx * stride + start..s_idx * stride + end];
                         let dst_row = &mut ds[s_idx * count..(s_idx + 1) * count];
@@ -911,7 +1797,7 @@ impl HipBatchedTapedLu {
                             *d = v as f32;
                         }
                     }
-                    let dr = pin_r[bi].as_mut_slice::<f32>(n * count);
+                    let dr = pr.as_mut_slice::<f32>(n * count);
                     for r_idx in 0..n {
                         let src_row = &rhs_in[r_idx * stride + start..r_idx * stride + end];
                         let dst_row = &mut dr[r_idx * count..(r_idx + 1) * count];
@@ -921,7 +1807,7 @@ impl HipBatchedTapedLu {
                     }
                 }
                 HipGpuPrecision::DoubleSingle => {
-                    let ds = pin_s[bi].as_mut_slice::<[f32; 2]>(num_slots * count);
+                    let ds = ps.as_mut_slice::<[f32; 2]>(num_slots * count);
                     for s_idx in 0..num_slots {
                         let src_row = &slots_in[s_idx * stride + start..s_idx * stride + end];
                         let dst_row = &mut ds[s_idx * count..(s_idx + 1) * count];
@@ -929,7 +1815,7 @@ impl HipBatchedTapedLu {
                             *d = f64_to_ds(v);
                         }
                     }
-                    let dr = pin_r[bi].as_mut_slice::<[f32; 2]>(n * count);
+                    let dr = pr.as_mut_slice::<[f32; 2]>(n * count);
                     for r_idx in 0..n {
                         let src_row = &rhs_in[r_idx * stride + start..r_idx * stride + end];
                         let dst_row = &mut dr[r_idx * count..(r_idx + 1) * count];
@@ -939,13 +1825,13 @@ impl HipBatchedTapedLu {
                     }
                 }
                 HipGpuPrecision::Fp64 => {
-                    let ds = pin_s[bi].as_mut_slice::<f64>(num_slots * count);
+                    let ds = ps.as_mut_slice::<f64>(num_slots * count);
                     for s_idx in 0..num_slots {
                         ds[s_idx * count..(s_idx + 1) * count].copy_from_slice(
                             &slots_in[s_idx * stride + start..s_idx * stride + end],
                         );
                     }
-                    let dr = pin_r[bi].as_mut_slice::<f64>(n * count);
+                    let dr = pr.as_mut_slice::<f64>(n * count);
                     for r_idx in 0..n {
                         dr[r_idx * count..(r_idx + 1) * count]
                             .copy_from_slice(&rhs_in[r_idx * stride + start..r_idx * stride + end]);
@@ -953,9 +1839,104 @@ impl HipBatchedTapedLu {
                 }
                 HipGpuPrecision::Auto => unreachable!(),
             }
+        };
+
+        let mut consume_real = |start: usize,
+                                end: usize,
+                                ps: &PinnedHostBuffer,
+                                pr: &PinnedHostBuffer,
+                                pst: &PinnedHostBuffer,
+                                slots_out: &mut [f64],
+                                rhs_out: &mut [f64]| {
+            let count = end - start;
+            match prec {
+                HipGpuPrecision::Fp32 => {
+                    let s_out = ps.as_slice::<f32>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        let dst_row = &mut slots_out[s_idx * stride + start..s_idx * stride + end];
+                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = f64::from(v);
+                        }
+                    }
+                    let r_out = pr.as_slice::<f32>(n * count);
+                    for r_idx in 0..n {
+                        let dst_row = &mut rhs_out[r_idx * stride + start..r_idx * stride + end];
+                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = f64::from(v);
+                        }
+                    }
+                }
+                HipGpuPrecision::DoubleSingle => {
+                    let s_out = ps.as_slice::<[f32; 2]>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        let dst_row = &mut slots_out[s_idx * stride + start..s_idx * stride + end];
+                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = ds_to_f64(v);
+                        }
+                    }
+                    let r_out = pr.as_slice::<[f32; 2]>(n * count);
+                    for r_idx in 0..n {
+                        let dst_row = &mut rhs_out[r_idx * stride + start..r_idx * stride + end];
+                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = ds_to_f64(v);
+                        }
+                    }
+                }
+                HipGpuPrecision::Fp64 => {
+                    let s_out = ps.as_slice::<f64>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        slots_out[s_idx * stride + start..s_idx * stride + end]
+                            .copy_from_slice(&s_out[s_idx * count..(s_idx + 1) * count]);
+                    }
+                    let r_out = pr.as_slice::<f64>(n * count);
+                    for r_idx in 0..n {
+                        rhs_out[r_idx * stride + start..r_idx * stride + end]
+                            .copy_from_slice(&r_out[r_idx * count..(r_idx + 1) * count]);
+                    }
+                }
+                HipGpuPrecision::Auto => unreachable!(),
+            }
+
+            let st = pst.as_slice::<u32>(count);
+            for (local, &st_val) in st.iter().enumerate() {
+                let lane = start + local;
+                let ok = st_val == 1;
+                ok_lanes[lane] = ok;
+                if ok {
+                    stable += 1;
+                    if let (Some(os), Some(orhs)) = (&orig_slots, &orig_rhs) {
+                        let berr = polish_taped_real_lane_scratch(
+                            &self.tape,
+                            os,
+                            orhs,
+                            slots_out,
+                            rhs_out,
+                            lane,
+                            stride,
+                            polish_steps,
+                            &mut x_scratch,
+                            &mut dx_scratch,
+                            &mut x_cand_scratch,
+                        );
+                        max_berr = max_berr.max(berr);
+                    }
+                }
+            }
+        };
+
+        if chunks.len() == 1 {
+            let (start, end) = chunks[0];
+            let count = end - start;
+            let mut pf = PooledFlight::checkout(gpu.ctx)?;
+            pack_real(start, end, slots, rhs_piv, &mut pin_s[0], &mut pin_r[0]);
+
             let s_bytes = num_slots * count * scalar_bytes;
             let r_bytes = n * count * scalar_bytes;
-            let st_bytes = count * size_of::<u32>();
+            let st_bytes = count * 4;
             let params = BatchedTapedParams {
                 n: n as u32,
                 num_slots: num_slots as u32,
@@ -976,153 +1957,153 @@ impl HipBatchedTapedLu {
                 .push_buffer(&gpu.fwd_ops)
                 .push_buffer(&gpu.back_ptr)
                 .push_buffer(&gpu.back_ops)
-                .push_buffer(&dev_s[bi])
-                .push_buffer(&dev_r[bi])
-                .push_buffer(&dev_st[bi])
+                .push_buffer(&dev_s[0])
+                .push_buffer(&dev_r[0])
+                .push_buffer(&dev_st[0])
                 .push_pod(&params);
             let blk = pipe.recommended_1d_block_size(count);
-            flights[bi].record_start()?;
-            // SAFETY: Bytecode validated by `BatchRefactorTape`; slot `bi` is idle and synchronized.
+            let fl = pf.flight();
+            // SAFETY: Validated bytecode & arena leases live through `synchronize()`.
             unsafe {
-                flights[bi].upload_async(&pin_s[bi], &mut dev_s[bi], s_bytes)?;
-                flights[bi].upload_async(&pin_r[bi], &mut dev_r[bi], r_bytes)?;
-                flights[bi].launch(
+                fl.upload_async(&pin_s[0], &mut dev_s[0], s_bytes)?;
+                fl.upload_async(&pin_r[0], &mut dev_r[0], r_bytes)?;
+                fl.record_start()?;
+                fl.launch(
                     pipe,
                     Dim3::grid_1d_for(count as u32, blk),
                     Dim3::new_1d(blk),
                     0,
                     &args,
                 )?;
-                flights[bi].download_async(&dev_s[bi], &mut pin_s[bi], s_bytes)?;
-                flights[bi].download_async(&dev_r[bi], &mut pin_r[bi], r_bytes)?;
-                flights[bi].download_async(&dev_st[bi], &mut pin_st[bi], st_bytes)?;
+                fl.record_end()?;
+                fl.download_async(&dev_s[0], &mut pin_s[0], s_bytes)?;
+                fl.download_async(&dev_r[0], &mut pin_r[0], r_bytes)?;
+                fl.download_async(&dev_st[0], &mut pin_st[0], st_bytes)?;
             }
-            flights[bi].record_end()?;
-            Ok(())
-        };
-
-        launch_chunk(
-            0,
-            chunks[0].0,
-            chunks[0].1,
-            slots,
-            rhs_piv,
-            &flights,
-            &mut pin_s,
-            &mut pin_r,
-            &mut pin_st,
-            &mut dev_s,
-            &mut dev_r,
-            &mut dev_st,
-        )?;
-
-        let mut stable = 0usize;
-        let mut max_berr = 0.0_f64;
-        let mut total_ms = 0.0_f32;
-        let mut any_ms = false;
-
-        for ci in 0..chunks.len() {
-            let bi = ci % num_bufs;
-            let (start, end) = chunks[ci];
-            let count = end - start;
-            flights[bi].synchronize()?;
-            if let Ok(ms) = flights[bi].elapsed_ms() {
+            fl.synchronize()?;
+            if let Ok(ms) = fl.elapsed_ms()
+                && ms.is_finite()
+                && ms >= 0.0
+            {
                 total_ms += ms;
                 any_ms = true;
             }
-            if ci + 1 < chunks.len() {
-                let next_bi = (ci + 1) % num_bufs;
-                launch_chunk(
-                    next_bi,
-                    chunks[ci + 1].0,
-                    chunks[ci + 1].1,
-                    slots,
-                    rhs_piv,
-                    &flights,
-                    &mut pin_s,
-                    &mut pin_r,
-                    &mut pin_st,
-                    &mut dev_s,
-                    &mut dev_r,
-                    &mut dev_st,
-                )?;
+            pf.mark_clean();
+            consume_real(start, end, &pin_s[0], &pin_r[0], &pin_st[0], slots, rhs_piv);
+        } else {
+            let mut streams = PooledTripleStreams::checkout(gpu.ctx)?;
+            let mut in_flight: [Option<(usize, usize)>; 3] = [None, None, None];
+
+            for (ci, &(start, end)) in chunks.iter().enumerate() {
+                let bi = ci % num_bufs;
+                if let Some((p_start, p_end)) = in_flight[bi].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[bi].synchronize()?;
+                    if let Ok(ms) = ring.compute_done[bi].elapsed_ms_since(&ring.compute_start[bi])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_ms += ms;
+                        any_ms = true;
+                    }
+                    consume_real(
+                        p_start,
+                        p_end,
+                        &pin_s[bi],
+                        &pin_r[bi],
+                        &pin_st[bi],
+                        slots,
+                        rhs_piv,
+                    );
+                }
+
+                pack_real(start, end, slots, rhs_piv, &mut pin_s[bi], &mut pin_r[bi]);
+                let count = end - start;
+                let s_bytes = num_slots * count * scalar_bytes;
+                let r_bytes = n * count * scalar_bytes;
+                let st_bytes = count * 4;
+                let params = BatchedTapedParams {
+                    n: n as u32,
+                    num_slots: num_slots as u32,
+                    batch_size: count as u32,
+                    stride: count as u32,
+                    num_fwd_ops: self.tape.fwd_ops().len() as u32,
+                    min_pivot_f32: min_pivot as f32,
+                    mode: 0,
+                    _pad: 0,
+                    min_pivot_f64: min_pivot,
+                };
+                let mut args = HipKernelArgs::with_capacity(12);
+                args.push_buffer(&gpu.diag_slots)
+                    .push_buffer(&gpu.div_ptr)
+                    .push_buffer(&gpu.div_ops)
+                    .push_buffer(&gpu.fma_ptr)
+                    .push_buffer(&gpu.fma_ops)
+                    .push_buffer(&gpu.fwd_ops)
+                    .push_buffer(&gpu.back_ptr)
+                    .push_buffer(&gpu.back_ops)
+                    .push_buffer(&dev_s[bi])
+                    .push_buffer(&dev_r[bi])
+                    .push_buffer(&dev_st[bi])
+                    .push_pod(&params);
+                let blk = pipe.recommended_1d_block_size(count);
+                let ring = streams.ring();
+
+                // SAFETY: Slot `bi` is idle, events order H2D -> Compute -> D2H, and `streams`
+                // synchronizes on drop before any arena lease is released.
+                unsafe {
+                    ring.h2d.upload_async(&pin_s[bi], &mut dev_s[bi], s_bytes)?;
+                    ring.h2d.upload_async(&pin_r[bi], &mut dev_r[bi], r_bytes)?;
+                    ring.h2d.record_event(&ring.h2d_done[bi])?;
+
+                    ring.compute.wait_event(&ring.h2d_done[bi])?;
+                    ring.compute.record_event(&ring.compute_start[bi])?;
+                    ring.compute.launch(
+                        pipe,
+                        Dim3::grid_1d_for(count as u32, blk),
+                        Dim3::new_1d(blk),
+                        0,
+                        &args,
+                    )?;
+                    ring.compute.record_event(&ring.compute_done[bi])?;
+
+                    ring.d2h.wait_event(&ring.compute_done[bi])?;
+                    ring.d2h
+                        .download_async(&dev_s[bi], &mut pin_s[bi], s_bytes)?;
+                    ring.d2h
+                        .download_async(&dev_r[bi], &mut pin_r[bi], r_bytes)?;
+                    ring.d2h
+                        .download_async(&dev_st[bi], &mut pin_st[bi], st_bytes)?;
+                    ring.d2h.record_event(&ring.d2h_done[bi])?;
+                }
+                in_flight[bi] = Some((start, end));
             }
 
-            // Unpack factored slots & solutions + overlapped Zen 5 FP64 polish while chunk `ci+1` runs!
-            match prec {
-                HipGpuPrecision::Fp32 => {
-                    let s_out = pin_s[bi].as_slice::<f32>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        let dst_row = &mut slots[s_idx * stride + start..s_idx * stride + end];
-                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = f64::from(v);
-                        }
+            let first_tail = chunks.len().saturating_sub(num_bufs);
+            for tail_ci in first_tail..chunks.len() {
+                let bi = tail_ci % num_bufs;
+                if let Some((p_start, p_end)) = in_flight[bi].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[bi].synchronize()?;
+                    if let Ok(ms) = ring.compute_done[bi].elapsed_ms_since(&ring.compute_start[bi])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_ms += ms;
+                        any_ms = true;
                     }
-                    let r_out = pin_r[bi].as_slice::<f32>(n * count);
-                    for r_idx in 0..n {
-                        let dst_row = &mut rhs_piv[r_idx * stride + start..r_idx * stride + end];
-                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = f64::from(v);
-                        }
-                    }
-                }
-                HipGpuPrecision::DoubleSingle => {
-                    let s_out = pin_s[bi].as_slice::<[f32; 2]>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        let dst_row = &mut slots[s_idx * stride + start..s_idx * stride + end];
-                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = ds_to_f64(v);
-                        }
-                    }
-                    let r_out = pin_r[bi].as_slice::<[f32; 2]>(n * count);
-                    for r_idx in 0..n {
-                        let dst_row = &mut rhs_piv[r_idx * stride + start..r_idx * stride + end];
-                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = ds_to_f64(v);
-                        }
-                    }
-                }
-                HipGpuPrecision::Fp64 => {
-                    let s_out = pin_s[bi].as_slice::<f64>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        slots[s_idx * stride + start..s_idx * stride + end]
-                            .copy_from_slice(&s_out[s_idx * count..(s_idx + 1) * count]);
-                    }
-                    let r_out = pin_r[bi].as_slice::<f64>(n * count);
-                    for r_idx in 0..n {
-                        rhs_piv[r_idx * stride + start..r_idx * stride + end]
-                            .copy_from_slice(&r_out[r_idx * count..(r_idx + 1) * count]);
-                    }
-                }
-                HipGpuPrecision::Auto => unreachable!(),
-            }
-
-            let st = pin_st[bi].as_slice::<u32>(count);
-            for (local, &st_val) in st.iter().enumerate() {
-                let lane = start + local;
-                let ok = st_val == 1;
-                ok_lanes[lane] = ok;
-                if ok {
-                    stable += 1;
-                    if let (Some(os), Some(orhs)) = (&orig_slots, &orig_rhs) {
-                        let berr = polish_taped_real_lane(
-                            &self.tape,
-                            os,
-                            orhs,
-                            slots,
-                            rhs_piv,
-                            lane,
-                            stride,
-                            polish_steps,
-                        );
-                        max_berr = max_berr.max(berr);
-                    }
+                    consume_real(
+                        p_start,
+                        p_end,
+                        &pin_s[bi],
+                        &pin_r[bi],
+                        &pin_st[bi],
+                        slots,
+                        rhs_piv,
+                    );
                 }
             }
+            streams.mark_clean();
         }
 
         Ok(HipBatchedTapedReport {
@@ -1154,22 +2135,23 @@ impl HipBatchedTapedLu {
             HipGpuPrecision::Fp64 => &gpu.pipes.cplx_f64,
             HipGpuPrecision::Auto => unreachable!(),
         };
-        let elem_bytes = match prec {
-            HipGpuPrecision::Fp32 => 8usize,
-            HipGpuPrecision::DoubleSingle | HipGpuPrecision::Fp64 => 16usize,
-            HipGpuPrecision::Auto => unreachable!(),
-        };
-
+        let elem_bytes = taped_elem_bytes(prec, true);
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
-        let chunk_lanes = 256usize.min(batch_size).max(1);
-        let num_bufs = if batch_size > chunk_lanes {
-            2usize
-        } else {
-            1usize
-        };
 
-        let mut flights = Vec::with_capacity(num_bufs);
+        let chunk_lanes = if polish_steps == 0 && batch_size <= 4096 {
+            batch_size
+        } else if batch_size > 256 {
+            batch_size.div_ceil(3).next_multiple_of(64).clamp(128, 1024)
+        } else {
+            batch_size
+        };
+        let chunks: Vec<(usize, usize)> = (0..batch_size)
+            .step_by(chunk_lanes)
+            .map(|s| (s, (s + chunk_lanes).min(batch_size)))
+            .collect();
+        let num_bufs = chunks.len().min(3);
+
         let mut pin_s = Vec::with_capacity(num_bufs);
         let mut pin_r = Vec::with_capacity(num_bufs);
         let mut pin_st = Vec::with_capacity(num_bufs);
@@ -1177,19 +2159,24 @@ impl HipBatchedTapedLu {
         let mut dev_r = Vec::with_capacity(num_bufs);
         let mut dev_st = Vec::with_capacity(num_bufs);
         for _ in 0..num_bufs {
-            flights.push(gpu.ctx.create_flight()?);
-            pin_s.push(
-                gpu.ctx
-                    .alloc_pinned_bytes(num_slots * chunk_lanes * elem_bytes)?,
-            );
-            pin_r.push(gpu.ctx.alloc_pinned_bytes(n * chunk_lanes * elem_bytes)?);
-            pin_st.push(gpu.ctx.alloc_pinned::<u32>(chunk_lanes)?);
-            dev_s.push(
-                gpu.ctx
-                    .alloc_device_bytes(num_slots * chunk_lanes * elem_bytes)?,
-            );
-            dev_r.push(gpu.ctx.alloc_device_bytes(n * chunk_lanes * elem_bytes)?);
-            dev_st.push(gpu.ctx.alloc_device::<u32>(chunk_lanes)?);
+            pin_s.push(lease_arena_pinned_bytes(
+                gpu.ctx,
+                num_slots * chunk_lanes * elem_bytes,
+            )?);
+            pin_r.push(lease_arena_pinned_bytes(
+                gpu.ctx,
+                n * chunk_lanes * elem_bytes,
+            )?);
+            pin_st.push(lease_arena_pinned_bytes(gpu.ctx, chunk_lanes * 4)?);
+            dev_s.push(lease_arena_device_bytes(
+                gpu.ctx,
+                num_slots * chunk_lanes * elem_bytes,
+            )?);
+            dev_r.push(lease_arena_device_bytes(
+                gpu.ctx,
+                n * chunk_lanes * elem_bytes,
+            )?);
+            dev_st.push(lease_arena_device_bytes(gpu.ctx, chunk_lanes * 4)?);
         }
 
         let orig_slots = if polish_steps > 0 {
@@ -1202,28 +2189,25 @@ impl HipBatchedTapedLu {
         } else {
             None
         };
-        let chunks: Vec<(usize, usize)> = (0..batch_size)
-            .step_by(chunk_lanes)
-            .map(|s| (s, (s + chunk_lanes).min(batch_size)))
-            .collect();
+        let mut x_scratch = vec![Complex64::new(0.0, 0.0); n];
+        let mut dx_scratch = vec![Complex64::new(0.0, 0.0); n];
+        let mut x_cand_scratch = vec![Complex64::new(0.0, 0.0); n];
+        let mut x_abs_scratch = vec![0.0_f64; n];
+        let mut stable = 0usize;
+        let mut max_berr = 0.0_f64;
+        let mut total_ms = 0.0_f32;
+        let mut any_ms = false;
 
-        let launch_chunk = |bi: usize,
-                            start: usize,
-                            end: usize,
-                            slots_in: &[Complex64],
-                            rhs_in: &[Complex64],
-                            flights: &[cauldrun_hip::HipFlight],
-                            pin_s: &mut [cauldrun_hip::PinnedHostBuffer],
-                            pin_r: &mut [cauldrun_hip::PinnedHostBuffer],
-                            pin_st: &mut [cauldrun_hip::PinnedHostBuffer],
-                            dev_s: &mut [HipBuffer],
-                            dev_r: &mut [HipBuffer],
-                            dev_st: &mut [HipBuffer]|
-         -> Result<(), HipError> {
+        let pack_cplx = |start: usize,
+                         end: usize,
+                         slots_in: &[Complex64],
+                         rhs_in: &[Complex64],
+                         ps: &mut PinnedHostBuffer,
+                         pr: &mut PinnedHostBuffer| {
             let count = end - start;
             match prec {
                 HipGpuPrecision::Fp32 => {
-                    let ds = pin_s[bi].as_mut_slice::<[f32; 2]>(num_slots * count);
+                    let ds = ps.as_mut_slice::<[f32; 2]>(num_slots * count);
                     for s_idx in 0..num_slots {
                         let src_row = &slots_in[s_idx * stride + start..s_idx * stride + end];
                         let dst_row = &mut ds[s_idx * count..(s_idx + 1) * count];
@@ -1231,7 +2215,7 @@ impl HipBatchedTapedLu {
                             *d = [v.re as f32, v.im as f32];
                         }
                     }
-                    let dr = pin_r[bi].as_mut_slice::<[f32; 2]>(n * count);
+                    let dr = pr.as_mut_slice::<[f32; 2]>(n * count);
                     for r_idx in 0..n {
                         let src_row = &rhs_in[r_idx * stride + start..r_idx * stride + end];
                         let dst_row = &mut dr[r_idx * count..(r_idx + 1) * count];
@@ -1241,7 +2225,7 @@ impl HipBatchedTapedLu {
                     }
                 }
                 HipGpuPrecision::DoubleSingle => {
-                    let ds = pin_s[bi].as_mut_slice::<[f32; 4]>(num_slots * count);
+                    let ds = ps.as_mut_slice::<[f32; 4]>(num_slots * count);
                     for s_idx in 0..num_slots {
                         let src_row = &slots_in[s_idx * stride + start..s_idx * stride + end];
                         let dst_row = &mut ds[s_idx * count..(s_idx + 1) * count];
@@ -1249,7 +2233,7 @@ impl HipBatchedTapedLu {
                             *d = c64_to_dsc(v.re, v.im);
                         }
                     }
-                    let dr = pin_r[bi].as_mut_slice::<[f32; 4]>(n * count);
+                    let dr = pr.as_mut_slice::<[f32; 4]>(n * count);
                     for r_idx in 0..n {
                         let src_row = &rhs_in[r_idx * stride + start..r_idx * stride + end];
                         let dst_row = &mut dr[r_idx * count..(r_idx + 1) * count];
@@ -1259,7 +2243,7 @@ impl HipBatchedTapedLu {
                     }
                 }
                 HipGpuPrecision::Fp64 => {
-                    let ds = pin_s[bi].as_mut_slice::<[f64; 2]>(num_slots * count);
+                    let ds = ps.as_mut_slice::<[f64; 2]>(num_slots * count);
                     for s_idx in 0..num_slots {
                         let src_row = &slots_in[s_idx * stride + start..s_idx * stride + end];
                         let dst_row = &mut ds[s_idx * count..(s_idx + 1) * count];
@@ -1267,7 +2251,7 @@ impl HipBatchedTapedLu {
                             *d = [v.re, v.im];
                         }
                     }
-                    let dr = pin_r[bi].as_mut_slice::<[f64; 2]>(n * count);
+                    let dr = pr.as_mut_slice::<[f64; 2]>(n * count);
                     for r_idx in 0..n {
                         let src_row = &rhs_in[r_idx * stride + start..r_idx * stride + end];
                         let dst_row = &mut dr[r_idx * count..(r_idx + 1) * count];
@@ -1278,9 +2262,113 @@ impl HipBatchedTapedLu {
                 }
                 HipGpuPrecision::Auto => unreachable!(),
             }
+        };
+
+        let mut consume_cplx = |start: usize,
+                                end: usize,
+                                ps: &PinnedHostBuffer,
+                                pr: &PinnedHostBuffer,
+                                pst: &PinnedHostBuffer,
+                                slots_out: &mut [Complex64],
+                                rhs_out: &mut [Complex64]| {
+            let count = end - start;
+            match prec {
+                HipGpuPrecision::Fp32 => {
+                    let s_out = ps.as_slice::<[f32; 2]>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        let dst_row = &mut slots_out[s_idx * stride + start..s_idx * stride + end];
+                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = Complex64::new(f64::from(v[0]), f64::from(v[1]));
+                        }
+                    }
+                    let r_out = pr.as_slice::<[f32; 2]>(n * count);
+                    for r_idx in 0..n {
+                        let dst_row = &mut rhs_out[r_idx * stride + start..r_idx * stride + end];
+                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = Complex64::new(f64::from(v[0]), f64::from(v[1]));
+                        }
+                    }
+                }
+                HipGpuPrecision::DoubleSingle => {
+                    let s_out = ps.as_slice::<[f32; 4]>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        let dst_row = &mut slots_out[s_idx * stride + start..s_idx * stride + end];
+                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            let (re, im) = dsc_to_c64(v);
+                            *d = Complex64::new(re, im);
+                        }
+                    }
+                    let r_out = pr.as_slice::<[f32; 4]>(n * count);
+                    for r_idx in 0..n {
+                        let dst_row = &mut rhs_out[r_idx * stride + start..r_idx * stride + end];
+                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            let (re, im) = dsc_to_c64(v);
+                            *d = Complex64::new(re, im);
+                        }
+                    }
+                }
+                HipGpuPrecision::Fp64 => {
+                    let s_out = ps.as_slice::<[f64; 2]>(num_slots * count);
+                    for s_idx in 0..num_slots {
+                        let dst_row = &mut slots_out[s_idx * stride + start..s_idx * stride + end];
+                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = Complex64::new(v[0], v[1]);
+                        }
+                    }
+                    let r_out = pr.as_slice::<[f64; 2]>(n * count);
+                    for r_idx in 0..n {
+                        let dst_row = &mut rhs_out[r_idx * stride + start..r_idx * stride + end];
+                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
+                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
+                            *d = Complex64::new(v[0], v[1]);
+                        }
+                    }
+                }
+                HipGpuPrecision::Auto => unreachable!(),
+            }
+
+            let st = pst.as_slice::<u32>(count);
+            for (local, &st_val) in st.iter().enumerate() {
+                let lane = start + local;
+                let ok = st_val == 1;
+                ok_lanes[lane] = ok;
+                if ok {
+                    stable += 1;
+                    if let (Some(os), Some(orhs)) = (&orig_slots, &orig_rhs) {
+                        let berr = polish_taped_complex_lane_scratch(
+                            &self.tape,
+                            os,
+                            orhs,
+                            slots_out,
+                            rhs_out,
+                            lane,
+                            stride,
+                            polish_steps,
+                            &mut x_scratch,
+                            &mut dx_scratch,
+                            &mut x_cand_scratch,
+                            &mut x_abs_scratch,
+                        );
+                        max_berr = max_berr.max(berr);
+                    }
+                }
+            }
+        };
+
+        if chunks.len() == 1 {
+            let (start, end) = chunks[0];
+            let count = end - start;
+            let mut pf = PooledFlight::checkout(gpu.ctx)?;
+            pack_cplx(start, end, slots, rhs_piv, &mut pin_s[0], &mut pin_r[0]);
+
             let s_bytes = num_slots * count * elem_bytes;
             let r_bytes = n * count * elem_bytes;
-            let st_bytes = count * size_of::<u32>();
+            let st_bytes = count * 4;
             let params = BatchedTapedParams {
                 n: n as u32,
                 num_slots: num_slots as u32,
@@ -1301,160 +2389,153 @@ impl HipBatchedTapedLu {
                 .push_buffer(&gpu.fwd_ops)
                 .push_buffer(&gpu.back_ptr)
                 .push_buffer(&gpu.back_ops)
-                .push_buffer(&dev_s[bi])
-                .push_buffer(&dev_r[bi])
-                .push_buffer(&dev_st[bi])
+                .push_buffer(&dev_s[0])
+                .push_buffer(&dev_r[0])
+                .push_buffer(&dev_st[0])
                 .push_pod(&params);
             let blk = pipe.recommended_1d_block_size(count);
-            flights[bi].record_start()?;
-            // SAFETY: Validated tape bytecode and disjoint double-buffered slot `bi`.
+            let fl = pf.flight();
+            // SAFETY: Validated tape bytecode and arena leases live through `synchronize()`.
             unsafe {
-                flights[bi].upload_async(&pin_s[bi], &mut dev_s[bi], s_bytes)?;
-                flights[bi].upload_async(&pin_r[bi], &mut dev_r[bi], r_bytes)?;
-                flights[bi].launch(
+                fl.upload_async(&pin_s[0], &mut dev_s[0], s_bytes)?;
+                fl.upload_async(&pin_r[0], &mut dev_r[0], r_bytes)?;
+                fl.record_start()?;
+                fl.launch(
                     pipe,
                     Dim3::grid_1d_for(count as u32, blk),
                     Dim3::new_1d(blk),
                     0,
                     &args,
                 )?;
-                flights[bi].download_async(&dev_s[bi], &mut pin_s[bi], s_bytes)?;
-                flights[bi].download_async(&dev_r[bi], &mut pin_r[bi], r_bytes)?;
-                flights[bi].download_async(&dev_st[bi], &mut pin_st[bi], st_bytes)?;
+                fl.record_end()?;
+                fl.download_async(&dev_s[0], &mut pin_s[0], s_bytes)?;
+                fl.download_async(&dev_r[0], &mut pin_r[0], r_bytes)?;
+                fl.download_async(&dev_st[0], &mut pin_st[0], st_bytes)?;
             }
-            flights[bi].record_end()?;
-            Ok(())
-        };
-
-        launch_chunk(
-            0,
-            chunks[0].0,
-            chunks[0].1,
-            slots,
-            rhs_piv,
-            &flights,
-            &mut pin_s,
-            &mut pin_r,
-            &mut pin_st,
-            &mut dev_s,
-            &mut dev_r,
-            &mut dev_st,
-        )?;
-
-        let mut stable = 0usize;
-        let mut max_berr = 0.0_f64;
-        let mut total_ms = 0.0_f32;
-        let mut any_ms = false;
-
-        for ci in 0..chunks.len() {
-            let bi = ci % num_bufs;
-            let (start, end) = chunks[ci];
-            let count = end - start;
-            flights[bi].synchronize()?;
-            if let Ok(ms) = flights[bi].elapsed_ms() {
+            fl.synchronize()?;
+            if let Ok(ms) = fl.elapsed_ms()
+                && ms.is_finite()
+                && ms >= 0.0
+            {
                 total_ms += ms;
                 any_ms = true;
             }
-            if ci + 1 < chunks.len() {
-                let next_bi = (ci + 1) % num_bufs;
-                launch_chunk(
-                    next_bi,
-                    chunks[ci + 1].0,
-                    chunks[ci + 1].1,
-                    slots,
-                    rhs_piv,
-                    &flights,
-                    &mut pin_s,
-                    &mut pin_r,
-                    &mut pin_st,
-                    &mut dev_s,
-                    &mut dev_r,
-                    &mut dev_st,
-                )?;
+            pf.mark_clean();
+            consume_cplx(start, end, &pin_s[0], &pin_r[0], &pin_st[0], slots, rhs_piv);
+        } else {
+            let mut streams = PooledTripleStreams::checkout(gpu.ctx)?;
+            let mut in_flight: [Option<(usize, usize)>; 3] = [None, None, None];
+
+            for (ci, &(start, end)) in chunks.iter().enumerate() {
+                let bi = ci % num_bufs;
+                if let Some((p_start, p_end)) = in_flight[bi].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[bi].synchronize()?;
+                    if let Ok(ms) = ring.compute_done[bi].elapsed_ms_since(&ring.compute_start[bi])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_ms += ms;
+                        any_ms = true;
+                    }
+                    consume_cplx(
+                        p_start,
+                        p_end,
+                        &pin_s[bi],
+                        &pin_r[bi],
+                        &pin_st[bi],
+                        slots,
+                        rhs_piv,
+                    );
+                }
+
+                pack_cplx(start, end, slots, rhs_piv, &mut pin_s[bi], &mut pin_r[bi]);
+                let count = end - start;
+                let s_bytes = num_slots * count * elem_bytes;
+                let r_bytes = n * count * elem_bytes;
+                let st_bytes = count * 4;
+                let params = BatchedTapedParams {
+                    n: n as u32,
+                    num_slots: num_slots as u32,
+                    batch_size: count as u32,
+                    stride: count as u32,
+                    num_fwd_ops: self.tape.fwd_ops().len() as u32,
+                    min_pivot_f32: min_pivot as f32,
+                    mode: 0,
+                    _pad: 0,
+                    min_pivot_f64: min_pivot,
+                };
+                let mut args = HipKernelArgs::with_capacity(12);
+                args.push_buffer(&gpu.diag_slots)
+                    .push_buffer(&gpu.div_ptr)
+                    .push_buffer(&gpu.div_ops)
+                    .push_buffer(&gpu.fma_ptr)
+                    .push_buffer(&gpu.fma_ops)
+                    .push_buffer(&gpu.fwd_ops)
+                    .push_buffer(&gpu.back_ptr)
+                    .push_buffer(&gpu.back_ops)
+                    .push_buffer(&dev_s[bi])
+                    .push_buffer(&dev_r[bi])
+                    .push_buffer(&dev_st[bi])
+                    .push_pod(&params);
+                let blk = pipe.recommended_1d_block_size(count);
+                let ring = streams.ring();
+
+                // SAFETY: Slot `bi` is idle, events order H2D -> Compute -> D2H, and `streams`
+                // synchronizes on drop before any arena lease is released.
+                unsafe {
+                    ring.h2d.upload_async(&pin_s[bi], &mut dev_s[bi], s_bytes)?;
+                    ring.h2d.upload_async(&pin_r[bi], &mut dev_r[bi], r_bytes)?;
+                    ring.h2d.record_event(&ring.h2d_done[bi])?;
+
+                    ring.compute.wait_event(&ring.h2d_done[bi])?;
+                    ring.compute.record_event(&ring.compute_start[bi])?;
+                    ring.compute.launch(
+                        pipe,
+                        Dim3::grid_1d_for(count as u32, blk),
+                        Dim3::new_1d(blk),
+                        0,
+                        &args,
+                    )?;
+                    ring.compute.record_event(&ring.compute_done[bi])?;
+
+                    ring.d2h.wait_event(&ring.compute_done[bi])?;
+                    ring.d2h
+                        .download_async(&dev_s[bi], &mut pin_s[bi], s_bytes)?;
+                    ring.d2h
+                        .download_async(&dev_r[bi], &mut pin_r[bi], r_bytes)?;
+                    ring.d2h
+                        .download_async(&dev_st[bi], &mut pin_st[bi], st_bytes)?;
+                    ring.d2h.record_event(&ring.d2h_done[bi])?;
+                }
+                in_flight[bi] = Some((start, end));
             }
 
-            match prec {
-                HipGpuPrecision::Fp32 => {
-                    let s_out = pin_s[bi].as_slice::<[f32; 2]>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        let dst_row = &mut slots[s_idx * stride + start..s_idx * stride + end];
-                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = Complex64::new(f64::from(v[0]), f64::from(v[1]));
-                        }
+            let first_tail = chunks.len().saturating_sub(num_bufs);
+            for tail_ci in first_tail..chunks.len() {
+                let bi = tail_ci % num_bufs;
+                if let Some((p_start, p_end)) = in_flight[bi].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[bi].synchronize()?;
+                    if let Ok(ms) = ring.compute_done[bi].elapsed_ms_since(&ring.compute_start[bi])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_ms += ms;
+                        any_ms = true;
                     }
-                    let r_out = pin_r[bi].as_slice::<[f32; 2]>(n * count);
-                    for r_idx in 0..n {
-                        let dst_row = &mut rhs_piv[r_idx * stride + start..r_idx * stride + end];
-                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = Complex64::new(f64::from(v[0]), f64::from(v[1]));
-                        }
-                    }
-                }
-                HipGpuPrecision::DoubleSingle => {
-                    let s_out = pin_s[bi].as_slice::<[f32; 4]>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        let dst_row = &mut slots[s_idx * stride + start..s_idx * stride + end];
-                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            let (re, im) = dsc_to_c64(v);
-                            *d = Complex64::new(re, im);
-                        }
-                    }
-                    let r_out = pin_r[bi].as_slice::<[f32; 4]>(n * count);
-                    for r_idx in 0..n {
-                        let dst_row = &mut rhs_piv[r_idx * stride + start..r_idx * stride + end];
-                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            let (re, im) = dsc_to_c64(v);
-                            *d = Complex64::new(re, im);
-                        }
-                    }
-                }
-                HipGpuPrecision::Fp64 => {
-                    let s_out = pin_s[bi].as_slice::<[f64; 2]>(num_slots * count);
-                    for s_idx in 0..num_slots {
-                        let dst_row = &mut slots[s_idx * stride + start..s_idx * stride + end];
-                        let src_row = &s_out[s_idx * count..(s_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = Complex64::new(v[0], v[1]);
-                        }
-                    }
-                    let r_out = pin_r[bi].as_slice::<[f64; 2]>(n * count);
-                    for r_idx in 0..n {
-                        let dst_row = &mut rhs_piv[r_idx * stride + start..r_idx * stride + end];
-                        let src_row = &r_out[r_idx * count..(r_idx + 1) * count];
-                        for (d, &v) in dst_row.iter_mut().zip(src_row) {
-                            *d = Complex64::new(v[0], v[1]);
-                        }
-                    }
-                }
-                HipGpuPrecision::Auto => unreachable!(),
-            }
-
-            let st = pin_st[bi].as_slice::<u32>(count);
-            for (local, &st_val) in st.iter().enumerate() {
-                let lane = start + local;
-                let ok = st_val == 1;
-                ok_lanes[lane] = ok;
-                if ok {
-                    stable += 1;
-                    if let (Some(os), Some(orhs)) = (&orig_slots, &orig_rhs) {
-                        let berr = polish_taped_complex_lane(
-                            &self.tape,
-                            os,
-                            orhs,
-                            slots,
-                            rhs_piv,
-                            lane,
-                            stride,
-                            polish_steps,
-                        );
-                        max_berr = max_berr.max(berr);
-                    }
+                    consume_cplx(
+                        p_start,
+                        p_end,
+                        &pin_s[bi],
+                        &pin_r[bi],
+                        &pin_st[bi],
+                        slots,
+                        rhs_piv,
+                    );
                 }
             }
+            streams.mark_clean();
         }
 
         Ok(HipBatchedTapedReport {
@@ -1517,8 +2598,18 @@ fn validate_taped_slices(
     Ok(())
 }
 
+#[inline]
+fn cabs_fast(z: Complex64) -> f64 {
+    let m = z.re.abs().max(z.im.abs());
+    if (1e-150..1e150).contains(&m) {
+        (z.re * z.re + z.im * z.im).sqrt()
+    } else {
+        z.re.hypot(z.im)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn polish_taped_real_lane(
+fn polish_taped_real_lane_scratch(
     tape: &BatchRefactorTape,
     orig_slots: &[f64],
     orig_rhs: &[f64],
@@ -1527,6 +2618,9 @@ fn polish_taped_real_lane(
     lane: usize,
     stride: usize,
     steps: usize,
+    x: &mut [f64],
+    dx: &mut [f64],
+    x_cand: &mut [f64],
 ) -> f64 {
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
@@ -1536,7 +2630,9 @@ fn polish_taped_real_lane(
     let back_ptr = tape.back_ptr();
     let back_ops = tape.back_ops();
 
-    let mut x: Vec<f64> = (0..n).map(|r| rhs_piv[r * stride + lane]).collect();
+    for r in 0..n {
+        x[r] = rhs_piv[r * stride + lane];
+    }
     let eval_berr = |x_cur: &[f64]| -> f64 {
         let mut max_rel = 0.0_f64;
         for r in 0..n {
@@ -1547,7 +2643,7 @@ fn polish_taped_real_lane(
                 let a = orig_slots[s * stride + lane];
                 let c = col_idx[s] as usize;
                 ax = a.mul_add(x_cur[c], ax);
-                abs_ax += a.abs() * x_cur[c].abs();
+                abs_ax = a.abs().mul_add(x_cur[c].abs(), abs_ax);
             }
             if abs_ax > 0.0 {
                 max_rel = max_rel.max((b - ax).abs() / abs_ax);
@@ -1556,9 +2652,9 @@ fn polish_taped_real_lane(
         max_rel
     };
 
-    let mut berr = eval_berr(&x);
+    let mut berr = eval_berr(x);
     let target = 8.0 * (n as f64) * f64::EPSILON;
-    let mut dx = vec![0.0_f64; n];
+    let mut updated = false;
     for _ in 0..steps {
         if berr <= target {
             break;
@@ -1588,26 +2684,28 @@ fn polish_taped_real_lane(
             }
             dx[k] = sum / d;
         }
-        let mut x_cand = x.clone();
         for i in 0..n {
-            x_cand[i] += dx[i];
+            x_cand[i] = x[i] + dx[i];
         }
-        let next_berr = eval_berr(&x_cand);
+        let next_berr = eval_berr(x_cand);
         if next_berr < berr {
-            x = x_cand;
+            x.copy_from_slice(x_cand);
             berr = next_berr;
+            updated = true;
         } else {
             break;
         }
     }
-    for (r, &v) in x.iter().enumerate() {
-        rhs_piv[r * stride + lane] = v;
+    if updated {
+        for (r, &v) in x.iter().enumerate() {
+            rhs_piv[r * stride + lane] = v;
+        }
     }
     berr
 }
 
 #[allow(clippy::too_many_arguments)]
-fn polish_taped_complex_lane(
+fn polish_taped_complex_lane_scratch(
     tape: &BatchRefactorTape,
     orig_slots: &[Complex64],
     orig_rhs: &[Complex64],
@@ -1616,6 +2714,10 @@ fn polish_taped_complex_lane(
     lane: usize,
     stride: usize,
     steps: usize,
+    x: &mut [Complex64],
+    dx: &mut [Complex64],
+    x_cand: &mut [Complex64],
+    x_abs: &mut [f64],
 ) -> f64 {
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
@@ -1625,30 +2727,35 @@ fn polish_taped_complex_lane(
     let back_ptr = tape.back_ptr();
     let back_ops = tape.back_ops();
 
-    let mut x: Vec<Complex64> = (0..n).map(|r| rhs_piv[r * stride + lane]).collect();
-    let eval_berr = |x_cur: &[Complex64]| -> f64 {
+    for r in 0..n {
+        x[r] = rhs_piv[r * stride + lane];
+    }
+    let eval_berr = |x_cur: &[Complex64], x_abs_buf: &mut [f64]| -> f64 {
+        for i in 0..n {
+            x_abs_buf[i] = cabs_fast(x_cur[i]);
+        }
         let mut max_rel = 0.0_f64;
         for r in 0..n {
             let b = orig_rhs[r * stride + lane];
             let mut ax = Complex64::new(0.0, 0.0);
-            let mut abs_ax = b.re.hypot(b.im);
+            let mut abs_ax = cabs_fast(b);
             for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
                 let a = orig_slots[s * stride + lane];
                 let c = col_idx[s] as usize;
                 ax += a * x_cur[c];
-                abs_ax += a.re.hypot(a.im) * x_cur[c].re.hypot(x_cur[c].im);
+                abs_ax = cabs_fast(a).mul_add(x_abs_buf[c], abs_ax);
             }
             let diff = b - ax;
             if abs_ax > 0.0 {
-                max_rel = max_rel.max(diff.re.hypot(diff.im) / abs_ax);
+                max_rel = max_rel.max(cabs_fast(diff) / abs_ax);
             }
         }
         max_rel
     };
 
-    let mut berr = eval_berr(&x);
+    let mut berr = eval_berr(x, x_abs);
     let target = 8.0 * (n as f64) * f64::EPSILON;
-    let mut dx = vec![Complex64::new(0.0, 0.0); n];
+    let mut updated = false;
     for _ in 0..steps {
         if berr <= target {
             break;
@@ -1673,25 +2780,27 @@ fn polish_taped_complex_lane(
                 sum -= uv * dx[op.src_row as usize];
             }
             let d = lu_slots[diag[k] as usize * stride + lane];
-            if !d.re.is_finite() || !d.im.is_finite() || d.re.hypot(d.im) == 0.0 {
+            if !d.re.is_finite() || !d.im.is_finite() || (d.re.abs() + d.im.abs()) == 0.0 {
                 break;
             }
             dx[k] = sum / d;
         }
-        let mut x_cand = x.clone();
         for i in 0..n {
-            x_cand[i] += dx[i];
+            x_cand[i] = x[i] + dx[i];
         }
-        let next_berr = eval_berr(&x_cand);
+        let next_berr = eval_berr(x_cand, x_abs);
         if next_berr < berr {
-            x = x_cand;
+            x.copy_from_slice(x_cand);
             berr = next_berr;
+            updated = true;
         } else {
             break;
         }
     }
-    for (r, &v) in x.iter().enumerate() {
-        rhs_piv[r * stride + lane] = v;
+    if updated {
+        for (r, &v) in x.iter().enumerate() {
+            rhs_piv[r * stride + lane] = v;
+        }
     }
     berr
 }
@@ -1716,11 +2825,11 @@ fn cpu_taped_complex(
     let back_ops = tape.back_ops();
     let mut stable = 0usize;
 
-    for lane in 0..batch_size {
+    for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
         let mut ok = true;
         for k in 0..n {
             let piv = slots[diag[k] as usize * stride + lane];
-            let pm = piv.re.hypot(piv.im);
+            let pm = piv.re.abs() + piv.im.abs();
             if !pm.is_finite() || pm < min_pivot || pm == 0.0 {
                 ok = false;
                 break;
@@ -1751,7 +2860,7 @@ fn cpu_taped_complex(
                     sum -= uv * xv;
                 }
                 let d = slots[diag[k] as usize * stride + lane];
-                let dm = d.re.hypot(d.im);
+                let dm = d.re.abs() + d.im.abs();
                 if !dm.is_finite() || dm < min_pivot || dm == 0.0 {
                     ok = false;
                     break;
@@ -1759,7 +2868,7 @@ fn cpu_taped_complex(
                 rhs_piv[k * stride + lane] = sum / d;
             }
         }
-        ok_lanes[lane] = ok;
+        *ok_slot = ok;
         stable += usize::from(ok);
     }
     stable

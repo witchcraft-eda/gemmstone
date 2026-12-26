@@ -3,16 +3,28 @@
 //! overlapped Zen 5 `FP64` polish, CSR/AMG/SPD solver, and RDNA 4 `FP16`/`BF16` WMMA GMRES-IR.
 #![cfg(all(feature = "dense", feature = "sparse"))]
 
+use std::sync::{Mutex, OnceLock};
+
 use gemmstone_core::Complex64;
+
+/// Serialize tests that mix direct `HipContext::upload_device` (legacy-stream `hipMemset`)
+/// with sibling tests performing `HipGraph` capture under ROCm 7.2 Windows.
+fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 use gemmstone_dense::componentwise_backward_error;
 use gemmstone_hip::{
     HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedTapedLu, HipContext, HipCoreKernels,
     HipCsrMatrix, HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr,
-    HipWmmaGmresIrOptions, HipWmmaPrecision, hip_disabled_by_env,
+    HipWmmaGmresIrOptions, HipWmmaPrecision, build_csr_adaptive_blocks, hip_disabled_by_env,
 };
 use gemmstone_matrix::Mat;
 use gemmstone_sparse::{
-    BatchRefactorTape, CompressedMat, Coo, SpdMethod, SpdSolverOptions, equilibrate_spd_fp32,
+    AmgOptions, BatchRefactorTape, CompressedMat, Coo, SpdMethod, SpdSolverOptions,
+    equilibrate_spd_fp32,
 };
 
 fn lcg_next(state: &mut u64) -> f64 {
@@ -246,6 +258,7 @@ fn hip_batched_taped_lu_real_and_complex_parity_and_polish() {
 
 #[test]
 fn hip_core_kernels_csr_amg_and_spd_solver() {
+    let _gpu_guard = gpu_test_lock();
     let hip_active = !hip_disabled_by_env() && HipContext::is_available();
     let csr64 = build_2d_poisson_csr(64, 64); // 4096 unknowns
     let n = csr64.nrows();
@@ -442,6 +455,422 @@ fn hip_rdna4_wmma_gemm_and_3precision_gmres_ir_certified_backward_error() {
             if !hip_active {
                 assert!(!rep.used_hip_wmma);
             }
+        }
+    }
+}
+
+#[test]
+fn hip_vram_resident_workspaces_dense_and_taped_real_and_complex() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let csr = build_2d_poisson_csr(6, 6);
+    let tape = BatchRefactorTape::compile_from_sparse(csr.as_view()).expect("compile tape");
+    let taped_gpu = HipBatchedTapedLu::new(tape.clone());
+    let n = tape.nrows();
+    let num_slots = tape.num_slots();
+    let batch = 512usize;
+    let mut seed = 0x1357_2468_ABCD_EF01_u64;
+
+    if !hip_active {
+        assert!(!taped_gpu.is_using_hip());
+        assert!(
+            taped_gpu
+                .create_real_workspace(batch, HipGpuPrecision::DoubleSingle)
+                .is_err()
+        );
+        assert!(
+            HipBatchedDenseLu::new(HipGpuPrecision::DoubleSingle)
+                .create_real_workspace(16, batch)
+                .is_err()
+        );
+        return;
+    }
+
+    let ctx = HipContext::global().expect("hip ctx");
+    let row_ptr = tape.slot_row_ptr();
+    let col_idx = tape.slot_col_idx();
+    let mut slots_base = vec![0.0_f64; num_slots * batch];
+    let mut rhs1 = vec![0.0_f64; n * batch];
+    let mut rhs2 = vec![0.0_f64; n * batch];
+    for r in 0..n {
+        for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+            let c = col_idx[s] as usize;
+            let base_val = if r == c { 6.0 } else { -0.45 };
+            for lane in 0..batch {
+                slots_base[s * batch + lane] = base_val + 0.06 * lcg_next(&mut seed);
+            }
+        }
+        for lane in 0..batch {
+            rhs1[r * batch + lane] = lcg_next(&mut seed);
+            rhs2[r * batch + lane] = lcg_next(&mut seed) * 2.5;
+        }
+    }
+
+    // CPU reference for rhs1 and rhs2
+    let mut cpu_slots = slots_base.clone();
+    let mut cpu_x1 = rhs1.clone();
+    let mut cpu_ok = vec![false; batch];
+    tape.factor_and_solve_pivoted_soa(
+        &mut cpu_slots,
+        &mut cpu_x1,
+        batch,
+        batch,
+        1e-18,
+        &mut cpu_ok,
+    )
+    .expect("cpu ref 1");
+    let mut cpu_slots2 = slots_base.clone();
+    let mut cpu_x2 = rhs2.clone();
+    tape.factor_and_solve_pivoted_soa(
+        &mut cpu_slots2,
+        &mut cpu_x2,
+        batch,
+        batch,
+        1e-18,
+        &mut cpu_ok,
+    )
+    .expect("cpu ref 2");
+
+    // 1. Taped VRAM-resident real: factor once, solve two distinct RHS vectors in VRAM!
+    let mut ws = taped_gpu
+        .create_real_workspace(batch, HipGpuPrecision::DoubleSingle)
+        .expect("taped real workspace");
+    ws.upload_slots_f64(&slots_base, batch, batch)
+        .expect("upload slots");
+    let rep_f = taped_gpu
+        .factor_device_resident(&mut ws, batch, 1e-18)
+        .expect("factor device resident");
+    assert!(rep_f.used_hip);
+    assert_eq!(ws.is_using_hip_graph(), ctx.supports_graphs());
+
+    for (rhs_in, cpu_ref) in [(&rhs1, &cpu_x1), (&rhs2, &cpu_x2)] {
+        ws.upload_rhs_f64(rhs_in, batch, batch).expect("upload rhs");
+        let rep_s = taped_gpu
+            .solve_device_resident(&mut ws, batch, 1e-18)
+            .expect("solve device resident");
+        assert!(rep_s.used_hip);
+        let mut ok = vec![false; batch];
+        assert_eq!(ws.download_status(&mut ok).expect("status"), batch);
+        let mut got = vec![0.0_f64; n * batch];
+        ws.download_rhs_f64(&mut got, batch, batch)
+            .expect("download rhs");
+        let max_diff = got
+            .iter()
+            .zip(cpu_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-10,
+            "taped VRAM-resident solve_only diff={max_diff:.3e}"
+        );
+    }
+
+    // 2. Taped VRAM-resident complex factor_and_solve
+    let mut c_slots = vec![Complex64::new(0.0, 0.0); num_slots * batch];
+    let mut c_rhs = vec![Complex64::new(0.0, 0.0); n * batch];
+    for i in 0..c_slots.len() {
+        c_slots[i] = Complex64::new(slots_base[i], 0.12 * lcg_next(&mut seed));
+    }
+    for i in 0..c_rhs.len() {
+        c_rhs[i] = Complex64::new(rhs1[i], lcg_next(&mut seed));
+    }
+    let mut c_ws = taped_gpu
+        .create_complex_workspace(batch, HipGpuPrecision::DoubleSingle)
+        .expect("taped complex workspace");
+    c_ws.upload_slots_c64(&c_slots, batch, batch)
+        .expect("upload c slots");
+    c_ws.upload_rhs_c64(&c_rhs, batch, batch)
+        .expect("upload c rhs");
+    let rep_c = taped_gpu
+        .factor_and_solve_device_resident(&mut c_ws, batch, 1e-18)
+        .expect("taped complex device resident");
+    assert!(rep_c.used_hip);
+    let mut c_ok = vec![false; batch];
+    assert_eq!(c_ws.download_status(&mut c_ok).expect("c status"), batch);
+    let mut c_got = vec![Complex64::new(0.0, 0.0); n * batch];
+    c_ws.download_rhs_c64(&mut c_got, batch, batch)
+        .expect("download c rhs");
+    // Verify complex residual directly against `c_slots` & `c_rhs`
+    let mut max_rel_c = 0.0_f64;
+    for lane in 0..batch {
+        for r in 0..n {
+            let mut ax = Complex64::new(0.0, 0.0);
+            for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+                let c = col_idx[s] as usize;
+                ax += c_slots[s * batch + lane] * c_got[c * batch + lane];
+            }
+            let diff = c_rhs[r * batch + lane] - ax;
+            let err = diff.re.hypot(diff.im);
+            max_rel_c = max_rel_c.max(err);
+        }
+    }
+    assert!(
+        max_rel_c < 1e-10,
+        "taped VRAM-resident complex residual={max_rel_c:.3e}"
+    );
+
+    // 3. Dense VRAM-resident real & complex workspaces
+    let nd = 16usize;
+    let bd = 256usize;
+    let mut mats_r = vec![0.0_f64; bd * nd * nd];
+    let mut rhs_r = vec![0.0_f64; bd * nd];
+    for b in 0..bd {
+        for r in 0..nd {
+            for c in 0..nd {
+                let mut v = lcg_next(&mut seed) * 0.2;
+                if r == c {
+                    v += 6.0;
+                }
+                mats_r[b * nd * nd + r * nd + c] = v;
+            }
+            rhs_r[b * nd + r] = lcg_next(&mut seed);
+        }
+    }
+    let dense_solver = HipBatchedDenseLu::new(HipGpuPrecision::DoubleSingle).with_polish_steps(0);
+    let mut d_ws = dense_solver
+        .create_real_workspace(nd, bd)
+        .expect("dense real workspace");
+    d_ws.upload_real_aos(&mats_r, &rhs_r, bd)
+        .expect("upload dense real");
+    let rep_d = dense_solver
+        .solve_device_resident(&mut d_ws, bd)
+        .expect("dense solve device resident");
+    assert!(rep_d.used_hip);
+    assert_eq!(d_ws.is_using_hip_graph(), ctx.supports_graphs());
+    let mut d_ok = vec![false; bd];
+    assert_eq!(d_ws.download_status(&mut d_ok).expect("d status"), bd);
+    let mut d_x = vec![0.0_f64; bd * nd];
+    d_ws.download_real_rhs_aos(&mut d_x, bd)
+        .expect("download dense x");
+    for b in 0..bd {
+        for r in 0..nd {
+            let mut ax = 0.0_f64;
+            for c in 0..nd {
+                ax += mats_r[b * nd * nd + r * nd + c] * d_x[b * nd + c];
+            }
+            assert!((ax - rhs_r[b * nd + r]).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn hip_csr_adaptive_skewed_spmv_and_multilevel_graph_amg() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+
+    // 1. Skewed CSR matrix mixing empty rows, short rows (4 nnz), medium rows (48 nnz), and
+    //    long hub rows (512 nnz) to exercise BOTH CSR-Stream and CSR-Vector wave32 paths!
+    let n = 2048usize;
+    let mut coo = Coo::<f32, u32>::with_capacity(n, n, n * 16);
+    let mut seed = 0x7777_8888_9999_AAAA_u64;
+    for r in 0..n {
+        if r % 512 == 7 {
+            continue; // Intentional empty row!
+        }
+        coo.push(r, r, 5.0);
+        if r % 256 == 0 {
+            for j in 1..=512usize {
+                let c = (r + j * 3) % n;
+                if c != r {
+                    coo.push(r, c, (lcg_next(&mut seed) * 0.05) as f32);
+                }
+            }
+        } else if r % 64 == 0 {
+            for j in 1..=48usize {
+                let c = (r + j * 11) % n;
+                if c != r {
+                    coo.push(r, c, (lcg_next(&mut seed) * 0.1) as f32);
+                }
+            }
+        } else {
+            for &off in &[1usize, 3, 17, 73] {
+                let c = (r + off) % n;
+                if c != r {
+                    coo.push(r, c, (lcg_next(&mut seed) * 0.25) as f32);
+                }
+            }
+        }
+    }
+    let mat = coo.compile_csr().expect("skewed csr").0;
+    let blocks = build_csr_adaptive_blocks(mat.pattern().ptrs());
+    assert!(blocks.len() > 2);
+    assert_eq!(*blocks.first().unwrap(), 0);
+    assert_eq!(*blocks.last().unwrap(), n as u32);
+
+    if hip_active {
+        let hip_csr = HipCsrMatrix::from_csr(mat.as_view()).expect("hip skewed csr");
+        assert_eq!(hip_csr.num_row_blocks(), blocks.len() - 1);
+        let x: Vec<f32> = (0..n).map(|i| ((i % 31) as f32 - 15.0) * 0.125).collect();
+        let y0: Vec<f32> = (0..n).map(|i| ((i % 19) as f32 - 9.0) * 0.2).collect();
+        let rp = mat.pattern().ptrs();
+        let ci = mat.pattern().indices();
+        let vv = mat.values();
+
+        for &(alpha, beta) in &[(1.0_f32, 0.0_f32), (-0.75_f32, 0.5_f32)] {
+            let mut y_gpu = y0.clone();
+            hip_csr
+                .spmv_slices(&x, &mut y_gpu, alpha, beta)
+                .expect("skewed spmv");
+            for r in 0..n {
+                let mut acc = 0.0_f32;
+                for k in rp[r] as usize..rp[r + 1] as usize {
+                    acc = vv[k].mul_add(x[ci[k] as usize], acc);
+                }
+                let want = alpha * acc + beta * y0[r];
+                assert!(
+                    (y_gpu[r] - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "skewed CSR-Adaptive mismatch row {r}: got={} want={want}",
+                    y_gpu[r]
+                );
+            }
+        }
+    }
+
+    // 2. Multi-level HipGraph-captured AMG (`strength_threshold = 0.2` -> multiple GPU levels!)
+    let csr64 = build_2d_poisson_csr(96, 96); // 9,216 unknowns
+    let n_amg = csr64.nrows();
+    let rhs64: Vec<f64> = (0..n_amg)
+        .map(|i| ((i as f64) * 0.017).cos() + 0.3)
+        .collect();
+    let mut opts = SpdSolverOptions {
+        method: SpdMethod::MixedPcgAmg,
+        amg: AmgOptions::default().with_strength_threshold(0.2),
+        ..Default::default()
+    };
+    opts.iterative.rtol = 1e-10;
+    let mut spd = HipSpdSolver::prepare_with_hip_cutoff(csr64.as_view(), opts, 512)
+        .expect("multilevel hip spd");
+    assert_eq!(spd.used_hip(), hip_active);
+    if hip_active {
+        let ctx = HipContext::global().unwrap();
+        assert!(spd.num_gpu_levels() >= 2, "expected >= 2 GPU AMG levels");
+        assert_eq!(spd.is_using_hip_graph(), ctx.supports_graphs());
+    }
+    let (x, rep) = spd.solve(&rhs64).expect("multilevel solve");
+    rep.outcome
+        .expect("outcome")
+        .ensure_converged()
+        .expect("multilevel converged");
+    let rp = csr64.pattern().ptrs();
+    let ci = csr64.pattern().indices();
+    let vv = csr64.values();
+    let mut res2 = 0.0_f64;
+    let mut rhs2 = 0.0_f64;
+    for r in 0..n_amg {
+        let mut ax = 0.0_f64;
+        for k in rp[r] as usize..rp[r + 1] as usize {
+            ax = vv[k].mul_add(x[ci[k] as usize], ax);
+        }
+        let d = rhs64[r] - ax;
+        res2 += d * d;
+        rhs2 += rhs64[r] * rhs64[r];
+    }
+    let rel = (res2 / rhs2).sqrt();
+    assert!(rel < 1e-9, "multilevel HipGraph AMG rel_res={rel:.3e}");
+}
+
+#[test]
+fn hip_wmma_packed16_and_large_ill_conditioned_gmres_ir() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let mut seed = 0xABCD_1234_5678_EF90_u64;
+
+    // 1. Verify native packed 16-bit (u16) WMMA GEMM on aligned & non-aligned shapes
+    if hip_active {
+        let ctx = HipContext::global().unwrap();
+        let fl = ctx.create_flight().unwrap();
+        for &(m, n, k) in &[(128usize, 128usize, 64usize), (135, 199, 77)] {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| (((i * 9 + 2) % 7) as f32 - 3.0) * 0.25)
+                .collect();
+            let c0: Vec<f32> = (0..m * n)
+                .map(|i| (((i * 3 + 4) % 5) as f32 - 2.0) * 0.5)
+                .collect();
+            let mut c_ref = c0.clone();
+            for r in 0..m {
+                for col in 0..n {
+                    let mut sum = 0.0_f32;
+                    for kk in 0..k {
+                        sum += a[r * k + kk] * b[kk * n + col];
+                    }
+                    c_ref[r * n + col] = c0[r * n + col] - sum;
+                }
+            }
+            let dev_a = ctx.upload_device(&a).unwrap();
+            let dev_b = ctx.upload_device(&b).unwrap();
+            let mut dev_a16 = ctx.alloc_device::<u16>(m * k).unwrap();
+            let mut dev_b16 = ctx.alloc_device::<u16>(k * n).unwrap();
+            for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+                let mut dev_c = ctx.upload_device(&c0).unwrap();
+                HipWmmaGemm::pack_f32_buffer(&fl, &dev_a, &mut dev_a16, m * k, prec).unwrap();
+                HipWmmaGemm::pack_f32_buffer(&fl, &dev_b, &mut dev_b16, k * n, prec).unwrap();
+                // SAFETY: Buffers remain live through `fl.synchronize()`.
+                unsafe {
+                    HipWmmaGemm::enqueue_gemm_packed_buffers(
+                        &fl, m, n, k, &dev_a16, k, &dev_b16, n, &mut dev_c, n, -1.0, 1.0, prec,
+                    )
+                    .unwrap();
+                }
+                fl.synchronize().unwrap();
+                let mut c_gpu = vec![0.0_f32; m * n];
+                dev_c.copy_to_host(&mut c_gpu).unwrap();
+                let max_err = c_gpu
+                    .iter()
+                    .zip(&c_ref)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "packed16 WMMA ({m}x{n}x{k}) prec={prec:?}: max_err={max_err:.3e}"
+                );
+            }
+        }
+    }
+
+    // 2. Certify O(n * eps_64) FP64 backward error on N=512 and N=1024 ill-conditioned matrices!
+    for &n in &[512usize, 1024usize] {
+        let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+        let mut a = Mat::<f64>::zeros(n, n);
+        for r in 0..n {
+            // Graded ill-conditioning + 6-order-of-magnitude row scaling
+            let diag = 10.0_f64.powf(-2.5 * (r as f64) / (n as f64)) + 0.05;
+            let row_scale = 10.0_f64.powf(-3.0 + 6.0 * (r as f64) / (n as f64));
+            for c in 0..n {
+                a[(r, c)] = lcg_next(&mut seed) * 0.02 * diag;
+            }
+            a[(r, r)] += diag * 3.0;
+            for c in 0..n {
+                a[(r, c)] *= row_scale;
+            }
+        }
+        let b: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+
+        for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+            let opts = HipWmmaGmresIrOptions {
+                wmma_precision: prec,
+                block_size: 64,
+                ..Default::default()
+            };
+            let (x, rep) = HipWmmaGmresIr::solve(a.view(), &b, opts).expect("large gmres-ir");
+            assert!(
+                rep.converged && rep.backward_error <= target_tol,
+                "N={n} prec={prec:?} berr={:.3e} > tol={target_tol:.3e} rep={rep:?}",
+                rep.backward_error
+            );
+            let verified = componentwise_backward_error(
+                a.view(),
+                gemmstone_core::VectorView::from_slice(&b),
+                gemmstone_core::VectorView::from_slice(&x),
+            )
+            .expect("certified backward error");
+            assert!(
+                verified <= target_tol,
+                "N={n} prec={prec:?} Shewchuk verified={verified:.3e} > tol={target_tol:.3e}"
+            );
+            assert_eq!(rep.used_hip_wmma, hip_active);
         }
     }
 }

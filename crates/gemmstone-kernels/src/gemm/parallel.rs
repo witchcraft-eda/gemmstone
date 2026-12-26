@@ -1,6 +1,15 @@
 //! Split disjoint output tiles across lanes, preserving each dot product's reduction order.
 use super::{GemmBackendPolicy, GemmDispatchOptions, Product, serial::SerialKernel};
 use gemmstone_core::{Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack};
+#[cfg(feature = "std")]
+use std::sync::Mutex;
+
+#[cfg(feature = "std")]
+const MAX_FLAT_TILES: usize = 64;
+
+#[cfg(feature = "std")]
+type TileSlot<'a, A, B, T> =
+    Mutex<Option<(MatrixView<'a, A>, MatrixView<'a, B>, MatrixViewMut<'a, T>)>>;
 
 /// Lease once per serial partition. A complex 4M partition runs all its
 /// real subproducts under the same lease.
@@ -65,6 +74,77 @@ fn split_point(dim: usize, left_lanes: usize, total_lanes: usize) -> usize {
     }
 }
 
+/// Choose a balanced 2D `(grid_m, grid_n)` partition with `grid_m * grid_n <= lanes`
+/// minimizing per-tile perimeter `m / gm + n / gn` (which minimizes total A+B panel packing).
+#[cfg(feature = "std")]
+#[inline]
+fn choose_grid(m: usize, n: usize, lanes: usize) -> (usize, usize) {
+    let max_gm = m.min(lanes).max(1);
+    let max_gn = n.min(lanes).max(1);
+    let mut best = (1usize, 1usize);
+    let mut best_tiles = 1usize;
+    let mut best_perim = usize::MAX;
+
+    for gm in 1..=max_gm {
+        if !lanes.is_multiple_of(gm) {
+            continue;
+        }
+        let gn = (lanes / gm).min(max_gn);
+        if gm > 1 && m / gm < 12 {
+            continue;
+        }
+        if gn > 1 && n / gn < 16 {
+            continue;
+        }
+        let tiles = gm * gn;
+        let perim = m.div_ceil(gm) + n.div_ceil(gn);
+        if tiles > best_tiles || (tiles == best_tiles && perim < best_perim) {
+            best = (gm, gn);
+            best_tiles = tiles;
+            best_perim = perim;
+        }
+    }
+
+    if best_tiles == 1 && lanes > 1 {
+        if m >= n && m >= 2 {
+            (lanes.min(m), 1)
+        } else if n >= 2 {
+            (1, lanes.min(n))
+        } else {
+            (1, 1)
+        }
+    } else {
+        best
+    }
+}
+
+/// Partition `dim` into `parts` non-empty contiguous ranges, aligning interior cuts to `align`
+/// when tiles are large enough so worker threads receive full microkernel strips.
+#[cfg(feature = "std")]
+#[inline]
+fn split_bounds(dim: usize, parts: usize, align: usize, out: &mut [usize; MAX_FLAT_TILES + 1]) {
+    out[0] = 0;
+    out[parts] = dim;
+    if parts <= 1 {
+        return;
+    }
+    let use_align = align > 1 && dim / parts >= align * 2;
+    let mut prev = 0usize;
+    for (i, slot) in out.iter_mut().enumerate().take(parts).skip(1) {
+        let raw = ((dim as u128 * i as u128) / parts as u128) as usize;
+        let aligned = if use_align {
+            ((raw + align / 2) / align) * align
+        } else {
+            raw
+        };
+        let min_pos = prev + 1;
+        let max_pos = dim - (parts - i);
+        let cut = aligned.clamp(min_pos, max_pos);
+        *slot = cut;
+        prev = cut;
+    }
+}
+
 pub(super) fn multiply<A: KernelScalar, B: KernelScalar, T: SerialKernel<A, B>>(
     left: MatrixView<'_, A>,
     right: MatrixView<'_, B>,
@@ -81,6 +161,81 @@ pub(super) fn multiply<A: KernelScalar, B: KernelScalar, T: SerialKernel<A, B>>(
         let (_lease, backend) = serial_backend(exec, opts.backend, m, k, n);
         T::serial_gemm(left, right, output, product, backend, stack);
         return;
+    }
+
+    #[cfg(feature = "std")]
+    if lanes <= MAX_FLAT_TILES {
+        let (gm, gn) = choose_grid(m, n, lanes);
+        let num_tiles = gm * gn;
+        if num_tiles > 1 && num_tiles <= MAX_FLAT_TILES {
+            let mut row_cuts = [0usize; MAX_FLAT_TILES + 1];
+            let mut col_cuts = [0usize; MAX_FLAT_TILES + 1];
+            split_bounds(m, gm, 12, &mut row_cuts);
+            split_bounds(n, gn, 32, &mut col_cuts);
+
+            // Split `output` into strictly disjoint tiles on the stack with zero heap allocations
+            // and zero `unsafe`: each `Mutex` is claimed once by its unique `tile_idx`.
+            let slots: [TileSlot<'_, A, B, T>; MAX_FLAT_TILES] =
+                core::array::from_fn(|_| Mutex::new(None));
+
+            let mut rem_a = left;
+            let mut rem_c = output;
+            for ri in 0..gm {
+                let rows = row_cuts[ri + 1] - row_cuts[ri];
+                let (a_row, a_rest) = if ri + 1 == gm {
+                    (rem_a, rem_a)
+                } else {
+                    rem_a.split_at_rows(rows).expect("interior row split")
+                };
+                let (mut c_row, c_rest) = if ri + 1 == gm {
+                    let empty = rem_c;
+                    (empty, MatrixViewMut::from_row_major(&mut [], 0, 0).unwrap())
+                } else {
+                    rem_c.split_at_rows(rows).expect("interior row split")
+                };
+                rem_a = a_rest;
+                rem_c = c_rest;
+
+                let mut rem_b = right;
+                for ci in 0..gn {
+                    let cols = col_cuts[ci + 1] - col_cuts[ci];
+                    let (b_col, b_rest) = if ci + 1 == gn {
+                        (rem_b, rem_b)
+                    } else {
+                        rem_b.split_at_columns(cols).expect("interior col split")
+                    };
+                    let (c_tile, c_col_rest) = if ci + 1 == gn {
+                        let empty = c_row;
+                        (empty, MatrixViewMut::from_row_major(&mut [], 0, 0).unwrap())
+                    } else {
+                        c_row.split_at_columns(cols).expect("interior col split")
+                    };
+                    rem_b = b_rest;
+                    c_row = c_col_rest;
+
+                    let idx = ri * gn + ci;
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((a_row, b_col, c_tile));
+                }
+            }
+
+            exec.fission_for_each(num_tiles, stack, |tile_idx, sub_exec, sub_stack| {
+                let (a_tile, b_tile, c_tile) = slots[tile_idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("unique tile ownership");
+                let (_lease, backend) = serial_backend(
+                    sub_exec,
+                    opts.backend,
+                    a_tile.nrows(),
+                    a_tile.ncols(),
+                    b_tile.ncols(),
+                );
+                T::serial_gemm(a_tile, b_tile, c_tile, product, backend, sub_stack);
+            });
+            return;
+        }
     }
 
     let first = lanes / 2;

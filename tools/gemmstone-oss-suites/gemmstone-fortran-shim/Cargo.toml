@@ -10,7 +10,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-cauldrun-scheduler = "0.2.0"
+cauldrun-scheduler = { path = "../../../../cauldrun/crates/cauldrun-scheduler", version = "0.3.0" }
 gemmstone = { path = "../../..", default-features = false, features = ["std", "dense"] }
 
 [profile.release]

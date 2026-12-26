@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 
 use cauldrun_hip::{
-    HipBuffer, HipContext, HipError, HipFlight, PinnedHostBuffer, hip_disabled_by_env,
+    HipBuffer, HipContext, HipError, HipFlight, HipGraphExec, PinnedHostBuffer, hip_disabled_by_env,
 };
 use gemmstone_core::{
     Accum, Executor, LinOp, Major, MemBuffer, MemStack, Preconditioner, Scratch, SolveError,
@@ -18,7 +18,10 @@ use gemmstone_sparse::{
     SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
 };
 
-use crate::kernels::{HipCoreKernels, ValidatedHipAmgLevel, validate_csr_u32};
+use crate::kernels::{
+    HipCoreKernels, ValidatedHipAmgLevel, build_csr_adaptive_blocks, hip_alloc_guard,
+    hip_graph_capture_guard, validate_csr_u32,
+};
 
 /// Host descriptor for one square fine AMG grid and its coarse aggregate mapping.
 pub struct HipAmgLevel<'a> {
@@ -147,16 +150,19 @@ fn chebyshev_degree2_weights(lambda_max: f64) -> (f32, f32) {
     ((1.0 / r0) as f32, (1.0 / r1) as f32)
 }
 
-/// Device-resident AMD HIP GPU `FP32` CSR matrix wrapper for GPU SpMV and Krylov operators.
+/// Device-resident AMD HIP GPU `FP32` CSR matrix wrapper using CSR-Adaptive `wave32` SpMV for
+/// regular PDE meshes and skewed power-law/circuit matrices.
 pub struct HipCsrMatrix {
     kernels: &'static HipCoreKernels,
     flight: HipFlight,
     /// Order of the square matrix.
     pub n: usize,
     validated_n: usize,
+    num_row_blocks: usize,
     row_ptr: HipBuffer,
     col_idx: HipBuffer,
     values: HipBuffer,
+    row_blocks: HipBuffer,
     // Reusable staging buffers for `LinOp<f32>` host slice applies.
     dev_x: RefCell<HipBuffer>,
     dev_y: RefCell<HipBuffer>,
@@ -165,7 +171,8 @@ pub struct HipCsrMatrix {
 }
 
 impl HipCsrMatrix {
-    /// Validate and upload a square `FP32` CSR [`CompressedView`] into HIP GPU VRAM.
+    /// Validate and upload a square `FP32` CSR [`CompressedView`] into HIP GPU VRAM along with
+    /// its precomputed CSR-Adaptive `wave32` row-block schedule.
     ///
     /// # Errors
     ///
@@ -193,7 +200,11 @@ impl HipCsrMatrix {
         validate_csr_u32(n, csr.ptrs(), csr.indices(), csr.values().len())?;
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let kernels = HipCoreKernels::global()?;
+        let _alloc_guard = hip_alloc_guard();
         let flight = ctx.create_flight()?;
+
+        let row_blocks_host = build_csr_adaptive_blocks(csr.ptrs());
+        let num_row_blocks = row_blocks_host.len().saturating_sub(1);
 
         let row_ptr = ctx.upload_device(csr.ptrs())?;
         let col_idx = if csr.indices().is_empty() {
@@ -206,6 +217,7 @@ impl HipCsrMatrix {
         } else {
             ctx.upload_device(csr.values())?
         };
+        let row_blocks = ctx.upload_device(&row_blocks_host)?;
         let dev_x = ctx.alloc_device::<f32>(n.max(1))?;
         let dev_y = ctx.alloc_device::<f32>(n.max(1))?;
         let pin_x = ctx.alloc_pinned::<f32>(n.max(1))?;
@@ -216,9 +228,11 @@ impl HipCsrMatrix {
             flight,
             n,
             validated_n: n,
+            num_row_blocks,
             row_ptr,
             col_idx,
             values,
+            row_blocks,
             dev_x: RefCell::new(dev_x),
             dev_y: RefCell::new(dev_y),
             pin_x: RefCell::new(pin_x),
@@ -226,13 +240,25 @@ impl HipCsrMatrix {
         })
     }
 
-    /// Execute `y = alpha * A * x + beta * y` directly on device-resident [`HipBuffer`]s.
+    /// Number of precomputed CSR-Adaptive `wave32` row blocks (`CSR-Stream` + `CSR-Vector`).
+    #[must_use]
+    #[inline]
+    pub fn num_row_blocks(&self) -> usize {
+        self.num_row_blocks
+    }
+
+    /// Enqueue `y = alpha * A * x + beta * y` asynchronously onto `flight` using CSR-Adaptive
+    /// `wave32` SpMV (suitable for `HipGraph` capture or pipelined Krylov loops).
     ///
     /// # Errors
     ///
     /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
-    pub fn spmv_buffers(
+    ///
+    /// # Safety
+    /// `self`, `x`, and `y` must remain alive and free of data races until `flight` completes.
+    pub unsafe fn enqueue_spmv_buffers(
         &self,
+        flight: &HipFlight,
         x: &HipBuffer,
         y: &mut HipBuffer,
         alpha: f32,
@@ -246,27 +272,48 @@ impl HipCsrMatrix {
         let need = self.n * size_of::<f32>();
         if x.logical_bytes() < need || y.logical_bytes() < need {
             return Err(HipError::InvalidArgument {
-                message: "HipCsrMatrix::spmv_buffers buffer too small".into(),
+                message: "HipCsrMatrix::enqueue_spmv_buffers buffer too small".into(),
             });
         }
-        // SAFETY: CSR validated in `from_csr`; `x` and `y` cover `n` `f32`s and synchronize here.
+        // SAFETY: CSR and row-block schedule were validated in `from_csr`; caller upholds lifetimes.
         unsafe {
-            self.kernels.launch_csr_spmv_f32(
-                &self.flight,
+            self.kernels.launch_csr_adaptive_spmv_f32(
+                flight,
                 &self.row_ptr,
                 &self.col_idx,
                 &self.values,
+                &self.row_blocks,
                 x,
                 y,
-                self.validated_n,
+                self.num_row_blocks,
                 alpha,
                 beta,
-            )?;
+            )
+        }
+    }
+
+    /// Execute `y = alpha * A * x + beta * y` directly on device-resident [`HipBuffer`]s via
+    /// CSR-Adaptive `wave32` SpMV.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn spmv_buffers(
+        &self,
+        x: &HipBuffer,
+        y: &mut HipBuffer,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), HipError> {
+        // SAFETY: `self`, `x`, and `y` remain live through `self.flight.synchronize()` below.
+        unsafe {
+            self.enqueue_spmv_buffers(&self.flight, x, y, alpha, beta)?;
         }
         self.flight.synchronize()
     }
 
-    /// Execute `y = alpha * A * x + beta * y` on host `f32` slices via pinned-host DMA.
+    /// Execute `y = alpha * A * x + beta * y` on host `f32` slices via pinned-host DMA and
+    /// CSR-Adaptive `wave32` SpMV.
     ///
     /// # Errors
     ///
@@ -306,14 +353,15 @@ impl HipCsrMatrix {
             if beta != 0.0 {
                 self.flight.upload_async(&pin_y, &mut dev_y, bytes)?;
             }
-            self.kernels.launch_csr_spmv_f32(
+            self.kernels.launch_csr_adaptive_spmv_f32(
                 &self.flight,
                 &self.row_ptr,
                 &self.col_idx,
                 &self.values,
+                &self.row_blocks,
                 &dev_x,
                 &dev_y,
-                self.validated_n,
+                self.num_row_blocks,
                 alpha,
                 beta,
             )?;
@@ -372,9 +420,13 @@ impl LinOp<f32> for HipCsrMatrix {
     }
 }
 
-/// Device-resident AMD HIP AMG hierarchy with pooled pinned-host staging and single-flight
-/// downward/upward symmetric Chebyshev V-cycle execution.
+/// Device-resident AMD HIP AMG hierarchy with pooled pinned-host staging, CSR-Adaptive `wave32`
+/// smoothing/residual, deterministic restriction, and `HipGraphExec`-captured downward/upward
+/// symmetric Chebyshev V-cycle replay (with graceful direct `HipFlight` fallback).
 pub struct HipAmgHierarchy {
+    // Graphs are declared BEFORE captured buffers so they drop strictly before VRAM/pinned frees.
+    downward_graph: Option<HipGraphExec>,
+    upward_graph: Option<HipGraphExec>,
     kernels: &'static HipCoreKernels,
     flight: HipFlight,
     gpu_levels: Vec<ValidatedHipAmgLevel>,
@@ -395,7 +447,17 @@ impl HipAmgHierarchy {
         self.gpu_levels.len()
     }
 
-    /// Validate and upload fine/intermediate AMG levels into HIP VRAM once at setup time.
+    /// Return `true` when downward and upward AMG V-cycles replay via pre-captured
+    /// [`HipGraphExec`] executables instead of per-kernel `HipFlight` dispatches.
+    #[must_use]
+    #[inline]
+    pub fn is_using_hip_graph(&self) -> bool {
+        self.downward_graph.is_some() && self.upward_graph.is_some()
+    }
+
+    /// Validate and upload fine/intermediate AMG levels into HIP VRAM once at setup time,
+    /// capturing the downward and upward multi-level V-cycle sequences into [`HipGraphExec`] when
+    /// `ctx.supports_graphs()` is true.
     ///
     /// # Errors
     ///
@@ -410,6 +472,7 @@ impl HipAmgHierarchy {
         }
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let kernels = HipCoreKernels::global()?;
+        let alloc_guard = hip_alloc_guard();
         let flight = ctx.create_flight()?;
         let mut gpu_levels: Vec<ValidatedHipAmgLevel> = Vec::new();
         let mut level_omegas: Vec<(f32, f32)> = Vec::new();
@@ -472,13 +535,67 @@ impl HipAmgHierarchy {
 
         let n0 = gpu_levels[0].n_fine();
         let coarse_n = gpu_levels.last().expect("non-empty").n_coarse();
-        let fine_pin = ctx.alloc_pinned::<f32>(n0.max(1))?;
-        let coarse_rhs_dev = ctx.alloc_device::<f32>(coarse_n.max(1))?;
-        let coarse_x_dev = ctx.alloc_device::<f32>(coarse_n.max(1))?;
-        let coarse_rhs_pin = ctx.alloc_pinned::<f32>(coarse_n.max(1))?;
+        let mut fine_pin = ctx.alloc_pinned::<f32>(n0.max(1))?;
+        let mut coarse_rhs_dev = ctx.alloc_device::<f32>(coarse_n.max(1))?;
+        let mut coarse_x_dev = ctx.alloc_device::<f32>(coarse_n.max(1))?;
+        let mut coarse_rhs_pin = ctx.alloc_pinned::<f32>(coarse_n.max(1))?;
         let coarse_x_pin = ctx.alloc_pinned::<f32>(coarse_n.max(1))?;
+        drop(alloc_guard);
+
+        // Capture downward and upward V-cycle multi-level kernel/DMA graphs when supported.
+        // All underlying VRAM (`hipMalloc`) and pinned (`hipHostMalloc`) pointers remain at fixed
+        // addresses for the entire lifetime of `HipAmgHierarchy` and are dropped strictly after
+        // `downward_graph` and `upward_graph`.
+        let (downward_graph, upward_graph) = if ctx.supports_graphs() {
+            let _cap_guard = hip_graph_capture_guard();
+            let down = ctx
+                .capture_graph(|cap| {
+                    // SAFETY: All captured buffers are owned by `Self` and dropped after the graph.
+                    unsafe {
+                        kernels.encode_amg_downward_vcycle(
+                            cap,
+                            &mut gpu_levels,
+                            &level_omegas,
+                            &fine_pin,
+                            &mut coarse_rhs_dev,
+                            &mut coarse_rhs_pin,
+                        )
+                    }
+                })
+                .and_then(|g| g.instantiate())
+                .ok();
+            let up = ctx
+                .capture_graph(|cap| {
+                    // SAFETY: All captured buffers are owned by `Self` and dropped after the graph.
+                    unsafe {
+                        kernels.encode_amg_upward_vcycle(
+                            cap,
+                            &mut gpu_levels,
+                            &level_omegas,
+                            &coarse_x_pin,
+                            &mut coarse_x_dev,
+                            &mut fine_pin,
+                        )
+                    }
+                })
+                .and_then(|g| g.instantiate())
+                .ok();
+            match (down, up) {
+                (Some(dg), Some(ug)) => {
+                    let _ = dg.upload(&flight);
+                    let _ = ug.upload(&flight);
+                    let _ = flight.synchronize();
+                    (Some(dg), Some(ug))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
+            downward_graph,
+            upward_graph,
             kernels,
             flight,
             gpu_levels,
@@ -510,14 +627,23 @@ impl HipAmgHierarchy {
             });
         }
         self.fine_pin.as_mut_slice::<f32>(n0).copy_from_slice(r);
-        self.kernels.run_amg_downward_vcycle(
-            &self.flight,
-            &mut self.gpu_levels,
-            &self.level_omegas,
-            &self.fine_pin,
-            &mut self.coarse_rhs_dev,
-            &mut self.coarse_rhs_pin,
-        )?;
+        if let Some(ref dg) = self.downward_graph {
+            // SAFETY: All captured level & staging buffers are exclusively owned by `self` and
+            // synchronized via `self.flight.synchronize()` before host access.
+            unsafe {
+                dg.launch(&self.flight)?;
+            }
+            self.flight.synchronize()?;
+        } else {
+            self.kernels.run_amg_downward_vcycle(
+                &self.flight,
+                &mut self.gpu_levels,
+                &self.level_omegas,
+                &self.fine_pin,
+                &mut self.coarse_rhs_dev,
+                &mut self.coarse_rhs_pin,
+            )?;
+        }
 
         let coarse_rhs = self.coarse_rhs_pin.as_slice::<f32>(self.coarse_n);
         let coarse_x = self.coarse_x_pin.as_mut_slice::<f32>(self.coarse_n);
@@ -526,14 +652,23 @@ impl HipAmgHierarchy {
             return Ok(Err(err));
         }
 
-        self.kernels.run_amg_upward_vcycle(
-            &self.flight,
-            &mut self.gpu_levels,
-            &self.level_omegas,
-            &self.coarse_x_pin,
-            &mut self.coarse_x_dev,
-            &mut self.fine_pin,
-        )?;
+        if let Some(ref ug) = self.upward_graph {
+            // SAFETY: All captured level & staging buffers are exclusively owned by `self` and
+            // synchronized via `self.flight.synchronize()` before host access.
+            unsafe {
+                ug.launch(&self.flight)?;
+            }
+            self.flight.synchronize()?;
+        } else {
+            self.kernels.run_amg_upward_vcycle(
+                &self.flight,
+                &mut self.gpu_levels,
+                &self.level_omegas,
+                &self.coarse_x_pin,
+                &mut self.coarse_x_dev,
+                &mut self.fine_pin,
+            )?;
+        }
         z.copy_from_slice(self.fine_pin.as_slice::<f32>(n0));
         Ok(Ok(()))
     }
@@ -618,6 +753,15 @@ impl HipAmgPreconditioner {
     #[inline]
     pub fn is_using_hip(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    /// Return `true` when GPU AMG V-cycles replay via pre-captured [`HipGraphExec`] executables.
+    #[must_use]
+    #[inline]
+    pub fn is_using_hip_graph(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(HipAmgHierarchy::is_using_hip_graph)
     }
 
     /// Number of AMG levels executing on the HIP GPU (`0` on CPU fallback).
@@ -875,6 +1019,13 @@ impl<'a, I: SparseIndex> HipSpdSolver<'a, I> {
     #[inline]
     pub fn used_hip(&self) -> bool {
         matches!(&self.backend, HipSpdBackend::HipAmg(state) if state.amg.is_using_hip())
+    }
+
+    /// Return `true` when the active GPU AMG hierarchy replays via pre-captured [`HipGraphExec`].
+    #[must_use]
+    #[inline]
+    pub fn is_using_hip_graph(&self) -> bool {
+        matches!(&self.backend, HipSpdBackend::HipAmg(state) if state.amg.is_using_hip_graph())
     }
 
     /// Number of AMG levels executing on the HIP GPU (`0` for CPU fallback).
