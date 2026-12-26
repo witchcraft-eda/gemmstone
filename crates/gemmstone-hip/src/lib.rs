@@ -22,9 +22,10 @@ pub use cauldrun_hip::{
 };
 
 pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport};
+#[cfg(feature = "sparse")]
+pub use kernels::ValidatedHipAmgLevel;
 pub use kernels::{
-    AxpbyParams, CsrSpmvParams, HipCoreKernels, HipGpuPrecision, SmoothParams,
-    ValidatedHipAmgLevel, validate_csr_u32,
+    AxpbyParams, CsrSpmvParams, HipCoreKernels, HipGpuPrecision, SmoothParams, validate_csr_u32,
 };
 
 #[cfg(feature = "sparse")]

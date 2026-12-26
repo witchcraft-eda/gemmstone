@@ -1,6 +1,7 @@
 //! Live AMD HIP GPU (`gfx1201`) and `CAULDRUN_DISABLE_HIP=1` verification suite for
 //! `gemmstone-hip`: batched dense LU (real & complex), batched taped sparse LU (real & complex),
 //! overlapped Zen 5 `FP64` polish, CSR/AMG/SPD solver, and RDNA 4 `FP16`/`BF16` WMMA GMRES-IR.
+#![cfg(all(feature = "dense", feature = "sparse"))]
 
 use gemmstone_core::Complex64;
 use gemmstone_dense::componentwise_backward_error;

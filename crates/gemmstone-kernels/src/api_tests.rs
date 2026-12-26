@@ -1042,3 +1042,45 @@ fn uneven_lane_splits_cover_every_mixed_output_once() {
         }
     }
 }
+
+#[test]
+fn trsm_single_rhs_col_major_above_block_matches_below_block_on_subnormals() {
+    use crate::{trsm, trsm_scratch_req};
+    use gemmstone_core::{ConjTrans, Diag, OpSide, Side};
+
+    // Exercise `m = 70 > TRSM_BLOCK (64)` single-RHS col-major TRSM across all four
+    // `(Side, ConjTrans)` arms with a diagonal `4.0` and a small RHS near `MIN_POSITIVE`
+    // so `x[j] / 4.0` produces a non-zero subnormal, matching `m <= 64` reciprocal handling.
+    let m = 70usize;
+    let mut a = vec![0.0_f64; m * m];
+    for i in 0..m {
+        a[i * m + i] = 4.0;
+    }
+    let a_view = MatrixView::from_col_major(&a, m, m).unwrap();
+    let req = trsm_scratch_req::<f64>(OpSide::Left, m, 1, Executor::Seq);
+    let mut buf = MemBuffer::new(req);
+
+    for (side, trans) in [
+        (Side::Lower, ConjTrans::NoTrans),
+        (Side::Upper, ConjTrans::NoTrans),
+        (Side::Upper, ConjTrans::Trans),
+        (Side::Lower, ConjTrans::ConjTrans),
+    ] {
+        let mut b = vec![f64::MIN_POSITIVE; m];
+        b[0] = 8.0;
+        let b_view = MatrixViewMut::from_col_major(&mut b, m, 1).unwrap();
+        trsm(
+            OpSide::Left,
+            side,
+            Diag::NonUnit,
+            trans,
+            a_view,
+            b_view,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .unwrap();
+        assert_eq!(b[0], 2.0);
+        assert!(b[1..].iter().all(|&v| v.is_finite() && v > 0.0));
+    }
+}

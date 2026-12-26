@@ -5,9 +5,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "sparse")]
+use cauldrun_hip::PinnedHostBuffer;
 use cauldrun_hip::{
     Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight, HipFp64Preference,
-    HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer,
+    HipKernelArgs, HipPipeline, HipPod,
 };
 
 /// Requested GPU numeric precision for batched LU solvers in `gemmstone-hip`.
@@ -315,12 +317,17 @@ pub fn validate_csr_u32(
 /// `OnceLock`-cached HIP compute pipelines for CSR SpMV, vector ops, and AMG V-cycles.
 pub struct HipCoreKernels {
     csr_spmv_f32: Arc<HipPipeline>,
+    #[cfg(feature = "sparse")]
     csr_residual_f32: Arc<HipPipeline>,
     vec_axpby_f32: Arc<HipPipeline>,
     dot_reduce_f32: Arc<HipPipeline>,
+    #[cfg(feature = "sparse")]
     amg_first_smooth_f32: Arc<HipPipeline>,
+    #[cfg(feature = "sparse")]
     jacobi_chebyshev_smooth_f32: Arc<HipPipeline>,
+    #[cfg(feature = "sparse")]
     amg_restrict_f32: Arc<HipPipeline>,
+    #[cfg(feature = "sparse")]
     amg_prolong_add_f32: Arc<HipPipeline>,
 }
 
@@ -354,15 +361,28 @@ impl HipCoreKernels {
                     &HipCompileOptions::fast_math(),
                 )?
                 .into_iter();
+            let csr_spmv_f32 = it.next().expect("csr_spmv_f32");
+            let _csr_residual_f32 = it.next().expect("csr_residual_f32");
+            let vec_axpby_f32 = it.next().expect("vec_axpby_f32");
+            let dot_reduce_f32 = it.next().expect("dot_reduce_f32");
+            let _amg_first_smooth_f32 = it.next().expect("amg_first_smooth_f32");
+            let _jacobi_chebyshev_smooth_f32 = it.next().expect("jacobi_chebyshev_smooth_f32");
+            let _amg_restrict_f32 = it.next().expect("amg_restrict_f32");
+            let _amg_prolong_add_f32 = it.next().expect("amg_prolong_add_f32");
             Ok(Self {
-                csr_spmv_f32: it.next().expect("csr_spmv_f32"),
-                csr_residual_f32: it.next().expect("csr_residual_f32"),
-                vec_axpby_f32: it.next().expect("vec_axpby_f32"),
-                dot_reduce_f32: it.next().expect("dot_reduce_f32"),
-                amg_first_smooth_f32: it.next().expect("amg_first_smooth_f32"),
-                jacobi_chebyshev_smooth_f32: it.next().expect("jacobi_chebyshev_smooth_f32"),
-                amg_restrict_f32: it.next().expect("amg_restrict_f32"),
-                amg_prolong_add_f32: it.next().expect("amg_prolong_add_f32"),
+                csr_spmv_f32,
+                #[cfg(feature = "sparse")]
+                csr_residual_f32: _csr_residual_f32,
+                vec_axpby_f32,
+                dot_reduce_f32,
+                #[cfg(feature = "sparse")]
+                amg_first_smooth_f32: _amg_first_smooth_f32,
+                #[cfg(feature = "sparse")]
+                jacobi_chebyshev_smooth_f32: _jacobi_chebyshev_smooth_f32,
+                #[cfg(feature = "sparse")]
+                amg_restrict_f32: _amg_restrict_f32,
+                #[cfg(feature = "sparse")]
+                amg_prolong_add_f32: _amg_prolong_add_f32,
             })
         });
         res.as_ref().map_err(Clone::clone)
@@ -540,6 +560,7 @@ impl HipCoreKernels {
     /// # Errors
     ///
     /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    #[cfg(feature = "sparse")]
     pub(crate) fn run_amg_downward_vcycle(
         &self,
         flight: &HipFlight,
@@ -673,6 +694,7 @@ impl HipCoreKernels {
     /// # Errors
     ///
     /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    #[cfg(feature = "sparse")]
     pub(crate) fn run_amg_upward_vcycle(
         &self,
         flight: &HipFlight,
@@ -780,6 +802,7 @@ impl HipCoreKernels {
 }
 
 /// Pre-validated, VRAM-resident AMG hierarchy level with reusable device scratch vectors.
+#[cfg(feature = "sparse")]
 pub struct ValidatedHipAmgLevel {
     n_fine: usize,
     n_coarse: usize,
@@ -796,6 +819,7 @@ pub struct ValidatedHipAmgLevel {
     r_buf: HipBuffer,
 }
 
+#[cfg(feature = "sparse")]
 impl ValidatedHipAmgLevel {
     /// Fine-grid dimension.
     #[must_use]

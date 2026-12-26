@@ -631,7 +631,11 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                     let a_col = a.column(j)?.as_slice().expect("unit row stride");
 
                     if diag == Diag::NonUnit {
-                        let inv_d = if use_inv_cache { inv_stack[j] } else { T::ZERO };
+                        let inv_d = if use_inv_cache {
+                            inv_stack[j]
+                        } else {
+                            safe_inv_diag(a_col[j])
+                        };
                         x[j] = div_with_cached_inv(x[j], a_col[j], inv_d)?;
                     } else if !x[j].is_finite() {
                         return Err(SolveError::OutOfRange);
@@ -658,7 +662,11 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                     let a_col = a.column(j)?.as_slice().expect("unit row stride");
 
                     if diag == Diag::NonUnit {
-                        let inv_d = if use_inv_cache { inv_stack[j] } else { T::ZERO };
+                        let inv_d = if use_inv_cache {
+                            inv_stack[j]
+                        } else {
+                            safe_inv_diag(a_col[j])
+                        };
                         x[j] = div_with_cached_inv(x[j], a_col[j], inv_d)?;
                     } else if !x[j].is_finite() {
                         return Err(SolveError::OutOfRange);
@@ -698,7 +706,11 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
 
                     if diag == Diag::NonUnit {
                         let d = if conj { a_col[j].conj() } else { a_col[j] };
-                        let inv_d = if use_inv_cache { inv_stack[j] } else { T::ZERO };
+                        let inv_d = if use_inv_cache {
+                            inv_stack[j]
+                        } else {
+                            safe_inv_diag(d)
+                        };
                         x[j] = div_with_cached_inv(sum, d, inv_d)?;
                     } else {
                         if !sum.is_finite() {
@@ -733,7 +745,11 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
 
                     if diag == Diag::NonUnit {
                         let d = if conj { a_col[j].conj() } else { a_col[j] };
-                        let inv_d = if use_inv_cache { inv_stack[j] } else { T::ZERO };
+                        let inv_d = if use_inv_cache {
+                            inv_stack[j]
+                        } else {
+                            safe_inv_diag(d)
+                        };
                         x[j] = div_with_cached_inv(sum, d, inv_d)?;
                     } else {
                         if !sum.is_finite() {

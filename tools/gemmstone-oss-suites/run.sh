@@ -108,13 +108,22 @@ ensure_lapack() {
   fi
 
   if [[ ! -f "$LAPACK_DIR/make.inc" ]]; then
+    local cc_bin="${CC:-}"
+    if [[ -z "$cc_bin" ]]; then
+      for cand in clang gcc cc; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          cc_bin="$cand"
+          break
+        fi
+      done
+    fi
     local fflags="-O2"
     if "$FC" --version 2>&1 | grep -qi "GNU Fortran"; then
       fflags="-O2 -frecursive -fallow-argument-mismatch"
     fi
     cat >"$LAPACK_DIR/make.inc" <<EOF
 SHELL = /bin/sh
-CC = ${CC:-clang}
+CC = ${cc_bin:-cc}
 CFLAGS = -O2
 FC = $FC
 FFLAGS = $fflags
@@ -176,7 +185,7 @@ run_blas3_suite() {
   for p in s d c z; do
     local bin="$blas3_dir/xblat3$p"
     if [[ ! -f "$bin" || "$SHIM_LIB" -nt "$bin" ]]; then
-      "$FC" -O2 -o "$bin" "$LAPACK_DIR/BLAS/TESTING/${p}blat3.f" "$SHIM_LIB" "$LAPACK_DIR/librefblas.a" "$LAPACK_DIR/liblapack.a"
+      "$FC" -O2 -o "$bin" "$LAPACK_DIR/BLAS/TESTING/${p}blat3.f" "$SHIM_LIB" "$LAPACK_DIR/liblapack.a" "$LAPACK_DIR/librefblas.a"
     fi
   done
 

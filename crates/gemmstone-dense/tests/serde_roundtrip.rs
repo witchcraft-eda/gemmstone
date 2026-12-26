@@ -1,5 +1,5 @@
-#![cfg(feature = "serde")]
 //! Round-trip and adversarial structural-invariant serde tests for `gemmstone-dense`.
+#![cfg(feature = "serde")]
 use gemmstone_dense::{Col, Complex, Mat, MixedLuOptions, MixedSolveMode, SvdJob, col, mat};
 
 #[test]
