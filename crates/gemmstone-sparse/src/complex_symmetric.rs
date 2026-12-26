@@ -11,7 +11,8 @@
 //!
 //! ## Static Supernodal Fast Path vs. Dynamic Bunch–Kaufman `1 × 1` / `2 × 2` Pivoting
 //! - [`SymbolicComplexSymmetric`] computes a symmetric fill-reducing ordering (`Ordering::Amd`,
-//!   `Ordering::NestedDissection`, `Ordering::Rcm`, or `Ordering::Natural`), elimination tree with
+//!   `Ordering::NestedDissection`, `Ordering::MultilevelNd`, `Ordering::Rcm`, or
+//!   `Ordering::Natural`), elimination tree with
 //!   post-ordering, exact lower-triangle CSC pattern of `L`, amalgamated supernodes, and
 //!   pre-resolved input value gather maps so [`SparseComplexSymmetricLdlt::refactor`] needs zero
 //!   symbolic rebuild across AC frequency sweeps.
@@ -35,6 +36,7 @@ use crate::compressed::{CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::Ordering;
 use crate::lu::ordering::{amd_order_raw, nested_dissection_order_raw, rcm_order_raw};
+use crate::order::{MultilevelNdOptions, multilevel_nested_dissection_order_raw};
 use gemmstone_core::{
     Accum, Arithmetic, Complex, Conj, ConjTrans, Diag, DirectWorkspace, ExecContext, Executor,
     Factorization, KernelPreference, KernelReal, KernelScalar, LANE_ALIGN, Magnitude, MatrixView,
@@ -73,9 +75,9 @@ const RELAX_WIDTH_LARGE: usize = 48;
 pub struct ComplexSymmetricOptions {
     /// Fill-reducing symmetric permutation policy (`Ordering::Amd` by default).
     ///
-    /// Supports `Ordering::Natural`, `Ordering::Amd`, `Ordering::Rcm`, and
-    /// `Ordering::NestedDissection`. Unsymmetric orderings (`Colamd`, `Markowitz`) fall back to
-    /// `Ordering::Amd` on the symmetrized graph.
+    /// Supports `Ordering::Natural`, `Ordering::Amd`, `Ordering::Rcm`,
+    /// `Ordering::NestedDissection`, and `Ordering::MultilevelNd`. Unsymmetric orderings
+    /// (`Colamd`, `Markowitz`) fall back to `Ordering::Amd` on the symmetrized graph.
     pub ordering: Ordering,
     /// Relative stability threshold in `[0.0, 1.0]` (default `0.01`).
     ///
@@ -413,12 +415,31 @@ impl<I: SparseIndex> SymbolicComplexSymmetric<I> {
                     p
                 }
             }
+            Ordering::MultilevelNd => {
+                let raw = multilevel_nested_dissection_order_raw(
+                    n,
+                    ptrs,
+                    indices,
+                    MultilevelNdOptions::default(),
+                    exec,
+                );
+
+                if primal_count == n || primal_count == 0 {
+                    raw
+                } else {
+                    let mut p: Vec<usize> = raw.iter().copied().filter(|&v| is_primal[v]).collect();
+                    p.extend(raw.into_iter().filter(|&v| !is_primal[v]));
+                    p
+                }
+            }
         };
 
         // Post-order the elimination tree for AMD and Nested Dissection so every subtree of `L`
         // occupies contiguous columns, maximizing supernode amalgamation and cache locality.
-        if matches!(ordering, Ordering::Amd | Ordering::NestedDissection)
-            && (primal_count == n || primal_count == 0)
+        if matches!(
+            ordering,
+            Ordering::Amd | Ordering::NestedDissection | Ordering::MultilevelNd
+        ) && (primal_count == n || primal_count == 0)
             && n > 2
         {
             let post = compute_permuted_etree_postorder(n, ptrs, indices, &perm);

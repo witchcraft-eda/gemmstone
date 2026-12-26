@@ -74,6 +74,10 @@ pub enum Ordering {
     /// Recursive Nested Dissection ordering on the symmetrized graph `A + A^T`
     /// (minimizes fill-in and maximizes elimination-tree parallelism on 2D/3D PDE meshes).
     NestedDissection,
+    /// Multilevel vertex-separator Nested Dissection ordering (`METIS`-style heavy-edge
+    /// coarsening, minimum-weight bipartite vertex separator, `FM-VSEP` refinement, and
+    /// halo-aware constrained `AMD` leaves) on the symmetrized graph `A + A^T`.
+    MultilevelNd,
     /// Unsymmetric Markowitz minimum-degree ordering (`(row_deg - 1)(col_deg - 1)`) with
     /// dense-hub deferral (well-suited for asymmetric analog/mixed-signal MNA blocks).
     Markowitz,

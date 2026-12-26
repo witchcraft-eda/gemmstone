@@ -7,6 +7,7 @@ use crate::index::SparseIndex;
 use crate::lu::Ordering;
 use crate::lu::ordering::{amd_order_raw, nested_dissection_order_raw, rcm_order_raw};
 use crate::memory::{FrontMemoryTelemetry, MemoryBudget};
+use crate::order::{MultilevelNdOptions, multilevel_nested_dissection_order_raw};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemStack, OpSide, SolveError, StackReq, StructureError,
 };
@@ -577,12 +578,30 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                     p
                 }
             }
+            Ordering::MultilevelNd => {
+                let raw = multilevel_nested_dissection_order_raw(
+                    n,
+                    ptrs,
+                    indices,
+                    MultilevelNdOptions::default(),
+                    exec,
+                );
+                if !partition_dual {
+                    raw
+                } else {
+                    let mut p: Vec<usize> = raw.iter().copied().filter(|&v| is_primal[v]).collect();
+                    p.extend(raw.into_iter().filter(|&v| !is_primal[v]));
+                    p
+                }
+            }
         };
 
         // When using joint AMD or Nested Dissection, post-order the elimination tree so every
         // subtree of `L` occupies contiguous columns for cache-optimal traversal.
-        if matches!(ordering, Ordering::Amd | Ordering::NestedDissection)
-            && !partition_dual
+        if matches!(
+            ordering,
+            Ordering::Amd | Ordering::NestedDissection | Ordering::MultilevelNd
+        ) && !partition_dual
             && n > 2
         {
             let post = compute_permuted_etree_postorder(n, ptrs, indices, &perm);

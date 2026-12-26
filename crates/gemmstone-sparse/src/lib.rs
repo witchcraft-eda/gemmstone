@@ -45,6 +45,7 @@ pub mod lu;
 pub mod memory;
 pub mod mor;
 pub mod op;
+pub mod order;
 pub mod qr;
 pub mod schur_border;
 pub mod singularity;
@@ -117,6 +118,11 @@ pub use mor::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
 pub use mor::{PrimaModel, PrimaOptions, SprimModel, SprimOptions, prima_reduce, sprim_reduce};
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,
+};
+pub use order::{
+    Hypergraph, HypergraphPartition, MultilevelNdOptions, PartitionOptions,
+    multilevel_nested_dissection_order, multilevel_nested_dissection_order_with_options,
+    partition_graph_kway, partition_hypergraph_kway,
 };
 pub use qr::{SparseQr, SparseQrOptions, SparseQrWorkspace, SymbolicSparseQr};
 pub use schur_border::{

@@ -14,6 +14,7 @@ use crate::lu::ordering::{
 };
 use crate::lu::{Ordering, SymbolicLuOptions};
 use crate::memory::{FrontMemoryTelemetry, MemoryBudget};
+use crate::order::{MultilevelNdOptions, multilevel_nested_dissection_order_raw};
 use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemBuffer, MemStack, SolveError, StackReq, StructureError,
 };
@@ -802,6 +803,13 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 Ordering::NestedDissection => {
                     nested_dissection_order_raw(rem, &local_ptrs, &local_rows)
                 }
+                Ordering::MultilevelNd => multilevel_nested_dissection_order_raw(
+                    rem,
+                    &local_ptrs,
+                    &local_rows,
+                    MultilevelNdOptions::default(),
+                    exec,
+                ),
                 Ordering::Markowitz => markowitz_order_raw(rem, &local_ptrs, &local_rows),
                 Ordering::Natural => unreachable!(),
             };
@@ -826,6 +834,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
         };
         let mut plan = Self::build_from_btf(
             gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
+            exec,
             n,
             pattern.nnz(),
             pattern.clone(),
@@ -1001,6 +1010,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
         Self::build_from_btf(
             gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
+            exec,
             n,
             nnz,
             coordinates,
@@ -1075,6 +1085,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
 
         Self::build_from_btf(
             gemmstone_core::KernelThresholds::for_executor(exec).supernode_min_cols,
+            exec,
             n,
             nnz,
             coordinates,
@@ -1097,6 +1108,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
     #[allow(clippy::too_many_arguments)]
     fn build_from_btf(
         target_sn_w: usize,
+        exec: Executor<'_>,
         n: usize,
         nnz: usize,
         coordinates: CompressedPattern<I>,
@@ -1178,6 +1190,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                     | Ordering::Colamd
                     | Ordering::Rcm
                     | Ordering::NestedDissection
+                    | Ordering::MultilevelNd
                     | Ordering::Markowitz => {
                         let perm = match options.ordering {
                             Ordering::Amd => amd_order_raw(bs, &local_ptrs, &local_rows),
@@ -1186,6 +1199,13 @@ impl<I: SparseIndex> SymbolicLu<I> {
                             Ordering::NestedDissection => {
                                 nested_dissection_order_raw(bs, &local_ptrs, &local_rows)
                             }
+                            Ordering::MultilevelNd => multilevel_nested_dissection_order_raw(
+                                bs,
+                                &local_ptrs,
+                                &local_rows,
+                                MultilevelNdOptions::default(),
+                                exec,
+                            ),
                             Ordering::Markowitz => {
                                 markowitz_order_raw(bs, &local_ptrs, &local_rows)
                             }
