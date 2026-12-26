@@ -19,10 +19,13 @@ all-features = true
 [features]
 default = []
 dense = ["dep:gemmstone-dense"]
+verified = ["dep:broomstick-interval", "dep:broomstick-core"]
 serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmstone-matrix/serde"]
 
 [dependencies]
 thiserror = { workspace = true, features = ["std"] }
+broomstick-core = { workspace = true, optional = true, features = ["std"] }
+broomstick-interval = { workspace = true, optional = true, features = ["std"] }
 gemmstone-core = { workspace = true, features = ["std"] }
 gemmstone-dense = { workspace = true, optional = true, features = ["std"] }
 gemmstone-krylov = { workspace = true, features = ["std"] }
@@ -34,3 +37,7 @@ serde = { workspace = true, optional = true, features = ["derive", "std"] }
 cauldrun-scheduler.workspace = true
 gemmstone-dense = { workspace = true, features = ["std"] }
 serde_json.workspace = true
+
+[[test]]
+name = "verified_sparse"
+required-features = ["verified"]

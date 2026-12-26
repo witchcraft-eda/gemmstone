@@ -103,6 +103,21 @@ pub use dense::{
     powm_int, signm, solve_care, solve_dare, solve_lyapunov, solve_sylvester, sqrtm,
 };
 
+#[cfg(all(feature = "dense", feature = "double-double"))]
+pub use dense::{
+    DdCholesky, DdLu, DdQr, DdSchur, DdSvd, DoubleDouble, dd_frobenius_norm, dd_from_i64,
+    dd_hilbert, dd_mat_from_f64, dd_mat_to_f64, dd_matmul, dd_matmul_trans, dd_max_abs_diff,
+    dd_rational,
+};
+
+#[cfg(all(feature = "dense", feature = "verified"))]
+pub use dense::{
+    VerifiedComplexDisk, VerifiedEigenpair, VerifiedGeneralSpectrum, VerifiedLinearSolution,
+    VerifiedOptions, VerifiedSymmetricSpectrum, verify_eigenpair, verify_general_eigenvalues,
+    verify_linear_system, verify_linear_system_interval, verify_linear_system_with_options,
+    verify_symmetric_eigen,
+};
+
 #[cfg(feature = "lowrank")]
 #[doc(inline)]
 pub use gemmstone_lowrank as lowrank;
@@ -112,6 +127,16 @@ pub use lowrank::{
     AcaOptions, Admissibility, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix,
     LowRankBlock, NystromApprox, NystromOptions, NystromPreconditioner, RandomizedSvd, RsvdOptions,
     aca_plus, randomized_range_finder, rsvd,
+};
+
+#[cfg(feature = "tensor")]
+#[doc(inline)]
+pub use gemmstone_tensor as tensor;
+
+#[cfg(feature = "tensor")]
+pub use tensor::{
+    CpAlsOptions, CpAlsReport, CpDecomp, Tensor, TensorTrain, TtOptions, TuckerDecomp,
+    TuckerOptions, cp_als, hooi, hosvd, khatri_rao, st_hosvd, tt_svd,
 };
 
 #[cfg(feature = "fixed")]
@@ -164,3 +189,9 @@ pub use sparse::{
 
 #[cfg(all(feature = "sparse", feature = "dense"))]
 pub use sparse::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
+
+#[cfg(all(feature = "sparse", feature = "verified"))]
+pub use sparse::{
+    VerifiedSparseOptions, VerifiedSparseSolution, verify_sparse_linear_system,
+    verify_sparse_linear_system_with_options,
+};

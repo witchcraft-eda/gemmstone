@@ -47,6 +47,8 @@ pub mod qr;
 pub mod schur_border;
 pub mod spmv;
 pub mod triangular;
+#[cfg(feature = "verified")]
+pub mod verified;
 
 pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
 pub use cholesky::{
@@ -115,6 +117,11 @@ pub use spmv::{
 pub use triangular::{
     SptrsvLevelSchedule, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
     sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch, sptrsv_with_executor,
+};
+#[cfg(feature = "verified")]
+pub use verified::{
+    VerifiedSparseOptions, VerifiedSparseSolution, verify_sparse_linear_system,
+    verify_sparse_linear_system_with_options,
 };
 
 #[cfg(test)]

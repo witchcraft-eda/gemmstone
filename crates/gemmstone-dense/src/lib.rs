@@ -56,6 +56,8 @@ extern crate std;
 pub mod batch;
 pub mod cholesky;
 pub mod col_piv_qr;
+#[cfg(feature = "double-double")]
+pub mod double_double;
 pub mod equilibrate;
 pub mod error;
 pub mod expm;
@@ -75,6 +77,8 @@ pub mod qr;
 pub mod rcond;
 pub mod refine;
 pub mod spectral;
+#[cfg(feature = "verified")]
+pub mod verified;
 
 pub use batch::{BatchError, BatchedLu};
 pub use cholesky::{
@@ -84,6 +88,12 @@ pub use cholesky::{
 pub use col::Col;
 pub use col_piv_qr::{
     ColPivQr, ColPivQrRef, ColPivQrWorkspace, solve_col_piv_qr_least_squares_raw,
+};
+#[cfg(feature = "double-double")]
+pub use double_double::{
+    DdCholesky, DdLu, DdQr, DdSchur, DdSvd, DoubleDouble, dd_frobenius_norm, dd_from_i64,
+    dd_hilbert, dd_mat_from_f64, dd_mat_to_f64, dd_matmul, dd_matmul_trans, dd_max_abs_diff,
+    dd_rational,
 };
 pub use equilibrate::Equilibration;
 pub use error::{ConjTrans, Diag, OpSide, Side, SolveError};
@@ -141,3 +151,10 @@ pub use spectral::{
 };
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};
+#[cfg(feature = "verified")]
+pub use verified::{
+    VerifiedComplexDisk, VerifiedEigenpair, VerifiedGeneralSpectrum, VerifiedLinearSolution,
+    VerifiedOptions, VerifiedSymmetricSpectrum, verify_eigenpair, verify_general_eigenvalues,
+    verify_linear_system, verify_linear_system_interval, verify_linear_system_with_options,
+    verify_symmetric_eigen,
+};

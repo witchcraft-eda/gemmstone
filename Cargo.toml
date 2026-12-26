@@ -28,6 +28,7 @@ broomstick-core = { version = "0.3.0", default-features = false }
 broomstick-sum = { version = "0.3.0", default-features = false }
 broomstick-complex = { version = "0.3.0", default-features = false }
 broomstick-views = { version = "0.3.0", default-features = false }
+broomstick-interval = { version = "0.3.0", default-features = false }
 gemmstone-core = { path = "crates/gemmstone-core", version = "0.3.0", default-features = false }
 gemmstone-fixed = { path = "crates/gemmstone-fixed", version = "0.3.0", default-features = false }
 gemmstone-metal = { path = "crates/gemmstone-metal", version = "0.3.0" }
@@ -36,6 +37,7 @@ gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.3.0", defaul
 gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.3.0", default-features = false }
 gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.3.0", default-features = false }
 gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.3.0", default-features = false }
+gemmstone-tensor = { path = "crates/gemmstone-tensor", version = "0.3.0", default-features = false }
 gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.3.0", default-features = false }
 gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.3.0", default-features = false }
 dyn-stack = { version = "0.13.2", default-features = false }
@@ -71,6 +73,7 @@ alloc = [
     "gemmstone-kernels?/alloc",
     "gemmstone-dense?/alloc",
     "gemmstone-lowrank?/alloc",
+    "gemmstone-tensor?/alloc",
     "gemmstone-krylov?/alloc",
 ]
 std = [
@@ -83,6 +86,7 @@ std = [
     "gemmstone-kernels?/std",
     "gemmstone-dense?/std",
     "gemmstone-lowrank?/std",
+    "gemmstone-tensor?/std",
     "gemmstone-krylov?/std",
 ]
 fixed = ["dep:gemmstone-fixed", "gemmstone-fixed/core"]
@@ -98,6 +102,9 @@ dense = [
     "gemmstone-hip?/dense",
 ]
 lowrank = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-lowrank"]
+tensor = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-tensor"]
+verified = ["alloc", "gemmstone-dense?/verified", "gemmstone-sparse?/verified"]
+double-double = ["alloc", "gemmstone-dense?/double-double"]
 iterative = ["alloc", "dep:gemmstone-krylov"]
 sparse = [
     "std",
@@ -110,7 +117,7 @@ sparse = [
 ]
 metal = ["std", "dep:gemmstone-metal"]
 hip = ["std", "dep:gemmstone-hip"]
-full = ["std", "fixed", "dense", "lowrank", "sparse", "metal", "hip"]
+full = ["std", "fixed", "dense", "lowrank", "tensor", "verified", "double-double", "sparse", "metal", "hip"]
 serde = [
     "gemmstone-core/serde",
     "gemmstone-matrix?/serde",
@@ -129,6 +136,7 @@ gemmstone-matrix = { workspace = true, optional = true }
 gemmstone-kernels = { workspace = true, optional = true }
 gemmstone-dense = { workspace = true, optional = true }
 gemmstone-lowrank = { workspace = true, optional = true }
+gemmstone-tensor = { workspace = true, optional = true }
 gemmstone-krylov = { workspace = true, optional = true }
 gemmstone-sparse = { workspace = true, optional = true }
 gemmstone-metal = { workspace = true, optional = true }
