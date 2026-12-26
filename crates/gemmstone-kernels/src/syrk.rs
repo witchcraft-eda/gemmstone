@@ -845,9 +845,9 @@ fn worth_parallelizing_diag<T: KernelScalar>(
     k: usize,
     opts: GemmDispatchOptions,
 ) -> bool {
-    let min_flops = opts.min_parallel_flops.unwrap_or_else(|| {
-        gemmstone_core::KernelThresholds::for_executor(exec).intra_gemm_min_flops / 4
-    });
+    let min_flops = opts
+        .min_parallel_flops
+        .unwrap_or_else(|| exec.coprocessor_thresholds().intra_min_flops / 4);
     let tri_pairs = (mid.saturating_mul(mid + 1) + rest.saturating_mul(rest + 1)) / 2;
     let work = tri_pairs
         .saturating_mul(k)

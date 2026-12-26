@@ -3,6 +3,7 @@
 
 use crate::{SolveError, SolveWorkspace};
 use dyn_stack::{MemBuffer, MemStack, StackReq};
+use std::sync::OnceLock;
 
 pub use cauldrun_core::{
     Cancelled, CoprocessorThresholds, Executor, Fission, KernelPreference, LANE_ALIGN,
@@ -47,7 +48,7 @@ impl KernelThresholds {
     };
 
     /// Derive calibrated linear-algebra thresholds from `exec`'s [`CoprocessorThresholds`] and
-    /// optional `GEMMSTONE_*` overrides.
+    /// cached optional `GEMMSTONE_*` overrides.
     #[inline]
     pub fn for_executor(exec: Executor<'_>) -> Self {
         let coproc = exec.coprocessor_thresholds();
@@ -56,12 +57,13 @@ impl KernelThresholds {
             if has_sme2 { (1024, 512) } else { (512, 256) };
         let mut supernode_min_cols = if has_sme2 { 16 } else { 12 };
 
-        if let Some(n) = env_usize("GEMMSTONE_MIXED_PREC_MIN_DIM") {
+        let &(mixed_override, supernode_override) = env_threshold_overrides();
+        if let Some(n) = mixed_override {
             mixed_prec_real_min_dim = n.max(1);
             mixed_prec_complex_min_dim = n.max(1);
         }
 
-        if let Some(n) = env_usize("GEMMSTONE_SUPERNODE_MIN_COLS") {
+        if let Some(n) = supernode_override {
             supernode_min_cols = n.max(2);
         }
 
@@ -83,6 +85,19 @@ impl Default for KernelThresholds {
     fn default() -> Self {
         Self::DEFAULT
     }
+}
+
+/// Cache `GEMMSTONE_*` environment overrides once per process so hot paths on Windows (where
+/// `std::env::var` heap-allocates a UTF-16 `Vec<u16>`) perform zero heap allocations.
+#[inline]
+fn env_threshold_overrides() -> &'static (Option<usize>, Option<usize>) {
+    static OVERRIDES: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
+    OVERRIDES.get_or_init(|| {
+        (
+            env_usize("GEMMSTONE_MIXED_PREC_MIN_DIM"),
+            env_usize("GEMMSTONE_SUPERNODE_MIN_COLS"),
+        )
+    })
 }
 
 #[inline]

@@ -76,9 +76,9 @@ impl GemmDispatchOptions {
     }
 
     pub(crate) fn lanes(self, exec: Executor<'_>) -> usize {
-        let cap = self.max_parallel_lanes.unwrap_or_else(|| {
-            gemmstone_core::KernelThresholds::for_executor(exec).max_intra_gemm_lanes
-        });
+        let cap = self
+            .max_parallel_lanes
+            .unwrap_or_else(|| exec.coprocessor_thresholds().max_intra_lanes.max(1));
 
         exec.lanes().min(cap.max(1))
     }

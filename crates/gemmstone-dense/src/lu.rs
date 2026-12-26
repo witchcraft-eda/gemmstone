@@ -868,15 +868,13 @@ fn solve_batch_attempt<T: KernelScalar>(
     }
 
     let mut work = MatrixViewMut::from_row_major(work_buf, n, nrhs)?;
-    let _batch_permit = if nrhs
-        >= gemmstone_core::KernelThresholds::for_executor(exec).multi_rhs_batch_min
-        && n > 64
-    {
-        exec.record_batch();
-        exec.try_acquire_matrix_unit()
-    } else {
-        None
-    };
+    let _batch_permit =
+        if nrhs >= gemmstone_core::KernelThresholds::DEFAULT.multi_rhs_batch_min && n > 64 {
+            exec.record_batch();
+            exec.try_acquire_matrix_unit()
+        } else {
+            None
+        };
     match trans {
         ConjTrans::NoTrans => {
             if let Some(eq) = equilibration {

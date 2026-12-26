@@ -355,7 +355,7 @@ fn trsm_inner<T: KernelScalar>(
         return trsm_unblocked(op_side, side, diag, trans, a, b);
     }
 
-    let policy = gemmstone_core::KernelThresholds::for_executor(exec);
+    let policy = gemmstone_core::KernelThresholds::DEFAULT;
 
     if op_side == OpSide::Left && n >= policy.multi_rhs_batch_min {
         let block_cols = policy.multi_rhs_block_cols.clamp(8, 16);
