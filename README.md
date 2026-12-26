@@ -1,10 +1,11 @@
 # gemmstone
 
-Pure-Rust dense, sparse, and matrix-free numerical linear algebra with zero-allocation
-reusable workspaces, `no_std + alloc` / `wasm32` parity across the core algorithmic stack,
-real and complex (`f32`, `f64`, `Complex32`, `Complex64`) support, cooperative cancellation,
-and hardware-accelerated kernels on Apple Silicon (SME2, NEON, Metal) and Linux ARM64/x86_64
-(AVX2+FMA, AVX-512F).
+Pure-Rust dense, sparse, low-rank, tensor, and matrix-free numerical linear algebra with
+zero-allocation reusable workspaces, `no_std + alloc` / `wasm32` parity across the core
+algorithmic stack, real and complex (`f32`, `f64`, `Complex32`, `Complex64`) support,
+`~105`-bit `DoubleDouble` dense solvers, mathematically certified Rump interval enclosures,
+cooperative cancellation, and hardware-accelerated kernels on Apple Silicon (SME2 `FMOPA`/`BFMOPA`,
+NEON, Metal) and Linux/Windows (AVX2+FMA, AVX-512F, AMD HIP/ROCm).
 
 ```toml
 [dependencies]
@@ -12,20 +13,26 @@ gemmstone = "0.3"
 ```
 
 Default features enable `std`, `dense`, and `sparse`. Use `full` to enable every
-module (including `fixed` and `metal`), or disable `default-features` with
-`features = ["alloc", "dense", "iterative", "fixed"]` for `no_std + alloc` and
-`wasm32-unknown-unknown` builds. Parallel worker pools, `WorkScheduler`,
+module (including `fixed`, `lowrank`, `tensor`, `verified`, `double-double`, `metal`, and `hip`),
+or disable `default-features` with
+`features = ["alloc", "dense", "lowrank", "tensor", "verified", "double-double", "iterative", "fixed"]`
+for `no_std + alloc` and `wasm32-unknown-unknown` builds. Parallel worker pools, `WorkScheduler`,
 `Sme2Governor`, and `HardwareArbiter` live in the standalone [`cauldrun`](https://github.com/witchcraft-eda/cauldrun) runtime.
 
-| Feature     | What it provides |
-|:----------- |:---------------- |
-| `fixed`     | Stack-allocated `no_std` small real & complex (`f32`/`f64`/`Complex32`/`Complex64`) matrices, LU, Cholesky, QR, symmetric eigen, and SVD |
-| `matrix`    | Owned `Mat<T>` / `Col<T>`, block assembly (`hstack`/`vstack`/`from_blocks`/`kron`), norms, and structured views (`no_std + alloc`) |
-| `kernels`   | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, POTRF, and SIMD BLAS-1/2 (`panel`) with SME2, ARM64 NEON, and x86_64 AVX2+FMA / AVX-512F microkernels (`no_std + alloc` fallback) |
-| `dense`     | Square & rectangular LU, Cholesky (`HermitianDiagPolicy`), Bunch–Kaufman LDLᵀ, tall & wide QR, Compact-WY LQ, column-pivoted QR, SVD, Hermitian & generalized Hermitian eigen, Schur + reordering (`TRSEN`), QZ + reordering (`TGSEN`) & `deflating_subspace_sep`, `Eigen` / `GeneralizedEigen`, Padé `expm`, Sylvester/Lyapunov, and mixed-precision iterative refinement (`no_std + alloc`) |
-| `iterative` | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, deflated `BlockCg` / `BlockGmres`, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos (+ generalized $M$-orthogonal / shift-invert), and Krylov–Schur implicitly restarted Arnoldi (+ generalized / shift-invert) (`no_std + alloc`) |
-| `sparse`    | CSC/CSR/COO assembly, pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, parallel `SpMM` and DAG level-set `sptrsv_parallel`, KLU-style `SparseLu` (BTF + MC64 + AMD/COLAMD/RCM/NestedDissection), supernodal BLAS-3 `SparseCholesky` & `SparseLdlt` (automatic 2×2 Bunch–Kaufman fallback), blocked Compact-WY frontal `SparseQr<T>` (multi-RHS, `r_factor`, rank detection), `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, and AMG |
-| `metal`     | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32`, `Complex32`, ~48-bit `DoubleSingle` `ds_float2`, and `DoubleSingleComplex` `ds_complex2`), `MetalBatchedDenseLu`, single/multi-RHS `BatchedTapedLu`, and `MetalSpdSolver` built on `cauldrun-metal` (with transparent CPU fallback) |
+| Feature         | What it provides |
+|:--------------- |:---------------- |
+| `fixed`         | Stack-allocated `no_std` small real & complex (`f32`/`f64`/`Complex32`/`Complex64`) matrices, LU, Cholesky, QR, symmetric eigen, and SVD |
+| `matrix`        | Owned `Mat<T>` / `Col<T>`, block assembly (`hstack`/`vstack`/`from_blocks`/`kron`), norms, and structured views (`no_std + alloc`) |
+| `kernels`       | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, POTRF, SIMD BLAS-1/2 (`panel`), and `FP16`/`BF16 -> FP32` widening GEMM with Apple Silicon SME2 (`FMOPA`/`BFMOPA`), ARM64 NEON, and x86_64 AVX2+FMA / AVX-512F microkernels (`no_std + alloc` fallback) |
+| `dense`         | Square & rectangular LU, Cholesky (`HermitianDiagPolicy`), Bunch–Kaufman LDLᵀ, tall & wide QR, Compact-WY LQ, column-pivoted QR, SVD, Hermitian & generalized Hermitian eigen, Schur + reordering (`TRSEN`), QZ + reordering (`TGSEN`) & `deflating_subspace_sep`, `Eigen` / `GeneralizedEigen`, matrix functions (`expm`, `logm`, `sqrtm`, `signm`, `powm`), Sylvester/Lyapunov & Riccati (`solve_care`, `solve_dare`), `SingularityWitness`, and 3-precision `FP32`/`FP16`/`BF16` `MixedLu` / `MixedCholesky` GMRES-IR (`no_std + alloc`) |
+| `lowrank`       | Randomized SVD (`rsvd`) & range finder, shifted Nyström SPD approximation & preconditioner, partially-pivoted `ACA+`, cluster-tree $\mathcal{H}$-matrix (`HMatrix`) + approximate $\mathcal{H}$-LU (`HMatrixLu`), and nested `HssMatrix` (`no_std + alloc`) |
+| `tensor`        | Dense $d$-way `Tensor<T>` with mode-$n$ unfolding/folding and $n$-mode products, Tucker / `HOSVD` / `ST-HOSVD` / `HOOI`, `CP-ALS`, and Oseledets Tensor-Train (`TT-SVD`, `eval`, `dot`, `add`, `round`) (`no_std + alloc`) |
+| `verified`      | Mathematically certified Rump `verifylss` / Krawczyk dense & sparse linear-system enclosures (`verify_linear_system`, `verify_linear_system_interval`, `verify_sparse_linear_system`) and certified symmetric/general eigenvalue enclosures (`verify_eigenpair`, `verify_symmetric_eigen`, `verify_general_eigenvalues`) via `broomstick-interval` (`no_std + alloc` for dense) |
+| `double-double` | Extended-precision `~105`-bit `DoubleDouble` dense solvers (`DdLu`, `DdCholesky`, `DdQr`, `DdSvd`, `DdSchur`) achieving `< 1e-30` residual on $\kappa \in [10^{12}, 10^{26}]$ matrices (`no_std + alloc`) |
+| `iterative`     | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, deflated `BlockCg` / `BlockGmres`, recycled `GcroDr`, Harmonic-Balance `BlockDiagonalPreconditioner` / `CirculantBlockPreconditioner`, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos (+ generalized $M$-orthogonal / shift-invert), and Krylov–Schur implicitly restarted Arnoldi (+ generalized / shift-invert) (`no_std + alloc`) |
+| `sparse`        | CSC/CSR/COO assembly (`u32`, `usize`, `u64`, `i64`), pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, parallel `SpMM` and DAG level-set `sptrsv_parallel`, multifrontal task-DAG `SparseLu` / `SparseCholesky` / `SparseLdlt` / `SparseQr` with `MemoryBudget` telemetry and zero-overhead `NoTrans`/`Trans`/`ConjTrans` solves, Spectre APS-style `SchurBorderSolver`, incremental rank-$k$ `WoodburySolver`, `SingularityWitness`, `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, symmetric & non-symmetric AMG (`NonsymAmgPreconditioner`), Restricted Additive Schwarz (`RasPreconditioner`), and passivity-preserving MOR (`PRIMA`, `SPRIM`, `Loewner`) |
+| `metal`         | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32`, `Complex32`, ~48-bit `DoubleSingle` `ds_float2`, and `DoubleSingleComplex` `ds_complex2`), async `MetalFlight`-pipelined `MetalBatchedDenseLu`, `BatchedTapedLu`, and `MetalSpdSolver`, plus supernodal frontal GPU offload (`MetalFrontalOffload`, `N_front >= 512`) built on `cauldrun-metal` (with transparent CPU fallback) |
+| `hip`           | AMD HIP/ROCm GPU batched dense/taped LU, AMG/SPD solvers, and RDNA 4 `FP16`/`BF16` `WMMA` 3-precision GMRES-IR built on `cauldrun-hip` (with transparent CPU fallback) |
 
 Add `serde` separately to enable serialization across supported types in enabled modules.
 
@@ -50,14 +57,16 @@ Add `serde` separately to enable serialization across supported types in enabled
 ## Verification, Proofs, and Numerical Guarantees
 
 - **Safe-Rust core**: `gemmstone`, `gemmstone-core`, `gemmstone-fixed`, `gemmstone-matrix`,
-  `gemmstone-dense`, `gemmstone-krylov`, and `gemmstone-sparse` enforce `#![forbid(unsafe_code)]`;
-  `unsafe` is strictly quarantined in `gemmstone-kernels` and `gemmstone-metal` with
-  `#![deny(unsafe_op_in_unsafe_fn)]` and documented `// SAFETY:` invariants.
+  `gemmstone-dense`, `gemmstone-lowrank`, `gemmstone-tensor`, `gemmstone-krylov`, and
+  `gemmstone-sparse` enforce `#![forbid(unsafe_code)]`; `unsafe` is strictly quarantined in
+  `gemmstone-kernels`, `gemmstone-metal`, and `gemmstone-hip` with `#![deny(unsafe_op_in_unsafe_fn)]`
+  and documented `// SAFETY:` invariants.
 - **Written mathematical proofs & safety notes**:
   - [docs/proofs/dense_backward_stability.md](docs/proofs/dense_backward_stability.md) — dense backward stability, Ruiz equilibration, `MixedLu`, `PivotedLdlt`, Compact-WY `Qr`/`Lq`/`ColPivQr`, `Svd`, `Schur`/`Qz` reordering, Padé `expm`, and `rcond_1`.
   - [docs/proofs/sparse_direct_invariants.md](docs/proofs/sparse_direct_invariants.md) — KLU BTF, MC64 scaling, Gilbert–Peierls reachability, supernodal Cholesky/LDLᵀ amalgamation, frontal `SparseQr`, and `BatchRefactorTape`.
   - [docs/proofs/krylov_and_spectral_bounds.md](docs/proofs/krylov_and_spectral_bounds.md) — Hermitian inner products, DGKS reorthogonalization, $M$-orthogonal generalized eigenproblems, block deflation, and stopping norms.
   - [docs/proofs/simd_and_gpu_safety.md](docs/proofs/simd_and_gpu_safety.md) — exhaustive `unsafe` invariant catalog across `gemmstone-kernels` and `gemmstone-metal` (`MetalPod` ABI, SME2 ZA hygiene, `ds_float2`/`ds_complex2` error bounds).
+  - [docs/proofs/lowrank_mor_gcrodr_and_verified.md](docs/proofs/lowrank_mor_gcrodr_and_verified.md) — $\mathcal{H}$-matrix `ACA+`/`HSS`, matrix functions & CARE/DARE Riccati, dense-node Schur splitting, `PRIMA`/`SPRIM`/`Loewner` passivity, `GCRO-DR` recycling, `WoodburySolver`, `SingularityWitness`, 3-precision `FP16`/`BF16` GMRES-IR, `DoubleDouble`, tensor truncation, and Rump interval enclosures.
 - **Backward error & conditioning**: direct factorizations target $\mathcal{O}(n \varepsilon)$
   backward error, expose `estimate_rcond_1` (Higham Algorithm 4.1), reject non-finite inputs
   and silent underflow (`SolveError::OutOfRange`), and avoid silently mutating previous valid

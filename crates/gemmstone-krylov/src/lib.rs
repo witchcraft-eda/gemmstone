@@ -16,7 +16,9 @@ pub mod cycle;
 pub mod eig;
 mod fcg;
 mod fgmres;
+pub mod gcrodr;
 mod gmres;
+pub mod hb_precond;
 mod lsqr;
 mod minres;
 mod mixed;
@@ -39,8 +41,12 @@ pub use eig::{
 };
 pub use fcg::FlexibleCg;
 pub use fgmres::Fgmres;
+pub use gcrodr::{GcroDr, GcroDrOptions};
 pub use gemmstone_matrix::Col;
 pub use gmres::Gmres;
+pub use hb_precond::{
+    BlockDiagonalPreconditioner, CirculantBlockPreconditioner, RealCirculantBlockPreconditioner,
+};
 pub use lsqr::{Lsmr, Lsqr, LsqrOptions, LsqrOutcome, LsqrStopReason};
 pub use minres::Minres;
 pub use mixed::{DiagonalScaling, MixedPrecisionPreconditioner, MixedPrecisionScalar};

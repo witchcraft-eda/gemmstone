@@ -82,7 +82,10 @@ pub use gemmstone_core::{
     reduction, validate_backward_error,
 };
 #[cfg(feature = "alloc")]
-pub use gemmstone_core::{Equilibration, LinearSolver, MatrixStorage, MemBuffer, SolveWorkspace};
+pub use gemmstone_core::{
+    Equilibration, LinearSolver, MatrixStorage, MemBuffer, OffendingIndex, SingularityOptions,
+    SingularityWitness, SolveWorkspace,
+};
 
 #[cfg(feature = "dense")]
 #[doc = include_str!("../docs/dense.md")]
@@ -99,8 +102,9 @@ pub use dense::{
     MixedCholeskyOptions, MixedCholeskyRef, MixedCholeskyReport, MixedCholeskyWorkspace,
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedSolveMode,
     MixedSolveReport, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
-    SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual, dare_residual, expm, logm, powm,
-    powm_int, signm, solve_care, solve_dare, solve_lyapunov, solve_sylvester, sqrtm,
+    SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual, dare_residual,
+    diagnose_singularity, diagnose_singularity_with_options, expm, logm, powm, powm_int, signm,
+    solve_care, solve_dare, solve_lyapunov, solve_sylvester, sqrtm,
 };
 
 #[cfg(all(feature = "dense", feature = "double-double"))]
@@ -151,6 +155,12 @@ pub use gemmstone_kernels as kernels;
 #[doc(inline)]
 pub use gemmstone_krylov as iterative;
 
+#[cfg(feature = "iterative")]
+pub use iterative::{
+    BlockDiagonalPreconditioner, CirculantBlockPreconditioner, GcroDr, GcroDrOptions,
+    RealCirculantBlockPreconditioner,
+};
+
 #[cfg(feature = "matrix")]
 #[doc(inline)]
 pub use gemmstone_matrix as matrix;
@@ -181,9 +191,10 @@ pub use sparse::{
     PrimaOptions, RasOptions, RasPreconditioner, SchurBorderOptions, SchurBorderSolver,
     SchurBorderStats, SparseCholesky, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
     SparseQrOptions, SparseQrWorkspace, SprimModel, SprimOptions, SptrsvLevelSchedule,
-    SymbolicSchurBorder, SymbolicSparseQr, prima_reduce, spmm, spmm_scaled,
-    spmm_scaled_with_executor, spmm_with_executor, sprim_reduce, sptrsv, sptrsv_levels,
-    sptrsv_parallel, sptrsv_parallel_multi, sptrsv_parallel_scratch_req,
+    SymbolicSchurBorder, SymbolicSparseQr, WoodburyBranchUpdate, WoodburySolver,
+    diagnose_sparse_singularity, diagnose_sparse_singularity_with_options, factor_or_diagnose,
+    prima_reduce, spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, sprim_reduce,
+    sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi, sptrsv_parallel_scratch_req,
     sptrsv_parallel_with_scratch,
 };
 

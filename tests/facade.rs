@@ -831,3 +831,96 @@ fn facade_gm07_matfun_riccati_and_lowrank() -> Result<(), gemmstone::SolveError>
 
     Ok(())
 }
+
+#[cfg(all(
+    feature = "dense",
+    feature = "sparse",
+    feature = "iterative",
+    feature = "tensor",
+    feature = "verified",
+    feature = "double-double"
+))]
+#[test]
+fn facade_gm10_and_gm11_reexports() -> Result<(), gemmstone::SolveError> {
+    use gemmstone::sparse::SymbolicLu;
+    use gemmstone::{
+        Coo, DdLu, DoubleDouble, GcroDr, GcroDrOptions, IdentityPreconditioner, Mat, SparseLu,
+        Tensor, TtOptions, VectorView, WoodburyBranchUpdate, WoodburySolver, diagnose_singularity,
+        diagnose_sparse_singularity, tt_svd, verify_linear_system,
+    };
+
+    let a = Mat::from_row_major_vec(2, 2, vec![4.0_f64, 1.0, 1.0, 3.0])?;
+    let b = [5.0_f64, 4.0];
+    let verified = verify_linear_system(a.view(), VectorView::from_slice(&b))?;
+    assert!(verified.contains_point(&[1.0, 1.0]));
+
+    let dd_a = Mat::from_row_major_vec(
+        2,
+        2,
+        vec![
+            DoubleDouble::from(4.0),
+            DoubleDouble::from(1.0),
+            DoubleDouble::from(1.0),
+            DoubleDouble::from(3.0),
+        ],
+    )?;
+    let dd_sol = DdLu::factor(dd_a.view())?
+        .solve_vec(&[DoubleDouble::from(5.0), DoubleDouble::from(4.0)])?;
+    assert!((dd_sol[0].parts::<f64>().0 - 1.0).abs() < 1e-15);
+
+    let tensor = Tensor::from_fn(&[3, 3, 3], |idx| {
+        ((idx[0] + 1) * (idx[1] + 2) * (idx[2] + 1)) as f64
+    });
+    let tt = tt_svd(&tensor, TtOptions::default())?;
+    assert!(tensor.relative_error(&tt.to_tensor()?)? < 1e-13);
+
+    let mut gcro = GcroDr::<f64>::new(
+        GcroDrOptions::default()
+            .with_subspace_dim(2)
+            .with_recycle_dim(1),
+    );
+    let x = gcro
+        .solve(
+            &a.view(),
+            &IdentityPreconditioner::new(2),
+            VectorView::from_slice(&b),
+        )
+        .unwrap();
+    assert!((x[0] - 1.0).abs() < 1e-11 && (x[1] - 1.0).abs() < 1e-11);
+
+    let mut coo = Coo::<f64, u32>::new(2, 2);
+    coo.push(0, 0, 4.0);
+    coo.push(1, 1, 3.0);
+    let (smat, _) = coo.compile_csc()?;
+    let sym = SymbolicLu::with_options(smat.pattern(), Default::default())?;
+    let mut buf = MemBuffer::new(sym.factor_scratch_req::<f64>(Executor::Seq));
+    let base = SparseLu::factor(
+        smat.as_view(),
+        &sym,
+        Default::default(),
+        Executor::Seq,
+        MemStack::new(&mut buf),
+    )?;
+    let wb = WoodburySolver::from_branch_updates(
+        base,
+        &[WoodburyBranchUpdate::grounded(0, 1.0)],
+        Executor::Seq,
+    )?;
+    let wb_x = wb.solve_vec(&[5.0, 3.0])?;
+    assert!((wb_x[0] - 1.0).abs() < 1e-13 && (wb_x[1] - 1.0).abs() < 1e-13);
+
+    let sing_dense = Mat::from_row_major_vec(2, 2, vec![1.0_f64, -1.0, -1.0, 1.0])?;
+    let wd = diagnose_singularity(sing_dense.view(), None)?;
+    assert!(wd.right_residual_ratio < 1e-12);
+
+    let mut scoo = Coo::<f64, u32>::new(2, 2);
+    scoo.push(0, 0, 1.0);
+    scoo.push(0, 1, -1.0);
+    scoo.push(1, 0, -1.0);
+    scoo.push(1, 1, 1.0);
+    let (sing_sp, _) = scoo.compile_csc()?;
+    let ws = diagnose_sparse_singularity(sing_sp.as_view(), None)?;
+    assert!(ws.right_residual_ratio < 1e-12);
+
+    Ok(())
+}

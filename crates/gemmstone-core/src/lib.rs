@@ -21,6 +21,8 @@ pub mod product;
 pub mod rcond;
 pub mod reduction;
 pub mod refine;
+#[cfg(feature = "alloc")]
+pub mod singularity;
 
 pub use broomstick_complex::{Complex, Complex32, Complex64, ComplexFactor};
 pub use broomstick_core::{
@@ -71,6 +73,10 @@ pub use refine::{
     RefinementReport, RefinementStatus, backward_error_with_residuals,
     componentwise_backward_error, componentwise_backward_error_trans,
     compute_residual_scaled_trans, validate_backward_error,
+};
+#[cfg(feature = "alloc")]
+pub use singularity::{
+    OffendingIndex, SingularityOptions, SingularityWitness, rank_vector_indices,
 };
 
 /// Extended-range types and helpers used in decompositions and solvers.

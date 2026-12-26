@@ -76,6 +76,7 @@ mod owned;
 pub mod qr;
 pub mod rcond;
 pub mod refine;
+pub mod singularity;
 pub mod spectral;
 #[cfg(feature = "verified")]
 pub mod verified;
@@ -146,6 +147,10 @@ pub use refine::{
 };
 pub use riccati::{care_residual, dare_residual, solve_care, solve_dare};
 pub use schur::{Schur, SchurRef, SchurWorkspace};
+pub use singularity::{
+    OffendingIndex, SingularityOptions, SingularityWitness, diagnose_singularity,
+    diagnose_singularity_with_options,
+};
 pub use spectral::{
     Eigen, GeneralizedEigen, eigen, hermitian_eigen, qz, riccati, schur, svd, sylvester,
 };

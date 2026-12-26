@@ -45,10 +45,12 @@ pub mod mor;
 pub mod op;
 pub mod qr;
 pub mod schur_border;
+pub mod singularity;
 pub mod spmv;
 pub mod triangular;
 #[cfg(feature = "verified")]
 pub mod verified;
+pub mod woodbury;
 
 pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
 pub use cholesky::{
@@ -110,6 +112,10 @@ pub use qr::{SparseQr, SparseQrOptions, SparseQrWorkspace, SymbolicSparseQr};
 pub use schur_border::{
     SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SymbolicSchurBorder,
 };
+pub use singularity::{
+    OffendingIndex, SingularityOptions, SingularityWitness, diagnose_sparse_singularity,
+    diagnose_sparse_singularity_with_options, factor_or_diagnose,
+};
 pub use spmv::{
     spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, spmv, spmv_real_complex,
     spmv_real_complex_with_executor, spmv_with_executor,
@@ -123,6 +129,7 @@ pub use verified::{
     VerifiedSparseOptions, VerifiedSparseSolution, verify_sparse_linear_system,
     verify_sparse_linear_system_with_options,
 };
+pub use woodbury::{WoodburyBranchUpdate, WoodburySolver};
 
 #[cfg(test)]
 mod tests;
