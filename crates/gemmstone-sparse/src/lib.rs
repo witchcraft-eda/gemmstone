@@ -36,6 +36,8 @@ pub mod complex_symmetric;
 pub mod compressed;
 pub mod constraints;
 pub mod coo;
+#[cfg(feature = "dense")]
+pub mod feast;
 pub mod index;
 pub mod io;
 pub mod iterative;
@@ -71,6 +73,11 @@ pub use compressed::{
 };
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, DirichletSystem, PatternBuilder, PatternSlots, StampMap, StampSlot};
+#[cfg(feature = "dense")]
+pub use feast::{
+    FeastContour, FeastOptions, FeastResult, ShiftInvertOptions, feast_general,
+    feast_hermitian_generalized, shift_invert_eigenvalues,
+};
 pub use gemmstone_core::{
     Accum, Arithmetic, Complex, ConjTrans, Conjugate, Diag, DirectWorkspace, Elementary,
     ExecContext, Executor, Factorization, Field, Float, Inverse, KernelReal, KernelScalar, Layout,
@@ -87,11 +94,12 @@ pub use io::{
     read_matrix_market_header, write_matrix_market,
 };
 pub use iterative::{
-    AmgLevel, AmgOptions, AmgPreconditioner, Ic0Options, Ic0Preconditioner, Ic0Workspace,
-    Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner, IlutWorkspace,
-    MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace, NonsymAmgCycle, NonsymAmgOptions,
-    NonsymAmgPreconditioner, PreparedMixedPcg, RasOptions, RasPreconditioner, SpdMethod,
-    SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
+    AmgLevel, AmgOptions, AmgPreconditioner, AmsCycle, AmsOptions, AmsPreconditioner, AmsStats,
+    Ic0Options, Ic0Preconditioner, Ic0Workspace, Ilu0Options, Ilu0Preconditioner, Ilu0Workspace,
+    IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg, MixedPcgPreconditioner,
+    MixedPcgWorkspace, NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, PreparedMixedPcg,
+    RasOptions, RasPreconditioner, SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions,
+    equilibrate_spd_fp32,
 };
 pub use kkt::{
     KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,

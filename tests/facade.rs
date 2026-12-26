@@ -924,3 +924,97 @@ fn facade_gm10_and_gm11_reexports() -> Result<(), gemmstone::SolveError> {
 
     Ok(())
 }
+
+#[cfg(all(
+    feature = "std",
+    feature = "dense",
+    feature = "sparse",
+    feature = "lowrank",
+    feature = "iterative"
+))]
+#[test]
+fn facade_gm14_to_gm18_reexports() -> Result<(), gemmstone::SolveError> {
+    use gemmstone::{
+        AdaptiveSolver, AmsOptions, AmsPreconditioner, Complex64, Coo, Executor, FeastContour,
+        FeastOptions, KernelLinOp, Mat, NepNewtonOptions, NystromPcgOptions, OocCholesky,
+        OocOptions, VectorView, feast_hermitian_generalized, nystrom_pcg_solve, solve_nep_newton,
+        solve_pep,
+    };
+
+    // AdaptiveSolver + PEP + NEP (dense)
+    let a = Mat::from_row_major_vec(2, 2, vec![4.0_f64, 1.0, 1.0, 3.0])?;
+    let b_vec = [5.0_f64, 4.0];
+    let (sol, _) = AdaptiveSolver::solve(a.view(), VectorView::from_slice(&b_vec))?;
+    assert!((sol[0] - 1.0).abs() < 1e-13 && (sol[1] - 1.0).abs() < 1e-13);
+
+    let a0 = Mat::from_row_major_vec(2, 2, vec![2.0_f64, 0.0, 0.0, 6.0])?;
+    let a1 = Mat::from_row_major_vec(2, 2, vec![3.0_f64, 0.0, 0.0, 5.0])?;
+    let a2 = Mat::identity(2);
+    let pep = solve_pep(&[a0.view(), a1.view(), a2.view()])?;
+    assert_eq!(pep.eigenvalues.len(), 4);
+    assert!(pep.backward_errors.iter().all(|&e| e < 1e-12));
+
+    let nep = solve_nep_newton(
+        1,
+        |z: Complex64| Mat::from_fn(1, 1, |_, _| z - Complex64::new(2.0, 0.0)),
+        |_z: Complex64| Mat::from_fn(1, 1, |_, _| Complex64::new(1.0, 0.0)),
+        Complex64::new(1.5, 0.2),
+        None,
+        NepNewtonOptions::default(),
+    )?;
+    assert!(nep.converged && (nep.eigenvalue - Complex64::new(2.0, 0.0)).norm() < 1e-13);
+
+    // NystromPcg + KernelLinOp (lowrank)
+    let k = Mat::from_row_major_vec(2, 2, vec![2.0_f64, 0.5, 0.5, 2.0])?;
+    let rhs = [3.5_f64, 3.5];
+    let (nx, nrep) = nystrom_pcg_solve(
+        k.view(),
+        1.0,
+        VectorView::from_slice(&rhs),
+        NystromPcgOptions::new(2).with_adaptive_rank_doubling(false),
+        Executor::Seq,
+    )?;
+    assert!(nrep.converged && (nx[0] - 1.0).abs() < 1e-10);
+    let _kop = KernelLinOp::new(2, |i, j| if i == j { 2.0_f64 } else { 0.5 });
+
+    // OocCholesky + FEAST + AMS (sparse)
+    let mut scoo = Coo::<f64, u32>::new(3, 3);
+    for i in 0..3 {
+        scoo.push(i, i, 4.0 + i as f64);
+    }
+    let (smat, _) = scoo.compile_csc()?;
+    let ooc = OocCholesky::factor(smat.as_view(), OocOptions::default(), Executor::Seq)?;
+    let ox = ooc.solve_vec(&[4.0, 5.0, 6.0], Executor::Seq)?;
+    assert!((ox[0] - 1.0).abs() < 1e-13 && (ox[2] - 1.0).abs() < 1e-13);
+
+    let feast = feast_hermitian_generalized(
+        smat.as_view(),
+        None,
+        FeastContour::RealInterval {
+            lower: 3.5,
+            upper: 5.5,
+        },
+        FeastOptions::default().with_subspace_dim(3),
+        Executor::Seq,
+    )?;
+    assert_eq!(feast.eigenvalues.len(), 2);
+
+    let mut g_coo = Coo::<f64, u32>::new(3, 3);
+    g_coo.push(0, 0, -1.0);
+    g_coo.push(0, 1, 1.0);
+    g_coo.push(1, 1, -1.0);
+    g_coo.push(1, 2, 1.0);
+    g_coo.push(2, 2, -1.0);
+    g_coo.push(2, 0, 1.0);
+    let (g_mat, _) = g_coo.compile_csr()?;
+    let coords = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let ams = AmsPreconditioner::build(
+        smat.as_view(),
+        g_mat.as_view(),
+        &coords,
+        AmsOptions::default(),
+    )?;
+    assert_eq!(ams.dim(), 3);
+
+    Ok(())
+}

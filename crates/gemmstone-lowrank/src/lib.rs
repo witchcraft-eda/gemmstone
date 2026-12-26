@@ -11,6 +11,7 @@ pub mod aca;
 pub mod hmatrix;
 pub mod hss;
 pub mod nystrom;
+pub mod nystrom_pcg;
 pub mod rng;
 pub mod rsvd;
 mod util;
@@ -19,6 +20,10 @@ pub use aca::{AcaOptions, LowRankBlock, aca_plus, aca_plus_matrix};
 pub use hmatrix::{Admissibility, ClusterNode, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions};
 pub use hss::HssMatrix;
 pub use nystrom::{NystromApprox, NystromOptions, NystromPreconditioner};
+pub use nystrom_pcg::{
+    KernelLinOp, NystromFactor, NystromPcg, NystromPcgOptions, NystromPcgReport, nystrom_pcg_solve,
+    nystrom_pcg_solve_op,
+};
 pub use rng::{DEFAULT_SEED, DeterministicRng};
 pub use rsvd::{
     RandomizedSvd, RsvdOptions, randomized_range_finder, randomized_range_finder_op, rsvd,

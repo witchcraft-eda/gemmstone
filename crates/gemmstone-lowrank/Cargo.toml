@@ -22,6 +22,7 @@ alloc = [
     "gemmstone-core/alloc",
     "gemmstone-matrix/alloc",
     "gemmstone-kernels/alloc",
+    "gemmstone-krylov/alloc",
     "gemmstone-dense/alloc",
 ]
 std = [
@@ -29,6 +30,7 @@ std = [
     "gemmstone-core/std",
     "gemmstone-matrix/std",
     "gemmstone-kernels/std",
+    "gemmstone-krylov/std",
     "gemmstone-dense/std",
 ]
 
@@ -36,7 +38,5 @@ std = [
 gemmstone-core = { workspace = true, features = ["alloc"] }
 gemmstone-matrix = { workspace = true, features = ["alloc", "kernels"] }
 gemmstone-kernels.workspace = true
-gemmstone-dense = { workspace = true, features = ["alloc"] }
-
-[dev-dependencies]
 gemmstone-krylov = { workspace = true, features = ["alloc"] }
+gemmstone-dense = { workspace = true, features = ["alloc"] }

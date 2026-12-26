@@ -75,6 +75,7 @@ pub mod mixed_cholesky;
 #[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
 mod owned;
+pub mod pep;
 pub mod qr;
 pub mod rcond;
 pub mod refine;
@@ -138,6 +139,10 @@ pub use mixed_cholesky::{
 pub use mixed_lu::{
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace,
     MixedPrecisionScalar, MixedSolveMode, MixedSolveReport,
+};
+pub use pep::{
+    NepContourOptions, NepContourResult, NepEigenpair, NepNewtonOptions, PepOptions, PepResult,
+    solve_nep_contour, solve_nep_newton, solve_pep, solve_pep_with_options,
 };
 pub use qr::{Qr, QrRef, QrWorkspace, solve_least_squares_raw};
 pub use qz::{

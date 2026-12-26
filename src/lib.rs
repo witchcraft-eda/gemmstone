@@ -103,10 +103,12 @@ pub use dense::{
     LqWorkspace, Lu, LuOptions, LuWorkspace, MixedCholesky, MixedCholeskyMode,
     MixedCholeskyOptions, MixedCholeskyRef, MixedCholeskyReport, MixedCholeskyWorkspace,
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedSolveMode,
-    MixedSolveReport, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
+    MixedSolveReport, NepContourOptions, NepContourResult, NepEigenpair, NepNewtonOptions,
+    PepOptions, PepResult, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
     SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual, dare_residual,
     diagnose_singularity, diagnose_singularity_with_options, expm, logm, powm, powm_int, signm,
-    solve_care, solve_dare, solve_lyapunov, solve_sylvester, sqrtm,
+    solve_care, solve_dare, solve_lyapunov, solve_nep_contour, solve_nep_newton, solve_pep,
+    solve_pep_with_options, solve_sylvester, sqrtm,
 };
 
 #[cfg(all(feature = "dense", feature = "double-double"))]
@@ -131,8 +133,9 @@ pub use gemmstone_lowrank as lowrank;
 #[cfg(feature = "lowrank")]
 pub use lowrank::{
     AcaOptions, Admissibility, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix,
-    LowRankBlock, NystromApprox, NystromOptions, NystromPreconditioner, RandomizedSvd, RsvdOptions,
-    aca_plus, randomized_range_finder, rsvd,
+    KernelLinOp, LowRankBlock, NystromApprox, NystromFactor, NystromOptions, NystromPcg,
+    NystromPcgOptions, NystromPcgReport, NystromPreconditioner, RandomizedSvd, RsvdOptions,
+    aca_plus, nystrom_pcg_solve, nystrom_pcg_solve_op, randomized_range_finder, rsvd,
 };
 
 #[cfg(feature = "tensor")]
@@ -187,18 +190,19 @@ pub mod sparse {
 
 #[cfg(feature = "sparse")]
 pub use sparse::{
-    BandLu, BandLuWorkspace, BlockCsr, BlockFactor, BlockLuWorkspace, ComplexSymmetricOptions,
-    CompressedMat, CompressedPattern, CompressedView, Coo, FrontMemoryTelemetry, Hypergraph,
-    HypergraphPartition, KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner,
-    KktConstraintPreconditioner, KktPreconditionerOptions, MemoryBudget, MultilevelNdOptions,
-    NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, OocCholesky, OocFactorStore, OocLu,
-    OocOptions, OocScalar, OocTelemetry, PartitionOptions, PatternBuilder, PatternValues,
-    PrimaModel, PrimaOptions, RasOptions, RasPreconditioner, SchurBorderOptions, SchurBorderSolver,
-    SchurBorderStats, SparseCholesky, SparseComplexSymmetricLdlt,
-    SparseComplexSymmetricLdltWorkspace, SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu,
-    SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace, SparseSaddleSystem,
-    SprimModel, SprimOptions, SptrsvLevelSchedule, SymbolicComplexSymmetric, SymbolicSchurBorder,
-    SymbolicSparseQr, WoodburyBranchUpdate, WoodburySolver, diagnose_sparse_singularity,
+    AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BlockCsr,
+    BlockFactor, BlockLuWorkspace, ComplexSymmetricOptions, CompressedMat, CompressedPattern,
+    CompressedView, Coo, FrontMemoryTelemetry, Hypergraph, HypergraphPartition,
+    KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,
+    KktPreconditionerOptions, MemoryBudget, MultilevelNdOptions, NonsymAmgCycle, NonsymAmgOptions,
+    NonsymAmgPreconditioner, OocCholesky, OocFactorStore, OocLu, OocOptions, OocScalar,
+    OocTelemetry, PartitionOptions, PatternBuilder, PatternValues, PrimaModel, PrimaOptions,
+    RasOptions, RasPreconditioner, SchurBorderOptions, SchurBorderSolver, SchurBorderStats,
+    SparseCholesky, SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace,
+    SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
+    SparseQrOptions, SparseQrWorkspace, SparseSaddleSystem, SprimModel, SprimOptions,
+    SptrsvLevelSchedule, SymbolicComplexSymmetric, SymbolicSchurBorder, SymbolicSparseQr,
+    WoodburyBranchUpdate, WoodburySolver, diagnose_sparse_singularity,
     diagnose_sparse_singularity_with_options, factor_or_diagnose,
     multilevel_nested_dissection_order, multilevel_nested_dissection_order_with_options,
     partition_graph_kway, partition_hypergraph_kway, prima_reduce, spmm, spmm_scaled,
@@ -208,7 +212,11 @@ pub use sparse::{
 };
 
 #[cfg(all(feature = "sparse", feature = "dense"))]
-pub use sparse::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
+pub use sparse::{
+    FeastContour, FeastOptions, FeastResult, LoewnerModel, LoewnerOptions, LoewnerSample,
+    ShiftInvertOptions, feast_general, feast_hermitian_generalized, loewner_interpolate,
+    shift_invert_eigenvalues,
+};
 
 #[cfg(all(feature = "sparse", feature = "verified"))]
 pub use sparse::{
