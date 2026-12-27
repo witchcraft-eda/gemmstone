@@ -1430,3 +1430,587 @@ fn sparse_ldlt_zero_diag_kkt_precheck_preserves_hermiticity_and_singularity_erro
         "forced-supernodal KKT pre-check backward error={berr:e}"
     );
 }
+
+#[test]
+fn multifrontal_bk_large_stokes_40x40_and_3d_complex_helmholtz_14x14x14() {
+    let pool = ThreadPool::new(4);
+    let par_exec = pool.executor();
+
+    // 1. Large 40x40 2D bubble-enriched Stokes KKT system:
+    //    n_p = 4,800 primal velocities + m = 1,600 pressures = 6,400 unknowns, C = 0!
+    let sys = build_stokes_2d_system(40, 40, 1.25, 1.0);
+    assert_eq!(sys.primal_dim(), 4800);
+    assert_eq!(sys.dual_dim(), 1600);
+    assert_eq!(sys.dim(), 6400);
+
+    let k_csc = sys.assemble_csc().unwrap();
+    let total = sys.dim();
+    let rhs: Vec<f64> = (0..total)
+        .map(|i| ((i as f64) * 0.17).sin() + 0.25 * ((i as f64) * 0.09).cos())
+        .collect();
+
+    let sym = SymbolicCholesky::analyze_indefinite(
+        k_csc.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        Executor::Seq,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+
+    let mut buf_seq = MemBuffer::new(
+        sym.factor_scratch_req::<f64>(Executor::Seq)
+            .or(sym.solve_scratch_req::<f64>(1, Executor::Seq)),
+    );
+    let mut buf_par = MemBuffer::new(
+        sym.factor_scratch_req::<f64>(par_exec)
+            .or(sym.solve_scratch_req::<f64>(1, par_exec)),
+    );
+
+    let t_seq = Instant::now();
+    let mut ldlt_seq = SparseLdlt::factor(
+        k_csc.as_view(),
+        &sym,
+        Executor::Seq,
+        MemStack::new(&mut buf_seq),
+    )
+    .unwrap();
+    let seq_ms = t_seq.elapsed().as_secs_f64() * 1e3;
+
+    let t_par = Instant::now();
+    let ldlt_par =
+        SparseLdlt::factor(k_csc.as_view(), &sym, par_exec, MemStack::new(&mut buf_par)).unwrap();
+    let par_ms = t_par.elapsed().as_secs_f64() * 1e3;
+
+    assert_eq!(ldlt_seq.inertia(), (4800, 1600, 0));
+    assert_eq!(ldlt_par.inertia(), (4800, 1600, 0));
+    assert!(
+        ldlt_seq.num_2x2_pivots() > 500,
+        "expected > 500 2x2 BK pivots on 40x40 Stokes, got {}",
+        ldlt_seq.num_2x2_pivots()
+    );
+    assert_eq!(ldlt_seq.num_2x2_pivots(), ldlt_par.num_2x2_pivots());
+
+    for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+        let mut x_seq = rhs.clone();
+        let mut x_par = rhs.clone();
+
+        ldlt_seq
+            .solve_vec_trans_in_place(
+                VectorViewMut::from_slice(&mut x_seq),
+                mode,
+                Executor::Seq,
+                MemStack::new(&mut buf_seq),
+            )
+            .unwrap();
+        ldlt_par
+            .solve_vec_trans_in_place(
+                VectorViewMut::from_slice(&mut x_par),
+                mode,
+                par_exec,
+                MemStack::new(&mut buf_par),
+            )
+            .unwrap();
+
+        let berr_seq = sparse_componentwise_backward_error_trans(
+            k_csc.as_view(),
+            mode,
+            VectorView::from_slice(&rhs),
+            VectorView::from_slice(&x_seq),
+        )
+        .unwrap();
+        let berr_par = sparse_componentwise_backward_error_trans(
+            k_csc.as_view(),
+            mode,
+            VectorView::from_slice(&rhs),
+            VectorView::from_slice(&x_par),
+        )
+        .unwrap();
+        assert!(
+            berr_seq < 1e-13,
+            "40x40 Stokes seq {mode:?} berr={berr_seq:e}"
+        );
+        assert!(
+            berr_par < 1e-13,
+            "40x40 Stokes par {mode:?} berr={berr_par:e}"
+        );
+
+        let diff = x_seq
+            .iter()
+            .zip(&x_par)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max)
+            / norm2(&x_seq);
+        assert!(
+            diff < 1e-13,
+            "40x40 Stokes {mode:?} seq vs 4-thread parity drift={diff:e}"
+        );
+    }
+
+    // Warm pattern-reusing refactor on updated 40x40 Stokes values.
+    let sys2 = build_stokes_2d_system(40, 40, 2.35, 1.2);
+    let k2_csc = sys2.assemble_csc().unwrap();
+    let t_ref = Instant::now();
+    ldlt_seq
+        .refactor_in_place(k2_csc.as_view(), Executor::Seq, &mut buf_seq)
+        .unwrap();
+    let ref_ms = t_ref.elapsed().as_secs_f64() * 1e3;
+
+    assert_eq!(ldlt_seq.inertia(), (4800, 1600, 0));
+
+    let mut x_ref = rhs.clone();
+    ldlt_seq
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_ref),
+            Executor::Seq,
+            MemStack::new(&mut buf_seq),
+        )
+        .unwrap();
+    let berr_ref = sparse_componentwise_backward_error_trans(
+        k2_csc.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&rhs),
+        VectorView::from_slice(&x_ref),
+    )
+    .unwrap();
+    assert!(berr_ref < 1e-13, "40x40 Stokes refactor berr={berr_ref:e}");
+
+    // Also verify SparseKktSolver end-to-end with 4-thread Executor on 40x40 Stokes.
+    let t_kkt = Instant::now();
+    let kkt_par = SparseKktSolver::factor(&sys, SparseKktOptions::default(), par_exec).unwrap();
+    let kkt_par_ms = t_kkt.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(kkt_par.inertia(), (4800, 1600, 0));
+    assert!(kkt_par.num_2x2_pivots() > 500);
+
+    eprintln!(
+        "[Wave2A Stokes 40x40 n=6400] seq={seq_ms:.2}ms par4={par_ms:.2}ms kkt_par4={kkt_par_ms:.2}ms refactor={ref_ms:.2}ms 2x2={} nnz_L={} berr_ref={berr_ref:.2e}",
+        ldlt_seq.num_2x2_pivots(),
+        ldlt_seq.nnz_l(),
+    );
+
+    // 2. Large 3D 14x14x14 Complex64 Hermitian indefinite Helmholtz (n = 2,744) with genuinely
+    //    complex couplings and zero diagonals forcing multifrontal 2x2 Hermitian BK pivots.
+    let side = 14usize;
+    let nh = side * side * side;
+    let mut h_coo = Coo::<Complex64>::with_capacity(nh, nh, 7 * nh);
+
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let u = (z * side + y) * side + x;
+                if !u.is_multiple_of(3) {
+                    let d = if u.is_multiple_of(2) { 1.75 } else { -1.35 };
+                    h_coo.push(u, u, Complex64::new(d, 0.0));
+                }
+                if x + 1 < side {
+                    let g = Complex64::new(-1.0, 0.25);
+                    h_coo.push(u, u + 1, g);
+                    h_coo.push(u + 1, u, g.conj());
+                }
+                if y + 1 < side {
+                    let g = Complex64::new(-1.0, -0.2);
+                    h_coo.push(u, u + side, g);
+                    h_coo.push(u + side, u, g.conj());
+                }
+                if z + 1 < side {
+                    let g = Complex64::new(-1.0, 0.15);
+                    h_coo.push(u, u + side * side, g);
+                    h_coo.push(u + side * side, u, g.conj());
+                }
+            }
+        }
+    }
+
+    let (h_csc, _) = h_coo.compile_csc().unwrap();
+    let sym_h = SymbolicCholesky::analyze_indefinite(
+        h_csc.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        Executor::Seq,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+
+    let mut hbuf_seq = MemBuffer::new(
+        sym_h
+            .factor_scratch_req::<Complex64>(Executor::Seq)
+            .or(sym_h.solve_scratch_req::<Complex64>(1, Executor::Seq)),
+    );
+    let mut hbuf_par = MemBuffer::new(
+        sym_h
+            .factor_scratch_req::<Complex64>(par_exec)
+            .or(sym_h.solve_scratch_req::<Complex64>(1, par_exec)),
+    );
+
+    let th_seq = Instant::now();
+    let ldlt_h_seq = SparseLdlt::factor(
+        h_csc.as_view(),
+        &sym_h,
+        Executor::Seq,
+        MemStack::new(&mut hbuf_seq),
+    )
+    .unwrap();
+    let h_seq_ms = th_seq.elapsed().as_secs_f64() * 1e3;
+
+    let th_par = Instant::now();
+    let ldlt_h_par = SparseLdlt::factor(
+        h_csc.as_view(),
+        &sym_h,
+        par_exec,
+        MemStack::new(&mut hbuf_par),
+    )
+    .unwrap();
+    let h_par_ms = th_par.elapsed().as_secs_f64() * 1e3;
+
+    let (pos_h, neg_h, zero_h) = ldlt_h_seq.inertia();
+    assert_eq!(zero_h, 0);
+    assert_eq!(pos_h + neg_h, nh);
+    assert!(pos_h > 500 && neg_h > 500);
+    assert_eq!(ldlt_h_seq.inertia(), ldlt_h_par.inertia());
+    assert!(ldlt_h_seq.num_2x2_pivots() > 100);
+    assert_eq!(ldlt_h_seq.num_2x2_pivots(), ldlt_h_par.num_2x2_pivots());
+
+    let rhs_h: Vec<Complex64> = (0..nh)
+        .map(|i| Complex64::new(((i as f64) * 0.23).sin(), ((i as f64) * 0.37).cos()))
+        .collect();
+
+    let mut sol_nt = Vec::new();
+    let mut sol_tr = Vec::new();
+
+    for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+        let mut x_seq = rhs_h.clone();
+        let mut x_par = rhs_h.clone();
+
+        ldlt_h_seq
+            .solve_vec_trans_in_place(
+                VectorViewMut::from_slice(&mut x_seq),
+                mode,
+                Executor::Seq,
+                MemStack::new(&mut hbuf_seq),
+            )
+            .unwrap();
+        ldlt_h_par
+            .solve_vec_trans_in_place(
+                VectorViewMut::from_slice(&mut x_par),
+                mode,
+                par_exec,
+                MemStack::new(&mut hbuf_par),
+            )
+            .unwrap();
+
+        let mut r_seq = rhs_h.clone();
+        spmv(
+            h_csc.as_view(),
+            mode,
+            VectorView::from_slice(&x_seq),
+            VectorViewMut::from_slice(&mut r_seq),
+            Accum::Add,
+            Complex64::new(-1.0, 0.0),
+        )
+        .unwrap();
+        let mut r_par = rhs_h.clone();
+        spmv(
+            h_csc.as_view(),
+            mode,
+            VectorView::from_slice(&x_par),
+            VectorViewMut::from_slice(&mut r_par),
+            Accum::Add,
+            Complex64::new(-1.0, 0.0),
+        )
+        .unwrap();
+
+        let h_frob = h_csc
+            .values()
+            .iter()
+            .map(|v| v.abs_sq())
+            .sum::<f64>()
+            .sqrt();
+        let b_norm = rhs_h.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+        let x_seq_norm = x_seq.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+        let x_par_norm = x_par.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+        let r_seq_norm = r_seq.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+        let r_par_norm = r_par.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+
+        let scaled_res_seq = r_seq_norm / (h_frob * x_seq_norm + b_norm);
+        let scaled_res_par = r_par_norm / (h_frob * x_par_norm + b_norm);
+        assert!(
+            scaled_res_seq < 1e-13,
+            "3D Helmholtz 14x14x14 seq {mode:?} scaled_res={scaled_res_seq:e}"
+        );
+        assert!(
+            scaled_res_par < 1e-13,
+            "3D Helmholtz 14x14x14 par {mode:?} scaled_res={scaled_res_par:e}"
+        );
+
+        let berr_seq = sparse_componentwise_backward_error_trans(
+            h_csc.as_view(),
+            mode,
+            VectorView::from_slice(&rhs_h),
+            VectorView::from_slice(&x_seq),
+        )
+        .unwrap();
+        let berr_par = sparse_componentwise_backward_error_trans(
+            h_csc.as_view(),
+            mode,
+            VectorView::from_slice(&rhs_h),
+            VectorView::from_slice(&x_par),
+        )
+        .unwrap();
+        assert!(
+            berr_seq < 1e-12,
+            "3D Helmholtz 14x14x14 seq {mode:?} berr={berr_seq:e}"
+        );
+        assert!(
+            berr_par < 1e-12,
+            "3D Helmholtz 14x14x14 par {mode:?} berr={berr_par:e}"
+        );
+
+        let diff = x_seq
+            .iter()
+            .zip(&x_par)
+            .map(|(a, b)| (*a - *b).abs())
+            .fold(0.0_f64, f64::max)
+            / x_seq_norm;
+        assert!(
+            diff < 1e-13,
+            "3D Helmholtz 14x14x14 {mode:?} seq vs 4-thread parity drift={diff:e}"
+        );
+
+        if mode == ConjTrans::NoTrans {
+            sol_nt = x_seq;
+        } else if mode == ConjTrans::Trans {
+            sol_tr = x_seq;
+        }
+    }
+
+    let diff_nt_tr = sol_nt
+        .iter()
+        .zip(&sol_tr)
+        .map(|(a, b)| (*a - *b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        diff_nt_tr > 1e-3,
+        "expected H^T != H on genuinely complex 3D Helmholtz"
+    );
+
+    eprintln!(
+        "[Wave2A 3D C64 Helmholtz 14x14x14 n={nh}] seq={h_seq_ms:.2}ms par4={h_par_ms:.2}ms inertia=({pos_h},{neg_h},{zero_h}) 2x2={} nnz_L={}",
+        ldlt_h_seq.num_2x2_pivots(),
+        ldlt_h_seq.nnz_l(),
+    );
+
+    // 3. Also verify large partitioned `SparseLdlt::new` (default API) and rank-deficient
+    //    singularity + non-Hermitian rejection on `n >= 64` multifrontal BK path.
+    let sys_12 = build_stokes_2d_system(12, 12, 1.5, 1.0);
+    let k_12 = sys_12.assemble_csc().unwrap();
+    let ldlt_default = SparseLdlt::new(k_12.as_view()).unwrap();
+    assert_eq!(
+        ldlt_default.inertia(),
+        (sys_12.primal_dim(), sys_12.dual_dim(), 0)
+    );
+    assert!(ldlt_default.num_2x2_pivots() > 0);
+
+    let rhs_12: Vec<f64> = (0..sys_12.dim())
+        .map(|i| ((i as f64) * 0.21).cos())
+        .collect();
+    let sol_12 = ldlt_default
+        .solve_vec(VectorView::from_slice(&rhs_12))
+        .unwrap();
+    let berr_12 = sparse_componentwise_backward_error_trans(
+        k_12.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&rhs_12),
+        VectorView::from_slice(sol_12.as_slice()),
+    )
+    .unwrap();
+    assert!(
+        berr_12 < 1e-13,
+        "default SparseLdlt::new on 12x12 Stokes berr={berr_12:e}"
+    );
+
+    // Rank-deficient n = 96 KKT (two identical constraint rows) must return Singular.
+    let mut sing_coo = Coo::<f64>::new(96, 96);
+    for i in 0..72 {
+        sing_coo.push(i, i, 4.0);
+        if i + 1 < 72 {
+            sing_coo.push(i, i + 1, -0.5);
+            sing_coo.push(i + 1, i, -0.5);
+        }
+        if i + 8 < 72 {
+            sing_coo.push(i, i + 8, -0.25);
+            sing_coo.push(i + 8, i, -0.25);
+        }
+    }
+    for c in 0..24 {
+        let row = 72 + c;
+        // Constraint 23 duplicates constraint 0 -> exact rank deficiency.
+        let p = if c == 23 { 0 } else { c * 3 };
+        sing_coo.push(row, p, 1.0);
+        sing_coo.push(p, row, 1.0);
+        sing_coo.push(row, p + 1, -0.5);
+        sing_coo.push(p + 1, row, -0.5);
+    }
+    let (sing_mat, _) = sing_coo.compile_csc().unwrap();
+    let sym_sing = SymbolicCholesky::analyze_indefinite(
+        sing_mat.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        Executor::Seq,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+    let mut sing_buf = MemBuffer::new(sym_sing.factor_scratch_req::<f64>(Executor::Seq));
+    let sing_err = SparseLdlt::factor(
+        sing_mat.as_view(),
+        &sym_sing,
+        Executor::Seq,
+        MemStack::new(&mut sing_buf),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            sing_err,
+            SolveError::Numeric(gemmstone_core::NumericError::Singular { .. })
+        ),
+        "expected Singular on rank-deficient n=96 KKT, got {sing_err:?}"
+    );
+
+    // 4. Verify single-precision `f32` (`10×10` Stokes, n = 400) and `Complex32` (`6×6×6` 3D
+    //    indefinite Helmholtz, n = 216) on the multifrontal BK path under 4-thread Executor.
+    let mut k32_coo = Coo::<f32, u32>::new(k_12.nrows(), k_12.ncols());
+    for col in 0..k_12.ncols() {
+        let (rows, vals) = k_12.as_view().lane(col);
+        for (&r, &v) in rows.iter().zip(vals) {
+            k32_coo.push(r, col, v as f32);
+        }
+    }
+    let (k_f32, _) = k32_coo.compile_csc().unwrap();
+    let sym_f32 = SymbolicCholesky::analyze_indefinite(
+        k_f32.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        par_exec,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+    let mut buf_f32 = MemBuffer::new(
+        sym_f32
+            .factor_scratch_req::<f32>(par_exec)
+            .or(sym_f32.solve_scratch_req::<f32>(1, par_exec)),
+    );
+    let ldlt_f32 = SparseLdlt::factor(
+        k_f32.as_view(),
+        &sym_f32,
+        par_exec,
+        MemStack::new(&mut buf_f32),
+    )
+    .unwrap();
+    assert_eq!(
+        ldlt_f32.inertia(),
+        (sys_12.primal_dim(), sys_12.dual_dim(), 0)
+    );
+    assert!(ldlt_f32.num_2x2_pivots() > 0);
+
+    let rhs_f32: Vec<f32> = (0..k_f32.nrows())
+        .map(|i| ((i as f32) * 0.19).sin() + 0.2)
+        .collect();
+    let mut x_f32 = rhs_f32.clone();
+    ldlt_f32
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_f32),
+            par_exec,
+            MemStack::new(&mut buf_f32),
+        )
+        .unwrap();
+    let berr_f32 = sparse_componentwise_backward_error_trans(
+        k_f32.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&rhs_f32),
+        VectorView::from_slice(&x_f32),
+    )
+    .unwrap();
+    assert!(
+        berr_f32 < 1e-5,
+        "f32 multifrontal BK Stokes backward error={berr_f32:e}"
+    );
+
+    let side_c32 = 6usize;
+    let nc32 = side_c32 * side_c32 * side_c32;
+    let mut c32_coo = Coo::<Complex32, u32>::with_capacity(nc32, nc32, 7 * nc32);
+    for z in 0..side_c32 {
+        for y in 0..side_c32 {
+            for x in 0..side_c32 {
+                let u = (z * side_c32 + y) * side_c32 + x;
+                if !u.is_multiple_of(3) {
+                    let d = if u.is_multiple_of(2) {
+                        2.0_f32
+                    } else {
+                        -1.5_f32
+                    };
+                    c32_coo.push(u, u, Complex32::new(d, 0.0));
+                }
+                if x + 1 < side_c32 {
+                    let g = Complex32::new(-1.0, 0.2);
+                    c32_coo.push(u, u + 1, g);
+                    c32_coo.push(u + 1, u, g.conj());
+                }
+                if y + 1 < side_c32 {
+                    let g = Complex32::new(-1.0, -0.15);
+                    c32_coo.push(u, u + side_c32, g);
+                    c32_coo.push(u + side_c32, u, g.conj());
+                }
+                if z + 1 < side_c32 {
+                    let g = Complex32::new(-1.0, 0.1);
+                    c32_coo.push(u, u + side_c32 * side_c32, g);
+                    c32_coo.push(u + side_c32 * side_c32, u, g.conj());
+                }
+            }
+        }
+    }
+    let (h_c32, _) = c32_coo.compile_csc().unwrap();
+    let sym_c32 = SymbolicCholesky::analyze_indefinite(
+        h_c32.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        par_exec,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+    let mut buf_c32 = MemBuffer::new(
+        sym_c32
+            .factor_scratch_req::<Complex32>(par_exec)
+            .or(sym_c32.solve_scratch_req::<Complex32>(1, par_exec)),
+    );
+    let ldlt_c32 = SparseLdlt::factor(
+        h_c32.as_view(),
+        &sym_c32,
+        par_exec,
+        MemStack::new(&mut buf_c32),
+    )
+    .unwrap();
+    let (pc32, nc32_neg, zc32) = ldlt_c32.inertia();
+    assert_eq!(zc32, 0);
+    assert_eq!(pc32 + nc32_neg, nc32);
+    assert!(ldlt_c32.num_2x2_pivots() > 0);
+
+    let rhs_c32: Vec<Complex32> = (0..nc32)
+        .map(|i| Complex32::new(((i as f32) * 0.27).sin(), ((i as f32) * 0.31).cos()))
+        .collect();
+    for mode in [ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+        let mut x_c32 = rhs_c32.clone();
+        ldlt_c32
+            .solve_vec_trans_in_place(
+                VectorViewMut::from_slice(&mut x_c32),
+                mode,
+                par_exec,
+                MemStack::new(&mut buf_c32),
+            )
+            .unwrap();
+        let berr_c32 = sparse_componentwise_backward_error_trans(
+            h_c32.as_view(),
+            mode,
+            VectorView::from_slice(&rhs_c32),
+            VectorView::from_slice(&x_c32),
+        )
+        .unwrap();
+        assert!(
+            berr_c32 < 2e-5,
+            "Complex32 multifrontal BK 3D Helmholtz {mode:?} berr={berr_c32:e}"
+        );
+    }
+}

@@ -12,6 +12,7 @@
 //!   supporting positive-definite, quasi-definite, saddle-point, and general symmetric/Hermitian
 //!   indefinite systems with supernodal static block updates and automatic `2 × 2` fallback.
 
+pub(crate) mod multifrontal_bk;
 pub(crate) mod numeric;
 mod workspace;
 pub use workspace::*;
