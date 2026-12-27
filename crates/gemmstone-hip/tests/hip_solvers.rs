@@ -876,6 +876,369 @@ fn hip_wmma_packed16_and_large_ill_conditioned_gmres_ir() {
 }
 
 #[test]
+fn gm19_wmma_gmres_ir_stability_guards_higham_scale_perturbation_and_block128() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let mut seed = 0x1919_ABCD_5678_EF01_u64;
+
+    // 1. Wide-dynamic-range FP16 systems (`1e6` overflow-prone and `1e-6` underflow-prone)
+    //    with `ruiz_sweeps = 0` so Higham `theta = 0.1` scaling is exercised directly.
+    let n_scale = 64usize;
+    let tol_scale = 64.0 * (n_scale as f64) * f64::EPSILON;
+
+    for &global_scale in &[1.0e6_f64, 1.0e-6_f64] {
+        let mut a = Mat::<f64>::zeros(n_scale, n_scale);
+
+        for r in 0..n_scale {
+            for c in 0..n_scale {
+                a[(r, c)] = lcg_next(&mut seed) * 0.1 * global_scale;
+            }
+
+            a[(r, r)] += 5.0 * global_scale;
+        }
+
+        let b: Vec<f64> = (0..n_scale)
+            .map(|_| lcg_next(&mut seed) * global_scale)
+            .collect();
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: HipWmmaPrecision::Fp16,
+            block_size: 32,
+            ruiz_sweeps: 0,
+            ..Default::default()
+        };
+
+        let (x, rep) = HipWmmaGmresIr::solve(a.view(), &b, opts).expect("higham scaled solve");
+        assert!(
+            rep.converged && rep.backward_error <= tol_scale,
+            "scale={global_scale:.1e} berr={:.3e} rep={rep:?}",
+            rep.backward_error
+        );
+        let verified = componentwise_backward_error(
+            a.view(),
+            gemmstone_core::VectorView::from_slice(&b),
+            gemmstone_core::VectorView::from_slice(&x),
+        )
+        .expect("verified berr");
+        assert!(verified <= tol_scale, "verified={verified:.3e}");
+        assert_eq!(rep.used_hip_wmma, hip_active);
+    }
+
+    // 2. Truly singular matrix with an exact zero column MUST return `Err(...)` (never masked by
+    //    safe diagonal pivot perturbation).
+    let n_sing = 32usize;
+    let mut a_sing = Mat::<f64>::zeros(n_sing, n_sing);
+
+    for r in 0..n_sing {
+        if r != 9 {
+            a_sing[(r, r)] = 3.0;
+        }
+    }
+
+    let b_sing: Vec<f64> = (0..n_sing).map(|i| (i + 1) as f64).collect();
+
+    for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: prec,
+            ruiz_sweeps: 0,
+            ..Default::default()
+        };
+        assert!(
+            HipWmmaGmresIr::solve(a_sing.view(), &b_sing, opts).is_err(),
+            "truly singular zero-column matrix must fail for {prec:?}"
+        );
+    }
+
+    // 3. `block_size = 128` + non-128-multiple dimension (`n = 195`) exercises packed strictly-lower
+    //    `L11` LDS staging (`kb = 128` -> 32 KiB LDS) + `pack_panel_*_u16` + `gemm_*_u16` on HIP
+    //    and exact certified `FP64` accuracy on both HIP and CPU fallback.
+    let n_blk = 195usize;
+    let tol_blk = 64.0 * (n_blk as f64) * f64::EPSILON;
+    let mut a_blk = Mat::<f64>::zeros(n_blk, n_blk);
+
+    for r in 0..n_blk {
+        for c in 0..n_blk {
+            a_blk[(r, c)] = lcg_next(&mut seed) * 0.04;
+        }
+
+        a_blk[(r, r)] += 4.5;
+    }
+
+    let b_blk: Vec<f64> = (0..n_blk).map(|_| lcg_next(&mut seed)).collect();
+
+    for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: prec,
+            block_size: 128,
+            ..Default::default()
+        };
+        let (x, rep) = HipWmmaGmresIr::solve(a_blk.view(), &b_blk, opts).expect("block128 solve");
+        assert!(
+            rep.converged && rep.backward_error <= tol_blk,
+            "n={n_blk} prec={prec:?} berr={:.3e} rep={rep:?}",
+            rep.backward_error
+        );
+        let verified = componentwise_backward_error(
+            a_blk.view(),
+            gemmstone_core::VectorView::from_slice(&b_blk),
+            gemmstone_core::VectorView::from_slice(&x),
+        )
+        .expect("verified berr");
+        assert!(verified <= tol_blk, "verified={verified:.3e}");
+        assert_eq!(rep.used_hip_wmma, hip_active);
+    }
+}
+
+#[test]
+fn gm19_batched_taped_lu_inv_piv_lds_small_and_vram_large_with_singular_lane() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let mut seed = 0x9988_7766_5544_3322_u64;
+
+    // Exercise BOTH a small circuit (`4x4` Poisson, `n = 16`, fits `64 KiB` LDS across Fp32,
+    // DoubleSingle, Complex32, DoubleSingleComplex) AND a larger circuit (`12x12` Poisson,
+    // `n = 144`, exceeds `64 KiB` LDS -> selects full-VRAM kernel).
+    for &(nx, ny) in &[(4usize, 4usize), (12usize, 12usize)] {
+        let csr = build_2d_poisson_csr(nx, ny);
+        let tape = BatchRefactorTape::compile_from_sparse(csr.as_view()).expect("compile tape");
+        let taped_gpu = HipBatchedTapedLu::new(tape.clone());
+        assert_eq!(taped_gpu.is_using_hip(), hip_active);
+
+        let n = tape.nrows();
+        let num_slots = tape.num_slots();
+        let batch = 64usize;
+        let bad_lane = 19usize;
+        let row_ptr = tape.slot_row_ptr();
+        let col_idx = tape.slot_col_idx();
+        let diag_slots = tape.diag_slots();
+
+        let mut slots_base = vec![0.0_f64; num_slots * batch];
+        let mut rhs1_base = vec![0.0_f64; n * batch];
+        let mut rhs2_base = vec![0.0_f64; n * batch];
+
+        for r in 0..n {
+            for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+                let c = col_idx[s] as usize;
+                let base_val = if r == c { 6.0 } else { -0.45 };
+
+                for lane in 0..batch {
+                    slots_base[s * batch + lane] = base_val + 0.05 * lcg_next(&mut seed);
+                }
+            }
+
+            for lane in 0..batch {
+                rhs1_base[r * batch + lane] = lcg_next(&mut seed);
+                rhs2_base[r * batch + lane] = lcg_next(&mut seed) * 1.75;
+            }
+        }
+
+        // Inject a singular zero row/diagonal on `bad_lane` to verify per-lane isolation.
+        for s in row_ptr[0] as usize..row_ptr[1] as usize {
+            slots_base[s * batch + bad_lane] = 0.0;
+        }
+        slots_base[diag_slots[0] as usize * batch + bad_lane] = 0.0;
+
+        // CPU reference.
+        let mut cpu_slots = slots_base.clone();
+        let mut cpu_rhs1 = rhs1_base.clone();
+        let mut cpu_ok = vec![false; batch];
+        let cpu_stable = tape
+            .factor_and_solve_pivoted_soa(
+                &mut cpu_slots,
+                &mut cpu_rhs1,
+                batch,
+                batch,
+                1e-18,
+                &mut cpu_ok,
+            )
+            .expect("cpu ref");
+        assert_eq!(cpu_stable, batch - 1);
+        assert!(!cpu_ok[bad_lane]);
+
+        // Real solves across Fp32, DoubleSingle, and Fp64 + verify returned `slots` can be reused
+        // directly by `BatchRefactorTape::solve_pivoted_single` on a second RHS!
+        for &(prec, polish) in &[
+            (HipGpuPrecision::Fp32, 3usize),
+            (HipGpuPrecision::DoubleSingle, 2usize),
+            (HipGpuPrecision::Fp64, 0usize),
+        ] {
+            let mut s = slots_base.clone();
+            let mut r = rhs1_base.clone();
+            let mut ok = vec![false; batch];
+            let rep = taped_gpu
+                .factor_and_solve_pivoted_f64(
+                    &mut s, &mut r, batch, batch, prec, 1e-18, polish, &mut ok,
+                )
+                .expect("taped real");
+            assert_eq!(rep.stable_lanes, batch - 1);
+            assert_eq!(rep.used_hip, hip_active);
+            assert!(!ok[bad_lane]);
+
+            let mut max_diff = 0.0_f64;
+
+            for lane in 0..batch {
+                if lane == bad_lane {
+                    continue;
+                }
+
+                assert!(ok[lane]);
+
+                for row in 0..n {
+                    max_diff =
+                        max_diff.max((r[row * batch + lane] - cpu_rhs1[row * batch + lane]).abs());
+                }
+            }
+
+            assert!(
+                max_diff < 1e-10,
+                "grid=({nx}x{ny}) prec={prec:?} polish={polish}: max_diff={max_diff:.3e}"
+            );
+
+            // Verify lane 0's returned `slots` have restored `U[k, k]` diagonals usable on CPU.
+            let lane0_slots: Vec<f64> = (0..num_slots).map(|si| s[si * batch]).collect();
+            let mut lane0_rhs2: Vec<f64> = (0..n).map(|row| rhs2_base[row * batch]).collect();
+            assert!(
+                tape.solve_pivoted_single(&lane0_slots, &mut lane0_rhs2, 1e-18)
+                    .expect("reuse restored slots")
+            );
+            let mut max_res2 = 0.0_f64;
+
+            for row in 0..n {
+                let mut ax = 0.0_f64;
+
+                for si in row_ptr[row] as usize..row_ptr[row + 1] as usize {
+                    ax += slots_base[si * batch] * lane0_rhs2[col_idx[si] as usize];
+                }
+
+                max_res2 = max_res2.max((rhs2_base[row * batch] - ax).abs());
+            }
+
+            let reuse_tol = if matches!(prec, HipGpuPrecision::Fp32) && hip_active {
+                1e-4
+            } else {
+                1e-10
+            };
+            assert!(
+                max_res2 < reuse_tol,
+                "grid=({nx}x{ny}) prec={prec:?} restored-slot reuse res={max_res2:.3e}"
+            );
+        }
+
+        // Complex solves across Fp32, DoubleSingle, and Fp64 with singular lane isolation.
+        let mut c_slots_base = vec![Complex64::ZERO; num_slots * batch];
+        let mut c_rhs_base = vec![Complex64::ZERO; n * batch];
+
+        for i in 0..slots_base.len() {
+            let im = if slots_base[i] == 0.0 {
+                0.0
+            } else {
+                0.15 * lcg_next(&mut seed)
+            };
+            c_slots_base[i] = Complex64::new(slots_base[i], im);
+        }
+
+        for i in 0..rhs1_base.len() {
+            c_rhs_base[i] = Complex64::new(rhs1_base[i], lcg_next(&mut seed));
+        }
+
+        for &(prec, polish) in &[
+            (HipGpuPrecision::Fp32, 3usize),
+            (HipGpuPrecision::DoubleSingle, 2usize),
+            (HipGpuPrecision::Fp64, 0usize),
+        ] {
+            let mut cs = c_slots_base.clone();
+            let mut cr = c_rhs_base.clone();
+            let mut ok = vec![false; batch];
+            let rep = taped_gpu
+                .factor_and_solve_pivoted_c64(
+                    &mut cs, &mut cr, batch, batch, prec, 1e-18, polish, &mut ok,
+                )
+                .expect("taped complex");
+            assert_eq!(rep.stable_lanes, batch - 1);
+            assert_eq!(rep.used_hip, hip_active);
+            assert!(!ok[bad_lane]);
+
+            let mut max_res_c = 0.0_f64;
+
+            for lane in 0..batch {
+                if lane == bad_lane {
+                    continue;
+                }
+
+                assert!(ok[lane]);
+
+                for row in 0..n {
+                    let mut ax = Complex64::ZERO;
+
+                    for si in row_ptr[row] as usize..row_ptr[row + 1] as usize {
+                        ax += c_slots_base[si * batch + lane]
+                            * cr[col_idx[si] as usize * batch + lane];
+                    }
+
+                    let diff = c_rhs_base[row * batch + lane] - ax;
+                    max_res_c = max_res_c.max(diff.re.hypot(diff.im));
+                }
+            }
+
+            assert!(
+                max_res_c < 1e-10,
+                "complex grid=({nx}x{ny}) prec={prec:?} polish={polish}: res={max_res_c:.3e}"
+            );
+        }
+
+        // Live HIP VRAM-resident two-stage factor (mode=1, LDS for 4x4, VRAM for 12x12) +
+        // division-free `inv_piv` solve (mode=2) across multiple RHS vectors!
+        if hip_active {
+            for prec in [
+                HipGpuPrecision::Fp32,
+                HipGpuPrecision::DoubleSingle,
+                HipGpuPrecision::Fp64,
+            ] {
+                let mut ws = taped_gpu
+                    .create_real_workspace(batch, prec)
+                    .expect("real workspace");
+                ws.upload_slots_f64(&slots_base, batch, batch)
+                    .expect("upload slots");
+                taped_gpu
+                    .factor_device_resident(&mut ws, batch, 1e-18)
+                    .expect("factor vram");
+                ws.upload_rhs_f64(&rhs1_base, batch, batch)
+                    .expect("upload rhs1");
+                taped_gpu
+                    .solve_device_resident(&mut ws, batch, 1e-18)
+                    .expect("solve vram");
+
+                let mut ok = vec![false; batch];
+                assert_eq!(ws.download_status(&mut ok).expect("status"), batch - 1);
+                assert!(!ok[bad_lane]);
+
+                let mut got = vec![0.0_f64; n * batch];
+                ws.download_rhs_f64(&mut got, batch, batch)
+                    .expect("download rhs1");
+                let tol = if matches!(prec, HipGpuPrecision::Fp32) {
+                    1e-4
+                } else {
+                    1e-10
+                };
+
+                for lane in 0..batch {
+                    if lane == bad_lane {
+                        continue;
+                    }
+
+                    for row in 0..n {
+                        let diff = (got[row * batch + lane] - cpu_rhs1[row * batch + lane]).abs();
+                        assert!(
+                            diff < tol,
+                            "VRAM two-stage grid=({nx}x{ny}) prec={prec:?} lane={lane} diff={diff:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "Live gfx1201 release benchmark metrics capture"]
 fn hip_solvers_live_gfx1201_metrics() {
     let Some(ctx) = HipContext::global() else {

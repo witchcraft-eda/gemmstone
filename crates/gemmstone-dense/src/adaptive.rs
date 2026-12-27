@@ -53,7 +53,7 @@ use crate::mixed_lu::{
     equilibration_gemv_safe, factor_lowprec_lu_blocked, lowprec_lu_factor_scratch_req,
 };
 #[cfg(feature = "mixed-lu")]
-use gemmstone_core::{Arithmetic, LANE_ALIGN, VectorViewMut};
+use gemmstone_core::{Arithmetic, LANE_ALIGN, Magnitude, VectorViewMut};
 #[cfg(feature = "mixed-lu")]
 use gemmstone_krylov::cycle::FlexibleArnoldiCycle;
 
@@ -1075,6 +1075,47 @@ impl<'a, T: MixedPrecisionScalar> LowPrecFactor<'a, T> {
         Ok(())
     }
 
+    /// Cheap `O(n)` exact lower bound on `κ₂(U)`: `max_i |U_ii| / min_i |U_ii| <= κ₂(U)`.
+    ///
+    /// Because `U` is upper triangular, `||U||₂ >= max_i |U_ii|` and
+    /// `||U⁻¹||₂ >= max_i |1 / U_ii| = 1 / min_i |U_ii|`. When this lower bound already exceeds
+    /// `4.0 * max_cond` (or hits zero / non-finite), the Stage 1 low-precision factor is
+    /// manifestly beyond the stage's condition budget and we can skip the `O(n²)` Hager–Higham
+    /// `rcond_1` triangular-solve loop.
+    fn u_diag_cond_lower_bound(&self) -> f64 {
+        let n = self.lu32.nrows();
+
+        if n == 0 {
+            return 1.0;
+        }
+
+        let factors = self.lu32.factors();
+        let mut min_diag = f64::INFINITY;
+        let mut max_diag = 0.0_f64;
+
+        for i in 0..n {
+            let d = f64::from(factors[(i, i)].abs());
+
+            if !d.is_finite() {
+                return f64::INFINITY;
+            }
+
+            if d < min_diag {
+                min_diag = d;
+            }
+
+            if d > max_diag {
+                max_diag = d;
+            }
+        }
+
+        if min_diag <= 0.0 {
+            f64::INFINITY
+        } else {
+            max_diag / min_diag
+        }
+    }
+
     /// Estimate the 1-norm reciprocal condition number of the original matrix `A` in `O(n^2)`
     /// via Hager–Higham [`crate::rcond::estimate_rcond_1_with`] using this low-precision factor.
     fn estimate_rcond_1(&self, norm_1: f64, exec: Executor<'_>) -> Result<f64, SolveError> {
@@ -1477,7 +1518,7 @@ impl<'a, T: MixedPrecisionScalar> LowPrecFactor<'a, T> {
             let gmres_cert_tol = (0.05 / cond_est.max(1.0)).clamp(1.0e-12, 1.0e-3);
             let mut prev_rel_dx: Option<f64> = None;
 
-            for _ in 0..2 {
+            for _ in 0..3 {
                 exec.check_cancelled()?;
 
                 let max_res = compute_equilibrated_residual(
@@ -1759,7 +1800,22 @@ fn try_stage1_reduced_impl<T: MixedPrecisionScalar>(
             }
         };
 
-        let rcond_1 = factor.estimate_rcond_1(norm_1, exec)?;
+        let u_diag_cond_lb = factor.u_diag_cond_lower_bound();
+
+        if !u_diag_cond_lb.is_finite() || u_diag_cond_lb > 4.0 * max_cond {
+            *escalations += 1;
+            continue;
+        }
+
+        let rcond_1 = match factor.estimate_rcond_1(norm_1, exec) {
+            Ok(rc) => rc,
+            Err(SolveError::Cancelled) => return Err(SolveError::Cancelled),
+            Err(SolveError::Shape(err)) => return Err(SolveError::Shape(err)),
+            Err(_) => {
+                *escalations += 1;
+                continue;
+            }
+        };
         let cond_est = cond_from_rcond(rcond_1);
 
         if !(rcond_1 > 0.0 && cond_est <= max_cond) {

@@ -15,10 +15,25 @@ use gemmstone_core::{
     Accum, Executor, MatrixView, MemBuffer, MemStack, SolveError, VectorView, VectorViewMut,
 };
 use gemmstone_dense::{ConjTrans, Lu, LuOptions, LuWorkspace, componentwise_backward_error};
-use gemmstone_kernels::panel::gemv as panel_gemv;
+use gemmstone_kernels::panel::{dot_conj_contiguous, gemv as panel_gemv};
 use gemmstone_matrix::Mat;
 
 use crate::kernels::{PooledFlight, lease_arena_device_bytes, lease_arena_pinned_bytes};
+
+/// IEEE-754 binary16 finite maximum (`65504.0`).
+const FP16_MAX: f64 = 65_504.0;
+
+/// Higham–Pranesh–Zounon (2019) safe global scaling factor `theta = 0.1` for `FP16` LU.
+const FP16_THETA: f64 = 0.1;
+
+/// Upper threshold `theta * FP16_MAX = 6550.4` above which `FP16` inputs are scaled down.
+const FP16_THETA_MAX: f64 = FP16_THETA * FP16_MAX;
+
+/// Lower threshold below which `FP16` inputs are scaled up to avoid binary16 subnormal underflow.
+const FP16_UNDERFLOW_THRESH: f64 = 1.0e-3;
+
+/// Daniel–Gragg–Kaufman–Stewart (DGKS) reorthogonalization threshold `1 / sqrt(2)`.
+const DGKS_ETA: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// Low-precision tensor-core input format used for RDNA 4 WMMA Schur-complement GEMM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,11 +65,31 @@ struct LuPanelParams {
     k0: u32,
     kb: u32,
     rows: u32,
+    tiny_piv: f32,
+    tiny_pert: f32,
+    allow_pivot_perturbation: u32,
+    _pad: u32,
 }
 
-// SAFETY: Both structs are `#[repr(C)]` of 32-bit `u32`/`f32` words with zero padding gaps.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct PackPanelParams {
+    rows: u32,
+    cols: u32,
+    src_ld: u32,
+    dst_ld: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<WmmaGemmParams>() == 32);
+    assert!(std::mem::size_of::<LuPanelParams>() == 32);
+    assert!(std::mem::size_of::<PackPanelParams>() == 16);
+};
+
+// SAFETY: All three structs are `#[repr(C)]` of 32-bit `u32`/`f32` words with zero padding gaps.
 unsafe impl HipPod for WmmaGemmParams {}
 unsafe impl HipPod for LuPanelParams {}
+unsafe impl HipPod for PackPanelParams {}
 
 const WMMA_GEMM_HIP: &str = r#"
 struct WmmaGemmParams {
@@ -73,7 +108,22 @@ struct LuPanelParams {
     unsigned int k0;
     unsigned int kb;
     unsigned int rows;
+    float tiny_piv;
+    float tiny_pert;
+    unsigned int allow_pivot_perturbation;
+    unsigned int _pad;
 };
+
+struct PackPanelParams {
+    unsigned int rows;
+    unsigned int cols;
+    unsigned int src_ld;
+    unsigned int dst_ld;
+};
+
+static_assert(sizeof(WmmaGemmParams) == 32, "WmmaGemmParams ABI size");
+static_assert(sizeof(LuPanelParams) == 32, "LuPanelParams ABI size");
+static_assert(sizeof(PackPanelParams) == 16, "PackPanelParams ABI size");
 
 __device__ __forceinline__ short f32_to_bf16_rne(float x) {
     unsigned int bits = __float_as_uint(x);
@@ -973,6 +1023,50 @@ extern "C" __global__ void pack_f32_to_bf16_u16(
     dst[gid] = (unsigned short)f32_to_bf16_rne(src[gid]);
 }
 
+// 2D strided panel conversion kernels `f32 -> packed u16` (FP16 / BF16) with 8-element aligned
+// `dst_ld` so `L21` and `U12` are converted ONCE per panel and consumed via `uint4` loads in
+// `wmma_gemm_{f16,bf16}_u16_f32` across every trailing Schur tile.
+extern "C" __global__ void pack_panel_f32_to_f16_u16(
+    const float* src,
+    unsigned short* dst,
+    const unsigned int* ok_flag,
+    PackPanelParams p)
+{
+    if (ok_flag[0] == 0u) { return; }
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.rows * p.dst_ld;
+    if (gid >= total) { return; }
+
+    unsigned int r = gid / p.dst_ld;
+    unsigned int c = gid - r * p.dst_ld;
+    unsigned short bits = 0u;
+    if (c < p.cols) {
+        _Float16 h = (_Float16)src[(unsigned long long)r * p.src_ld + c];
+        bits = *reinterpret_cast<const unsigned short*>(&h);
+    }
+    dst[(unsigned long long)r * p.dst_ld + c] = bits;
+}
+
+extern "C" __global__ void pack_panel_f32_to_bf16_u16(
+    const float* src,
+    unsigned short* dst,
+    const unsigned int* ok_flag,
+    PackPanelParams p)
+{
+    if (ok_flag[0] == 0u) { return; }
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.rows * p.dst_ld;
+    if (gid >= total) { return; }
+
+    unsigned int r = gid / p.dst_ld;
+    unsigned int c = gid - r * p.dst_ld;
+    unsigned short bits = 0u;
+    if (c < p.cols) {
+        bits = (unsigned short)f32_to_bf16_rne(src[(unsigned long long)r * p.src_ld + c]);
+    }
+    dst[(unsigned long long)r * p.dst_ld + c] = bits;
+}
+
 // Initialize pivot array `piv[i] = i` and `ok_flag[0] = 1` on GPU.
 extern "C" __global__ void lu_init_piv_f32(
     unsigned int* piv_global,
@@ -984,8 +1078,8 @@ extern "C" __global__ void lu_init_piv_f32(
     if (gid == 0u) { ok_flag[0] = 1u; }
 }
 
-// 1-workgroup (256-thread) on-GPU skinny panel LU factorization with parallel partial pivoting.
-// Eliminates ALL host/GPU panel transfers and intermediate stream synchronizations!
+// 1-workgroup (256-thread) on-GPU skinny panel LU factorization with parallel partial pivoting
+// and optional safe diagonal perturbation for near-zero low-precision pivots.
 extern "C" __global__ void lu_factor_panel_f32(
     float* a_mat,
     unsigned int* swaps_out,
@@ -1015,6 +1109,11 @@ extern "C" __global__ void lu_factor_panel_f32(
         unsigned int best_r = col;
         for (unsigned int r = col + tid; r < n; r += 256u) {
             float v = fabsf(a_mat[(unsigned long long)r * n + col]);
+            if (!isfinite(v)) {
+                best_v = v;
+                best_r = r;
+                break;
+            }
             if (v > best_v) {
                 best_v = v;
                 best_r = r;
@@ -1026,9 +1125,14 @@ extern "C" __global__ void lu_factor_panel_f32(
 
         for (unsigned int stride = 128u; stride > 0u; stride >>= 1) {
             if (tid < stride) {
+                float cur_v = s_max[tid];
                 float other_v = s_max[tid + stride];
                 unsigned int other_r = s_idx[tid + stride];
-                if (other_v > s_max[tid] || (other_v == s_max[tid] && other_r < s_idx[tid])) {
+                if (!isfinite(cur_v)) {
+                    // Keep non-finite error sentinel.
+                } else if (!isfinite(other_v)
+                    || other_v > cur_v
+                    || (other_v == cur_v && other_r < s_idx[tid])) {
                     s_max[tid] = other_v;
                     s_idx[tid] = other_r;
                 }
@@ -1039,18 +1143,37 @@ extern "C" __global__ void lu_factor_panel_f32(
         if (tid == 0u) {
             float mv = s_max[0];
             unsigned int pr = s_idx[0];
-            if (!isfinite(mv) || mv < 1e-12f) {
+            if (!isfinite(mv) || mv == 0.0f) {
+                // Truly singular zero column or non-finite entry.
                 ok_flag[0] = 0u;
                 s_fail = 1u;
             } else {
-                s_piv_r = pr;
-                swaps_out[j] = pr;
-                if (pr != col) {
-                    unsigned int tp = piv_global[col];
-                    piv_global[col] = piv_global[pr];
-                    piv_global[pr] = tp;
+                float piv_val = a_mat[(unsigned long long)pr * n + col];
+                if (mv < p.tiny_piv) {
+                    if (p.allow_pivot_perturbation != 0u && p.tiny_pert > 0.0f) {
+                        piv_val = copysignf(p.tiny_pert, piv_val);
+                        a_mat[(unsigned long long)pr * n + col] = piv_val;
+                    } else {
+                        ok_flag[0] = 0u;
+                        s_fail = 1u;
+                    }
                 }
-                s_inv_piv = 1.0f / a_mat[(unsigned long long)pr * n + col];
+                if (s_fail == 0u) {
+                    float inv_p = 1.0f / piv_val;
+                    if (!isfinite(inv_p) || inv_p == 0.0f) {
+                        ok_flag[0] = 0u;
+                        s_fail = 1u;
+                    } else {
+                        s_piv_r = pr;
+                        swaps_out[j] = pr;
+                        if (pr != col) {
+                            unsigned int tp = piv_global[col];
+                            piv_global[col] = piv_global[pr];
+                            piv_global[pr] = tp;
+                        }
+                        s_inv_piv = inv_p;
+                    }
+                }
             }
         }
         __syncthreads();
@@ -1110,31 +1233,39 @@ extern "C" __global__ void lu_apply_swaps_f32(
     }
 }
 
+// Unit-lower triangular panel solve `L11 * U12 = U12` with packed strictly-lower `L11` staged
+// once per workgroup into dynamic LDS (`kb * (kb - 1) / 2` floats: 8 KiB at kb=64, 32 KiB at
+// kb=128 -> zero bank-conflict wave32 broadcast reads for all kb <= 128).
 extern "C" __global__ void lu_trsm_u12_f32(
     float* a_mat,
     const unsigned int* ok_flag,
     LuPanelParams p)
 {
-    __shared__ float s_l11[64][65];
-    if (ok_flag[0] == 0u) { return; }
+    extern __shared__ float s_l11[];
+    if (ok_flag[0] == 0u || p.kb <= 1u) { return; }
+
     unsigned int kb = p.kb;
     unsigned int k1 = p.k0 + kb;
     unsigned int col = k1 + blockIdx.x * blockDim.x + threadIdx.x;
 
-    if (kb <= 64u) {
+    if (kb <= 128u) {
         unsigned int total = kb * kb;
         for (unsigned int idx = threadIdx.x; idx < total; idx += blockDim.x) {
             unsigned int r = idx / kb;
             unsigned int j = idx - r * kb;
-            s_l11[r][j] = (j < r) ? a_mat[(unsigned long long)(p.k0 + r) * p.n + (p.k0 + j)] : 0.0f;
+            if (j < r) {
+                unsigned int row_off = (r * (r - 1u)) >> 1;
+                s_l11[row_off + j] = a_mat[(unsigned long long)(p.k0 + r) * p.n + (p.k0 + j)];
+            }
         }
         __syncthreads();
         if (col >= p.n) { return; }
         for (unsigned int r = 1u; r < kb; ++r) {
+            unsigned int row_off = (r * (r - 1u)) >> 1;
             unsigned long long dst_idx = (unsigned long long)(p.k0 + r) * p.n + col;
             float s = a_mat[dst_idx];
             for (unsigned int j = 0u; j < r; ++j) {
-                s = fmaf(-s_l11[r][j], a_mat[(unsigned long long)(p.k0 + j) * p.n + col], s);
+                s = fmaf(-s_l11[row_off + j], a_mat[(unsigned long long)(p.k0 + j) * p.n + col], s);
             }
             a_mat[dst_idx] = s;
         }
@@ -1161,6 +1292,8 @@ struct WmmaPipelines {
     gemm_bf16_u16: Arc<HipPipeline>,
     pack_f16: Arc<HipPipeline>,
     pack_bf16: Arc<HipPipeline>,
+    pack_panel_f16: Arc<HipPipeline>,
+    pack_panel_bf16: Arc<HipPipeline>,
     lu_init_piv: Arc<HipPipeline>,
     lu_factor_panel: Arc<HipPipeline>,
     lu_apply_swaps: Arc<HipPipeline>,
@@ -1173,7 +1306,7 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
     let res = WMMA_PIPES.get_or_init(|| {
         let mut it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_wmma_gemm_v6",
+                "gemmstone_hip_wmma_gemm_v7",
                 WMMA_GEMM_HIP,
                 &[
                     "wmma_gemm_f16_f32",
@@ -1182,6 +1315,8 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
                     "wmma_gemm_bf16_u16_f32",
                     "pack_f32_to_f16_u16",
                     "pack_f32_to_bf16_u16",
+                    "pack_panel_f32_to_f16_u16",
+                    "pack_panel_f32_to_bf16_u16",
                     "lu_init_piv_f32",
                     "lu_factor_panel_f32",
                     "lu_apply_swaps_f32",
@@ -1197,6 +1332,8 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
             gemm_bf16_u16: it.next().expect("wmma_gemm_bf16_u16_f32"),
             pack_f16: it.next().expect("pack_f32_to_f16_u16"),
             pack_bf16: it.next().expect("pack_f32_to_bf16_u16"),
+            pack_panel_f16: it.next().expect("pack_panel_f32_to_f16_u16"),
+            pack_panel_bf16: it.next().expect("pack_panel_f32_to_bf16_u16"),
             lu_init_piv: it.next().expect("lu_init_piv_f32"),
             lu_factor_panel: it.next().expect("lu_factor_panel_f32"),
             lu_apply_swaps: it.next().expect("lu_apply_swaps_f32"),
@@ -1591,12 +1728,14 @@ pub struct HipWmmaGmresIrReport {
 /// Implements the 3-precision Carson–Higham GMRES-IR algorithm with VRAM-resident blocked LU:
 /// 1. Multi-pass Ruiz equilibration `A_hat = D_r^{-1} A D_c^{-1}` in `FP64` on Zen 5.
 /// 2. GPU-resident blocked partial-pivoted LU factorization keeping `dev_a` resident in VRAM
-///    across all panel steps: skinny `FP32` panel pivots on Zen 5 + GPU row-swap/TRSM + in-place
-///    AMD RDNA 4 hardware `FP16`/`BF16` LDS-double-buffered `128x128x32` WMMA trailing Schur
-///    updates $A_{22} \leftarrow A_{22} - L_{21} U_{12}$.
-/// 3. Working-precision (`FP64`) residuals + right-preconditioned GMRES-IR (`M^{-1} = U^{-1} L^{-1} P`)
-///    certifying componentwise backward error $\le O(n \varepsilon_{64})$ (`<= 64 * n * f64::EPSILON`),
-///    with transparent fallback to Zen 5 `FP64` [`Lu`] if HIP is disabled (`CAULDRUN_DISABLE_HIP=1`)
+///    across all panel steps: on-GPU `FP32` panel pivots with safe diagonal perturbation +
+///    LDS-staged `L11` TRSM + single-pass `f32 -> u16` panel packing (`L21`/`U12`) + in-place
+///    AMD RDNA 4 hardware `FP16`/`BF16` pre-packed `u16` LDS-double-buffered `128x128x32` WMMA
+///    trailing Schur updates $A_{22} \leftarrow A_{22} - L_{21} U_{12}$.
+/// 3. Working-precision (`FP64`) residuals + preallocated `V`/`Z` two-pass DGKS right-preconditioned
+///    GMRES-IR (`M^{-1} = U^{-1} L^{-1} P`) with `x_hat = 0` overshoot reset, certifying
+///    componentwise backward error $\le O(n \varepsilon_{64})$ (`<= 64 * n * f64::EPSILON`), with
+///    transparent fallback to Zen 5 `FP64` [`Lu`] if HIP is disabled (`CAULDRUN_DISABLE_HIP=1`)
 ///    or $\kappa(A)$ exceeds the low-precision GMRES-IR envelope.
 pub struct HipWmmaGmresIr;
 
@@ -1620,25 +1759,32 @@ fn ruiz_equilibrate_row_major_f64(
 ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
     let n = a.nrows();
     let mut a_rm = vec![0.0_f64; n * n];
+
     if let Some(data) = a.as_row_major_slice() {
         a_rm.copy_from_slice(data);
     } else if let Some(data) = a.as_col_major_slice() {
         // Blocked 32x32 transpose from column-major `a` into row-major `a_rm` for L1 locality.
         let bs = 32usize;
         let mut c0 = 0usize;
+
         while c0 < n {
             let c1 = (c0 + bs).min(n);
             let mut r0 = 0usize;
+
             while r0 < n {
                 let r1 = (r0 + bs).min(n);
+
                 for c in c0..c1 {
                     let col = &data[c * n..];
+
                     for r in r0..r1 {
                         a_rm[r * n + c] = col[r];
                     }
                 }
+
                 r0 = r1;
             }
+
             c0 = c1;
         }
     } else {
@@ -1651,26 +1797,34 @@ fn ruiz_equilibrate_row_major_f64(
 
     let mut row_max = vec![0.0_f64; n];
     let mut col_max = vec![0.0_f64; n];
+
     for r in 0..n {
         let row = &a_rm[r * n..(r + 1) * n];
         let mut rm = 0.0_f64;
+
         for (c, &v) in row.iter().enumerate() {
             if !v.is_finite() {
                 return None;
             }
+
             let av = v.abs();
+
             if av > rm {
                 rm = av;
             }
+
             if av > col_max[c] {
                 col_max[c] = av;
             }
         }
+
         if rm == 0.0 {
             return None;
         }
+
         row_max[r] = rm;
     }
+
     if col_max.contains(&0.0) {
         return None;
     }
@@ -1680,62 +1834,280 @@ fn ruiz_equilibrate_row_major_f64(
     let mut inv_dr = vec![1.0_f64; n];
     let mut inv_dc = vec![1.0_f64; n];
 
-    for _ in 0..sweeps.max(1) {
+    for _ in 0..sweeps {
         let mut changed = false;
+
         for r in 0..n {
             let dr = pow2_sqrt_f64(row_max[r]);
+
             if dr != 1.0 {
                 changed = true;
                 let ns = row_scales[r] * dr;
+
                 if !ns.is_finite() || ns == 0.0 {
                     return None;
                 }
+
                 row_scales[r] = ns;
             }
+
             inv_dr[r] = 1.0 / dr;
         }
+
         for c in 0..n {
             let dc = pow2_sqrt_f64(col_max[c]);
+
             if dc != 1.0 {
                 changed = true;
                 let ns = col_scales[c] * dc;
+
                 if !ns.is_finite() || ns == 0.0 {
                     return None;
                 }
+
                 col_scales[c] = ns;
             }
+
             inv_dc[c] = 1.0 / dc;
         }
+
         if !changed {
             break;
         }
+
         row_max.fill(0.0);
         col_max.fill(0.0);
+
         for r in 0..n {
             let sr = inv_dr[r];
             let row = &mut a_rm[r * n..(r + 1) * n];
             let mut rm = 0.0_f64;
+
             for c in 0..n {
                 let v = row[c] * (sr * inv_dc[c]);
+
                 if !v.is_finite() {
                     return None;
                 }
+
                 row[c] = v;
                 let av = v.abs();
+
                 if av > rm {
                     rm = av;
                 }
+
                 if av > col_max[c] {
                     col_max[c] = av;
                 }
             }
+
             row_max[r] = rm;
         }
     }
+
     Some((a_rm, row_scales, col_scales))
 }
 
-/// AVX-512F / SIMD accelerated row-major `FP64` GEMV `out = a_rm * x`.
+/// Compute Higham–Pranesh–Zounon (2019) global safe scaling `(scale, max_abs)` for `a_hat_rm`
+/// prior to low-precision factorization (`theta = 0.1` for `Fp16`, protecting against both
+/// binary16 overflow above `0.1 * 65504.0` and subnormal underflow below `1e-3`).
+fn compute_higham_scale(precision: HipWmmaPrecision, a_hat_rm: &[f64]) -> Option<(f64, f64)> {
+    let mut max_abs = 0.0_f64;
+
+    for &v in a_hat_rm {
+        if !v.is_finite() {
+            return None;
+        }
+
+        let av = v.abs();
+
+        if av > max_abs {
+            max_abs = av;
+        }
+    }
+
+    if max_abs == 0.0 {
+        return None;
+    }
+
+    let scale = match precision {
+        HipWmmaPrecision::Fp16 => {
+            if max_abs > FP16_THETA_MAX || max_abs < FP16_UNDERFLOW_THRESH {
+                FP16_THETA_MAX / max_abs
+            } else {
+                1.0
+            }
+        }
+        HipWmmaPrecision::Bf16 => {
+            if max_abs > 1.0e30 || max_abs < 1.0e-30 {
+                1.0 / max_abs
+            } else {
+                1.0
+            }
+        }
+    };
+
+    let inv_scale = 1.0 / scale;
+
+    if !scale.is_finite() || scale <= 0.0 || !inv_scale.is_finite() || inv_scale <= 0.0 {
+        return None;
+    }
+
+    Some((scale, max_abs))
+}
+
+/// Compute safe low-precision panel pivot perturbation thresholds `(tiny_piv, tiny_pert)` scaled
+/// to `max_abs_scaled = max_abs * factor_scale`.
+#[inline]
+fn pivot_perturbation_thresholds(max_abs_scaled: f64) -> (f32, f32) {
+    let norm = if max_abs_scaled.is_finite() && max_abs_scaled > 0.0 {
+        max_abs_scaled
+    } else {
+        1.0
+    };
+    let tiny_piv = (1.0e-10 * norm).clamp(1.0e-12, 1.0e-4) as f32;
+    let tiny_pert = (1.0e-7 * norm)
+        .clamp(1.0e-7, 1.0e-1)
+        .max(f64::from(tiny_piv)) as f32;
+
+    (tiny_piv, tiny_pert)
+}
+
+/// Widen row-major `FP32` LU factors to `FP64`, unscaling upper-triangular `U` by `1 / factor_scale`
+/// so `L * U ≈ P * A_hat` symmetrically while leaving unit lower-triangular `L` invariant.
+fn unscale_and_widen_lu32(
+    lu32: &[f32],
+    n: usize,
+    factor_scale: f64,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let inv_scale = 1.0 / factor_scale;
+
+    if !inv_scale.is_finite() || inv_scale <= 0.0 {
+        return None;
+    }
+
+    let mut lu64 = vec![0.0_f64; n * n];
+    let mut inv_diag = vec![0.0_f64; n];
+
+    for r in 0..n {
+        let row_off = r * n;
+        let src_row = &lu32[row_off..row_off + n];
+        let dst_row = &mut lu64[row_off..row_off + n];
+
+        for c in 0..r {
+            let v = f64::from(src_row[c]);
+
+            if !v.is_finite() {
+                return None;
+            }
+
+            dst_row[c] = v;
+        }
+
+        for c in r..n {
+            let v = if factor_scale == 1.0 {
+                f64::from(src_row[c])
+            } else {
+                f64::from(src_row[c]) * inv_scale
+            };
+
+            if !v.is_finite() {
+                return None;
+            }
+
+            dst_row[c] = v;
+        }
+
+        let d = dst_row[r];
+
+        if !d.is_finite() || d == 0.0 {
+            return None;
+        }
+
+        let inv = 1.0 / d;
+
+        if !inv.is_finite() {
+            return None;
+        }
+
+        inv_diag[r] = inv;
+    }
+
+    Some((lu64, inv_diag))
+}
+
+/// Overflow-safe Euclidean norm `||v||_2` using SIMD `dot_conj_contiguous` on normal scales.
+#[inline]
+fn vec_norm2_f64(v: &[f64]) -> f64 {
+    let mut max_abs = 0.0_f64;
+
+    for &x in v {
+        if !x.is_finite() {
+            return f64::INFINITY;
+        }
+
+        let ax = x.abs();
+
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+
+    if (1.0e-150..=1.0e150).contains(&max_abs) {
+        dot_conj_contiguous(v, v).sqrt()
+    } else {
+        let inv = 1.0 / max_abs;
+        let mut s = 0.0_f64;
+
+        for &x in v {
+            let t = x * inv;
+            s = t.mul_add(t, s);
+        }
+
+        max_abs * s.sqrt()
+    }
+}
+
+/// Overflow-safe residual 2-norm `||b_hat - ax_hat||_2`.
+#[inline]
+fn residual_norm_f64(b_hat: &[f64], ax_hat: &[f64]) -> f64 {
+    let mut max_abs = 0.0_f64;
+
+    for (&bi, &axi) in b_hat.iter().zip(ax_hat) {
+        let r = bi - axi;
+
+        if !r.is_finite() {
+            return f64::INFINITY;
+        }
+
+        let ar = r.abs();
+
+        if ar > max_abs {
+            max_abs = ar;
+        }
+    }
+
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+
+    let inv = 1.0 / max_abs;
+    let mut s = 0.0_f64;
+
+    for (&bi, &axi) in b_hat.iter().zip(ax_hat) {
+        let t = (bi - axi) * inv;
+        s = t.mul_add(t, s);
+    }
+
+    max_abs * s.sqrt()
+}
+
+/// AVX-512F / NEON SIMD accelerated row-major `FP64` GEMV `out = a_rm * x`.
 #[inline]
 fn gemv_row_major_f64(a_rm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
     let a_view = MatrixView::from_row_major(a_rm, n, n).expect("valid row-major n x n");
@@ -1749,8 +2121,9 @@ fn gemv_row_major_f64(a_rm: &[f64], n: usize, x: &[f64], out: &mut [f64]) {
     );
 }
 
-/// Blocked `AVX-512F` `FP64` triangular preconditioner apply `out = U^{-1} L^{-1} P rhs` on
-/// row-major widened `lu64`, routing 95%+ of FLOPs through `gemmstone_kernels::panel::gemv`.
+/// Blocked BLAS-2 `FP64` triangular preconditioner apply `out = U^{-1} L^{-1} P rhs` on row-major
+/// widened `lu64`, routing off-diagonal blocks through `gemmstone_kernels::panel::gemv` and
+/// diagonal blocks through contiguous SIMD `dot_conj_contiguous`.
 fn apply_precond_blocked_f64(
     lu64: &[f64],
     piv: &[usize],
@@ -1760,14 +2133,17 @@ fn apply_precond_blocked_f64(
     out: &mut [f64],
 ) -> bool {
     const BLK: usize = 64;
+
     for (dst, &p) in out.iter_mut().zip(piv) {
         *dst = rhs[p];
     }
+
     let lu_view = MatrixView::from_row_major(lu64, n, n).expect("valid lu64 view");
 
     // 1. Unit lower-triangular forward solve `L y = P rhs`.
     for b0 in (0..n).step_by(BLK) {
         let b1 = (b0 + BLK).min(n);
+
         if b0 > 0 {
             let l_panel = lu_view.slice(b0..b1, 0..b0).expect("L off-diag panel");
             let (head, tail) = out.split_at_mut(b0);
@@ -1780,20 +2156,21 @@ fn apply_precond_blocked_f64(
                 -1.0,
             );
         }
+
         for r in b0..b1 {
-            let mut s = out[r];
-            let row = &lu64[r * n + b0..r * n + r];
-            for (off, &lc) in row.iter().enumerate() {
-                s -= lc * out[b0 + off];
+            if r > b0 {
+                let row = &lu64[r * n + b0..r * n + r];
+                out[r] -= dot_conj_contiguous(row, &out[b0..r]);
             }
-            out[r] = s;
         }
     }
 
     // 2. Non-unit upper-triangular backward solve `U x = y`.
     let mut b1 = n;
+
     while b1 > 0 {
         let b0 = b1.saturating_sub(BLK);
+
         if b1 < n {
             let u_panel = lu_view.slice(b0..b1, b1..n).expect("U off-diag panel");
             let (head, tail) = out.split_at_mut(b1);
@@ -1806,18 +2183,138 @@ fn apply_precond_blocked_f64(
                 -1.0,
             );
         }
+
         for k in (b0..b1).rev() {
             let mut s = out[k];
-            let row = &lu64[k * n + (k + 1)..k * n + b1];
-            for (off, &uc) in row.iter().enumerate() {
-                s -= uc * out[k + 1 + off];
+
+            if k + 1 < b1 {
+                let row = &lu64[k * n + (k + 1)..k * n + b1];
+                s -= dot_conj_contiguous(row, &out[k + 1..b1]);
             }
+
             out[k] = s * inv_diag[k];
         }
+
         b1 = b0;
     }
 
     out.iter().all(|v| v.is_finite())
+}
+
+/// Two-pass Daniel–Gragg–Kaufman–Stewart (DGKS) orthogonalization of `w` (`len == n`) against
+/// the `count = j + 1` contiguous column-major orthonormal vectors stored in `v_prev`, using
+/// BLAS-2 `gemmstone_kernels::panel::gemv` with zero heap allocations.
+///
+/// Writes projections into `h[i * m_sub + j]` for `i in 0..count` and `h_next` into
+/// `h[count * m_sub + j]`, normalizing `w` in place into `v_{j + 1}` when `h_next > 0`.
+#[allow(clippy::too_many_arguments)]
+fn dgks_orthogonalize_column(
+    v_prev: &[f64],
+    n: usize,
+    j: usize,
+    m_sub: usize,
+    w: &mut [f64],
+    h: &mut [f64],
+    dgks_corr: &mut [f64],
+) -> Option<f64> {
+    let count = j + 1;
+    let w_norm0 = vec_norm2_f64(w);
+
+    if !w_norm0.is_finite() {
+        return None;
+    }
+
+    let v_cols = MatrixView::from_col_major(v_prev, n, count).expect("valid Arnoldi V basis");
+    let corr = &mut dgks_corr[..count];
+
+    // Pass 1: Classical Gram–Schmidt via BLAS-2 GEMV (`c = V^T w`, `w -= V c`).
+    let _ = panel_gemv(
+        v_cols,
+        ConjTrans::Trans,
+        VectorView::from_slice(w),
+        VectorViewMut::from_slice(corr),
+        Accum::Replace,
+        1.0,
+    );
+
+    if corr.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    let _ = panel_gemv(
+        v_cols,
+        ConjTrans::NoTrans,
+        VectorView::from_slice(corr),
+        VectorViewMut::from_slice(w),
+        Accum::Add,
+        -1.0,
+    );
+
+    for (i, &ci) in corr.iter().enumerate() {
+        h[i * m_sub + j] = ci;
+    }
+
+    let mut h_next = vec_norm2_f64(w);
+
+    if !h_next.is_finite() {
+        return None;
+    }
+
+    // Pass 2 (DGKS reorthogonalization): whenever cancellation exceeds `1 / sqrt(2)`,
+    // re-project `w` against `V` to restore machine-precision Krylov orthogonality.
+    if w_norm0 > 0.0 && h_next < DGKS_ETA * w_norm0 {
+        let _ = panel_gemv(
+            v_cols,
+            ConjTrans::Trans,
+            VectorView::from_slice(w),
+            VectorViewMut::from_slice(corr),
+            Accum::Replace,
+            1.0,
+        );
+
+        if corr.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+
+        let _ = panel_gemv(
+            v_cols,
+            ConjTrans::NoTrans,
+            VectorView::from_slice(corr),
+            VectorViewMut::from_slice(w),
+            Accum::Add,
+            -1.0,
+        );
+
+        for (i, &ci) in corr.iter().enumerate() {
+            h[i * m_sub + j] += ci;
+        }
+
+        h_next = vec_norm2_f64(w);
+
+        if !h_next.is_finite() {
+            return None;
+        }
+    }
+
+    h[count * m_sub + j] = h_next;
+
+    if h_next > 0.0 {
+        let inv = 1.0 / h_next;
+
+        if inv.is_finite() && inv > 0.0 {
+            for wi in w.iter_mut() {
+                *wi *= inv;
+            }
+        } else {
+            for wi in w.iter_mut() {
+                *wi /= h_next;
+            }
+        }
+    } else {
+        w.fill(0.0);
+    }
+
+    Some(h_next)
 }
 
 /// Fast `AVX-512F` componentwise backward error using the exact power-of-two Ruiz scaling
@@ -1839,33 +2336,41 @@ fn fast_scaled_berr_f64(
     abs_ax_hat: &mut [f64],
 ) -> f64 {
     let n = b_hat.len();
+
     for i in 0..n {
         let xh = x_hat[i];
         let xo = xh / col_scales[i];
+
         if !xh.is_finite() || !xo.is_finite() || !b_orig[i].is_finite() {
             return f64::INFINITY;
         }
+
         x_out[i] = xo;
         abs_x_hat[i] = xh.abs();
     }
+
     gemv_row_major_f64(a_hat_rm, n, x_hat, ax_hat);
     gemv_row_major_f64(abs_a_hat_rm, n, abs_x_hat, abs_ax_hat);
 
     let mut worst = 0.0_f64;
     let mut needs_exact = false;
+
     for r in 0..n {
         let den = abs_ax_hat[r] + abs_b_hat[r];
         let num = (b_hat[r] - ax_hat[r]).abs();
+
         if !den.is_finite() || !num.is_finite() || den > 1e250 || (den > 0.0 && den < 1e-250) {
             needs_exact = true;
             break;
         }
+
         if den > 0.0 {
             worst = worst.max(num / den);
         } else if num > 0.0 {
             return f64::INFINITY;
         }
     }
+
     if needs_exact {
         return componentwise_backward_error(
             a_orig,
@@ -1874,6 +2379,7 @@ fn fast_scaled_berr_f64(
         )
         .unwrap_or(f64::INFINITY);
     }
+
     worst
 }
 
@@ -1888,22 +2394,29 @@ fn fast_componentwise_berr_f64(
     abs_ax_buf: &mut [f64],
 ) -> f64 {
     let n = b.len();
+
     for i in 0..n {
         if !x[i].is_finite() || !b[i].is_finite() {
             return f64::INFINITY;
         }
     }
+
     ax_buf.fill(0.0);
+
     for (dst, &bi) in abs_ax_buf.iter_mut().zip(b) {
         *dst = bi.abs();
     }
+
     if let Some(data) = a.as_col_major_slice() {
         for (c, &xc) in x.iter().enumerate().take(n) {
             let axc = xc.abs();
+
             if axc == 0.0 {
                 continue;
             }
+
             let col = &data[c * n..(c + 1) * n];
+
             for r in 0..n {
                 let arc = col[r];
                 ax_buf[r] = arc.mul_add(xc, ax_buf[r]);
@@ -1915,20 +2428,24 @@ fn fast_componentwise_berr_f64(
             let row = &data[r * n..(r + 1) * n];
             let mut ax = 0.0_f64;
             let mut abs_ax = b[r].abs();
+
             for c in 0..n {
                 let arc = row[c];
                 ax = arc.mul_add(x[c], ax);
                 abs_ax = arc.abs().mul_add(x[c].abs(), abs_ax);
             }
+
             ax_buf[r] = ax;
             abs_ax_buf[r] = abs_ax;
         }
     } else {
         for (c, &xc) in x.iter().enumerate().take(n) {
             let axc = xc.abs();
+
             if axc == 0.0 {
                 continue;
             }
+
             for r in 0..n {
                 let arc = a[(r, c)];
                 ax_buf[r] = arc.mul_add(xc, ax_buf[r]);
@@ -1939,19 +2456,23 @@ fn fast_componentwise_berr_f64(
 
     let mut worst = 0.0_f64;
     let mut needs_exact = false;
+
     for r in 0..n {
         let den = abs_ax_buf[r];
         let num = (b[r] - ax_buf[r]).abs();
+
         if !den.is_finite() || !num.is_finite() || den > 1e250 || (den > 0.0 && den < 1e-250) {
             needs_exact = true;
             break;
         }
+
         if den > 0.0 {
             worst = worst.max(num / den);
         } else if num > 0.0 {
             return f64::INFINITY;
         }
     }
+
     if needs_exact {
         return componentwise_backward_error(
             a,
@@ -1960,7 +2481,420 @@ fn fast_componentwise_berr_f64(
         )
         .unwrap_or(f64::INFINITY);
     }
+
     worst
+}
+
+/// Equilibrated `FP64` iterative refinement + preallocated `V`/`Z` two-pass DGKS right-preconditioned
+/// GMRES-IR with `x_hat = 0` overshoot reset, certifying `backward_error <= target_tol`.
+#[allow(clippy::too_many_arguments)]
+fn refine_equilibrated_gmres_ir(
+    a: MatrixView<'_, f64>,
+    b: &[f64],
+    a_hat_rm: &[f64],
+    col_scales: &[f64],
+    b_hat: &[f64],
+    lu64: &[f64],
+    piv: &[usize],
+    inv_diag: &[f64],
+    options: HipWmmaGmresIrOptions,
+    target_tol: f64,
+    used_wmma: bool,
+) -> Option<(Vec<f64>, HipWmmaGmresIrReport)> {
+    let n = b_hat.len();
+    let abs_a_hat_rm: Vec<f64> = a_hat_rm.iter().map(|v| v.abs()).collect();
+    let abs_b_hat: Vec<f64> = b_hat.iter().map(|v| v.abs()).collect();
+    let mut ax_buf = vec![0.0_f64; n];
+    let mut abs_x_buf = vec![0.0_f64; n];
+    let mut abs_ax_buf = vec![0.0_f64; n];
+
+    // Tighten internal stop slightly (0.5 * target_tol) so exact Shewchuk verification is
+    // strictly guaranteed `<= target_tol` even after FP64 residual rounding.
+    let internal_tol = 0.5 * target_tol;
+    let b_hat_norm = vec_norm2_f64(b_hat);
+
+    if !b_hat_norm.is_finite() {
+        return None;
+    }
+
+    let mut x_hat = vec![0.0_f64; n];
+    let mut x_unscaled = vec![0.0_f64; n];
+    let mut reset_to_zero = false;
+    let mut berr: f64;
+    let mut r_best_norm: f64;
+
+    if apply_precond_blocked_f64(lu64, piv, inv_diag, n, b_hat, &mut x_hat) {
+        berr = fast_scaled_berr_f64(
+            a,
+            b,
+            col_scales,
+            a_hat_rm,
+            &abs_a_hat_rm,
+            b_hat,
+            &abs_b_hat,
+            &x_hat,
+            &mut x_unscaled,
+            &mut ax_buf,
+            &mut abs_x_buf,
+            &mut abs_ax_buf,
+        );
+        r_best_norm = residual_norm_f64(b_hat, &ax_buf);
+
+        // First-step overshoot guard: if initial low-precision solve blows up or exceeds
+        // `2 * ||b_hat||_2` (worse than `x_hat = 0`), reset `x_hat = 0` before GMRES-IR.
+        if !berr.is_finite()
+            || !r_best_norm.is_finite()
+            || berr > 1.0
+            || r_best_norm > 2.0 * b_hat_norm
+        {
+            x_hat.fill(0.0);
+            ax_buf.fill(0.0);
+            r_best_norm = b_hat_norm;
+            berr = if b_hat_norm > 0.0 { 1.0 } else { 0.0 };
+            reset_to_zero = true;
+        }
+    } else {
+        x_hat.fill(0.0);
+        ax_buf.fill(0.0);
+        r_best_norm = b_hat_norm;
+        berr = if b_hat_norm > 0.0 { 1.0 } else { 0.0 };
+        reset_to_zero = true;
+    }
+
+    if berr <= internal_tol {
+        if reset_to_zero {
+            x_unscaled.fill(0.0);
+        }
+
+        return Some((
+            x_unscaled,
+            HipWmmaGmresIrReport {
+                mode: HipWmmaGmresMode::WmmaIterativeRefinement,
+                wmma_precision: options.wmma_precision,
+                used_hip_wmma: used_wmma,
+                ir_iterations: 0,
+                gmres_iterations: 0,
+                backward_error: berr,
+                converged: true,
+            },
+        ));
+    }
+
+    // 3a. Classical FP64 iterative refinement (reuses `ax_buf` computed by `fast_scaled_berr_f64`).
+    let mut r_hat = vec![0.0_f64; n];
+    let mut dx_hat = vec![0.0_f64; n];
+    let mut x_cand = vec![0.0_f64; n];
+    let mut cand_ax_buf = vec![0.0_f64; n];
+    let mut ir_iters = 0usize;
+
+    if !reset_to_zero {
+        for step in 0..options.max_ir_steps {
+            for i in 0..n {
+                r_hat[i] = b_hat[i] - ax_buf[i];
+            }
+
+            if !apply_precond_blocked_f64(lu64, piv, inv_diag, n, &r_hat, &mut dx_hat) {
+                break;
+            }
+
+            for i in 0..n {
+                x_cand[i] = x_hat[i] + dx_hat[i];
+            }
+
+            let cand_berr = fast_scaled_berr_f64(
+                a,
+                b,
+                col_scales,
+                a_hat_rm,
+                &abs_a_hat_rm,
+                b_hat,
+                &abs_b_hat,
+                &x_cand,
+                &mut x_unscaled,
+                &mut cand_ax_buf,
+                &mut abs_x_buf,
+                &mut abs_ax_buf,
+            );
+            let cand_r_norm = residual_norm_f64(b_hat, &cand_ax_buf);
+            ir_iters = step + 1;
+
+            // Overshoot guard: reject non-finite candidates or residual blowup `> 2 * ||r_best||`.
+            if !cand_berr.is_finite() || !cand_r_norm.is_finite() || cand_r_norm > 2.0 * r_best_norm
+            {
+                break;
+            }
+
+            if cand_berr < berr {
+                x_hat.copy_from_slice(&x_cand);
+                ax_buf.copy_from_slice(&cand_ax_buf);
+                berr = cand_berr;
+                r_best_norm = cand_r_norm;
+
+                if berr <= internal_tol {
+                    return Some((
+                        x_unscaled,
+                        HipWmmaGmresIrReport {
+                            mode: HipWmmaGmresMode::WmmaIterativeRefinement,
+                            wmma_precision: options.wmma_precision,
+                            used_hip_wmma: used_wmma,
+                            ir_iterations: ir_iters,
+                            gmres_iterations: 0,
+                            backward_error: berr,
+                            converged: true,
+                        },
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 3b. Escalate to Carson–Higham right-preconditioned GMRES-IR (`A_hat * M^{-1} y = r_hat`)
+    //     with contiguous preallocated `V`/`Z`, BLAS-2 `gemv`, and two-pass DGKS orthogonalization.
+    let m_sub = options.gmres_subspace.clamp(1, n);
+    let mut v_buf = vec![0.0_f64; n * (m_sub + 1)];
+    let mut z_buf = vec![0.0_f64; n * m_sub];
+    let mut h = vec![0.0_f64; (m_sub + 1) * m_sub];
+    let mut cs = vec![0.0_f64; m_sub];
+    let mut sn = vec![0.0_f64; m_sub];
+    let mut g = vec![0.0_f64; m_sub + 1];
+    let mut y = vec![0.0_f64; m_sub];
+    let mut dgks_corr = vec![0.0_f64; m_sub + 1];
+    let mut total_gmres = 0usize;
+    let mut stagnant_restarts = 0usize;
+    let mut tried_zero_reset = reset_to_zero;
+
+    for _restart in 0..options.max_gmres_restarts {
+        for i in 0..n {
+            r_hat[i] = b_hat[i] - ax_buf[i];
+        }
+
+        let beta = vec_norm2_f64(&r_hat);
+
+        if beta == 0.0 || !beta.is_finite() {
+            break;
+        }
+
+        // Write `v_0 = r_hat / beta` into column 0 of preallocated `v_buf`.
+        let inv_beta = 1.0 / beta;
+
+        if inv_beta.is_finite() && inv_beta > 0.0 {
+            for (dst, &rv) in v_buf[..n].iter_mut().zip(&r_hat) {
+                *dst = rv * inv_beta;
+            }
+        } else {
+            for (dst, &rv) in v_buf[..n].iter_mut().zip(&r_hat) {
+                *dst = rv / beta;
+            }
+        }
+
+        h.fill(0.0);
+        cs.fill(0.0);
+        sn.fill(0.0);
+        g.fill(0.0);
+        g[0] = beta;
+
+        let mut k_done = 0usize;
+        let mut arnoldi_failed = false;
+
+        for j in 0..m_sub {
+            let (v_prev, v_rest) = v_buf.split_at_mut((j + 1) * n);
+            let vj = &v_prev[j * n..(j + 1) * n];
+            let zj = &mut z_buf[j * n..(j + 1) * n];
+            let w = &mut v_rest[..n];
+
+            if !apply_precond_blocked_f64(lu64, piv, inv_diag, n, vj, zj) {
+                arnoldi_failed = true;
+                break;
+            }
+
+            gemv_row_major_f64(a_hat_rm, n, zj, w);
+
+            let Some(h_next) =
+                dgks_orthogonalize_column(v_prev, n, j, m_sub, w, &mut h, &mut dgks_corr)
+            else {
+                arnoldi_failed = true;
+                break;
+            };
+
+            for i in 0..j {
+                let t1 = cs[i] * h[i * m_sub + j] + sn[i] * h[(i + 1) * m_sub + j];
+                let t2 = -sn[i] * h[i * m_sub + j] + cs[i] * h[(i + 1) * m_sub + j];
+                h[i * m_sub + j] = t1;
+                h[(i + 1) * m_sub + j] = t2;
+            }
+
+            let a_g = h[j * m_sub + j];
+            let b_g = h[(j + 1) * m_sub + j];
+            let r_g = a_g.hypot(b_g);
+
+            if r_g > 0.0 {
+                cs[j] = a_g / r_g;
+                sn[j] = b_g / r_g;
+                h[j * m_sub + j] = r_g;
+                h[(j + 1) * m_sub + j] = 0.0;
+                let g1 = cs[j] * g[j] + sn[j] * g[j + 1];
+                let g2 = -sn[j] * g[j] + cs[j] * g[j + 1];
+                g[j] = g1;
+                g[j + 1] = g2;
+            }
+
+            k_done = j + 1;
+            total_gmres += 1;
+
+            if g[j + 1].abs() <= 1e-14 * beta || h_next == 0.0 {
+                break;
+            }
+        }
+
+        if arnoldi_failed || k_done == 0 {
+            break;
+        }
+
+        let mut solve_ok = true;
+
+        for i in (0..k_done).rev() {
+            let mut s = g[i];
+
+            for col in (i + 1)..k_done {
+                s -= h[i * m_sub + col] * y[col];
+            }
+
+            let d = h[i * m_sub + i];
+
+            if !d.is_finite() || d == 0.0 {
+                solve_ok = false;
+                break;
+            }
+
+            let yi = s / d;
+
+            if !yi.is_finite() {
+                solve_ok = false;
+                break;
+            }
+
+            y[i] = yi;
+        }
+
+        if !solve_ok {
+            break;
+        }
+
+        x_cand.copy_from_slice(&x_hat);
+        let z_cols = MatrixView::from_col_major(&z_buf[..k_done * n], n, k_done)
+            .expect("valid Arnoldi Z basis");
+        let _ = panel_gemv(
+            z_cols,
+            ConjTrans::NoTrans,
+            VectorView::from_slice(&y[..k_done]),
+            VectorViewMut::from_slice(&mut x_cand),
+            Accum::Add,
+            1.0,
+        );
+
+        let cand_berr = fast_scaled_berr_f64(
+            a,
+            b,
+            col_scales,
+            a_hat_rm,
+            &abs_a_hat_rm,
+            b_hat,
+            &abs_b_hat,
+            &x_cand,
+            &mut x_unscaled,
+            &mut cand_ax_buf,
+            &mut abs_x_buf,
+            &mut abs_ax_buf,
+        );
+        let cand_r_norm = residual_norm_f64(b_hat, &cand_ax_buf);
+
+        // Overshoot guard: reject `x_cand` if non-finite or `||r_cand|| > 2.0 * ||r_best||`.
+        if !cand_berr.is_finite() || !cand_r_norm.is_finite() || cand_r_norm > 2.0 * r_best_norm {
+            if !tried_zero_reset && berr > 1.0 {
+                x_hat.fill(0.0);
+                ax_buf.fill(0.0);
+                r_best_norm = b_hat_norm;
+                berr = if b_hat_norm > 0.0 { 1.0 } else { 0.0 };
+                tried_zero_reset = true;
+                continue;
+            }
+
+            break;
+        }
+
+        if cand_berr < berr || (cand_berr == berr && cand_r_norm < 0.5 * r_best_norm) {
+            let prev_berr = berr;
+            let prev_r = r_best_norm;
+            x_hat.copy_from_slice(&x_cand);
+            ax_buf.copy_from_slice(&cand_ax_buf);
+            berr = cand_berr;
+            r_best_norm = cand_r_norm;
+
+            if berr <= internal_tol {
+                return Some((
+                    x_unscaled,
+                    HipWmmaGmresIrReport {
+                        mode: HipWmmaGmresMode::WmmaGmresIr,
+                        wmma_precision: options.wmma_precision,
+                        used_hip_wmma: used_wmma,
+                        ir_iterations: ir_iters,
+                        gmres_iterations: total_gmres,
+                        backward_error: berr,
+                        converged: true,
+                    },
+                ));
+            }
+
+            if berr > 0.9 * prev_berr && r_best_norm > 0.9 * prev_r {
+                stagnant_restarts += 1;
+
+                if stagnant_restarts >= 2 {
+                    break;
+                }
+            } else {
+                stagnant_restarts = 0;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if berr <= target_tol {
+        for i in 0..n {
+            x_unscaled[i] = x_hat[i] / col_scales[i];
+        }
+
+        return Some((
+            x_unscaled,
+            HipWmmaGmresIrReport {
+                mode: if total_gmres > 0 {
+                    HipWmmaGmresMode::WmmaGmresIr
+                } else {
+                    HipWmmaGmresMode::WmmaIterativeRefinement
+                },
+                wmma_precision: options.wmma_precision,
+                used_hip_wmma: used_wmma,
+                ir_iterations: ir_iters,
+                gmres_iterations: total_gmres,
+                backward_error: berr,
+                converged: true,
+            },
+        ));
+    }
+
+    // Did not reach O(n * eps_64) in low-precision WMMA GMRES-IR -> escalate to FP64 direct LU.
+    None
+}
+
+/// Output of a GPU-resident blocked `FP32`/`FP16`/`BF16` WMMA LU factorization, widened and
+/// unscaled back to `FP64` for equilibrated iterative refinement / GMRES-IR.
+struct FactoredWmmaLu {
+    lu64: Vec<f64>,
+    piv: Vec<usize>,
+    inv_diag: Vec<f64>,
+    used_wmma: bool,
 }
 
 impl HipWmmaGmresIr {
@@ -1975,15 +2909,18 @@ impl HipWmmaGmresIr {
         options: HipWmmaGmresIrOptions,
     ) -> Result<(Vec<f64>, HipWmmaGmresIrReport), SolveError> {
         let n = a.nrows();
+
         if a.ncols() != n {
             return Err(SolveError::NonSquare);
         }
+
         if b.len() != n {
             return Err(SolveError::DimensionMismatch {
                 expected: (n, 1),
                 actual: (b.len(), 1),
             });
         }
+
         if n == 0 {
             return Ok((
                 Vec::new(),
@@ -1998,6 +2935,7 @@ impl HipWmmaGmresIr {
                 },
             ));
         }
+
         let target_tol = options
             .backward_tol
             .unwrap_or(64.0 * (n as f64) * f64::EPSILON);
@@ -2030,6 +2968,7 @@ impl HipWmmaGmresIr {
         let mut ax_tmp = vec![0.0_f64; n];
         let mut abs_tmp = vec![0.0_f64; n];
         let berr = fast_componentwise_berr_f64(a, b, &x, &mut ax_tmp, &mut abs_tmp);
+
         Ok((
             x,
             HipWmmaGmresIrReport {
@@ -2044,35 +2983,32 @@ impl HipWmmaGmresIr {
         ))
     }
 
-    fn try_wmma_gmres_ir(
+    #[allow(clippy::too_many_arguments)]
+    fn factor_gpu_f32_wmma(
         ctx: &'static HipContext,
         pipes: &'static WmmaPipelines,
-        a: MatrixView<'_, f64>,
-        b: &[f64],
-        options: HipWmmaGmresIrOptions,
-        target_tol: f64,
-    ) -> Result<Option<(Vec<f64>, HipWmmaGmresIrReport)>, HipError> {
-        let n = a.nrows();
-        // 1. Fast cache-friendly power-of-two FP64 Ruiz equilibration: A_hat = D_r^{-1} A D_c^{-1}.
-        let Some((a_hat_rm, row_scales, col_scales)) =
-            ruiz_equilibrate_row_major_f64(a, options.ruiz_sweeps)
-        else {
-            return Ok(None);
+        a_hat_rm: &[f64],
+        n: usize,
+        nb: usize,
+        precision: HipWmmaPrecision,
+        factor_scale: f64,
+        max_abs_scaled: f64,
+    ) -> Result<Option<FactoredWmmaLu>, HipError> {
+        let pack_panel_pipe = match precision {
+            HipWmmaPrecision::Fp16 => &pipes.pack_panel_f16,
+            HipWmmaPrecision::Bf16 => &pipes.pack_panel_bf16,
         };
-        let mut b_hat = b.to_vec();
-        for (i, bi) in b_hat.iter_mut().enumerate() {
-            *bi /= row_scales[i];
-        }
-
-        let nb = options.block_size.max(16).next_multiple_of(16).min(128);
-        let pipe = match options.wmma_precision {
-            HipWmmaPrecision::Fp16 => &pipes.gemm_f16,
-            HipWmmaPrecision::Bf16 => &pipes.gemm_bf16,
+        let gemm_u16_pipe = match precision {
+            HipWmmaPrecision::Fp16 => &pipes.gemm_f16_u16,
+            HipWmmaPrecision::Bf16 => &pipes.gemm_bf16_u16,
         };
 
         let mat_bytes = n * n * 4;
         let piv_bytes = n * 4;
         let swaps_bytes = nb * 4;
+        let l21_u16_bytes = n * nb.next_multiple_of(8) * 2;
+        let u12_u16_bytes = nb * n.next_multiple_of(8) * 2;
+
         let mut pin_a = lease_arena_pinned_bytes(ctx, mat_bytes)?;
         let mut pin_piv = lease_arena_pinned_bytes(ctx, piv_bytes)?;
         let mut pin_ok = lease_arena_pinned_bytes(ctx, 4)?;
@@ -2080,16 +3016,39 @@ impl HipWmmaGmresIr {
         let dev_piv = lease_arena_device_bytes(ctx, piv_bytes)?;
         let dev_swaps = lease_arena_device_bytes(ctx, swaps_bytes)?;
         let dev_ok = lease_arena_device_bytes(ctx, 4)?;
+        let dev_l21_u16 = lease_arena_device_bytes(ctx, l21_u16_bytes)?;
+        let dev_u12_u16 = lease_arena_device_bytes(ctx, u12_u16_bytes)?;
         let mut pf = PooledFlight::checkout(ctx)?;
 
         {
             let a_rm = pin_a.as_mut_slice::<f32>(n * n);
-            for (dst, &src) in a_rm.iter_mut().zip(&a_hat_rm) {
-                *dst = src as f32;
+
+            if factor_scale == 1.0 {
+                for (dst, &src) in a_rm.iter_mut().zip(a_hat_rm) {
+                    let v = src as f32;
+
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+
+                    *dst = v;
+                }
+            } else {
+                for (dst, &src) in a_rm.iter_mut().zip(a_hat_rm) {
+                    let v = (src * factor_scale) as f32;
+
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+
+                    *dst = v;
+                }
             }
         }
 
-        // 2. Single-flight 100% GPU-resident blocked LU: ZERO intermediate PCIe transfers or syncs!
+        let (tiny_piv, tiny_pert) = pivot_perturbation_thresholds(max_abs_scaled);
+
+        // Single-flight 100% GPU-resident blocked LU: ZERO intermediate PCIe transfers or syncs!
         let fl = pf.flight();
         let n_u32 = n as u32;
         let mut init_args = HipKernelArgs::with_capacity(3);
@@ -2113,6 +3072,7 @@ impl HipWmmaGmresIr {
             )?;
 
             let mut k0 = 0usize;
+
             while k0 < n {
                 let kb = nb.min(n - k0);
                 let k1 = k0 + kb;
@@ -2123,6 +3083,10 @@ impl HipWmmaGmresIr {
                     k0: k0 as u32,
                     kb: kb as u32,
                     rows: rows as u32,
+                    tiny_piv,
+                    tiny_pert,
+                    allow_pivot_perturbation: 1,
+                    _pad: 0,
                 };
 
                 let mut fac_args = HipKernelArgs::with_capacity(5);
@@ -2156,44 +3120,104 @@ impl HipWmmaGmresIr {
 
                 if k1 < n {
                     let rem = n - k1;
-                    let mut trsm_args = HipKernelArgs::with_capacity(3);
-                    trsm_args
-                        .push_buffer(&dev_a)
-                        .push_buffer(&dev_ok)
-                        .push_pod(&panel_param);
-                    let blk_trsm = pipes.lu_trsm_u12.recommended_1d_block_size(rem);
-                    fl.launch(
-                        &pipes.lu_trsm_u12,
-                        Dim3::grid_1d_for(rem as u32, blk_trsm),
-                        Dim3::new_1d(blk_trsm),
-                        0,
-                        &trsm_args,
-                    )?;
+
+                    if kb > 1 {
+                        let lds_trsm = ((kb * (kb - 1)) / 2 * 4) as u32;
+                        let mut trsm_args = HipKernelArgs::with_capacity(3);
+                        trsm_args
+                            .push_buffer(&dev_a)
+                            .push_buffer(&dev_ok)
+                            .push_pod(&panel_param);
+                        let blk_trsm = pipes.lu_trsm_u12.recommended_1d_block_size(rem);
+                        fl.launch(
+                            &pipes.lu_trsm_u12,
+                            Dim3::grid_1d_for(rem as u32, blk_trsm),
+                            Dim3::new_1d(blk_trsm),
+                            lds_trsm,
+                            &trsm_args,
+                        )?;
+                    }
 
                     let off_l21 = (k1 * n + k0) * 4;
                     let off_u12 = (k0 * n + k1) * 4;
                     let off_a22 = (k1 * n + k1) * 4;
+                    let l21_ld = kb.next_multiple_of(8);
+                    let u12_ld = rem.next_multiple_of(8);
+
+                    // Pre-pack skinny `L21` (rem x kb) and `U12` (kb x rem) ONCE into 16-byte
+                    // aligned `u16` panels so `gemm_{f16,bf16}_u16` skips per-tile f32->u16 ALU.
+                    let l21_pack = PackPanelParams {
+                        rows: rem as u32,
+                        cols: kb as u32,
+                        src_ld: n_u32,
+                        dst_ld: l21_ld as u32,
+                    };
+                    let l21_total = rem * l21_ld;
+                    let blk_l21 = pack_panel_pipe.recommended_1d_block_size(l21_total);
+                    let mut pack_l21_args = HipKernelArgs::with_capacity(4);
+                    pack_l21_args
+                        .push_buffer_offset(&dev_a, off_l21)?
+                        .push_buffer(&dev_l21_u16)
+                        .push_buffer(&dev_ok)
+                        .push_pod(&l21_pack);
+                    fl.launch(
+                        pack_panel_pipe,
+                        Dim3::grid_1d_for(l21_total as u32, blk_l21),
+                        Dim3::new_1d(blk_l21),
+                        0,
+                        &pack_l21_args,
+                    )?;
+
+                    let u12_pack = PackPanelParams {
+                        rows: kb as u32,
+                        cols: rem as u32,
+                        src_ld: n_u32,
+                        dst_ld: u12_ld as u32,
+                    };
+                    let u12_total = kb * u12_ld;
+                    let blk_u12 = pack_panel_pipe.recommended_1d_block_size(u12_total);
+                    let mut pack_u12_args = HipKernelArgs::with_capacity(4);
+                    pack_u12_args
+                        .push_buffer_offset(&dev_a, off_u12)?
+                        .push_buffer(&dev_u12_u16)
+                        .push_buffer(&dev_ok)
+                        .push_pod(&u12_pack);
+                    fl.launch(
+                        pack_panel_pipe,
+                        Dim3::grid_1d_for(u12_total as u32, blk_u12),
+                        Dim3::new_1d(blk_u12),
+                        0,
+                        &pack_u12_args,
+                    )?;
+
                     let wmma_params = WmmaGemmParams {
                         m: rem as u32,
                         n: rem as u32,
                         k: kb as u32,
-                        lda: n_u32,
-                        ldb: n_u32,
+                        lda: l21_ld as u32,
+                        ldb: u12_ld as u32,
                         ldc: n_u32,
                         alpha: -1.0,
                         beta: 1.0,
                     };
                     let mut wmma_args = HipKernelArgs::with_capacity(4);
                     wmma_args
-                        .push_buffer_offset(&dev_a, off_l21)?
-                        .push_buffer_offset(&dev_a, off_u12)?
+                        .push_buffer(&dev_l21_u16)
+                        .push_buffer(&dev_u12_u16)
                         .push_buffer_offset(&dev_a, off_a22)?
                         .push_pod(&wmma_params);
                     let gx = (rem as u32).div_ceil(128);
                     let gy = (rem as u32).div_ceil(128);
-                    fl.launch(pipe, Dim3::new_2d(gx, gy), Dim3::new_1d(256), 0, &wmma_args)?;
+                    fl.launch(
+                        gemm_u16_pipe,
+                        Dim3::new_2d(gx, gy),
+                        Dim3::new_1d(256),
+                        0,
+                        &wmma_args,
+                    )?;
                     used_wmma = true;
                 }
+
                 k0 = k1;
             }
 
@@ -2201,279 +3225,602 @@ impl HipWmmaGmresIr {
             fl.download_async(&dev_piv, &mut pin_piv, piv_bytes)?;
             fl.download_async(&dev_ok, &mut pin_ok, 4)?;
         }
+
         fl.synchronize()?;
         pf.mark_clean();
 
         if pin_ok.as_slice::<u32>(1)[0] == 0 {
             return Ok(None);
         }
+
         let piv: Vec<usize> = pin_piv
             .as_slice::<u32>(n)
             .iter()
             .map(|&p| p as usize)
             .collect();
         let lu32 = pin_a.as_slice::<f32>(n * n);
-        let lu64: Vec<f64> = lu32.iter().map(|&v| f64::from(v)).collect();
-        let mut inv_diag = vec![0.0_f64; n];
-        for k in 0..n {
-            let d = lu64[k * n + k];
-            if !d.is_finite() || d == 0.0 {
-                return Ok(None);
-            }
-            let inv = 1.0 / d;
-            if !inv.is_finite() {
-                return Ok(None);
-            }
-            inv_diag[k] = inv;
-        }
-
-        let abs_a_hat_rm: Vec<f64> = a_hat_rm.iter().map(|v| v.abs()).collect();
-        let abs_b_hat: Vec<f64> = b_hat.iter().map(|v| v.abs()).collect();
-        let mut ax_buf = vec![0.0_f64; n];
-        let mut abs_x_buf = vec![0.0_f64; n];
-        let mut abs_ax_buf = vec![0.0_f64; n];
-
-        // Tighten internal stop slightly (0.5 * target_tol) so exact Shewchuk verification is
-        // strictly guaranteed `<= target_tol` even after FP64 residual rounding.
-        let internal_tol = 0.5 * target_tol;
-
-        let mut x_hat = vec![0.0_f64; n];
-        if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &b_hat, &mut x_hat) {
+        let Some((lu64, inv_diag)) = unscale_and_widen_lu32(lu32, n, factor_scale) else {
             return Ok(None);
+        };
+
+        Ok(Some(FactoredWmmaLu {
+            lu64,
+            piv,
+            inv_diag,
+            used_wmma,
+        }))
+    }
+
+    fn try_wmma_gmres_ir(
+        ctx: &'static HipContext,
+        pipes: &'static WmmaPipelines,
+        a: MatrixView<'_, f64>,
+        b: &[f64],
+        options: HipWmmaGmresIrOptions,
+        target_tol: f64,
+    ) -> Result<Option<(Vec<f64>, HipWmmaGmresIrReport)>, HipError> {
+        let n = a.nrows();
+
+        // 1. Fast cache-friendly power-of-two FP64 Ruiz equilibration: A_hat = D_r^{-1} A D_c^{-1}.
+        let Some((a_hat_rm, row_scales, col_scales)) =
+            ruiz_equilibrate_row_major_f64(a, options.ruiz_sweeps)
+        else {
+            return Ok(None);
+        };
+
+        let mut b_hat = b.to_vec();
+
+        for (i, bi) in b_hat.iter_mut().enumerate() {
+            *bi /= row_scales[i];
         }
-        let mut x_unscaled = vec![0.0_f64; n];
-        let mut berr = fast_scaled_berr_f64(
+
+        let Some((primary_scale, max_abs)) =
+            compute_higham_scale(options.wmma_precision, &a_hat_rm)
+        else {
+            return Ok(None);
+        };
+
+        let nb = options.block_size.max(16).next_multiple_of(16).min(128);
+
+        // 2. GPU-resident blocked LU with Higham `theta` FP16 scaling (+ conservative backoff if
+        //    element growth overflows FP16 on the first attempt).
+        let mut factored = Self::factor_gpu_f32_wmma(
+            ctx,
+            pipes,
+            &a_hat_rm,
+            n,
+            nb,
+            options.wmma_precision,
+            primary_scale,
+            max_abs * primary_scale,
+        )?;
+
+        if factored.is_none() && options.wmma_precision == HipWmmaPrecision::Fp16 {
+            let backoff_scale = 1.0 / max_abs;
+
+            if backoff_scale.is_finite()
+                && backoff_scale > 0.0
+                && (backoff_scale - primary_scale).abs() > 1e-12 * primary_scale.abs().max(1.0)
+            {
+                factored = Self::factor_gpu_f32_wmma(
+                    ctx,
+                    pipes,
+                    &a_hat_rm,
+                    n,
+                    nb,
+                    options.wmma_precision,
+                    backoff_scale,
+                    1.0,
+                )?;
+            }
+        }
+
+        let Some(FactoredWmmaLu {
+            lu64,
+            piv,
+            inv_diag,
+            used_wmma,
+        }) = factored
+        else {
+            return Ok(None);
+        };
+
+        // 3. Certified FP64 IR + preallocated V/Z two-pass DGKS right-preconditioned GMRES-IR.
+        Ok(refine_equilibrated_gmres_ir(
             a,
             b,
-            &col_scales,
             &a_hat_rm,
-            &abs_a_hat_rm,
+            &col_scales,
             &b_hat,
-            &abs_b_hat,
-            &x_hat,
-            &mut x_unscaled,
-            &mut ax_buf,
-            &mut abs_x_buf,
-            &mut abs_ax_buf,
-        );
-        if berr <= internal_tol {
-            return Ok(Some((
-                x_unscaled,
-                HipWmmaGmresIrReport {
-                    mode: HipWmmaGmresMode::WmmaIterativeRefinement,
-                    wmma_precision: options.wmma_precision,
-                    used_hip_wmma: used_wmma,
-                    ir_iterations: 0,
-                    gmres_iterations: 0,
-                    backward_error: berr,
-                    converged: true,
-                },
-            )));
-        }
+            &lu64,
+            &piv,
+            &inv_diag,
+            options,
+            target_tol,
+            used_wmma,
+        ))
+    }
+}
 
-        // 3a. Classical FP64 iterative refinement (reuses `ax_buf` computed by `fast_scaled_berr_f64`).
-        let mut r_hat = vec![0.0_f64; n];
-        let mut dx_hat = vec![0.0_f64; n];
-        let mut x_cand = vec![0.0_f64; n];
-        let mut cand_ax_buf = vec![0.0_f64; n];
-        let mut ir_iters = 0usize;
-        for step in 0..options.max_ir_steps {
-            for i in 0..n {
-                r_hat[i] = b_hat[i] - ax_buf[i];
-            }
-            if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &r_hat, &mut dx_hat) {
-                break;
-            }
-            for i in 0..n {
-                x_cand[i] = x_hat[i] + dx_hat[i];
-            }
-            let cand_berr = fast_scaled_berr_f64(
-                a,
-                b,
-                &col_scales,
-                &a_hat_rm,
-                &abs_a_hat_rm,
-                &b_hat,
-                &abs_b_hat,
-                &x_cand,
-                &mut x_unscaled,
-                &mut cand_ax_buf,
-                &mut abs_x_buf,
-                &mut abs_ax_buf,
-            );
-            ir_iters = step + 1;
-            if cand_berr < berr {
-                x_hat.copy_from_slice(&x_cand);
-                ax_buf.copy_from_slice(&cand_ax_buf);
-                berr = cand_berr;
-                if berr <= internal_tol {
-                    return Ok(Some((
-                        x_unscaled,
-                        HipWmmaGmresIrReport {
-                            mode: HipWmmaGmresMode::WmmaIterativeRefinement,
-                            wmma_precision: options.wmma_precision,
-                            used_hip_wmma: used_wmma,
-                            ir_iterations: ir_iters,
-                            gmres_iterations: 0,
-                            backward_error: berr,
-                            converged: true,
-                        },
-                    )));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Quantize an `f32` value to IEEE-754 binary16 range & 10-bit mantissa (returns `f32::INFINITY`
+    /// on FP16 overflow and flushes tiny subnormals just like hardware FP16 WMMA inputs).
+    fn quantize_f16_sim(x: f32) -> f32 {
+        let bits = gemmstone_kernels::f32_to_f16_bits(x);
+        gemmstone_kernels::f16_bits_to_f32(bits)
+    }
+
+    /// Quantize an `f32` value to BF16 (7-bit mantissa, full FP32 exponent).
+    fn quantize_bf16_sim(x: f32) -> f32 {
+        let bits = gemmstone_kernels::f32_to_bf16_bits(x);
+        gemmstone_kernels::bf16_bits_to_f32(bits)
+    }
+
+    /// CPU low-precision blocked LU simulator mirroring `lu_factor_panel_f32` (including safe
+    /// diagonal perturbation) and `FP16`/`BF16` quantized Schur complement updates.
+    fn factor_lowprec_cpu_sim(
+        a_scaled: &[f32],
+        n: usize,
+        precision: HipWmmaPrecision,
+        max_abs_scaled: f64,
+        allow_pivot_perturbation: bool,
+    ) -> Option<(Vec<f32>, Vec<usize>, usize)> {
+        let mut a = a_scaled.to_vec();
+        let mut piv: Vec<usize> = (0..n).collect();
+        let (tiny_piv, tiny_pert) = pivot_perturbation_thresholds(max_abs_scaled);
+        let mut perturbed_pivots = 0usize;
+        let q = |v: f32| match precision {
+            HipWmmaPrecision::Fp16 => quantize_f16_sim(v),
+            HipWmmaPrecision::Bf16 => quantize_bf16_sim(v),
+        };
+
+        for k in 0..n {
+            let mut best_v = -1.0_f32;
+            let mut best_r = k;
+
+            for r in k..n {
+                let v = a[r * n + k].abs();
+
+                if !v.is_finite() {
+                    return None;
                 }
-            } else {
-                break;
-            }
-        }
 
-        // 3b. Escalate to Carson–Higham right-preconditioned GMRES-IR (`A_hat * M^{-1} y = r_hat`)!
-        let m_sub = options.gmres_subspace.clamp(4, n);
-        let mut total_gmres = 0usize;
-        for _restart in 0..options.max_gmres_restarts {
-            let mut r_norm2 = 0.0_f64;
-            for i in 0..n {
-                r_hat[i] = b_hat[i] - ax_buf[i];
-                r_norm2 += r_hat[i] * r_hat[i];
-            }
-            let beta = r_norm2.sqrt();
-            if beta == 0.0 || !beta.is_finite() {
-                break;
-            }
-
-            let mut v_basis: Vec<Vec<f64>> = Vec::with_capacity(m_sub + 1);
-            let mut z_basis: Vec<Vec<f64>> = Vec::with_capacity(m_sub);
-            v_basis.push(r_hat.iter().map(|&v| v / beta).collect());
-            let mut h = vec![0.0_f64; (m_sub + 1) * m_sub];
-            let mut cs = vec![0.0_f64; m_sub];
-            let mut sn = vec![0.0_f64; m_sub];
-            let mut g = vec![0.0_f64; m_sub + 1];
-            g[0] = beta;
-            let mut k_done = 0usize;
-
-            for j in 0..m_sub {
-                let mut zj = vec![0.0_f64; n];
-                if !apply_precond_blocked_f64(&lu64, &piv, &inv_diag, n, &v_basis[j], &mut zj) {
-                    return Ok(None);
+                if v > best_v {
+                    best_v = v;
+                    best_r = r;
                 }
-                let mut w = vec![0.0_f64; n];
-                gemv_row_major_f64(&a_hat_rm, n, &zj, &mut w);
-                for _pass in 0..2 {
-                    for (i, vi) in v_basis.iter().enumerate().take(j + 1) {
-                        let dot: f64 = w.iter().zip(vi).map(|(&a, &b)| a * b).sum();
-                        h[i * m_sub + j] += dot;
-                        let _ = gemmstone_kernels::panel::axpy_contiguous(-dot, vi, &mut w);
-                    }
-                }
-                let h_next = w.iter().map(|&x| x * x).sum::<f64>().sqrt();
-                h[(j + 1) * m_sub + j] = h_next;
-                z_basis.push(zj);
-                if h_next > 0.0 {
-                    v_basis.push(w.into_iter().map(|x| x / h_next).collect());
+            }
+
+            if !best_v.is_finite() || best_v == 0.0 {
+                return None;
+            }
+
+            let mut piv_val = a[best_r * n + k];
+
+            if best_v < tiny_piv {
+                if allow_pivot_perturbation && tiny_pert > 0.0 {
+                    piv_val = tiny_pert.copysign(piv_val);
+                    a[best_r * n + k] = piv_val;
+                    perturbed_pivots += 1;
                 } else {
-                    v_basis.push(vec![0.0_f64; n]);
-                }
-
-                for i in 0..j {
-                    let t1 = cs[i] * h[i * m_sub + j] + sn[i] * h[(i + 1) * m_sub + j];
-                    let t2 = -sn[i] * h[i * m_sub + j] + cs[i] * h[(i + 1) * m_sub + j];
-                    h[i * m_sub + j] = t1;
-                    h[(i + 1) * m_sub + j] = t2;
-                }
-                let a_g = h[j * m_sub + j];
-                let b_g = h[(j + 1) * m_sub + j];
-                let r_g = a_g.hypot(b_g);
-                if r_g > 0.0 {
-                    cs[j] = a_g / r_g;
-                    sn[j] = b_g / r_g;
-                    h[j * m_sub + j] = r_g;
-                    h[(j + 1) * m_sub + j] = 0.0;
-                    let g1 = cs[j] * g[j] + sn[j] * g[j + 1];
-                    let g2 = -sn[j] * g[j] + cs[j] * g[j + 1];
-                    g[j] = g1;
-                    g[j + 1] = g2;
-                }
-                k_done = j + 1;
-                total_gmres += 1;
-                if g[j + 1].abs() <= 1e-14 * beta || h_next == 0.0 {
-                    break;
+                    return None;
                 }
             }
 
-            let mut y = vec![0.0_f64; k_done];
-            for i in (0..k_done).rev() {
-                let mut s = g[i];
-                for col in (i + 1)..k_done {
-                    s -= h[i * m_sub + col] * y[col];
-                }
-                let d = h[i * m_sub + i];
-                if !d.is_finite() || d == 0.0 {
-                    return Ok(None);
-                }
-                y[i] = s / d;
+            let inv_p = 1.0_f32 / piv_val;
+
+            if !inv_p.is_finite() || inv_p == 0.0 {
+                return None;
             }
-            x_cand.copy_from_slice(&x_hat);
-            for j in 0..k_done {
-                let _ = gemmstone_kernels::panel::axpy_contiguous(y[j], &z_basis[j], &mut x_cand);
+
+            if best_r != k {
+                piv.swap(k, best_r);
+
+                for c in 0..n {
+                    a.swap(k * n + c, best_r * n + c);
+                }
             }
-            let cand_berr = fast_scaled_berr_f64(
-                a,
-                b,
-                &col_scales,
-                &a_hat_rm,
-                &abs_a_hat_rm,
-                &b_hat,
-                &abs_b_hat,
-                &x_cand,
-                &mut x_unscaled,
-                &mut cand_ax_buf,
-                &mut abs_x_buf,
-                &mut abs_ax_buf,
+
+            for r in (k + 1)..n {
+                let mult = q(a[r * n + k] * inv_p);
+
+                if !mult.is_finite() {
+                    return None;
+                }
+
+                a[r * n + k] = mult;
+
+                for c in (k + 1)..n {
+                    let ukc = q(a[k * n + c]);
+                    let updated = (-mult).mul_add(ukc, a[r * n + c]);
+
+                    if !updated.is_finite() {
+                        return None;
+                    }
+
+                    a[r * n + c] = updated;
+                }
+            }
+        }
+
+        Some((a, piv, perturbed_pivots))
+    }
+
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (((*state >> 11) as f64) / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn higham_theta_fp16_scaling_prevents_overflow_and_underflow() {
+        let n = 32usize;
+        let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+        let mut seed = 0x1122_3344_5566_7788_u64;
+
+        // Test both overflow-prone (`1e6`, well above FP16_MAX = 65504) and underflow-prone
+        // (`1e-6`, deep in FP16 subnormal range) un-equilibrated matrices!
+        for &global_scale in &[1.0e6_f64, 1.0e-6_f64] {
+            let mut a = Mat::<f64>::zeros(n, n);
+
+            for r in 0..n {
+                for c in 0..n {
+                    a[(r, c)] = lcg(&mut seed) * 0.1 * global_scale;
+                }
+
+                a[(r, r)] += 4.0 * global_scale;
+            }
+
+            let b: Vec<f64> = (0..n).map(|_| lcg(&mut seed) * global_scale).collect();
+            let (a_hat_rm, row_scales, col_scales) =
+                ruiz_equilibrate_row_major_f64(a.view(), 0).expect("no-ruiz copy");
+            let b_hat: Vec<f64> = b.iter().zip(&row_scales).map(|(&bi, &s)| bi / s).collect();
+
+            let (scale_f16, max_abs) =
+                compute_higham_scale(HipWmmaPrecision::Fp16, &a_hat_rm).expect("higham scale");
+            assert!(
+                (max_abs * scale_f16 - FP16_THETA_MAX).abs() <= 1e-6 * FP16_THETA_MAX,
+                "expected Higham theta=0.1 scaling to map max_abs to {FP16_THETA_MAX}, got {}",
+                max_abs * scale_f16
             );
-            if cand_berr < berr {
-                x_hat.copy_from_slice(&x_cand);
-                ax_buf.copy_from_slice(&cand_ax_buf);
-                berr = cand_berr;
-                if berr <= internal_tol {
-                    return Ok(Some((
-                        x_unscaled,
-                        HipWmmaGmresIrReport {
-                            mode: HipWmmaGmresMode::WmmaGmresIr,
-                            wmma_precision: options.wmma_precision,
-                            used_hip_wmma: used_wmma,
-                            ir_iterations: ir_iters,
-                            gmres_iterations: total_gmres,
-                            backward_error: berr,
-                            converged: true,
-                        },
-                    )));
+
+            let a_scaled: Vec<f32> = a_hat_rm.iter().map(|&v| (v * scale_f16) as f32).collect();
+            let (lu32, piv, _) = factor_lowprec_cpu_sim(
+                &a_scaled,
+                n,
+                HipWmmaPrecision::Fp16,
+                max_abs * scale_f16,
+                true,
+            )
+            .expect("FP16 scaled LU must succeed without overflow or underflow");
+            let (lu64, inv_diag) = unscale_and_widen_lu32(&lu32, n, scale_f16).expect("unscale LU");
+
+            let opts = HipWmmaGmresIrOptions {
+                wmma_precision: HipWmmaPrecision::Fp16,
+                ruiz_sweeps: 0,
+                ..Default::default()
+            };
+            let (x, rep) = refine_equilibrated_gmres_ir(
+                a.view(),
+                &b,
+                &a_hat_rm,
+                &col_scales,
+                &b_hat,
+                &lu64,
+                &piv,
+                &inv_diag,
+                opts,
+                target_tol,
+                false,
+            )
+            .expect("GMRES-IR must converge after Higham FP16 scaling");
+
+            assert!(rep.converged && rep.backward_error <= target_tol);
+            let verified = componentwise_backward_error(
+                a.view(),
+                VectorView::from_slice(&b),
+                VectorView::from_slice(&x),
+            )
+            .expect("verified berr");
+            assert!(
+                verified <= target_tol,
+                "global_scale={global_scale:.1e}: verified berr={verified:.3e} > {target_tol:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_diagonal_perturbation_recovers_near_zero_pivot_but_rejects_singular_zero_column() {
+        let n = 16usize;
+        let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+        let mut seed = 0xAABB_CCDD_EEFF_0011_u64;
+
+        // 1. Truly singular matrix with an exact zero column MUST be rejected even when
+        //    `allow_pivot_perturbation = true`.
+        let mut singular = vec![0.0_f32; n * n];
+
+        for r in 0..n {
+            if r != 5 {
+                singular[r * n + r] = 2.0;
+            }
+        }
+
+        assert!(
+            factor_lowprec_cpu_sim(&singular, n, HipWmmaPrecision::Bf16, 2.0, true).is_none(),
+            "truly singular zero column must still be rejected"
+        );
+
+        // 2. Non-singular matrix with one tiny 1e-12 diagonal entry (< tiny_piv = 1e-10):
+        //    rejected when perturbation disabled, recovered via GMRES-IR when enabled!
+        let mut a = Mat::<f64>::zeros(n, n);
+
+        for r in 0..n {
+            for c in 0..n {
+                a[(r, c)] = lcg(&mut seed) * 0.02;
+            }
+
+            a[(r, r)] = if r == 7 { 1.0e-12 } else { 3.0 };
+        }
+
+        // Zero out off-diagonals in column 7 so partial pivoting picks the 1e-12 diagonal pivot.
+        for r in 0..n {
+            if r != 7 {
+                a[(r, 7)] = 0.0;
+            }
+        }
+
+        let b: Vec<f64> = (0..n).map(|_| lcg(&mut seed)).collect();
+        let (a_hat_rm, row_scales, col_scales) =
+            ruiz_equilibrate_row_major_f64(a.view(), 0).expect("copy");
+        let b_hat: Vec<f64> = b.iter().zip(&row_scales).map(|(&bi, &s)| bi / s).collect();
+        let a32: Vec<f32> = a_hat_rm.iter().map(|&v| v as f32).collect();
+
+        assert!(
+            factor_lowprec_cpu_sim(&a32, n, HipWmmaPrecision::Bf16, 3.0, false).is_none(),
+            "tiny 1e-12 pivot should fail without safe diagonal perturbation"
+        );
+
+        let (lu32, piv, perturbed) =
+            factor_lowprec_cpu_sim(&a32, n, HipWmmaPrecision::Bf16, 3.0, true)
+                .expect("safe diagonal perturbation should rescue tiny pivot");
+        assert!(perturbed >= 1, "expected at least one perturbed pivot");
+
+        let (lu64, inv_diag) = unscale_and_widen_lu32(&lu32, n, 1.0).expect("widen");
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: HipWmmaPrecision::Bf16,
+            ruiz_sweeps: 0,
+            max_gmres_restarts: 4,
+            gmres_subspace: 16,
+            ..Default::default()
+        };
+        let (x, rep) = refine_equilibrated_gmres_ir(
+            a.view(),
+            &b,
+            &a_hat_rm,
+            &col_scales,
+            &b_hat,
+            &lu64,
+            &piv,
+            &inv_diag,
+            opts,
+            target_tol,
+            false,
+        )
+        .expect("GMRES-IR must recover full FP64 accuracy from perturbed low-prec preconditioner");
+
+        assert!(rep.converged && rep.backward_error <= target_tol);
+        let verified = componentwise_backward_error(
+            a.view(),
+            VectorView::from_slice(&b),
+            VectorView::from_slice(&x),
+        )
+        .expect("verified berr");
+        assert!(verified <= target_tol, "verified={verified:.3e}");
+    }
+
+    #[test]
+    fn overshoot_reset_to_zero_recovers_when_initial_preconditioner_blows_up() {
+        let n = 24usize;
+        let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+        let mut seed = 0x5566_7788_99AA_BBCC_u64;
+
+        let mut a = Mat::<f64>::zeros(n, n);
+
+        for r in 0..n {
+            for c in 0..n {
+                a[(r, c)] = lcg(&mut seed) * 0.1;
+            }
+
+            a[(r, r)] += 5.0;
+        }
+
+        let b: Vec<f64> = (0..n).map(|_| lcg(&mut seed)).collect();
+        let (a_hat_rm, row_scales, col_scales) =
+            ruiz_equilibrate_row_major_f64(a.view(), 3).expect("ruiz");
+        let b_hat: Vec<f64> = b.iter().zip(&row_scales).map(|(&bi, &s)| bi / s).collect();
+
+        // Build a grossly mis-scaled diagonal preconditioner (`inv_diag = 1000 * diag^-1`)
+        // whose first solve `x_hat = M^{-1} b_hat` massively overshoots `||r|| > 2 * ||b_hat||`!
+        let mut lu64 = vec![0.0_f64; n * n];
+        let mut inv_diag = vec![0.0_f64; n];
+        let piv: Vec<usize> = (0..n).collect();
+
+        for i in 0..n {
+            let d = a_hat_rm[i * n + i] * 1.0e-3;
+            lu64[i * n + i] = d;
+            inv_diag[i] = 1.0 / d;
+        }
+
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: HipWmmaPrecision::Fp16,
+            max_ir_steps: 4,
+            max_gmres_restarts: 4,
+            gmres_subspace: n,
+            ..Default::default()
+        };
+        let (x, rep) = refine_equilibrated_gmres_ir(
+            a.view(),
+            &b,
+            &a_hat_rm,
+            &col_scales,
+            &b_hat,
+            &lu64,
+            &piv,
+            &inv_diag,
+            opts,
+            target_tol,
+            false,
+        )
+        .expect("x_hat = 0 overshoot reset + GMRES-IR must recover full FP64 accuracy");
+
+        assert_eq!(rep.mode, HipWmmaGmresMode::WmmaGmresIr);
+        assert_eq!(
+            rep.ir_iterations, 0,
+            "first-step blowup should reset x_hat=0 and go directly to GMRES-IR"
+        );
+        assert!(rep.gmres_iterations > 0);
+        assert!(rep.converged && rep.backward_error <= target_tol);
+
+        let verified = componentwise_backward_error(
+            a.view(),
+            VectorView::from_slice(&b),
+            VectorView::from_slice(&x),
+        )
+        .expect("verified berr");
+        assert!(verified <= target_tol, "verified={verified:.3e}");
+    }
+
+    #[test]
+    fn dgks_two_pass_preserves_machine_orthogonality_on_near_collinear_vectors() {
+        let n = 64usize;
+        let m_sub = 16usize;
+        let mut v_buf = vec![0.0_f64; n * (m_sub + 1)];
+        let mut h = vec![0.0_f64; (m_sub + 1) * m_sub];
+        let mut dgks_corr = vec![0.0_f64; m_sub + 1];
+
+        // Start with normalized `v_0` and feed nearly collinear vectors (`v_0 + 1e-7 * e_k`)
+        // that cause severe single-pass CGS orthogonality loss without DGKS pass 2.
+        v_buf[..n].fill(1.0 / (n as f64).sqrt());
+
+        for j in 0..m_sub {
+            let (v_prev, v_rest) = v_buf.split_at_mut((j + 1) * n);
+            let w = &mut v_rest[..n];
+            w.copy_from_slice(&v_prev[..n]);
+            w[j + 1] += 1.0e-7;
+            let h_next = dgks_orthogonalize_column(v_prev, n, j, m_sub, w, &mut h, &mut dgks_corr)
+                .expect("dgks");
+            assert!(h_next > 0.0);
+        }
+
+        let mut max_orth_err = 0.0_f64;
+
+        for i in 0..=m_sub {
+            let vi = &v_buf[i * n..(i + 1) * n];
+
+            for k in 0..=m_sub {
+                let vk = &v_buf[k * n..(k + 1) * n];
+                let dot = dot_conj_contiguous(vi, vk);
+                let expected = if i == k { 1.0 } else { 0.0 };
+                max_orth_err = max_orth_err.max((dot - expected).abs());
+            }
+        }
+
+        assert!(
+            max_orth_err < 1.0e-13,
+            "DGKS orthogonality loss too large: ||V^T V - I||_inf = {max_orth_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn ill_conditioned_kappa_1e8_converges_via_dgks_gmres_ir() {
+        let n = 48usize;
+        let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+        let mut seed = 0xFEED_FACE_CAFE_1234_u64;
+
+        // Build graded ill-conditioned matrix with kappa ~ 1e8.
+        let mut a = Mat::<f64>::zeros(n, n);
+
+        for r in 0..n {
+            let s = 10.0_f64.powf(-8.0 * (r as f64) / ((n - 1) as f64));
+
+            for c in 0..n {
+                a[(r, c)] = lcg(&mut seed) * 0.05 * s;
+            }
+
+            a[(r, r)] += 2.0 * s;
+        }
+
+        // Mix rows/columns with a well-conditioned orthogonal-like shear so Ruiz alone cannot
+        // completely remove the 1e8 conditioning gap.
+        let mut a_mixed = Mat::<f64>::zeros(n, n);
+
+        for r in 0..n {
+            for c in 0..n {
+                let mut acc = a[(r, c)];
+
+                if r + 1 < n {
+                    acc += 0.35 * a[(r + 1, c)];
                 }
-            } else {
-                break;
+
+                if c > 0 {
+                    acc += 0.25 * a[(r, c - 1)];
+                }
+
+                a_mixed[(r, c)] = acc;
             }
         }
 
-        if berr <= target_tol {
-            for i in 0..n {
-                x_unscaled[i] = x_hat[i] / col_scales[i];
-            }
-            return Ok(Some((
-                x_unscaled,
-                HipWmmaGmresIrReport {
-                    mode: if total_gmres > 0 {
-                        HipWmmaGmresMode::WmmaGmresIr
-                    } else {
-                        HipWmmaGmresMode::WmmaIterativeRefinement
-                    },
-                    wmma_precision: options.wmma_precision,
-                    used_hip_wmma: used_wmma,
-                    ir_iterations: ir_iters,
-                    gmres_iterations: total_gmres,
-                    backward_error: berr,
-                    converged: true,
-                },
-            )));
-        }
+        let b: Vec<f64> = (0..n).map(|_| lcg(&mut seed)).collect();
+        let (a_hat_rm, row_scales, col_scales) =
+            ruiz_equilibrate_row_major_f64(a_mixed.view(), 5).expect("ruiz");
+        let b_hat: Vec<f64> = b.iter().zip(&row_scales).map(|(&bi, &s)| bi / s).collect();
+        let (scale_f16, max_abs) =
+            compute_higham_scale(HipWmmaPrecision::Fp16, &a_hat_rm).expect("scale");
+        let a_scaled: Vec<f32> = a_hat_rm.iter().map(|&v| (v * scale_f16) as f32).collect();
 
-        // Did not reach O(n * eps_64) in low-precision WMMA GMRES-IR -> escalate to FP64 direct LU.
-        Ok(None)
+        let (lu32, piv, _) = factor_lowprec_cpu_sim(
+            &a_scaled,
+            n,
+            HipWmmaPrecision::Fp16,
+            max_abs * scale_f16,
+            true,
+        )
+        .expect("lowprec LU");
+        let (lu64, inv_diag) = unscale_and_widen_lu32(&lu32, n, scale_f16).expect("widen");
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: HipWmmaPrecision::Fp16,
+            max_ir_steps: 4,
+            max_gmres_restarts: 4,
+            gmres_subspace: 24,
+            ..Default::default()
+        };
+
+        let (x, rep) = refine_equilibrated_gmres_ir(
+            a_mixed.view(),
+            &b,
+            &a_hat_rm,
+            &col_scales,
+            &b_hat,
+            &lu64,
+            &piv,
+            &inv_diag,
+            opts,
+            target_tol,
+            false,
+        )
+        .expect("DGKS GMRES-IR should converge on kappa ~ 1e8 system");
+
+        assert!(rep.converged && rep.backward_error <= target_tol);
+        let verified = componentwise_backward_error(
+            a_mixed.view(),
+            VectorView::from_slice(&b),
+            VectorView::from_slice(&x),
+        )
+        .expect("verified berr");
+        assert!(verified <= target_tol, "verified={verified:.3e}");
     }
 }

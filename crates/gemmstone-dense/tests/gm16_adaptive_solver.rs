@@ -1157,3 +1157,253 @@ fn bf16_gmres_ir_certifies_moderately_conditioned_systems_above_cond_64() {
     assert_eq!(rep_hi.escalations, 1);
     assert!(rep_hi.backward_error < 1.0e-14);
 }
+
+/// Build an exact orthogonal SVD matrix `A = Q_1 * diag(s_k) * Q_2^T` with geometric singular
+/// values spanning `[1 / kappa, 1]` (exact `κ₂(A) = kappa`) using dense Givens chains whose
+/// 1-norm overhead stays below `~1.09x`, so both `κ₂(A) = kappa` and `κ₁(A) <= 500` hold
+/// simultaneously for `kappa ∈ {100, 300, 450}`.
+#[cfg(feature = "mixed-lu")]
+fn build_orthogonal_svd_conditioned(n: usize, kappa: f64) -> (Mat<f64>, Col<f64>, Col<f64>) {
+    let apply_givens_chain = |mat: &mut Mat<f64>, angle: f64, reverse: bool| {
+        let (s, c) = angle.sin_cos();
+
+        if reverse {
+            for k in (0..n.saturating_sub(1)).rev() {
+                for j in 0..n {
+                    let a0 = mat[(k, j)];
+                    let a1 = mat[(k + 1, j)];
+                    mat[(k, j)] = c * a0 - s * a1;
+                    mat[(k + 1, j)] = s * a0 + c * a1;
+                }
+            }
+        } else {
+            for k in 0..n.saturating_sub(1) {
+                for j in 0..n {
+                    let a0 = mat[(k, j)];
+                    let a1 = mat[(k + 1, j)];
+                    mat[(k, j)] = c * a0 - s * a1;
+                    mat[(k + 1, j)] = s * a0 + c * a1;
+                }
+            }
+        }
+    };
+
+    let mut q1 = Mat::<f64>::identity(n);
+    let mut q2 = Mat::<f64>::identity(n);
+    apply_givens_chain(&mut q1, 0.024, false);
+    apply_givens_chain(&mut q2, -0.022, true);
+
+    // Sanity check exact orthogonality of Q_1 and Q_2 so exact κ₂(A) == kappa.
+    for q in [&q1, &q2] {
+        let mut max_orth_err = 0.0_f64;
+
+        for i in 0..n {
+            for j in 0..n {
+                let mut dot = 0.0_f64;
+
+                for k in 0..n {
+                    dot += q[(k, i)] * q[(k, j)];
+                }
+
+                let expected = if i == j { 1.0 } else { 0.0 };
+                max_orth_err = max_orth_err.max((dot - expected).abs());
+            }
+        }
+
+        assert!(
+            max_orth_err < 1.0e-13,
+            "SVD factor orthogonality error {max_orth_err:.3e}"
+        );
+    }
+
+    let mut a = Mat::<f64>::zeros(n, n);
+
+    for i in 0..n {
+        for j in 0..n {
+            let mut sum = 0.0_f64;
+
+            for k in 0..n {
+                let s_k = kappa.powf(-(k as f64) / ((n - 1).max(1) as f64));
+                sum += q1[(i, k)] * s_k * q2[(j, k)];
+            }
+
+            a[(i, j)] = sum;
+        }
+    }
+
+    let x_true = Col::from_fn(n, |j| 0.75 + 0.12 * ((j % 9) as f64 - 4.0));
+    let mut b = Col::<f64>::zeros(n);
+
+    for i in 0..n {
+        let mut s = 0.0_f64;
+
+        for j in 0..n {
+            s += a[(i, j)] * x_true[j];
+        }
+
+        b[i] = s;
+    }
+
+    (a, b, x_true)
+}
+
+#[cfg(feature = "mixed-lu")]
+#[test]
+fn bf16_zero_escalation_exit_gate_at_kappa_100_300_450() {
+    let n = 80usize;
+
+    for &target_fwd in &[1.0e-13_f64, 1.0e-14] {
+        let opts = AdaptiveOptions::default()
+            .prefer_bf16_over_fp16(true)
+            .target_forward_error(target_fwd);
+
+        for &kappa in &[100.0_f64, 300.0, 450.0] {
+            let (a, b, x_true) = build_orthogonal_svd_conditioned(n, kappa);
+            let (x, rep) =
+                AdaptiveSolver::solve_with_options(a.view(), b.view(), opts, Executor::Seq).expect(
+                    "BF16 GMRES-IR must certify kappa in {100, 300, 450} with 0 escalations",
+                );
+
+            let true_fwd = rel_err_f64(x.as_slice(), x_true.as_slice());
+
+            println!(
+                "[BF16 gate kappa={kappa:.0} tol={target_fwd:.0e}] mode={:?} esc={} iters={} cond_1={:.2e} berr={:.2e} est_fwd={:.2e} true_fwd={true_fwd:.2e}",
+                rep.mode,
+                rep.escalations,
+                rep.refinement_iterations,
+                rep.estimated_cond_1,
+                rep.backward_error,
+                rep.estimated_forward_error,
+            );
+
+            assert_eq!(
+                rep.mode,
+                AdaptiveMode::Bf16GmresIr,
+                "kappa={kappa} tol={target_fwd:.0e} (cond_1={:.2e}) must remain in Bf16GmresIr",
+                rep.estimated_cond_1
+            );
+            assert_eq!(
+                rep.escalations, 0,
+                "kappa={kappa} tol={target_fwd:.0e} escalated {} times (expected 0)",
+                rep.escalations
+            );
+            assert!(
+                rep.estimated_cond_1 >= kappa * 0.9 && rep.estimated_cond_1 <= 500.0,
+                "expected cond_1 in [{:.1}, 500], got {:.2e}",
+                kappa * 0.9,
+                rep.estimated_cond_1
+            );
+            assert!(
+                rep.estimated_forward_error <= target_fwd,
+                "kappa={kappa} est_fwd={:.2e} > {target_fwd:.2e}",
+                rep.estimated_forward_error
+            );
+            assert!(
+                true_fwd <= target_fwd,
+                "kappa={kappa} true_fwd={true_fwd:.2e} > {target_fwd:.2e}"
+            );
+        }
+    }
+
+    // Complex orthogonal SVD systems with exact κ₂(A) ∈ {100, 300, 450} (rotated by unit-modulus
+    // complex phases so entries are genuinely complex while preserving exact singular values).
+    let target_fwd = 1.0e-13;
+    let opts = AdaptiveOptions::default()
+        .prefer_bf16_over_fp16(true)
+        .target_forward_error(target_fwd);
+
+    for &kappa in &[100.0_f64, 300.0, 450.0] {
+        let (a_real, _, _) = build_orthogonal_svd_conditioned(n, kappa);
+        let mut a_c = Mat::<Complex<f64>>::zeros(n, n);
+
+        for i in 0..n {
+            let (si, ci) = (0.17 * (i as f64) + 0.3).sin_cos();
+            let phase_l = Complex::from_cartesian(ci, si);
+
+            for j in 0..n {
+                let (sj, cj) = (-0.23 * (j as f64) + 0.1).sin_cos();
+                let phase_r = Complex::from_cartesian(cj, sj);
+                a_c[(i, j)] = phase_l * Complex::from_cartesian(a_real[(i, j)], 0.0) * phase_r;
+            }
+        }
+
+        let x_c_true = Col::from_fn(n, |j| {
+            Complex::from_cartesian(
+                0.7 + 0.08 * ((j % 7) as f64 - 3.0),
+                -0.4 + 0.06 * ((j % 9) as f64 - 4.0),
+            )
+        });
+        let mut b_c = Col::<Complex<f64>>::zeros(n);
+
+        for i in 0..n {
+            let mut s = Complex::from_cartesian(0.0, 0.0);
+
+            for j in 0..n {
+                s += a_c[(i, j)] * x_c_true[j];
+            }
+
+            b_c[i] = s;
+        }
+
+        let (x_c, rep_c) =
+            AdaptiveSolver::solve_with_options(a_c.view(), b_c.view(), opts, Executor::Seq)
+                .expect("complex BF16 GMRES-IR must certify kappa in {100, 300, 450}");
+        let true_fwd_c = rel_err_complex(x_c.as_slice(), x_c_true.as_slice());
+
+        println!(
+            "[BF16 gate complex kappa={kappa:.0}] mode={:?} esc={} iters={} cond_1={:.2e} berr={:.2e} est_fwd={:.2e} true_fwd={true_fwd_c:.2e}",
+            rep_c.mode,
+            rep_c.escalations,
+            rep_c.refinement_iterations,
+            rep_c.estimated_cond_1,
+            rep_c.backward_error,
+            rep_c.estimated_forward_error,
+        );
+
+        assert_eq!(rep_c.mode, AdaptiveMode::Bf16GmresIr);
+        assert_eq!(rep_c.escalations, 0);
+        assert!(rep_c.estimated_cond_1 >= kappa * 0.9 && rep_c.estimated_cond_1 <= 500.0);
+        assert!(rep_c.estimated_forward_error <= target_fwd);
+        assert!(true_fwd_c <= target_fwd);
+    }
+
+    // Also probe dense Householder `build_real_conditioned` where `cond_1` spans ~115..405
+    // (confirming zero escalations on dense orthogonal SVD systems across the full BF16 band).
+    for &kappa_householder in &[10.0_f64, 25.0, 45.0] {
+        let (a, b, x_true) = build_real_conditioned(n, kappa_householder);
+        let (x, rep) = AdaptiveSolver::solve_with_options(a.view(), b.view(), opts, Executor::Seq)
+            .expect("dense Householder BF16 certify succeeds");
+        let true_fwd = rel_err_f64(x.as_slice(), x_true.as_slice());
+
+        println!(
+            "[BF16 dense Householder kappa_2={kappa_householder:.0}] mode={:?} esc={} iters={} cond_1={:.2e} berr={:.2e} est_fwd={:.2e} true_fwd={true_fwd:.2e}",
+            rep.mode,
+            rep.escalations,
+            rep.refinement_iterations,
+            rep.estimated_cond_1,
+            rep.backward_error,
+            rep.estimated_forward_error,
+        );
+
+        assert_eq!(rep.mode, AdaptiveMode::Bf16GmresIr);
+        assert_eq!(rep.escalations, 0);
+        assert!(rep.estimated_forward_error <= target_fwd);
+        assert!(true_fwd <= target_fwd);
+    }
+
+    // Verify cheap O(n) U-diagonal pre-rcond guard escalates manifestly ill-conditioned
+    // systems cleanly out of BF16 -> FP32 -> FP64 without spurious failure.
+    let (a_1e8, b_1e8, _) = build_real_conditioned(n, 1.0e8);
+    let (x_1e8, rep_1e8) =
+        AdaptiveSolver::solve_with_options(a_1e8.view(), b_1e8.view(), opts, Executor::Seq)
+            .expect("ill-conditioned n=80 kappa=1e8 escalates cleanly to FP64");
+
+    assert!(matches!(
+        rep_1e8.mode,
+        AdaptiveMode::Fp64Lu | AdaptiveMode::Fp64Refined
+    ));
+    assert!(rep_1e8.escalations >= 2);
+    assert!(
+        componentwise_backward_error(a_1e8.view(), b_1e8.view(), x_1e8.view()).unwrap() < 1.0e-14
+    );
+}

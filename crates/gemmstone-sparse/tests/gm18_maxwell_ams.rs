@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::f64::consts::PI;
+use std::time::Instant;
 
 use cauldrun_scheduler::ThreadPool;
 use gemmstone_core::{
@@ -1469,4 +1470,192 @@ fn ams_rotated_unstructured_axis_overlap_is_unconditionally_spd_and_converges() 
             }
         }
     }
+}
+
+#[test]
+fn ams_parallel_four_subspace_setup_matches_sequential_bit_identically() {
+    let beta = 1e-4_f64;
+    let rtol = 1e-10_f64;
+    let opts = AmsOptions::default()
+        .with_cycle(AmsCycle::SymmetricMultiplicative)
+        .with_direct_coarse_limit(32);
+
+    let pool4 = ThreadPool::new(4);
+    let exec4 = pool4.executor();
+    let pool2 = ThreadPool::new(2);
+    let exec2 = pool2.executor();
+
+    // 1. PMC (build_with_executor) on 8^3 multi-level Maxwell system.
+    let sys_pmc = build_maxwell_hex_3d::<usize>(8, beta, false);
+    let (_, rhs_pmc) = manufactured_maxwell_rhs(&sys_pmc, 501);
+
+    let t_seq_pmc = Instant::now();
+    let ams_pmc_seq = AmsPreconditioner::build(
+        sys_pmc.a_mat.as_view(),
+        sys_pmc.grad.as_view(),
+        &sys_pmc.node_coords,
+        opts,
+    )
+    .unwrap();
+    let seq_pmc_ms = t_seq_pmc.elapsed().as_secs_f64() * 1e3;
+
+    let t_par4_pmc = Instant::now();
+    let ams_pmc_par4 = AmsPreconditioner::build_with_executor(
+        sys_pmc.a_mat.as_view(),
+        sys_pmc.grad.as_view(),
+        &sys_pmc.node_coords,
+        opts,
+        exec4,
+    )
+    .unwrap();
+    let par4_pmc_ms = t_par4_pmc.elapsed().as_secs_f64() * 1e3;
+
+    let ams_pmc_par2 = AmsPreconditioner::build_with_executor(
+        sys_pmc.a_mat.as_view(),
+        sys_pmc.grad.as_view(),
+        &sys_pmc.node_coords,
+        opts,
+        exec2,
+    )
+    .unwrap();
+
+    assert_eq!(ams_pmc_seq.stats(), ams_pmc_par4.stats());
+    assert_eq!(ams_pmc_seq.stats(), ams_pmc_par2.stats());
+
+    // Verify bit-identical apply on Executor::Seq (proves bit-identical Galerkin + AMG setup).
+    let n_pmc = sys_pmc.a_mat.nrows();
+    let mut z_seq = vec![0.0; n_pmc];
+    let mut z_par4_seq_apply = vec![0.0; n_pmc];
+    let mut buf_pmc = MemBuffer::new(ams_pmc_seq.scratch_req(Executor::Seq));
+
+    ams_pmc_seq
+        .apply(
+            VectorView::from_slice(&rhs_pmc),
+            VectorViewMut::from_slice(&mut z_seq),
+            Executor::Seq,
+            MemStack::new(&mut buf_pmc),
+        )
+        .unwrap();
+    ams_pmc_par4
+        .apply(
+            VectorView::from_slice(&rhs_pmc),
+            VectorViewMut::from_slice(&mut z_par4_seq_apply),
+            Executor::Seq,
+            MemStack::new(&mut buf_pmc),
+        )
+        .unwrap();
+    assert_eq!(
+        z_seq, z_par4_seq_apply,
+        "parallel 4-subspace build_with_executor must produce bit-identical preconditioner action"
+    );
+
+    let (x_pmc_seq, out_pmc_seq) = solve_cg(
+        &sys_pmc.a_mat,
+        &ams_pmc_seq,
+        &rhs_pmc,
+        rtol,
+        100,
+        Executor::Seq,
+    );
+    let (x_pmc_par, out_pmc_par) =
+        solve_cg(&sys_pmc.a_mat, &ams_pmc_par4, &rhs_pmc, rtol, 100, exec4);
+    out_pmc_seq.ensure_converged().unwrap();
+    out_pmc_par.ensure_converged().unwrap();
+
+    assert_eq!(out_pmc_seq.iterations(), out_pmc_par.iterations());
+    let pmc_diff = x_pmc_seq
+        .iter()
+        .zip(&x_pmc_par)
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt()
+        / l2_norm(&x_pmc_seq).max(1.0);
+    assert!(
+        pmc_diff < 1e-13,
+        "PMC 8^3 parallel setup + solve CG diff {pmc_diff:.3e} >= 1e-13"
+    );
+
+    // 2. PEC (build_with_pi_and_executor) on 8^3 multi-level Maxwell system.
+    let sys_pec = build_maxwell_hex_3d::<usize>(8, beta, true);
+    let (_, rhs_pec) = manufactured_maxwell_rhs(&sys_pec, 502);
+    let pi_views = [
+        sys_pec.pi[0].as_view(),
+        sys_pec.pi[1].as_view(),
+        sys_pec.pi[2].as_view(),
+    ];
+
+    let t_seq_pec = Instant::now();
+    let ams_pec_seq = AmsPreconditioner::build_with_pi(
+        sys_pec.a_mat.as_view(),
+        sys_pec.grad.as_view(),
+        pi_views,
+        opts,
+    )
+    .unwrap();
+    let seq_pec_ms = t_seq_pec.elapsed().as_secs_f64() * 1e3;
+
+    let t_par4_pec = Instant::now();
+    let ams_pec_par4 = AmsPreconditioner::build_with_pi_and_executor(
+        sys_pec.a_mat.as_view(),
+        sys_pec.grad.as_view(),
+        pi_views,
+        opts,
+        exec4,
+    )
+    .unwrap();
+    let par4_pec_ms = t_par4_pec.elapsed().as_secs_f64() * 1e3;
+
+    assert_eq!(ams_pec_seq.stats(), ams_pec_par4.stats());
+
+    let (x_pec_seq, out_pec_seq) = solve_cg(
+        &sys_pec.a_mat,
+        &ams_pec_seq,
+        &rhs_pec,
+        rtol,
+        100,
+        Executor::Seq,
+    );
+    let (x_pec_par, out_pec_par) =
+        solve_cg(&sys_pec.a_mat, &ams_pec_par4, &rhs_pec, rtol, 100, exec4);
+    out_pec_seq.ensure_converged().unwrap();
+    out_pec_par.ensure_converged().unwrap();
+
+    assert_eq!(out_pec_seq.iterations(), out_pec_par.iterations());
+    let pec_diff = x_pec_seq
+        .iter()
+        .zip(&x_pec_par)
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt()
+        / l2_norm(&x_pec_seq).max(1.0);
+    assert!(
+        pec_diff < 1e-13,
+        "PEC 8^3 parallel setup + solve CG diff {pec_diff:.3e} >= 1e-13"
+    );
+
+    // 3. Zero-beta mode with build_with_pi_and_executor on 4 threads matches Seq.
+    let zero_opts = opts.with_zero_beta_mode(true);
+    let ams_zb_seq = AmsPreconditioner::build_with_pi(
+        sys_pec.a_mat.as_view(),
+        sys_pec.grad.as_view(),
+        pi_views,
+        zero_opts,
+    )
+    .unwrap();
+    let ams_zb_par4 = AmsPreconditioner::build_with_pi_and_executor(
+        sys_pec.a_mat.as_view(),
+        sys_pec.grad.as_view(),
+        pi_views,
+        zero_opts,
+        exec4,
+    )
+    .unwrap();
+    assert_eq!(ams_zb_seq.stats(), ams_zb_par4.stats());
+    assert!(!ams_zb_par4.stats().has_potential_subspace);
+
+    eprintln!(
+        "GM19 AMS 8^3 parallel 4-subspace setup:\n  PMC: seq={seq_pmc_ms:.2}ms vs par4={par4_pmc_ms:.2}ms (iters={}, diff={pmc_diff:.2e})\n  PEC: seq={seq_pec_ms:.2}ms vs par4={par4_pec_ms:.2}ms (iters={}, diff={pec_diff:.2e})",
+        out_pmc_par.iterations(),
+        out_pec_par.iterations(),
+    );
 }

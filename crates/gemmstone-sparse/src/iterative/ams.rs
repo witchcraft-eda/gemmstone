@@ -26,8 +26,8 @@ use crate::index::SparseIndex;
 use crate::iterative::AmgOptions;
 use crate::spmv::spmv_with_executor;
 use gemmstone_core::{
-    Accum, ConjTrans, Executor, Factorization, LANE_ALIGN, MemStack, Preconditioner, Scratch,
-    SolveError, StackReq, VectorView, VectorViewMut,
+    Accum, ConjTrans, Executor, Factorization, LANE_ALIGN, MemBuffer, MemStack, Preconditioner,
+    Scratch, SolveError, StackReq, VectorView, VectorViewMut,
 };
 
 const UNASSIGNED: usize = usize::MAX;
@@ -58,8 +58,9 @@ pub enum AmsCycle {
     Additive,
 }
 
-/// Configuration options for [`AmsPreconditioner::build`] and
-/// [`AmsPreconditioner::build_with_pi`].
+/// Configuration options for [`AmsPreconditioner::build`],
+/// [`AmsPreconditioner::build_with_executor`], [`AmsPreconditioner::build_with_pi`], and
+/// [`AmsPreconditioner::build_with_pi_and_executor`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AmsOptions {
@@ -74,7 +75,9 @@ pub struct AmsOptions {
     /// Gauss–Seidel sweeps.
     pub smoother_sweeps: usize,
     /// Algebraic multigrid parameters for the auxiliary scalar Poisson hierarchies
-    /// `B_φ`, `B_{v,x}`, `B_{v,y}`, and `B_{v,z}` (default [`AmgOptions::default`]).
+    /// `B_φ`, `B_{v,x}`, `B_{v,y}`, and `B_{v,z}` (default
+    /// `AmgOptions::default().with_pre_post_sweeps(1)`, giving `1` forward pre-sweep +
+    /// `1` backward post-sweep per auxiliary AMG level).
     pub amg_options: AmgOptions,
     /// Use exact `FP64` [`SparseCholesky`] directly (single-level) for any auxiliary subspace
     /// whose active dimension is at most `direct_coarse_limit` (default `256`).
@@ -92,7 +95,7 @@ impl Default for AmsOptions {
         Self {
             cycle: AmsCycle::SymmetricMultiplicative,
             smoother_sweeps: 1,
-            amg_options: AmgOptions::default(),
+            amg_options: AmgOptions::default().with_pre_post_sweeps(1),
             direct_coarse_limit: 256,
             zero_beta_mode: false,
         }
@@ -405,7 +408,10 @@ impl ScalarAmg64 {
             return self.coarse_solver.solve(rhs, x, exec, stack);
         };
 
-        sgs_smooth_csr(
+        // Strictly symmetric V-cycle: forward GS pre-smoothing `M_L = (D + L)⁻¹` mirrored by
+        // backward GS post-smoothing `M_U = (D + U)⁻¹ = M_Lᵀ` halves per-level smoothing sweeps
+        // (`2 * pre_post_sweeps` total sweeps) while preserving exact SPD symmetry by induction.
+        gs_forward_csr(
             level.a_csr.as_view(),
             &level.inv_diag,
             rhs,
@@ -452,7 +458,7 @@ impl ScalarAmg64 {
             exec,
         )?;
 
-        sgs_smooth_csr(
+        gs_backward_csr(
             level.a_csr.as_view(),
             &level.inv_diag,
             rhs,
@@ -709,6 +715,33 @@ impl AmsPreconditioner {
         node_coords: &[[f64; 3]],
         options: AmsOptions,
     ) -> Result<Self, SolveError> {
+        Self::build_with_executor(a, discrete_grad, node_coords, options, Executor::Seq)
+    }
+
+    /// Construct an [`AmsPreconditioner`] using an explicit [`Executor`] to assemble the four
+    /// independent auxiliary scalar Poisson hierarchies (`A_φ`, `A_{v,x}`, `A_{v,y}`, `A_{v,z}`)
+    /// concurrently when `exec.lanes() > 1`.
+    ///
+    /// Automatically builds the componentwise Nédélec vector interpolation operators
+    /// `Π_x`, `Π_y`, and `Π_z` from `discrete_grad` and `node_coords`. Results are deterministic
+    /// and bit-identical to [`Self::build`] on [`Executor::Seq`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`,
+    /// [`SolveError::InvalidOption`] if `options` fails validation,
+    /// [`SolveError::NonSquare`] if `a` is not square, [`SolveError::DimensionMismatch`] if
+    /// `discrete_grad.nrows() != a.nrows()` or `node_coords.len() != discrete_grad.ncols()`,
+    /// [`SolveError::NonFinite`] if `a`, `discrete_grad`, or `node_coords` contains a non-finite
+    /// value, or [`SolveError::OutOfRange`] if diagonal inversion or Galerkin assembly overflows.
+    pub fn build_with_executor<I: SparseIndex>(
+        a: CompressedView<'_, f64, I>,
+        discrete_grad: CompressedView<'_, f64, I>,
+        node_coords: &[[f64; 3]],
+        options: AmsOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
         options.validate()?;
         validate_a_and_grad(a, discrete_grad)?;
 
@@ -731,7 +764,7 @@ impl AmsPreconditioner {
         let g_csr = to_usize_csr(discrete_grad)?;
         let pi_csr = build_pi_from_grad_and_coords(&g_csr, node_coords)?;
 
-        Self::assemble_from_csr(a_csr, g_csr, pi_csr, options)
+        Self::assemble_from_csr(a_csr, g_csr, pi_csr, options, exec)
     }
 
     /// Construct an [`AmsPreconditioner`] with caller-supplied componentwise vector
@@ -754,6 +787,33 @@ impl AmsPreconditioner {
         pi: [CompressedView<'_, f64, I>; 3],
         options: AmsOptions,
     ) -> Result<Self, SolveError> {
+        Self::build_with_pi_and_executor(a, discrete_grad, pi, options, Executor::Seq)
+    }
+
+    /// Construct an [`AmsPreconditioner`] with caller-supplied componentwise vector
+    /// interpolation matrices `pi = [Π_x, Π_y, Π_z]` and an explicit [`Executor`] to assemble
+    /// the four independent auxiliary scalar Poisson hierarchies (`A_φ`, `A_{v,x}`, `A_{v,y}`,
+    /// `A_{v,z}`) concurrently when `exec.lanes() > 1`.
+    ///
+    /// Results are deterministic and bit-identical to [`Self::build_with_pi`] on
+    /// [`Executor::Seq`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled via `exec`,
+    /// [`SolveError::InvalidOption`] if `options` fails validation,
+    /// [`SolveError::NonSquare`] if `a` is not square, [`SolveError::DimensionMismatch`] if
+    /// `discrete_grad` or any `pi[c]` does not have shape `(a.nrows(), discrete_grad.ncols())`,
+    /// [`SolveError::NonFinite`] if any matrix contains a non-finite entry, or
+    /// [`SolveError::OutOfRange`] if diagonal inversion or Galerkin assembly overflows.
+    pub fn build_with_pi_and_executor<I: SparseIndex>(
+        a: CompressedView<'_, f64, I>,
+        discrete_grad: CompressedView<'_, f64, I>,
+        pi: [CompressedView<'_, f64, I>; 3],
+        options: AmsOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
         options.validate()?;
         validate_a_and_grad(a, discrete_grad)?;
 
@@ -781,7 +841,7 @@ impl AmsPreconditioner {
             to_usize_csr(pi[2])?,
         ];
 
-        Self::assemble_from_csr(a_csr, g_csr, pi_csr, options)
+        Self::assemble_from_csr(a_csr, g_csr, pi_csr, options, exec)
     }
 
     fn assemble_from_csr(
@@ -789,22 +849,72 @@ impl AmsPreconditioner {
         g_csr: CompressedMat<f64, usize>,
         pi_csr: [CompressedMat<f64, usize>; 3],
         options: AmsOptions,
+        exec: Executor<'_>,
     ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
         let num_nodes = g_csr.ncols();
         let a_inv_diag = compute_inv_diag(&a_csr)?;
-
-        let potential = if options.zero_beta_mode {
-            None
-        } else {
-            AuxSubspace::build(&a_csr, g_csr, options)?
-        };
-
         let [px, py, pz] = pi_csr;
-        let vector = [
-            AuxSubspace::build(&a_csr, px, options)?,
-            AuxSubspace::build(&a_csr, py, options)?,
-            AuxSubspace::build(&a_csr, pz, options)?,
-        ];
+
+        let (potential, vector) = if exec.lanes() > 1 {
+            let mut scratch = MemBuffer::new(exec.fission_scratch_req(StackReq::EMPTY));
+            let stack = MemStack::new(&mut scratch);
+
+            let ((res_pot, res_vx), (res_vy, res_vz)) = exec.join(
+                stack,
+                |le, ls| {
+                    le.join(
+                        ls,
+                        |e, _| {
+                            e.check_cancelled()?;
+
+                            if options.zero_beta_mode {
+                                Ok(None)
+                            } else {
+                                AuxSubspace::build(&a_csr, g_csr, options)
+                            }
+                        },
+                        |e, _| {
+                            e.check_cancelled()?;
+                            AuxSubspace::build(&a_csr, px, options)
+                        },
+                    )
+                },
+                |re, rs| {
+                    re.join(
+                        rs,
+                        |e, _| {
+                            e.check_cancelled()?;
+                            AuxSubspace::build(&a_csr, py, options)
+                        },
+                        |e, _| {
+                            e.check_cancelled()?;
+                            AuxSubspace::build(&a_csr, pz, options)
+                        },
+                    )
+                },
+            );
+
+            (res_pot?, [res_vx?, res_vy?, res_vz?])
+        } else {
+            let potential = if options.zero_beta_mode {
+                None
+            } else {
+                exec.check_cancelled()?;
+                AuxSubspace::build(&a_csr, g_csr, options)?
+            };
+
+            exec.check_cancelled()?;
+            let vx = AuxSubspace::build(&a_csr, px, options)?;
+
+            exec.check_cancelled()?;
+            let vy = AuxSubspace::build(&a_csr, py, options)?;
+
+            exec.check_cancelled()?;
+            let vz = AuxSubspace::build(&a_csr, pz, options)?;
+
+            (potential, [vx, vy, vz])
+        };
 
         // Detect maximum per-edge coordinate-axis overlap across active Π_x, Π_y, Π_z in O(nnz)
         // to select an unconditionally SPD damping factor `ω_v` for the parallel additive vector

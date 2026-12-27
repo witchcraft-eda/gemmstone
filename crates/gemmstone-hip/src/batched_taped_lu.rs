@@ -16,12 +16,15 @@ use cauldrun_hip::{
     dsc_to_c64, f64_to_ds,
 };
 use gemmstone_core::{Complex64, SolveError};
-use gemmstone_sparse::BatchRefactorTape;
+use gemmstone_sparse::{BatchRefactorTape, TapeFmaOp};
 
 use crate::kernels::{
     HipGpuPrecision, PooledFlight, PooledTripleStreams, hip_alloc_guard, hip_graph_capture_guard,
     lease_arena_device_bytes, lease_arena_pinned_bytes,
 };
+
+/// Maximum `64 KiB` dynamic LDS budget per `wave32` workgroup on RDNA 4 (`gfx1201`).
+const TAPED_LDS_BUDGET_BYTES: usize = 65_536;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +39,11 @@ struct BatchedTapedParams {
     _pad: u32,
     min_pivot_f64: f64,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<BatchedTapedParams>() == 40);
+    assert!(std::mem::align_of::<BatchedTapedParams>() == 8);
+};
 
 // SAFETY: `BatchedTapedParams` is `#[repr(C)]` of `u32`/`f32`/`f64` with explicit padding.
 unsafe impl HipPod for BatchedTapedParams {}
@@ -69,6 +77,18 @@ struct BatchedTapedParams {
     unsigned int _pad;
     double min_pivot_f64;
 };
+
+static_assert(sizeof(TapeDivOp) == 8, "TapeDivOp ABI size");
+static_assert(sizeof(TapeFmaOp) == 12, "TapeFmaOp ABI size");
+static_assert(sizeof(TapeTriOp) == 12, "TapeTriOp ABI size");
+static_assert(sizeof(uint2) == 8, "uint2 ABI size");
+static_assert(sizeof(BatchedTapedParams) == 40, "BatchedTapedParams ABI size");
+
+// Bank-conflict-free XOR swizzle for 32-lane wave32 split-planar LDS rows:
+// `(row << 5) + (lane ^ (row & 31u))` maps lanes 0..31 bijectively across all 32 LDS banks.
+__device__ __forceinline__ unsigned int lds_swiz32(unsigned int row, unsigned int lane) {
+    return (row << 5) + (lane ^ (row & 31u));
+}
 "#;
 
 const TAPED_FAST_HIP: &str = r#"
@@ -95,10 +115,20 @@ extern "C" __global__ void taped_lu_real_f32(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float piv = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(piv) || piv == 0.0f || fabsf(piv) < min_piv) { ok = 0u; break; }
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            float piv = slots[d_idx];
+            if (!isfinite(piv) || piv == 0.0f || fabsf(piv) < min_piv) {
+                slots[d_idx] = 0.0f;
+                ok = 0u;
+                break;
+            }
             float inv_piv = 1.0f / piv;
-            if (!isfinite(inv_piv)) { ok = 0u; break; }
+            if (!isfinite(inv_piv) || inv_piv == 0.0f) {
+                slots[d_idx] = 0.0f;
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = inv_piv;
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 slots[(unsigned long long)div_ops[op].dst_slot * S + tid] *= inv_piv;
@@ -128,9 +158,9 @@ extern "C" __global__ void taped_lu_real_f32(
                 float xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = fmaf(-uv, xv, sum);
             }
-            float diag = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(diag) || diag == 0.0f || fabsf(diag) < min_piv) { ok = 0u; break; }
-            float xk = sum / diag;
+            float inv_diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            if (!isfinite(inv_diag) || inv_diag == 0.0f) { ok = 0u; break; }
+            float xk = sum * inv_diag;
             if (!isfinite(xk)) { ok = 0u; break; }
             rhs[(unsigned long long)k * S + tid] = xk;
         }
@@ -161,10 +191,20 @@ extern "C" __global__ void taped_lu_real_f64(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            double piv = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(piv) || piv == 0.0 || fabs(piv) < min_piv) { ok = 0u; break; }
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            double piv = slots[d_idx];
+            if (!isfinite(piv) || piv == 0.0 || fabs(piv) < min_piv) {
+                slots[d_idx] = 0.0;
+                ok = 0u;
+                break;
+            }
             double inv_piv = 1.0 / piv;
-            if (!isfinite(inv_piv)) { ok = 0u; break; }
+            if (!isfinite(inv_piv) || inv_piv == 0.0) {
+                slots[d_idx] = 0.0;
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = inv_piv;
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 slots[(unsigned long long)div_ops[op].dst_slot * S + tid] *= inv_piv;
@@ -194,9 +234,9 @@ extern "C" __global__ void taped_lu_real_f64(
                 double xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = fma(-uv, xv, sum);
             }
-            double diag = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(diag) || diag == 0.0 || fabs(diag) < min_piv) { ok = 0u; break; }
-            double xk = sum / diag;
+            double inv_diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            if (!isfinite(inv_diag) || inv_diag == 0.0) { ok = 0u; break; }
+            double xk = sum * inv_diag;
             if (!isfinite(xk)) { ok = 0u; break; }
             rhs[(unsigned long long)k * S + tid] = xk;
         }
@@ -204,24 +244,31 @@ extern "C" __global__ void taped_lu_real_f64(
     status_out[tid] = ok;
 }
 
+__device__ __forceinline__ bool tc32_is_finite(float2 z) {
+    return isfinite(z.x) && isfinite(z.y);
+}
 __device__ __forceinline__ float2 tc32_mul(float2 a, float2 b) {
     return make_float2(fmaf(a.x, b.x, -(a.y * b.y)), fmaf(a.x, b.y, a.y * b.x));
 }
-__device__ __forceinline__ float2 tc32_sub(float2 a, float2 b) {
-    return make_float2(a.x - b.x, a.y - b.y);
+__device__ __forceinline__ float2 tc32_fnma(float2 a, float2 b, float2 c) {
+    float tr = fmaf(-a.x, b.x, c.x);
+    float re = fmaf(a.y, b.y, tr);
+    float ti = fmaf(-a.x, b.y, c.y);
+    float im = fmaf(-a.y, b.x, ti);
+    return make_float2(re, im);
 }
 __device__ __forceinline__ float tc32_abs1(float2 a) {
     return fabsf(a.x) + fabsf(a.y);
 }
-__device__ __forceinline__ float2 tc32_div(float2 a, float2 b) {
+__device__ __forceinline__ float2 tc32_inv(float2 b) {
     if (fabsf(b.x) >= fabsf(b.y)) {
         float r = b.y / b.x;
         float den = fmaf(b.y, r, b.x);
-        return make_float2(fmaf(a.y, r, a.x) / den, fmaf(-a.x, r, a.y) / den);
+        return make_float2(1.0f / den, -r / den);
     } else {
         float r = b.x / b.y;
         float den = fmaf(b.x, r, b.y);
-        return make_float2(fmaf(a.x, r, a.y) / den, fmaf(a.y, r, -a.x) / den);
+        return make_float2(r / den, -1.0f / den);
     }
 }
 
@@ -248,22 +295,32 @@ extern "C" __global__ void taped_lu_cplx_f32(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            float2 piv = slots[d_idx];
             float pm = tc32_abs1(piv);
-            if (!isfinite(pm) || pm < min_piv || pm == 0.0f) { ok = 0u; break; }
-            float2 inv_piv = tc32_div(make_float2(1.0f, 0.0f), piv);
-            bool use_inv = isfinite(inv_piv.x) && isfinite(inv_piv.y);
+            if (!tc32_is_finite(piv) || !isfinite(pm) || pm < min_piv || pm == 0.0f) {
+                slots[d_idx] = make_float2(0.0f, 0.0f);
+                ok = 0u;
+                break;
+            }
+            float2 inv_piv = tc32_inv(piv);
+            if (!tc32_is_finite(inv_piv) || tc32_abs1(inv_piv) == 0.0f) {
+                slots[d_idx] = make_float2(0.0f, 0.0f);
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = inv_piv;
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
-                slots[d] = use_inv ? tc32_mul(slots[d], inv_piv) : tc32_div(slots[d], piv);
+                slots[d] = tc32_mul(slots[d], inv_piv);
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
                 float2 lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
                 float2 uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
                 unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
-                slots[dst] = tc32_sub(slots[dst], tc32_mul(lv, uv));
+                slots[dst] = tc32_fnma(lv, uv, slots[dst]);
             }
         }
     }
@@ -272,7 +329,7 @@ extern "C" __global__ void taped_lu_cplx_f32(
             unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
             unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
             float2 lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
-            rhs[dst] = tc32_sub(rhs[dst], tc32_mul(lv, rhs[src]));
+            rhs[dst] = tc32_fnma(lv, rhs[src], rhs[dst]);
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
@@ -281,35 +338,43 @@ extern "C" __global__ void taped_lu_cplx_f32(
             for (unsigned int op = bs; op < be; ++op) {
                 float2 uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
                 float2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
-                sum = tc32_sub(sum, tc32_mul(uv, xv));
+                sum = tc32_fnma(uv, xv, sum);
             }
-            float2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
-            float dm = tc32_abs1(diag);
-            if (!isfinite(dm) || dm < min_piv || dm == 0.0f) { ok = 0u; break; }
-            rhs[(unsigned long long)k * S + tid] = tc32_div(sum, diag);
+            float2 inv_diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            if (!tc32_is_finite(inv_diag) || tc32_abs1(inv_diag) == 0.0f) { ok = 0u; break; }
+            float2 xk = tc32_mul(sum, inv_diag);
+            if (!tc32_is_finite(xk)) { ok = 0u; break; }
+            rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
     status_out[tid] = ok;
 }
 
+__device__ __forceinline__ bool tc64_is_finite(double2 z) {
+    return isfinite(z.x) && isfinite(z.y);
+}
 __device__ __forceinline__ double2 tc64_mul(double2 a, double2 b) {
     return make_double2(fma(a.x, b.x, -(a.y * b.y)), fma(a.x, b.y, a.y * b.x));
 }
-__device__ __forceinline__ double2 tc64_sub(double2 a, double2 b) {
-    return make_double2(a.x - b.x, a.y - b.y);
+__device__ __forceinline__ double2 tc64_fnma(double2 a, double2 b, double2 c) {
+    double tr = fma(-a.x, b.x, c.x);
+    double re = fma(a.y, b.y, tr);
+    double ti = fma(-a.x, b.y, c.y);
+    double im = fma(-a.y, b.x, ti);
+    return make_double2(re, im);
 }
 __device__ __forceinline__ double tc64_abs1(double2 a) {
     return fabs(a.x) + fabs(a.y);
 }
-__device__ __forceinline__ double2 tc64_div(double2 a, double2 b) {
+__device__ __forceinline__ double2 tc64_inv(double2 b) {
     if (fabs(b.x) >= fabs(b.y)) {
         double r = b.y / b.x;
         double den = fma(b.y, r, b.x);
-        return make_double2(fma(a.y, r, a.x) / den, fma(-a.x, r, a.y) / den);
+        return make_double2(1.0 / den, -r / den);
     } else {
         double r = b.x / b.y;
         double den = fma(b.x, r, b.y);
-        return make_double2(fma(a.x, r, a.y) / den, fma(a.y, r, -a.x) / den);
+        return make_double2(r / den, -1.0 / den);
     }
 }
 
@@ -336,22 +401,32 @@ extern "C" __global__ void taped_lu_cplx_f64(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            double2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            double2 piv = slots[d_idx];
             double pm = tc64_abs1(piv);
-            if (!isfinite(pm) || pm < min_piv || pm == 0.0) { ok = 0u; break; }
-            double2 inv_piv = tc64_div(make_double2(1.0, 0.0), piv);
-            bool use_inv = isfinite(inv_piv.x) && isfinite(inv_piv.y);
+            if (!tc64_is_finite(piv) || !isfinite(pm) || pm < min_piv || pm == 0.0) {
+                slots[d_idx] = make_double2(0.0, 0.0);
+                ok = 0u;
+                break;
+            }
+            double2 inv_piv = tc64_inv(piv);
+            if (!tc64_is_finite(inv_piv) || tc64_abs1(inv_piv) == 0.0) {
+                slots[d_idx] = make_double2(0.0, 0.0);
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = inv_piv;
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
-                slots[d] = use_inv ? tc64_mul(slots[d], inv_piv) : tc64_div(slots[d], piv);
+                slots[d] = tc64_mul(slots[d], inv_piv);
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
                 double2 lv = slots[(unsigned long long)fma_ops[op].l_slot * S + tid];
                 double2 uv = slots[(unsigned long long)fma_ops[op].u_slot * S + tid];
                 unsigned long long dst = (unsigned long long)fma_ops[op].dst_slot * S + tid;
-                slots[dst] = tc64_sub(slots[dst], tc64_mul(lv, uv));
+                slots[dst] = tc64_fnma(lv, uv, slots[dst]);
             }
         }
     }
@@ -360,7 +435,7 @@ extern "C" __global__ void taped_lu_cplx_f64(
             unsigned long long dst = (unsigned long long)fwd_ops[op].dst_row * S + tid;
             unsigned long long src = (unsigned long long)fwd_ops[op].src_row * S + tid;
             double2 lv = slots[(unsigned long long)fwd_ops[op].slot * S + tid];
-            rhs[dst] = tc64_sub(rhs[dst], tc64_mul(lv, rhs[src]));
+            rhs[dst] = tc64_fnma(lv, rhs[src], rhs[dst]);
         }
         for (unsigned int step = 0u; step < N; ++step) {
             unsigned int k = N - 1u - step;
@@ -369,19 +444,371 @@ extern "C" __global__ void taped_lu_cplx_f64(
             for (unsigned int op = bs; op < be; ++op) {
                 double2 uv = slots[(unsigned long long)back_ops[op].slot * S + tid];
                 double2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
-                sum = tc64_sub(sum, tc64_mul(uv, xv));
+                sum = tc64_fnma(uv, xv, sum);
             }
-            double2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
-            double dm = tc64_abs1(diag);
-            if (!isfinite(dm) || dm < min_piv || dm == 0.0) { ok = 0u; break; }
-            rhs[(unsigned long long)k * S + tid] = tc64_div(sum, diag);
+            double2 inv_diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            if (!tc64_is_finite(inv_diag) || tc64_abs1(inv_diag) == 0.0) { ok = 0u; break; }
+            double2 xk = tc64_mul(sum, inv_diag);
+            if (!tc64_is_finite(xk)) { ok = 0u; break; }
+            rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
+    status_out[tid] = ok;
+}
+
+// Cooperative wave32 Left-Looking Doolittle FP32 LDS kernel (num_slots [+ n] <= 512 -> <= 64 KiB).
+// Stages `slots` and `rhs` in XOR-swizzled bank-conflict-free LDS, writes each slot ONCE during
+// elimination, stores `inv_piv` in `diag_slots`, and writes out global `slots`/`rhs` once at end.
+extern "C" __global__ __launch_bounds__(32) void taped_lu_real_f32_lds(
+    const unsigned int* slot_row_ptr,
+    const unsigned int* slot_col_idx,
+    const unsigned int* diag_slots,
+    const unsigned int* dot_ptr,
+    const uint2* dot_ops,
+    const TapeTriOp* fwd_ops,
+    const unsigned int* back_ptr,
+    const TapeTriOp* back_ops,
+    float* slots,
+    float* rhs,
+    unsigned int* status_out,
+    BatchedTapedParams p)
+{
+    extern __shared__ float smem[];
+    unsigned int lane = threadIdx.x;
+    unsigned int tid = (blockIdx.x << 5) + lane;
+    if (tid >= p.batch_size) { return; }
+
+    unsigned long long S = (unsigned long long)p.stride;
+    unsigned int N = p.n;
+    unsigned int NS = p.num_slots;
+    float min_piv = p.min_pivot_f32;
+    unsigned int ok = 1u;
+
+    float* lds_slots = smem;
+    float* lds_rhs = smem + (NS << 5);
+
+    for (unsigned int s = 0u; s < NS; ++s) {
+        lds_slots[lds_swiz32(s, lane)] = slots[(unsigned long long)s * S + tid];
+    }
+
+    if (p.mode != 2u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            unsigned int row_start = slot_row_ptr[r];
+            unsigned int diag_s = diag_slots[r];
+            unsigned int row_end = slot_row_ptr[r + 1u];
+
+            for (unsigned int s = row_start; s < diag_s; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float acc = lds_slots[si];
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    float lv = lds_slots[lds_swiz32(lu.x, lane)];
+                    float uv = lds_slots[lds_swiz32(lu.y, lane)];
+                    acc = fmaf(-lv, uv, acc);
+                }
+                float inv_d = lds_slots[lds_swiz32(diag_slots[slot_col_idx[s]], lane)];
+                float l_val = acc * inv_d;
+                if (!isfinite(l_val)) {
+                    slots[(unsigned long long)diag_s * S + tid] = 0.0f;
+                    ok = 0u;
+                    break;
+                }
+                lds_slots[si] = l_val;
+            }
+            if (ok == 0u) { break; }
+
+            {
+                unsigned int di = lds_swiz32(diag_s, lane);
+                float piv = lds_slots[di];
+                unsigned int ds = dot_ptr[diag_s], de = dot_ptr[diag_s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    float lv = lds_slots[lds_swiz32(lu.x, lane)];
+                    float uv = lds_slots[lds_swiz32(lu.y, lane)];
+                    piv = fmaf(-lv, uv, piv);
+                }
+                if (!isfinite(piv) || piv == 0.0f || fabsf(piv) < min_piv) {
+                    slots[(unsigned long long)diag_s * S + tid] = 0.0f;
+                    ok = 0u;
+                    break;
+                }
+                float inv_piv = 1.0f / piv;
+                if (!isfinite(inv_piv) || inv_piv == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = 0.0f;
+                    ok = 0u;
+                    break;
+                }
+                lds_slots[di] = inv_piv;
+            }
+
+            for (unsigned int s = diag_s + 1u; s < row_end; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float acc = lds_slots[si];
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    float lv = lds_slots[lds_swiz32(lu.x, lane)];
+                    float uv = lds_slots[lds_swiz32(lu.y, lane)];
+                    acc = fmaf(-lv, uv, acc);
+                }
+                if (!isfinite(acc)) {
+                    slots[(unsigned long long)diag_s * S + tid] = 0.0f;
+                    ok = 0u;
+                    break;
+                }
+                lds_slots[si] = acc;
+            }
+            if (ok == 0u) { break; }
+        }
+
+        if (ok == 1u) {
+            for (unsigned int s = 0u; s < NS; ++s) {
+                slots[(unsigned long long)s * S + tid] = lds_slots[lds_swiz32(s, lane)];
+            }
+        }
+    }
+
+    if (ok == 1u && p.mode != 1u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            float b = rhs[(unsigned long long)r * S + tid];
+            if (!isfinite(b)) { ok = 0u; break; }
+            lds_rhs[lds_swiz32(r, lane)] = b;
+        }
+        if (ok == 1u) {
+            for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
+                TapeTriOp fo = fwd_ops[op];
+                unsigned int dst_i = lds_swiz32(fo.dst_row, lane);
+                float lv = lds_slots[lds_swiz32(fo.slot, lane)];
+                float sv = lds_rhs[lds_swiz32(fo.src_row, lane)];
+                lds_rhs[dst_i] = fmaf(-lv, sv, lds_rhs[dst_i]);
+            }
+            for (unsigned int step = 0u; step < N; ++step) {
+                unsigned int k = N - 1u - step;
+                unsigned int ki = lds_swiz32(k, lane);
+                float sum = lds_rhs[ki];
+                unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
+                for (unsigned int op = bs; op < be; ++op) {
+                    TapeTriOp bo = back_ops[op];
+                    float uv = lds_slots[lds_swiz32(bo.slot, lane)];
+                    float xv = lds_rhs[lds_swiz32(bo.src_row, lane)];
+                    sum = fmaf(-uv, xv, sum);
+                }
+                float inv_diag = lds_slots[lds_swiz32(diag_slots[k], lane)];
+                if (!isfinite(inv_diag) || inv_diag == 0.0f) { ok = 0u; break; }
+                float xk = sum * inv_diag;
+                if (!isfinite(xk)) { ok = 0u; break; }
+                lds_rhs[ki] = xk;
+            }
+        }
+        if (ok == 1u) {
+            for (unsigned int r = 0u; r < N; ++r) {
+                rhs[(unsigned long long)r * S + tid] = lds_rhs[lds_swiz32(r, lane)];
+            }
+        }
+    }
+
+    status_out[tid] = ok;
+}
+
+// Cooperative wave32 Left-Looking Doolittle Complex32 LDS kernel (num_slots [+ n] <= 256 -> <= 64 KiB).
+// Split-planar XOR-swizzled LDS (`s_re`, `s_im`, `r_re`, `r_im`) guarantees 0 LDS bank conflicts.
+extern "C" __global__ __launch_bounds__(32) void taped_lu_complex_c32_lds(
+    const unsigned int* slot_row_ptr,
+    const unsigned int* slot_col_idx,
+    const unsigned int* diag_slots,
+    const unsigned int* dot_ptr,
+    const uint2* dot_ops,
+    const TapeTriOp* fwd_ops,
+    const unsigned int* back_ptr,
+    const TapeTriOp* back_ops,
+    float2* slots,
+    float2* rhs,
+    unsigned int* status_out,
+    BatchedTapedParams p)
+{
+    extern __shared__ float smem[];
+    unsigned int lane = threadIdx.x;
+    unsigned int tid = (blockIdx.x << 5) + lane;
+    if (tid >= p.batch_size) { return; }
+
+    unsigned long long S = (unsigned long long)p.stride;
+    unsigned int N = p.n;
+    unsigned int NS = p.num_slots;
+    float min_piv = p.min_pivot_f32;
+    unsigned int ok = 1u;
+
+    unsigned int s_words = NS << 5;
+    unsigned int r_words = N << 5;
+    float* s_re = smem;
+    float* s_im = s_re + s_words;
+    float* r_re = s_im + s_words;
+    float* r_im = r_re + r_words;
+
+    for (unsigned int s = 0u; s < NS; ++s) {
+        float2 v = slots[(unsigned long long)s * S + tid];
+        unsigned int idx = lds_swiz32(s, lane);
+        s_re[idx] = v.x;
+        s_im[idx] = v.y;
+    }
+
+    if (p.mode != 2u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            unsigned int row_start = slot_row_ptr[r];
+            unsigned int diag_s = diag_slots[r];
+            unsigned int row_end = slot_row_ptr[r + 1u];
+
+            for (unsigned int s = row_start; s < diag_s; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float2 acc = make_float2(s_re[si], s_im[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    acc = tc32_fnma(make_float2(s_re[li], s_im[li]),
+                                    make_float2(s_re[ui], s_im[ui]), acc);
+                }
+                unsigned int di = lds_swiz32(diag_slots[slot_col_idx[s]], lane);
+                float2 l_val = tc32_mul(acc, make_float2(s_re[di], s_im[di]));
+                if (!tc32_is_finite(l_val)) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float2(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_re[si] = l_val.x;
+                s_im[si] = l_val.y;
+            }
+            if (ok == 0u) { break; }
+
+            {
+                unsigned int di = lds_swiz32(diag_s, lane);
+                float2 piv = make_float2(s_re[di], s_im[di]);
+                unsigned int ds = dot_ptr[diag_s], de = dot_ptr[diag_s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    piv = tc32_fnma(make_float2(s_re[li], s_im[li]),
+                                    make_float2(s_re[ui], s_im[ui]), piv);
+                }
+                float pm = tc32_abs1(piv);
+                if (!tc32_is_finite(piv) || !isfinite(pm) || pm < min_piv || pm == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float2(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                float2 inv_piv = tc32_inv(piv);
+                if (!tc32_is_finite(inv_piv) || tc32_abs1(inv_piv) == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float2(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_re[di] = inv_piv.x;
+                s_im[di] = inv_piv.y;
+            }
+
+            for (unsigned int s = diag_s + 1u; s < row_end; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float2 acc = make_float2(s_re[si], s_im[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    acc = tc32_fnma(make_float2(s_re[li], s_im[li]),
+                                    make_float2(s_re[ui], s_im[ui]), acc);
+                }
+                if (!tc32_is_finite(acc)) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float2(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_re[si] = acc.x;
+                s_im[si] = acc.y;
+            }
+            if (ok == 0u) { break; }
+        }
+
+        if (ok == 1u) {
+            for (unsigned int s = 0u; s < NS; ++s) {
+                unsigned int idx = lds_swiz32(s, lane);
+                slots[(unsigned long long)s * S + tid] = make_float2(s_re[idx], s_im[idx]);
+            }
+        }
+    }
+
+    if (ok == 1u && p.mode != 1u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            float2 b = rhs[(unsigned long long)r * S + tid];
+            if (!tc32_is_finite(b)) { ok = 0u; break; }
+            unsigned int idx = lds_swiz32(r, lane);
+            r_re[idx] = b.x;
+            r_im[idx] = b.y;
+        }
+        if (ok == 1u) {
+            for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
+                TapeTriOp fo = fwd_ops[op];
+                unsigned int dst_i = lds_swiz32(fo.dst_row, lane);
+                unsigned int src_i = lds_swiz32(fo.src_row, lane);
+                unsigned int li = lds_swiz32(fo.slot, lane);
+                float2 updated = tc32_fnma(
+                    make_float2(s_re[li], s_im[li]),
+                    make_float2(r_re[src_i], r_im[src_i]),
+                    make_float2(r_re[dst_i], r_im[dst_i]));
+                r_re[dst_i] = updated.x;
+                r_im[dst_i] = updated.y;
+            }
+            for (unsigned int step = 0u; step < N; ++step) {
+                unsigned int k = N - 1u - step;
+                unsigned int ki = lds_swiz32(k, lane);
+                float2 sum = make_float2(r_re[ki], r_im[ki]);
+                unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
+                for (unsigned int op = bs; op < be; ++op) {
+                    TapeTriOp bo = back_ops[op];
+                    unsigned int ui = lds_swiz32(bo.slot, lane);
+                    unsigned int xi = lds_swiz32(bo.src_row, lane);
+                    sum = tc32_fnma(make_float2(s_re[ui], s_im[ui]),
+                                    make_float2(r_re[xi], r_im[xi]), sum);
+                }
+                unsigned int di = lds_swiz32(diag_slots[k], lane);
+                float2 inv_diag = make_float2(s_re[di], s_im[di]);
+                if (!tc32_is_finite(inv_diag) || tc32_abs1(inv_diag) == 0.0f) { ok = 0u; break; }
+                float2 xk = tc32_mul(sum, inv_diag);
+                if (!tc32_is_finite(xk)) { ok = 0u; break; }
+                r_re[ki] = xk.x;
+                r_im[ki] = xk.y;
+            }
+        }
+        if (ok == 1u) {
+            for (unsigned int r = 0u; r < N; ++r) {
+                unsigned int idx = lds_swiz32(r, lane);
+                rhs[(unsigned long long)r * S + tid] = make_float2(r_re[idx], r_im[idx]);
+            }
+        }
+    }
+
     status_out[tid] = ok;
 }
 "#;
 
 const TAPED_DS_BODY_HIP: &str = r#"
+__device__ __forceinline__ bool tds_is_finite(float2 v) {
+    return isfinite(v.x) && isfinite(v.y);
+}
+__device__ __forceinline__ ds_complex sf4_to_dsc_taped(float rh, float rl, float ih, float il) {
+    return dsc_make(ds_make(rh, rl), ds_make(ih, il));
+}
+__device__ __forceinline__ ds_complex tf4_to_dsc(float4 v) {
+    return dsc_make(ds_make(v.x, v.y), ds_make(v.z, v.w));
+}
+__device__ __forceinline__ float4 tdsc_to_f4(ds_complex z) {
+    return make_float4(z.re.x, z.re.y, z.im.x, z.im.y);
+}
+__device__ __forceinline__ bool tdsc_is_finite(ds_complex z) {
+    return tds_is_finite(z.re) && tds_is_finite(z.im);
+}
+
 extern "C" __global__ void taped_lu_real_ds(
     const unsigned int* diag_slots,
     const unsigned int* div_ptr,
@@ -405,12 +832,20 @@ extern "C" __global__ void taped_lu_real_ds(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            float2 piv = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(piv.x) || !isfinite(piv.y) || piv.x == 0.0f || fabsf(piv.x) < min_piv) {
-                ok = 0u; break;
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            float2 piv = slots[d_idx];
+            if (!tds_is_finite(piv) || piv.x == 0.0f || fabsf(piv.x) < min_piv) {
+                slots[d_idx] = ds_make(0.0f, 0.0f);
+                ok = 0u;
+                break;
             }
             float2 inv_piv = ds_div(ds_make(1.0f, 0.0f), piv);
-            if (!isfinite(inv_piv.x) || !isfinite(inv_piv.y)) { ok = 0u; break; }
+            if (!tds_is_finite(inv_piv) || inv_piv.x == 0.0f) {
+                slots[d_idx] = ds_make(0.0f, 0.0f);
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = inv_piv;
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
@@ -441,23 +876,14 @@ extern "C" __global__ void taped_lu_real_ds(
                 float2 xv = rhs[(unsigned long long)back_ops[op].src_row * S + tid];
                 sum = ds_sub(sum, ds_mul(uv, xv));
             }
-            float2 diag = slots[(unsigned long long)diag_slots[k] * S + tid];
-            if (!isfinite(diag.x) || !isfinite(diag.y) || diag.x == 0.0f || fabsf(diag.x) < min_piv) {
-                ok = 0u; break;
-            }
-            float2 xk = ds_div(sum, diag);
-            if (!isfinite(xk.x) || !isfinite(xk.y)) { ok = 0u; break; }
+            float2 inv_diag = slots[(unsigned long long)diag_slots[k] * S + tid];
+            if (!tds_is_finite(inv_diag) || inv_diag.x == 0.0f) { ok = 0u; break; }
+            float2 xk = ds_mul(sum, inv_diag);
+            if (!tds_is_finite(xk)) { ok = 0u; break; }
             rhs[(unsigned long long)k * S + tid] = xk;
         }
     }
     status_out[tid] = ok;
-}
-
-__device__ __forceinline__ ds_complex tf4_to_dsc(float4 v) {
-    return dsc_make(ds_make(v.x, v.y), ds_make(v.z, v.w));
-}
-__device__ __forceinline__ float4 tdsc_to_f4(ds_complex z) {
-    return make_float4(z.re.x, z.re.y, z.im.x, z.im.y);
 }
 
 extern "C" __global__ void taped_lu_cplx_ds(
@@ -483,16 +909,27 @@ extern "C" __global__ void taped_lu_cplx_ds(
 
     if (p.mode != 2u) {
         for (unsigned int k = 0u; k < N; ++k) {
-            ds_complex piv = tf4_to_dsc(slots[(unsigned long long)diag_slots[k] * S + tid]);
+            unsigned long long d_idx = (unsigned long long)diag_slots[k] * S + tid;
+            ds_complex piv = tf4_to_dsc(slots[d_idx]);
             float pm = fabsf(piv.re.x) + fabsf(piv.im.x);
-            if (!isfinite(pm) || pm < min_piv || pm == 0.0f) { ok = 0u; break; }
+            if (!tdsc_is_finite(piv) || !isfinite(pm) || pm < min_piv || pm == 0.0f) {
+                slots[d_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                ok = 0u;
+                break;
+            }
             ds_complex inv_piv = dsc_div(dsc_from_f32(1.0f, 0.0f), piv);
-            bool use_inv = isfinite(inv_piv.re.x) && isfinite(inv_piv.im.x);
+            float ipm = fabsf(inv_piv.re.x) + fabsf(inv_piv.im.x);
+            if (!tdsc_is_finite(inv_piv) || ipm == 0.0f) {
+                slots[d_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                ok = 0u;
+                break;
+            }
+            slots[d_idx] = tdsc_to_f4(inv_piv);
             unsigned int ds = div_ptr[k], de = div_ptr[k + 1u];
             for (unsigned int op = ds; op < de; ++op) {
                 unsigned long long d = (unsigned long long)div_ops[op].dst_slot * S + tid;
                 ds_complex cur = tf4_to_dsc(slots[d]);
-                slots[d] = tdsc_to_f4(use_inv ? dsc_mul(cur, inv_piv) : dsc_div(cur, piv));
+                slots[d] = tdsc_to_f4(dsc_mul(cur, inv_piv));
             }
             unsigned int fs = fma_ptr[k], fe = fma_ptr[k + 1u];
             for (unsigned int op = fs; op < fe; ++op) {
@@ -519,12 +956,387 @@ extern "C" __global__ void taped_lu_cplx_ds(
                 ds_complex xv = tf4_to_dsc(rhs[(unsigned long long)back_ops[op].src_row * S + tid]);
                 sum = dsc_sub(sum, dsc_mul(uv, xv));
             }
-            ds_complex diag = tf4_to_dsc(slots[(unsigned long long)diag_slots[k] * S + tid]);
-            float dm = fabsf(diag.re.x) + fabsf(diag.im.x);
-            if (!isfinite(dm) || dm < min_piv || dm == 0.0f) { ok = 0u; break; }
-            rhs[(unsigned long long)k * S + tid] = tdsc_to_f4(dsc_div(sum, diag));
+            ds_complex inv_diag = tf4_to_dsc(slots[(unsigned long long)diag_slots[k] * S + tid]);
+            float idm = fabsf(inv_diag.re.x) + fabsf(inv_diag.im.x);
+            if (!tdsc_is_finite(inv_diag) || idm == 0.0f) { ok = 0u; break; }
+            ds_complex xk = dsc_mul(sum, inv_diag);
+            if (!tdsc_is_finite(xk)) { ok = 0u; break; }
+            rhs[(unsigned long long)k * S + tid] = tdsc_to_f4(xk);
         }
     }
+    status_out[tid] = ok;
+}
+
+// Cooperative wave32 Left-Looking Doolittle DoubleSingle LDS kernel (num_slots [+ n] <= 256 -> <= 64 KiB).
+// Split-planar XOR-swizzled LDS (`s_hi`, `s_lo`, `r_hi`, `r_lo`) guarantees 0 LDS bank conflicts.
+extern "C" __global__ __launch_bounds__(32) void taped_lu_real_ds_lds(
+    const unsigned int* slot_row_ptr,
+    const unsigned int* slot_col_idx,
+    const unsigned int* diag_slots,
+    const unsigned int* dot_ptr,
+    const uint2* dot_ops,
+    const TapeTriOp* fwd_ops,
+    const unsigned int* back_ptr,
+    const TapeTriOp* back_ops,
+    float2* slots,
+    float2* rhs,
+    unsigned int* status_out,
+    BatchedTapedParams p)
+{
+    extern __shared__ float smem[];
+    unsigned int lane = threadIdx.x;
+    unsigned int tid = (blockIdx.x << 5) + lane;
+    if (tid >= p.batch_size) { return; }
+
+    unsigned long long S = (unsigned long long)p.stride;
+    unsigned int N = p.n;
+    unsigned int NS = p.num_slots;
+    float min_piv = p.min_pivot_f32;
+    unsigned int ok = 1u;
+
+    unsigned int s_words = NS << 5;
+    unsigned int r_words = N << 5;
+    float* s_hi = smem;
+    float* s_lo = s_hi + s_words;
+    float* r_hi = s_lo + s_words;
+    float* r_lo = r_hi + r_words;
+
+    for (unsigned int s = 0u; s < NS; ++s) {
+        float2 v = slots[(unsigned long long)s * S + tid];
+        unsigned int idx = lds_swiz32(s, lane);
+        s_hi[idx] = v.x;
+        s_lo[idx] = v.y;
+    }
+
+    if (p.mode != 2u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            unsigned int row_start = slot_row_ptr[r];
+            unsigned int diag_s = diag_slots[r];
+            unsigned int row_end = slot_row_ptr[r + 1u];
+
+            for (unsigned int s = row_start; s < diag_s; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float2 acc = make_float2(s_hi[si], s_lo[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    acc = ds_sub(acc, ds_mul(make_float2(s_hi[li], s_lo[li]),
+                                             make_float2(s_hi[ui], s_lo[ui])));
+                }
+                unsigned int di = lds_swiz32(diag_slots[slot_col_idx[s]], lane);
+                float2 l_val = ds_mul(acc, make_float2(s_hi[di], s_lo[di]));
+                if (!tds_is_finite(l_val)) {
+                    slots[(unsigned long long)diag_s * S + tid] = ds_make(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_hi[si] = l_val.x;
+                s_lo[si] = l_val.y;
+            }
+            if (ok == 0u) { break; }
+
+            {
+                unsigned int di = lds_swiz32(diag_s, lane);
+                float2 piv = make_float2(s_hi[di], s_lo[di]);
+                unsigned int ds = dot_ptr[diag_s], de = dot_ptr[diag_s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    piv = ds_sub(piv, ds_mul(make_float2(s_hi[li], s_lo[li]),
+                                             make_float2(s_hi[ui], s_lo[ui])));
+                }
+                if (!tds_is_finite(piv) || piv.x == 0.0f || fabsf(piv.x) < min_piv) {
+                    slots[(unsigned long long)diag_s * S + tid] = ds_make(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                float2 inv_piv = ds_div(ds_make(1.0f, 0.0f), piv);
+                if (!tds_is_finite(inv_piv) || inv_piv.x == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = ds_make(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_hi[di] = inv_piv.x;
+                s_lo[di] = inv_piv.y;
+            }
+
+            for (unsigned int s = diag_s + 1u; s < row_end; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                float2 acc = make_float2(s_hi[si], s_lo[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    acc = ds_sub(acc, ds_mul(make_float2(s_hi[li], s_lo[li]),
+                                             make_float2(s_hi[ui], s_lo[ui])));
+                }
+                if (!tds_is_finite(acc)) {
+                    slots[(unsigned long long)diag_s * S + tid] = ds_make(0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                s_hi[si] = acc.x;
+                s_lo[si] = acc.y;
+            }
+            if (ok == 0u) { break; }
+        }
+
+        if (ok == 1u) {
+            for (unsigned int s = 0u; s < NS; ++s) {
+                unsigned int idx = lds_swiz32(s, lane);
+                slots[(unsigned long long)s * S + tid] = make_float2(s_hi[idx], s_lo[idx]);
+            }
+        }
+    }
+
+    if (ok == 1u && p.mode != 1u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            float2 b = rhs[(unsigned long long)r * S + tid];
+            if (!tds_is_finite(b)) { ok = 0u; break; }
+            unsigned int idx = lds_swiz32(r, lane);
+            r_hi[idx] = b.x;
+            r_lo[idx] = b.y;
+        }
+        if (ok == 1u) {
+            for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
+                TapeTriOp fo = fwd_ops[op];
+                unsigned int dst_i = lds_swiz32(fo.dst_row, lane);
+                unsigned int src_i = lds_swiz32(fo.src_row, lane);
+                unsigned int li = lds_swiz32(fo.slot, lane);
+                float2 updated = ds_sub(
+                    make_float2(r_hi[dst_i], r_lo[dst_i]),
+                    ds_mul(make_float2(s_hi[li], s_lo[li]),
+                           make_float2(r_hi[src_i], r_lo[src_i])));
+                r_hi[dst_i] = updated.x;
+                r_lo[dst_i] = updated.y;
+            }
+            for (unsigned int step = 0u; step < N; ++step) {
+                unsigned int k = N - 1u - step;
+                unsigned int ki = lds_swiz32(k, lane);
+                float2 sum = make_float2(r_hi[ki], r_lo[ki]);
+                unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
+                for (unsigned int op = bs; op < be; ++op) {
+                    TapeTriOp bo = back_ops[op];
+                    unsigned int ui = lds_swiz32(bo.slot, lane);
+                    unsigned int xi = lds_swiz32(bo.src_row, lane);
+                    sum = ds_sub(sum, ds_mul(make_float2(s_hi[ui], s_lo[ui]),
+                                             make_float2(r_hi[xi], r_lo[xi])));
+                }
+                unsigned int di = lds_swiz32(diag_slots[k], lane);
+                float2 inv_diag = make_float2(s_hi[di], s_lo[di]);
+                if (!tds_is_finite(inv_diag) || inv_diag.x == 0.0f) { ok = 0u; break; }
+                float2 xk = ds_mul(sum, inv_diag);
+                if (!tds_is_finite(xk)) { ok = 0u; break; }
+                r_hi[ki] = xk.x;
+                r_lo[ki] = xk.y;
+            }
+        }
+        if (ok == 1u) {
+            for (unsigned int r = 0u; r < N; ++r) {
+                unsigned int idx = lds_swiz32(r, lane);
+                rhs[(unsigned long long)r * S + tid] = make_float2(r_hi[idx], r_lo[idx]);
+            }
+        }
+    }
+
+    status_out[tid] = ok;
+}
+
+// Cooperative wave32 Left-Looking Doolittle DoubleSingleComplex LDS kernel
+// (num_slots [+ n] <= 128 -> <= 64 KiB, split-planar XOR-swizzled 0-bank-conflict LDS).
+extern "C" __global__ __launch_bounds__(32) void taped_lu_complex_dsc_lds(
+    const unsigned int* slot_row_ptr,
+    const unsigned int* slot_col_idx,
+    const unsigned int* diag_slots,
+    const unsigned int* dot_ptr,
+    const uint2* dot_ops,
+    const TapeTriOp* fwd_ops,
+    const unsigned int* back_ptr,
+    const TapeTriOp* back_ops,
+    float4* slots,
+    float4* rhs,
+    unsigned int* status_out,
+    BatchedTapedParams p)
+{
+    extern __shared__ float smem[];
+    unsigned int lane = threadIdx.x;
+    unsigned int tid = (blockIdx.x << 5) + lane;
+    if (tid >= p.batch_size) { return; }
+
+    unsigned long long S = (unsigned long long)p.stride;
+    unsigned int N = p.n;
+    unsigned int NS = p.num_slots;
+    float min_piv = p.min_pivot_f32;
+    unsigned int ok = 1u;
+
+    unsigned int s_words = NS << 5;
+    unsigned int r_words = N << 5;
+    float* s_rh = smem;
+    float* s_rl = s_rh + s_words;
+    float* s_ih = s_rl + s_words;
+    float* s_il = s_ih + s_words;
+    float* r_rh = s_il + s_words;
+    float* r_rl = r_rh + r_words;
+    float* r_ih = r_rl + r_words;
+    float* r_il = r_ih + r_words;
+
+    for (unsigned int s = 0u; s < NS; ++s) {
+        float4 v = slots[(unsigned long long)s * S + tid];
+        unsigned int idx = lds_swiz32(s, lane);
+        s_rh[idx] = v.x;
+        s_rl[idx] = v.y;
+        s_ih[idx] = v.z;
+        s_il[idx] = v.w;
+    }
+
+    if (p.mode != 2u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            unsigned int row_start = slot_row_ptr[r];
+            unsigned int diag_s = diag_slots[r];
+            unsigned int row_end = slot_row_ptr[r + 1u];
+
+            for (unsigned int s = row_start; s < diag_s; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                ds_complex acc = sf4_to_dsc_taped(s_rh[si], s_rl[si], s_ih[si], s_il[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    ds_complex lv = sf4_to_dsc_taped(s_rh[li], s_rl[li], s_ih[li], s_il[li]);
+                    ds_complex uv = sf4_to_dsc_taped(s_rh[ui], s_rl[ui], s_ih[ui], s_il[ui]);
+                    acc = dsc_sub(acc, dsc_mul(lv, uv));
+                }
+                unsigned int di = lds_swiz32(diag_slots[slot_col_idx[s]], lane);
+                ds_complex inv_d = sf4_to_dsc_taped(s_rh[di], s_rl[di], s_ih[di], s_il[di]);
+                ds_complex l_val = dsc_mul(acc, inv_d);
+                if (!tdsc_is_finite(l_val)) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                float4 fv = tdsc_to_f4(l_val);
+                s_rh[si] = fv.x; s_rl[si] = fv.y; s_ih[si] = fv.z; s_il[si] = fv.w;
+            }
+            if (ok == 0u) { break; }
+
+            {
+                unsigned int di = lds_swiz32(diag_s, lane);
+                ds_complex piv = sf4_to_dsc_taped(s_rh[di], s_rl[di], s_ih[di], s_il[di]);
+                unsigned int ds = dot_ptr[diag_s], de = dot_ptr[diag_s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    ds_complex lv = sf4_to_dsc_taped(s_rh[li], s_rl[li], s_ih[li], s_il[li]);
+                    ds_complex uv = sf4_to_dsc_taped(s_rh[ui], s_rl[ui], s_ih[ui], s_il[ui]);
+                    piv = dsc_sub(piv, dsc_mul(lv, uv));
+                }
+                float pm = fabsf(piv.re.x) + fabsf(piv.im.x);
+                if (!tdsc_is_finite(piv) || !isfinite(pm) || pm < min_piv || pm == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                ds_complex inv_piv = dsc_div(dsc_from_f32(1.0f, 0.0f), piv);
+                float ipm = fabsf(inv_piv.re.x) + fabsf(inv_piv.im.x);
+                if (!tdsc_is_finite(inv_piv) || ipm == 0.0f) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                float4 fv = tdsc_to_f4(inv_piv);
+                s_rh[di] = fv.x; s_rl[di] = fv.y; s_ih[di] = fv.z; s_il[di] = fv.w;
+            }
+
+            for (unsigned int s = diag_s + 1u; s < row_end; ++s) {
+                unsigned int si = lds_swiz32(s, lane);
+                ds_complex acc = sf4_to_dsc_taped(s_rh[si], s_rl[si], s_ih[si], s_il[si]);
+                unsigned int ds = dot_ptr[s], de = dot_ptr[s + 1u];
+                for (unsigned int op = ds; op < de; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned int li = lds_swiz32(lu.x, lane);
+                    unsigned int ui = lds_swiz32(lu.y, lane);
+                    ds_complex lv = sf4_to_dsc_taped(s_rh[li], s_rl[li], s_ih[li], s_il[li]);
+                    ds_complex uv = sf4_to_dsc_taped(s_rh[ui], s_rl[ui], s_ih[ui], s_il[ui]);
+                    acc = dsc_sub(acc, dsc_mul(lv, uv));
+                }
+                if (!tdsc_is_finite(acc)) {
+                    slots[(unsigned long long)diag_s * S + tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    ok = 0u;
+                    break;
+                }
+                float4 fv = tdsc_to_f4(acc);
+                s_rh[si] = fv.x; s_rl[si] = fv.y; s_ih[si] = fv.z; s_il[si] = fv.w;
+            }
+            if (ok == 0u) { break; }
+        }
+
+        if (ok == 1u) {
+            for (unsigned int s = 0u; s < NS; ++s) {
+                unsigned int idx = lds_swiz32(s, lane);
+                slots[(unsigned long long)s * S + tid] =
+                    make_float4(s_rh[idx], s_rl[idx], s_ih[idx], s_il[idx]);
+            }
+        }
+    }
+
+    if (ok == 1u && p.mode != 1u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            float4 b4 = rhs[(unsigned long long)r * S + tid];
+            ds_complex b = tf4_to_dsc(b4);
+            if (!tdsc_is_finite(b)) { ok = 0u; break; }
+            unsigned int idx = lds_swiz32(r, lane);
+            r_rh[idx] = b4.x; r_rl[idx] = b4.y; r_ih[idx] = b4.z; r_il[idx] = b4.w;
+        }
+        if (ok == 1u) {
+            for (unsigned int op = 0u; op < p.num_fwd_ops; ++op) {
+                TapeTriOp fo = fwd_ops[op];
+                unsigned int dst_i = lds_swiz32(fo.dst_row, lane);
+                unsigned int src_i = lds_swiz32(fo.src_row, lane);
+                unsigned int li = lds_swiz32(fo.slot, lane);
+                ds_complex cur = sf4_to_dsc_taped(r_rh[dst_i], r_rl[dst_i], r_ih[dst_i], r_il[dst_i]);
+                ds_complex lv = sf4_to_dsc_taped(s_rh[li], s_rl[li], s_ih[li], s_il[li]);
+                ds_complex sv = sf4_to_dsc_taped(r_rh[src_i], r_rl[src_i], r_ih[src_i], r_il[src_i]);
+                float4 fv = tdsc_to_f4(dsc_sub(cur, dsc_mul(lv, sv)));
+                r_rh[dst_i] = fv.x; r_rl[dst_i] = fv.y; r_ih[dst_i] = fv.z; r_il[dst_i] = fv.w;
+            }
+            for (unsigned int step = 0u; step < N; ++step) {
+                unsigned int k = N - 1u - step;
+                unsigned int ki = lds_swiz32(k, lane);
+                ds_complex sum = sf4_to_dsc_taped(r_rh[ki], r_rl[ki], r_ih[ki], r_il[ki]);
+                unsigned int bs = back_ptr[step], be = back_ptr[step + 1u];
+                for (unsigned int op = bs; op < be; ++op) {
+                    TapeTriOp bo = back_ops[op];
+                    unsigned int ui = lds_swiz32(bo.slot, lane);
+                    unsigned int xi = lds_swiz32(bo.src_row, lane);
+                    ds_complex uv = sf4_to_dsc_taped(s_rh[ui], s_rl[ui], s_ih[ui], s_il[ui]);
+                    ds_complex xv = sf4_to_dsc_taped(r_rh[xi], r_rl[xi], r_ih[xi], r_il[xi]);
+                    sum = dsc_sub(sum, dsc_mul(uv, xv));
+                }
+                unsigned int di = lds_swiz32(diag_slots[k], lane);
+                ds_complex inv_d = sf4_to_dsc_taped(s_rh[di], s_rl[di], s_ih[di], s_il[di]);
+                float idm = fabsf(inv_d.re.x) + fabsf(inv_d.im.x);
+                if (!tdsc_is_finite(inv_d) || idm == 0.0f) { ok = 0u; break; }
+                ds_complex xk = dsc_mul(sum, inv_d);
+                if (!tdsc_is_finite(xk)) { ok = 0u; break; }
+                float4 fv = tdsc_to_f4(xk);
+                r_rh[ki] = fv.x; r_rl[ki] = fv.y; r_ih[ki] = fv.z; r_il[ki] = fv.w;
+            }
+        }
+        if (ok == 1u) {
+            for (unsigned int r = 0u; r < N; ++r) {
+                unsigned int idx = lds_swiz32(r, lane);
+                rhs[(unsigned long long)r * S + tid] =
+                    make_float4(r_rh[idx], r_rl[idx], r_ih[idx], r_il[idx]);
+            }
+        }
+    }
+
     status_out[tid] = ok;
 }
 "#;
@@ -534,8 +1346,12 @@ struct TapedLuPipelines {
     real_f64: Arc<HipPipeline>,
     cplx_f32: Arc<HipPipeline>,
     cplx_f64: Arc<HipPipeline>,
+    real_f32_lds: Arc<HipPipeline>,
+    cplx_f32_lds: Arc<HipPipeline>,
     real_ds: Arc<HipPipeline>,
     cplx_ds: Arc<HipPipeline>,
+    real_ds_lds: Arc<HipPipeline>,
+    cplx_ds_lds: Arc<HipPipeline>,
 }
 
 static TAPED_LU_PIPES: OnceLock<Result<TapedLuPipelines, HipError>> = OnceLock::new();
@@ -545,13 +1361,15 @@ fn taped_lu_pipelines(ctx: &HipContext) -> Result<&'static TapedLuPipelines, Hip
         let fast_src = format!("{TAPED_COMMON_HIP}\n{TAPED_FAST_HIP}");
         let mut fast_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_taped_lu_fast_v2",
+                "gemmstone_hip_batched_taped_lu_fast_v3",
                 &fast_src,
                 &[
                     "taped_lu_real_f32",
                     "taped_lu_real_f64",
                     "taped_lu_cplx_f32",
                     "taped_lu_cplx_f64",
+                    "taped_lu_real_f32_lds",
+                    "taped_lu_complex_c32_lds",
                 ],
                 &HipCompileOptions::fast_math(),
             )?
@@ -559,19 +1377,28 @@ fn taped_lu_pipelines(ctx: &HipContext) -> Result<&'static TapedLuPipelines, Hip
         let ds_src = format!("{DS_FLOAT2_HIP_HEADER}\n{TAPED_COMMON_HIP}\n{TAPED_DS_BODY_HIP}");
         let mut ds_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_taped_lu_ds_v2",
+                "gemmstone_hip_batched_taped_lu_ds_v3",
                 &ds_src,
-                &["taped_lu_real_ds", "taped_lu_cplx_ds"],
+                &[
+                    "taped_lu_real_ds",
+                    "taped_lu_cplx_ds",
+                    "taped_lu_real_ds_lds",
+                    "taped_lu_complex_dsc_lds",
+                ],
                 &HipCompileOptions::strict_ieee(),
             )?
             .into_iter();
         Ok(TapedLuPipelines {
-            real_f32: fast_it.next().expect("real_f32"),
-            real_f64: fast_it.next().expect("real_f64"),
-            cplx_f32: fast_it.next().expect("cplx_f32"),
-            cplx_f64: fast_it.next().expect("cplx_f64"),
-            real_ds: ds_it.next().expect("real_ds"),
-            cplx_ds: ds_it.next().expect("cplx_ds"),
+            real_f32: fast_it.next().expect("taped_lu_real_f32"),
+            real_f64: fast_it.next().expect("taped_lu_real_f64"),
+            cplx_f32: fast_it.next().expect("taped_lu_cplx_f32"),
+            cplx_f64: fast_it.next().expect("taped_lu_cplx_f64"),
+            real_f32_lds: fast_it.next().expect("taped_lu_real_f32_lds"),
+            cplx_f32_lds: fast_it.next().expect("taped_lu_complex_c32_lds"),
+            real_ds: ds_it.next().expect("taped_lu_real_ds"),
+            cplx_ds: ds_it.next().expect("taped_lu_cplx_ds"),
+            real_ds_lds: ds_it.next().expect("taped_lu_real_ds_lds"),
+            cplx_ds_lds: ds_it.next().expect("taped_lu_complex_dsc_lds"),
         })
     });
     res.as_ref().map_err(Clone::clone)
@@ -586,6 +1413,82 @@ fn taped_elem_bytes(prec: HipGpuPrecision, is_complex: bool) -> usize {
         (HipGpuPrecision::DoubleSingle | HipGpuPrecision::Fp64, true) => 16,
         (HipGpuPrecision::Auto, _) => unreachable!(),
     }
+}
+
+/// Compute dynamic LDS byte size for the `wave32` cooperative left-looking taped kernel, returning
+/// `Some(bytes)` when the circuit fits cleanly within RDNA 4's `64 KiB` LDS budget and `None` when
+/// the full-VRAM kernel should be dispatched instead.
+#[inline]
+fn taped_lds_bytes_if_eligible(
+    prec: HipGpuPrecision,
+    is_complex: bool,
+    num_slots: usize,
+    n: usize,
+    mode: u32,
+) -> Option<u32> {
+    if !matches!(prec, HipGpuPrecision::Fp32 | HipGpuPrecision::DoubleSingle) || mode == 2 {
+        return None;
+    }
+
+    let elem = taped_elem_bytes(prec, is_complex);
+    let lds_elems = if mode == 1 {
+        num_slots
+    } else {
+        num_slots.saturating_add(n)
+    };
+    let bytes = lds_elems.saturating_mul(32).saturating_mul(elem);
+
+    (bytes > 0 && bytes <= TAPED_LDS_BUDGET_BYTES).then_some(bytes as u32)
+}
+
+/// Group right-looking [`BatchRefactorTape`] FMA updates by destination slot into a left-looking
+/// Doolittle CSR dot-product schedule `(dot_ptr, dot_ops)` where each slot is written once.
+fn build_doolittle_dots(
+    num_slots: usize,
+    fma_ops: &[TapeFmaOp],
+) -> Result<(Vec<u32>, Vec<[u32; 2]>), HipError> {
+    let mut counts = vec![0u32; num_slots];
+
+    for op in fma_ops {
+        let dst = op.dst_slot as usize;
+
+        if dst >= num_slots {
+            return Err(HipError::InvalidArgument {
+                message: "BatchRefactorTape FMA destination slot out of bounds".into(),
+            });
+        }
+
+        counts[dst] = counts[dst]
+            .checked_add(1)
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "Doolittle dot count overflow".into(),
+            })?;
+    }
+
+    let mut dot_ptr = Vec::with_capacity(num_slots + 1);
+    let mut total = 0u32;
+    dot_ptr.push(0u32);
+
+    for &cnt in &counts {
+        total = total
+            .checked_add(cnt)
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "Doolittle dot offset overflow".into(),
+            })?;
+        dot_ptr.push(total);
+    }
+
+    let mut cursor = dot_ptr[..num_slots].to_vec();
+    let mut dot_ops = vec![[0u32; 2]; fma_ops.len()];
+
+    for op in fma_ops {
+        let dst = op.dst_slot as usize;
+        let pos = cursor[dst] as usize;
+        dot_ops[pos] = [op.l_slot, op.u_slot];
+        cursor[dst] += 1;
+    }
+
+    Ok((dot_ptr, dot_ops))
 }
 
 /// Execution summary returned by [`HipBatchedTapedLu`] solves.
@@ -1157,7 +2060,11 @@ impl HipBatchedTapedWorkspace {
 struct UploadedHipTape {
     ctx: &'static HipContext,
     pipes: &'static TapedLuPipelines,
+    slot_row_ptr: HipBuffer,
+    slot_col_idx: HipBuffer,
     diag_slots: HipBuffer,
+    dot_ptr: HipBuffer,
+    dot_ops: HipBuffer,
     div_ptr: HipBuffer,
     div_ops: HipBuffer,
     fma_ptr: HipBuffer,
@@ -1165,6 +2072,104 @@ struct UploadedHipTape {
     fwd_ops: HipBuffer,
     back_ptr: HipBuffer,
     back_ops: HipBuffer,
+}
+
+impl UploadedHipTape {
+    /// Launch either the `wave32` cooperative left-looking LDS kernel (when the circuit fits
+    /// within RDNA 4's `64 KiB` LDS budget) or the full-VRAM kernel onto `flight`.
+    ///
+    /// # Safety
+    /// Caller guarantees `self` and all three device buffers remain alive and free of data races
+    /// until `flight` completes, and buffer sizes match `(num_slots, n, batch_size, stride)`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn enqueue_kernel(
+        &self,
+        flight: &HipFlight,
+        prec: HipGpuPrecision,
+        is_complex: bool,
+        slots: &HipBuffer,
+        rhs: &HipBuffer,
+        status: &HipBuffer,
+        params: BatchedTapedParams,
+    ) -> Result<(), HipError> {
+        let batch_size = params.batch_size as usize;
+
+        if let Some(dyn_lds_bytes) = taped_lds_bytes_if_eligible(
+            prec,
+            is_complex,
+            params.num_slots as usize,
+            params.n as usize,
+            params.mode,
+        ) {
+            let pipe = match (prec, is_complex) {
+                (HipGpuPrecision::Fp32, false) => &self.pipes.real_f32_lds,
+                (HipGpuPrecision::DoubleSingle, false) => &self.pipes.real_ds_lds,
+                (HipGpuPrecision::Fp32, true) => &self.pipes.cplx_f32_lds,
+                (HipGpuPrecision::DoubleSingle, true) => &self.pipes.cplx_ds_lds,
+                (HipGpuPrecision::Fp64 | HipGpuPrecision::Auto, _) => unreachable!(),
+            };
+            let mut args = HipKernelArgs::with_capacity(12);
+            args.push_buffer(&self.slot_row_ptr)
+                .push_buffer(&self.slot_col_idx)
+                .push_buffer(&self.diag_slots)
+                .push_buffer(&self.dot_ptr)
+                .push_buffer(&self.dot_ops)
+                .push_buffer(&self.fwd_ops)
+                .push_buffer(&self.back_ptr)
+                .push_buffer(&self.back_ops)
+                .push_buffer(slots)
+                .push_buffer(rhs)
+                .push_buffer(status)
+                .push_pod(&params);
+
+            // SAFETY: Validated left-looking schedule and caller-owned device buffers stay live
+            // through `flight` completion; `dyn_lds_bytes <= TAPED_LDS_BUDGET_BYTES`.
+            return unsafe {
+                flight.launch(
+                    pipe,
+                    Dim3::grid_1d_for(params.batch_size, 32),
+                    Dim3::new_1d(32),
+                    dyn_lds_bytes,
+                    &args,
+                )
+            };
+        }
+
+        let pipe = match (prec, is_complex) {
+            (HipGpuPrecision::Fp32, false) => &self.pipes.real_f32,
+            (HipGpuPrecision::DoubleSingle, false) => &self.pipes.real_ds,
+            (HipGpuPrecision::Fp64, false) => &self.pipes.real_f64,
+            (HipGpuPrecision::Fp32, true) => &self.pipes.cplx_f32,
+            (HipGpuPrecision::DoubleSingle, true) => &self.pipes.cplx_ds,
+            (HipGpuPrecision::Fp64, true) => &self.pipes.cplx_f64,
+            (HipGpuPrecision::Auto, _) => unreachable!(),
+        };
+        let mut args = HipKernelArgs::with_capacity(12);
+        args.push_buffer(&self.diag_slots)
+            .push_buffer(&self.div_ptr)
+            .push_buffer(&self.div_ops)
+            .push_buffer(&self.fma_ptr)
+            .push_buffer(&self.fma_ops)
+            .push_buffer(&self.fwd_ops)
+            .push_buffer(&self.back_ptr)
+            .push_buffer(&self.back_ops)
+            .push_buffer(slots)
+            .push_buffer(rhs)
+            .push_buffer(status)
+            .push_pod(&params);
+        let blk = pipe.recommended_1d_block_size(batch_size);
+
+        // SAFETY: Validated tape bytecode and caller-owned device buffers stay live through `flight`.
+        unsafe {
+            flight.launch(
+                pipe,
+                Dim3::grid_1d_for(params.batch_size, blk),
+                Dim3::new_1d(blk),
+                0,
+                &args,
+            )
+        }
+    }
 }
 
 /// Reusable AMD HIP GPU / Zen 5 CPU executor for [`BatchRefactorTape`] (real & complex).
@@ -1212,6 +2217,7 @@ impl HipBatchedTapedLu {
     fn try_upload(tape: &BatchRefactorTape) -> Result<UploadedHipTape, HipError> {
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let pipes = taped_lu_pipelines(ctx)?;
+        let (dot_ptr_host, dot_ops_host) = build_doolittle_dots(tape.num_slots(), tape.fma_ops())?;
         let _alloc_guard = hip_alloc_guard();
         let div_words: Vec<[u32; 2]> = tape
             .div_ops()
@@ -1233,10 +2239,15 @@ impl HipBatchedTapedLu {
             .iter()
             .map(|o| [o.dst_row, o.src_row, o.slot])
             .collect();
+
         Ok(UploadedHipTape {
             ctx,
             pipes,
+            slot_row_ptr: upload_or_dummy(ctx, tape.slot_row_ptr())?,
+            slot_col_idx: upload_or_dummy(ctx, tape.slot_col_idx())?,
             diag_slots: upload_or_dummy(ctx, tape.diag_slots())?,
+            dot_ptr: upload_or_dummy(ctx, &dot_ptr_host)?,
+            dot_ops: upload_or_dummy(ctx, &dot_ops_host)?,
             div_ptr: upload_or_dummy(ctx, tape.div_ptr())?,
             div_ops: upload_or_dummy(ctx, &div_words)?,
             fma_ptr: upload_or_dummy(ctx, tape.fma_ptr())?,
@@ -1368,15 +2379,6 @@ impl HipBatchedTapedLu {
             });
         }
         let prec = precision.resolve(gpu.ctx);
-        let pipe = match (prec, is_complex) {
-            (HipGpuPrecision::Fp32, false) => &gpu.pipes.real_f32,
-            (HipGpuPrecision::DoubleSingle, false) => &gpu.pipes.real_ds,
-            (HipGpuPrecision::Fp64, false) => &gpu.pipes.real_f64,
-            (HipGpuPrecision::Fp32, true) => &gpu.pipes.cplx_f32,
-            (HipGpuPrecision::DoubleSingle, true) => &gpu.pipes.cplx_ds,
-            (HipGpuPrecision::Fp64, true) => &gpu.pipes.cplx_f64,
-            (HipGpuPrecision::Auto, _) => unreachable!(),
-        };
         let params = BatchedTapedParams {
             n: self.tape.nrows() as u32,
             num_slots: self.tape.num_slots() as u32,
@@ -1388,30 +2390,9 @@ impl HipBatchedTapedLu {
             _pad: 0,
             min_pivot_f64: min_pivot,
         };
-        let mut args = HipKernelArgs::with_capacity(12);
-        args.push_buffer(&gpu.diag_slots)
-            .push_buffer(&gpu.div_ptr)
-            .push_buffer(&gpu.div_ops)
-            .push_buffer(&gpu.fma_ptr)
-            .push_buffer(&gpu.fma_ops)
-            .push_buffer(&gpu.fwd_ops)
-            .push_buffer(&gpu.back_ptr)
-            .push_buffer(&gpu.back_ops)
-            .push_buffer(slots)
-            .push_buffer(rhs)
-            .push_buffer(status)
-            .push_pod(&params);
-        let blk = pipe.recommended_1d_block_size(batch_size);
+
         // SAFETY: Tape bytecode validated at upload; caller guarantees buffer sizes and lifetimes.
-        unsafe {
-            flight.launch(
-                pipe,
-                Dim3::grid_1d_for(batch_size as u32, blk),
-                Dim3::new_1d(blk),
-                0,
-                &args,
-            )
-        }
+        unsafe { gpu.enqueue_kernel(flight, prec, is_complex, slots, rhs, status, params) }
     }
 
     fn run_device_resident_mode(
@@ -1709,12 +2690,6 @@ impl HipBatchedTapedLu {
         ok_lanes: &mut [bool],
     ) -> Result<HipBatchedTapedReport, HipError> {
         let prec = precision.resolve(gpu.ctx);
-        let pipe = match prec {
-            HipGpuPrecision::Fp32 => &gpu.pipes.real_f32,
-            HipGpuPrecision::DoubleSingle => &gpu.pipes.real_ds,
-            HipGpuPrecision::Fp64 => &gpu.pipes.real_f64,
-            HipGpuPrecision::Auto => unreachable!(),
-        };
         let scalar_bytes = taped_elem_bytes(prec, false);
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
@@ -1924,6 +2899,10 @@ impl HipBatchedTapedLu {
                         );
                         max_berr = max_berr.max(berr);
                     }
+
+                    // Restore `U[k, k] = 1 / inv_piv` in caller's `slots_out` for 100% parity
+                    // with CPU `BatchRefactorTape::factor_and_solve_pivoted_soa`.
+                    restore_real_diag_pivots_lane(&self.tape, slots_out, lane, stride);
                 }
             }
         };
@@ -1948,33 +2927,14 @@ impl HipBatchedTapedLu {
                 _pad: 0,
                 min_pivot_f64: min_pivot,
             };
-            let mut args = HipKernelArgs::with_capacity(12);
-            args.push_buffer(&gpu.diag_slots)
-                .push_buffer(&gpu.div_ptr)
-                .push_buffer(&gpu.div_ops)
-                .push_buffer(&gpu.fma_ptr)
-                .push_buffer(&gpu.fma_ops)
-                .push_buffer(&gpu.fwd_ops)
-                .push_buffer(&gpu.back_ptr)
-                .push_buffer(&gpu.back_ops)
-                .push_buffer(&dev_s[0])
-                .push_buffer(&dev_r[0])
-                .push_buffer(&dev_st[0])
-                .push_pod(&params);
-            let blk = pipe.recommended_1d_block_size(count);
             let fl = pf.flight();
+
             // SAFETY: Validated bytecode & arena leases live through `synchronize()`.
             unsafe {
                 fl.upload_async(&pin_s[0], &mut dev_s[0], s_bytes)?;
                 fl.upload_async(&pin_r[0], &mut dev_r[0], r_bytes)?;
                 fl.record_start()?;
-                fl.launch(
-                    pipe,
-                    Dim3::grid_1d_for(count as u32, blk),
-                    Dim3::new_1d(blk),
-                    0,
-                    &args,
-                )?;
+                gpu.enqueue_kernel(fl, prec, false, &dev_s[0], &dev_r[0], &dev_st[0], params)?;
                 fl.record_end()?;
                 fl.download_async(&dev_s[0], &mut pin_s[0], s_bytes)?;
                 fl.download_async(&dev_r[0], &mut pin_r[0], r_bytes)?;
@@ -2033,20 +2993,6 @@ impl HipBatchedTapedLu {
                     _pad: 0,
                     min_pivot_f64: min_pivot,
                 };
-                let mut args = HipKernelArgs::with_capacity(12);
-                args.push_buffer(&gpu.diag_slots)
-                    .push_buffer(&gpu.div_ptr)
-                    .push_buffer(&gpu.div_ops)
-                    .push_buffer(&gpu.fma_ptr)
-                    .push_buffer(&gpu.fma_ops)
-                    .push_buffer(&gpu.fwd_ops)
-                    .push_buffer(&gpu.back_ptr)
-                    .push_buffer(&gpu.back_ops)
-                    .push_buffer(&dev_s[bi])
-                    .push_buffer(&dev_r[bi])
-                    .push_buffer(&dev_st[bi])
-                    .push_pod(&params);
-                let blk = pipe.recommended_1d_block_size(count);
                 let ring = streams.ring();
 
                 // SAFETY: Slot `bi` is idle, events order H2D -> Compute -> D2H, and `streams`
@@ -2058,12 +3004,14 @@ impl HipBatchedTapedLu {
 
                     ring.compute.wait_event(&ring.h2d_done[bi])?;
                     ring.compute.record_event(&ring.compute_start[bi])?;
-                    ring.compute.launch(
-                        pipe,
-                        Dim3::grid_1d_for(count as u32, blk),
-                        Dim3::new_1d(blk),
-                        0,
-                        &args,
+                    gpu.enqueue_kernel(
+                        &ring.compute,
+                        prec,
+                        false,
+                        &dev_s[bi],
+                        &dev_r[bi],
+                        &dev_st[bi],
+                        params,
                     )?;
                     ring.compute.record_event(&ring.compute_done[bi])?;
 
@@ -2129,12 +3077,6 @@ impl HipBatchedTapedLu {
         ok_lanes: &mut [bool],
     ) -> Result<HipBatchedTapedReport, HipError> {
         let prec = precision.resolve(gpu.ctx);
-        let pipe = match prec {
-            HipGpuPrecision::Fp32 => &gpu.pipes.cplx_f32,
-            HipGpuPrecision::DoubleSingle => &gpu.pipes.cplx_ds,
-            HipGpuPrecision::Fp64 => &gpu.pipes.cplx_f64,
-            HipGpuPrecision::Auto => unreachable!(),
-        };
         let elem_bytes = taped_elem_bytes(prec, true);
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
@@ -2356,6 +3298,10 @@ impl HipBatchedTapedLu {
                         );
                         max_berr = max_berr.max(berr);
                     }
+
+                    // Restore `U[k, k] = 1 / inv_piv` in caller's `slots_out` for 100% parity
+                    // with CPU `BatchRefactorTape` complex factorization.
+                    restore_complex_diag_pivots_lane(&self.tape, slots_out, lane, stride);
                 }
             }
         };
@@ -2380,33 +3326,14 @@ impl HipBatchedTapedLu {
                 _pad: 0,
                 min_pivot_f64: min_pivot,
             };
-            let mut args = HipKernelArgs::with_capacity(12);
-            args.push_buffer(&gpu.diag_slots)
-                .push_buffer(&gpu.div_ptr)
-                .push_buffer(&gpu.div_ops)
-                .push_buffer(&gpu.fma_ptr)
-                .push_buffer(&gpu.fma_ops)
-                .push_buffer(&gpu.fwd_ops)
-                .push_buffer(&gpu.back_ptr)
-                .push_buffer(&gpu.back_ops)
-                .push_buffer(&dev_s[0])
-                .push_buffer(&dev_r[0])
-                .push_buffer(&dev_st[0])
-                .push_pod(&params);
-            let blk = pipe.recommended_1d_block_size(count);
             let fl = pf.flight();
+
             // SAFETY: Validated tape bytecode and arena leases live through `synchronize()`.
             unsafe {
                 fl.upload_async(&pin_s[0], &mut dev_s[0], s_bytes)?;
                 fl.upload_async(&pin_r[0], &mut dev_r[0], r_bytes)?;
                 fl.record_start()?;
-                fl.launch(
-                    pipe,
-                    Dim3::grid_1d_for(count as u32, blk),
-                    Dim3::new_1d(blk),
-                    0,
-                    &args,
-                )?;
+                gpu.enqueue_kernel(fl, prec, true, &dev_s[0], &dev_r[0], &dev_st[0], params)?;
                 fl.record_end()?;
                 fl.download_async(&dev_s[0], &mut pin_s[0], s_bytes)?;
                 fl.download_async(&dev_r[0], &mut pin_r[0], r_bytes)?;
@@ -2465,20 +3392,6 @@ impl HipBatchedTapedLu {
                     _pad: 0,
                     min_pivot_f64: min_pivot,
                 };
-                let mut args = HipKernelArgs::with_capacity(12);
-                args.push_buffer(&gpu.diag_slots)
-                    .push_buffer(&gpu.div_ptr)
-                    .push_buffer(&gpu.div_ops)
-                    .push_buffer(&gpu.fma_ptr)
-                    .push_buffer(&gpu.fma_ops)
-                    .push_buffer(&gpu.fwd_ops)
-                    .push_buffer(&gpu.back_ptr)
-                    .push_buffer(&gpu.back_ops)
-                    .push_buffer(&dev_s[bi])
-                    .push_buffer(&dev_r[bi])
-                    .push_buffer(&dev_st[bi])
-                    .push_pod(&params);
-                let blk = pipe.recommended_1d_block_size(count);
                 let ring = streams.ring();
 
                 // SAFETY: Slot `bi` is idle, events order H2D -> Compute -> D2H, and `streams`
@@ -2490,12 +3403,14 @@ impl HipBatchedTapedLu {
 
                     ring.compute.wait_event(&ring.h2d_done[bi])?;
                     ring.compute.record_event(&ring.compute_start[bi])?;
-                    ring.compute.launch(
-                        pipe,
-                        Dim3::grid_1d_for(count as u32, blk),
-                        Dim3::new_1d(blk),
-                        0,
-                        &args,
+                    gpu.enqueue_kernel(
+                        &ring.compute,
+                        prec,
+                        true,
+                        &dev_s[bi],
+                        &dev_r[bi],
+                        &dev_st[bi],
+                        params,
                     )?;
                     ring.compute.record_event(&ring.compute_done[bi])?;
 
@@ -2608,6 +3523,48 @@ fn cabs_fast(z: Complex64) -> f64 {
     }
 }
 
+/// Restore `U[k, k] = 1 / inv_piv` in `slots_out` for a single stable real lane after GPU
+/// factorization + division-free host polish so caller-visible `slots_out` matches CPU
+/// [`BatchRefactorTape::factor_and_solve_pivoted_soa`] layout.
+#[inline]
+fn restore_real_diag_pivots_lane(
+    tape: &BatchRefactorTape,
+    slots_out: &mut [f64],
+    lane: usize,
+    stride: usize,
+) {
+    for &d in tape.diag_slots() {
+        let idx = d as usize * stride + lane;
+        let inv_d = slots_out[idx];
+
+        if inv_d.is_finite() && inv_d != 0.0 {
+            slots_out[idx] = 1.0 / inv_d;
+        }
+    }
+}
+
+/// Restore `U[k, k] = 1 / inv_piv` in `slots_out` for a single stable complex lane after GPU
+/// factorization + division-free host polish.
+#[inline]
+fn restore_complex_diag_pivots_lane(
+    tape: &BatchRefactorTape,
+    slots_out: &mut [Complex64],
+    lane: usize,
+    stride: usize,
+) {
+    for &d in tape.diag_slots() {
+        let idx = d as usize * stride + lane;
+        let inv_d = slots_out[idx];
+
+        if inv_d.re.is_finite() && inv_d.im.is_finite() && (inv_d.re.abs() + inv_d.im.abs()) > 0.0 {
+            slots_out[idx] = Complex64::ONE / inv_d;
+        }
+    }
+}
+
+/// Overlapped host `FP64` iterative-refinement polish for a single real lane using original matrix
+/// values (`orig_slots`, `orig_rhs`) for residual computation and GPU-factored `lu_slots` (which
+/// store `inv_piv = 1 / U[k, k]` in `diag_slots` for division-free backward substitution).
 #[allow(clippy::too_many_arguments)]
 fn polish_taped_real_lane_scratch(
     tape: &BatchRefactorTape,
@@ -2633,61 +3590,93 @@ fn polish_taped_real_lane_scratch(
     for r in 0..n {
         x[r] = rhs_piv[r * stride + lane];
     }
+
     let eval_berr = |x_cur: &[f64]| -> f64 {
         let mut max_rel = 0.0_f64;
+
         for r in 0..n {
             let b = orig_rhs[r * stride + lane];
             let mut ax = 0.0_f64;
             let mut abs_ax = b.abs();
+
             for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
                 let a = orig_slots[s * stride + lane];
                 let c = col_idx[s] as usize;
                 ax = a.mul_add(x_cur[c], ax);
                 abs_ax = a.abs().mul_add(x_cur[c].abs(), abs_ax);
             }
+
             if abs_ax > 0.0 {
                 max_rel = max_rel.max((b - ax).abs() / abs_ax);
             }
         }
+
         max_rel
     };
 
     let mut berr = eval_berr(x);
     let target = 8.0 * (n as f64) * f64::EPSILON;
     let mut updated = false;
+
     for _ in 0..steps {
         if berr <= target {
             break;
         }
+
         for r in 0..n {
             let mut ax = 0.0_f64;
+
             for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
                 ax = orig_slots[s * stride + lane].mul_add(x[col_idx[s] as usize], ax);
             }
+
             dx[r] = orig_rhs[r * stride + lane] - ax;
         }
+
         for op in fwd {
             let lv = lu_slots[op.slot as usize * stride + lane];
             let sv = dx[op.src_row as usize];
             dx[op.dst_row as usize] = (-lv).mul_add(sv, dx[op.dst_row as usize]);
         }
+
+        let mut solve_ok = true;
+
         for step in 0..n {
             let k = n - 1 - step;
             let mut sum = dx[k];
+
             for op in &back_ops[back_ptr[step] as usize..back_ptr[step + 1] as usize] {
                 let uv = lu_slots[op.slot as usize * stride + lane];
                 sum = (-uv).mul_add(dx[op.src_row as usize], sum);
             }
-            let d = lu_slots[diag[k] as usize * stride + lane];
-            if !d.is_finite() || d == 0.0 {
+
+            let inv_d = lu_slots[diag[k] as usize * stride + lane];
+
+            if !inv_d.is_finite() || inv_d == 0.0 {
+                solve_ok = false;
                 break;
             }
-            dx[k] = sum / d;
+
+            let xk = sum * inv_d;
+
+            if !xk.is_finite() {
+                solve_ok = false;
+                break;
+            }
+
+            dx[k] = xk;
         }
+
+        if !solve_ok {
+            break;
+        }
+
         for i in 0..n {
             x_cand[i] = x[i] + dx[i];
         }
+
         let next_berr = eval_berr(x_cand);
+
         if next_berr < berr {
             x.copy_from_slice(x_cand);
             berr = next_berr;
@@ -2696,14 +3685,19 @@ fn polish_taped_real_lane_scratch(
             break;
         }
     }
+
     if updated {
         for (r, &v) in x.iter().enumerate() {
             rhs_piv[r * stride + lane] = v;
         }
     }
+
     berr
 }
 
+/// Overlapped host `Complex64` iterative-refinement polish for a single complex lane using
+/// original matrix values for residuals and GPU-factored `lu_slots` (which store
+/// `inv_piv = 1 / U[k, k]` in `diag_slots` for division-free backward substitution).
 #[allow(clippy::too_many_arguments)]
 fn polish_taped_complex_lane_scratch(
     tape: &BatchRefactorTape,
@@ -2730,65 +3724,102 @@ fn polish_taped_complex_lane_scratch(
     for r in 0..n {
         x[r] = rhs_piv[r * stride + lane];
     }
+
     let eval_berr = |x_cur: &[Complex64], x_abs_buf: &mut [f64]| -> f64 {
         for i in 0..n {
             x_abs_buf[i] = cabs_fast(x_cur[i]);
         }
+
         let mut max_rel = 0.0_f64;
+
         for r in 0..n {
             let b = orig_rhs[r * stride + lane];
             let mut ax = Complex64::new(0.0, 0.0);
             let mut abs_ax = cabs_fast(b);
+
             for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
                 let a = orig_slots[s * stride + lane];
                 let c = col_idx[s] as usize;
                 ax += a * x_cur[c];
                 abs_ax = cabs_fast(a).mul_add(x_abs_buf[c], abs_ax);
             }
+
             let diff = b - ax;
+
             if abs_ax > 0.0 {
                 max_rel = max_rel.max(cabs_fast(diff) / abs_ax);
             }
         }
+
         max_rel
     };
 
     let mut berr = eval_berr(x, x_abs);
     let target = 8.0 * (n as f64) * f64::EPSILON;
     let mut updated = false;
+
     for _ in 0..steps {
         if berr <= target {
             break;
         }
+
         for r in 0..n {
             let mut ax = Complex64::new(0.0, 0.0);
+
             for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
                 ax += orig_slots[s * stride + lane] * x[col_idx[s] as usize];
             }
+
             dx[r] = orig_rhs[r * stride + lane] - ax;
         }
+
         for op in fwd {
             let lv = lu_slots[op.slot as usize * stride + lane];
             let sv = dx[op.src_row as usize];
             dx[op.dst_row as usize] -= lv * sv;
         }
+
+        let mut solve_ok = true;
+
         for step in 0..n {
             let k = n - 1 - step;
             let mut sum = dx[k];
+
             for op in &back_ops[back_ptr[step] as usize..back_ptr[step + 1] as usize] {
                 let uv = lu_slots[op.slot as usize * stride + lane];
                 sum -= uv * dx[op.src_row as usize];
             }
-            let d = lu_slots[diag[k] as usize * stride + lane];
-            if !d.re.is_finite() || !d.im.is_finite() || (d.re.abs() + d.im.abs()) == 0.0 {
+
+            let inv_d = lu_slots[diag[k] as usize * stride + lane];
+
+            if !inv_d.re.is_finite()
+                || !inv_d.im.is_finite()
+                || (inv_d.re.abs() + inv_d.im.abs()) == 0.0
+            {
+                solve_ok = false;
                 break;
             }
-            dx[k] = sum / d;
+
+            let xk = sum * inv_d;
+
+            if !xk.re.is_finite() || !xk.im.is_finite() {
+                solve_ok = false;
+                break;
+            }
+
+            dx[k] = xk;
         }
+
+        if !solve_ok {
+            break;
+        }
+
         for i in 0..n {
             x_cand[i] = x[i] + dx[i];
         }
+
         let next_berr = eval_berr(x_cand, x_abs);
+
         if next_berr < berr {
             x.copy_from_slice(x_cand);
             berr = next_berr;
@@ -2797,11 +3828,13 @@ fn polish_taped_complex_lane_scratch(
             break;
         }
     }
+
     if updated {
         for (r, &v) in x.iter().enumerate() {
             rhs_piv[r * stride + lane] = v;
         }
     }
+
     berr
 }
 
@@ -2823,21 +3856,44 @@ fn cpu_taped_complex(
     let fwd_ops = tape.fwd_ops();
     let back_ptr = tape.back_ptr();
     let back_ops = tape.back_ops();
+    let mut inv_diag = vec![Complex64::ZERO; n];
+    let mut use_inv_diag = vec![false; n];
     let mut stable = 0usize;
 
     for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
         let mut ok = true;
+
         for k in 0..n {
             let piv = slots[diag[k] as usize * stride + lane];
             let pm = piv.re.abs() + piv.im.abs();
-            if !pm.is_finite() || pm < min_pivot || pm == 0.0 {
+
+            if !piv.re.is_finite()
+                || !piv.im.is_finite()
+                || !pm.is_finite()
+                || pm < min_pivot
+                || pm == 0.0
+            {
                 ok = false;
                 break;
             }
+
+            let inv_piv = Complex64::ONE / piv;
+            let inv_ok = inv_piv.re.is_finite()
+                && inv_piv.im.is_finite()
+                && (inv_piv.re.abs() + inv_piv.im.abs()) > 0.0;
+            inv_diag[k] = inv_piv;
+            use_inv_diag[k] = inv_ok;
+
             for op in &div_ops[div_ptr[k] as usize..div_ptr[k + 1] as usize] {
                 let d = op.dst_slot as usize * stride + lane;
-                slots[d] /= piv;
+
+                if inv_ok {
+                    slots[d] *= inv_piv;
+                } else {
+                    slots[d] /= piv;
+                }
             }
+
             for op in &fma_ops[fma_ptr[k] as usize..fma_ptr[k + 1] as usize] {
                 let lv = slots[op.l_slot as usize * stride + lane];
                 let uv = slots[op.u_slot as usize * stride + lane];
@@ -2845,31 +3901,400 @@ fn cpu_taped_complex(
                 slots[dst] -= lv * uv;
             }
         }
+
         if ok {
             for op in fwd_ops {
                 let lv = slots[op.slot as usize * stride + lane];
                 let sv = rhs_piv[op.src_row as usize * stride + lane];
                 rhs_piv[op.dst_row as usize * stride + lane] -= lv * sv;
             }
+
             for step in 0..n {
                 let k = n - 1 - step;
                 let mut sum = rhs_piv[k * stride + lane];
+
                 for op in &back_ops[back_ptr[step] as usize..back_ptr[step + 1] as usize] {
                     let uv = slots[op.slot as usize * stride + lane];
                     let xv = rhs_piv[op.src_row as usize * stride + lane];
                     sum -= uv * xv;
                 }
-                let d = slots[diag[k] as usize * stride + lane];
-                let dm = d.re.abs() + d.im.abs();
-                if !dm.is_finite() || dm < min_pivot || dm == 0.0 {
+
+                let xk = if use_inv_diag[k] {
+                    sum * inv_diag[k]
+                } else {
+                    let d = slots[diag[k] as usize * stride + lane];
+                    let dm = d.re.abs() + d.im.abs();
+
+                    if !dm.is_finite() || dm < min_pivot || dm == 0.0 {
+                        ok = false;
+                        break;
+                    }
+
+                    sum / d
+                };
+
+                if !xk.re.is_finite() || !xk.im.is_finite() {
                     ok = false;
                     break;
                 }
-                rhs_piv[k * stride + lane] = sum / d;
+
+                rhs_piv[k * stride + lane] = xk;
             }
         }
+
         *ok_slot = ok;
         stable += usize::from(ok);
     }
+
     stable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gemmstone_sparse::{CompressedMat, Coo};
+
+    fn build_poisson(nx: usize, ny: usize) -> CompressedMat<f64, u32> {
+        let n = nx * ny;
+        let mut coo = Coo::<f64, u32>::new(n, n);
+
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let row = iy * nx + ix;
+                coo.push(row, row, 4.0);
+
+                if ix > 0 {
+                    coo.push(row, row - 1, -1.0);
+                }
+
+                if ix + 1 < nx {
+                    coo.push(row, row + 1, -1.0);
+                }
+
+                if iy > 0 {
+                    coo.push(row, row - nx, -1.0);
+                }
+
+                if iy + 1 < ny {
+                    coo.push(row, row + nx, -1.0);
+                }
+            }
+        }
+
+        coo.compile_csr().expect("poisson csr").0
+    }
+
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (((*state >> 11) as f64) / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    }
+
+    /// CPU mirror of the left-looking Doolittle `taped_lu_real_*_lds` kernel storing `inv_piv`
+    /// in `diag_slots` and executing division-free backward substitution.
+    fn cpu_left_looking_inv_piv_real(
+        tape: &BatchRefactorTape,
+        dot_ptr: &[u32],
+        dot_ops: &[[u32; 2]],
+        slots: &mut [f64],
+        rhs: &mut [f64],
+        min_pivot: f64,
+    ) -> bool {
+        let n = tape.nrows();
+        let row_ptr = tape.slot_row_ptr();
+        let col_idx = tape.slot_col_idx();
+        let diag = tape.diag_slots();
+
+        for r in 0..n {
+            let row_start = row_ptr[r] as usize;
+            let diag_s = diag[r] as usize;
+            let row_end = row_ptr[r + 1] as usize;
+
+            for s in row_start..diag_s {
+                let mut acc = slots[s];
+
+                for op in &dot_ops[dot_ptr[s] as usize..dot_ptr[s + 1] as usize] {
+                    acc = (-slots[op[0] as usize]).mul_add(slots[op[1] as usize], acc);
+                }
+
+                let inv_d = slots[diag[col_idx[s] as usize] as usize];
+                slots[s] = acc * inv_d;
+            }
+
+            let mut piv = slots[diag_s];
+
+            for op in &dot_ops[dot_ptr[diag_s] as usize..dot_ptr[diag_s + 1] as usize] {
+                piv = (-slots[op[0] as usize]).mul_add(slots[op[1] as usize], piv);
+            }
+
+            if !piv.is_finite() || piv == 0.0 || piv.abs() < min_pivot {
+                slots[diag_s] = 0.0;
+                return false;
+            }
+
+            let inv_piv = 1.0 / piv;
+
+            if !inv_piv.is_finite() || inv_piv == 0.0 {
+                slots[diag_s] = 0.0;
+                return false;
+            }
+
+            slots[diag_s] = inv_piv;
+
+            for s in (diag_s + 1)..row_end {
+                let mut acc = slots[s];
+
+                for op in &dot_ops[dot_ptr[s] as usize..dot_ptr[s + 1] as usize] {
+                    acc = (-slots[op[0] as usize]).mul_add(slots[op[1] as usize], acc);
+                }
+
+                slots[s] = acc;
+            }
+        }
+
+        for op in tape.fwd_ops() {
+            let lv = slots[op.slot as usize];
+            rhs[op.dst_row as usize] =
+                (-lv).mul_add(rhs[op.src_row as usize], rhs[op.dst_row as usize]);
+        }
+
+        let back_ptr = tape.back_ptr();
+        let back_ops = tape.back_ops();
+
+        for step in 0..n {
+            let k = n - 1 - step;
+            let mut sum = rhs[k];
+
+            for op in &back_ops[back_ptr[step] as usize..back_ptr[step + 1] as usize] {
+                sum = (-slots[op.slot as usize]).mul_add(rhs[op.src_row as usize], sum);
+            }
+
+            let inv_d = slots[diag[k] as usize];
+
+            if !inv_d.is_finite() || inv_d == 0.0 {
+                return false;
+            }
+
+            rhs[k] = sum * inv_d;
+        }
+
+        true
+    }
+
+    #[test]
+    fn left_looking_doolittle_inv_piv_solve_polish_and_diag_restore_parity() {
+        let csr = build_poisson(5, 5);
+        let tape = BatchRefactorTape::compile_from_sparse(csr.as_view()).expect("compile tape");
+        let n = tape.nrows();
+        let num_slots = tape.num_slots();
+        let (dot_ptr, dot_ops) = build_doolittle_dots(num_slots, tape.fma_ops()).expect("dots");
+        let mut seed = 0x1020_3040_5060_7080_u64;
+
+        let row_ptr = tape.slot_row_ptr();
+        let col_idx = tape.slot_col_idx();
+        let mut orig_slots = vec![0.0_f64; num_slots];
+        let mut orig_rhs = vec![0.0_f64; n];
+
+        for r in 0..n {
+            for s in row_ptr[r] as usize..row_ptr[r + 1] as usize {
+                let c = col_idx[s] as usize;
+                orig_slots[s] = if r == c { 5.5 } else { -0.4 } + 0.05 * lcg(&mut seed);
+            }
+
+            orig_rhs[r] = lcg(&mut seed);
+        }
+
+        // Reference via CPU BatchRefactorTape.
+        let mut ref_slots = orig_slots.clone();
+        let mut ref_rhs = orig_rhs.clone();
+        assert!(
+            tape.factor_and_solve_pivoted_single(&mut ref_slots, &mut ref_rhs, 1e-18)
+                .expect("ref solve")
+        );
+
+        // Left-looking Doolittle with `inv_piv` stored in `diag_slots` + division-free back-sub.
+        let mut lds_slots = orig_slots.clone();
+        let mut lds_rhs = orig_rhs.clone();
+        assert!(cpu_left_looking_inv_piv_real(
+            &tape,
+            &dot_ptr,
+            &dot_ops,
+            &mut lds_slots,
+            &mut lds_rhs,
+            1e-18
+        ));
+
+        let max_diff = lds_rhs
+            .iter()
+            .zip(&ref_rhs)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-13,
+            "left-looking inv_piv solve mismatch: max_diff={max_diff:.3e}"
+        );
+
+        // Perturb `lds_rhs` and `lds_slots` to simulate FP32 GPU output (keeping `inv_piv` on
+        // diagonals) and verify division-free `polish_taped_real_lane_scratch` reaches FP64!
+        let fp32_slots: Vec<f64> = lds_slots.iter().map(|&v| f64::from(v as f32)).collect();
+        let mut fp32_rhs: Vec<f64> = lds_rhs.iter().map(|&v| f64::from(v as f32)).collect();
+        let mut x_s = vec![0.0_f64; n];
+        let mut dx_s = vec![0.0_f64; n];
+        let mut xc_s = vec![0.0_f64; n];
+
+        let berr = polish_taped_real_lane_scratch(
+            &tape,
+            &orig_slots,
+            &orig_rhs,
+            &fp32_slots,
+            &mut fp32_rhs,
+            0,
+            1,
+            4,
+            &mut x_s,
+            &mut dx_s,
+            &mut xc_s,
+        );
+        assert!(berr < 1e-14, "real inv_piv polish berr={berr:.3e}");
+
+        // Restore `U[k, k]` in `lds_slots` and verify `BatchRefactorTape::solve_pivoted_single`
+        // works directly on a second RHS!
+        restore_real_diag_pivots_lane(&tape, &mut lds_slots, 0, 1);
+        let mut rhs2: Vec<f64> = (0..n).map(|_| lcg(&mut seed)).collect();
+        let mut rhs2_ref = rhs2.clone();
+        assert!(
+            tape.solve_pivoted_single(&lds_slots, &mut rhs2, 1e-18)
+                .expect("restored solve")
+        );
+        assert!(
+            tape.solve_pivoted_single(&ref_slots, &mut rhs2_ref, 1e-18)
+                .expect("ref solve 2")
+        );
+        let diff2 = rhs2
+            .iter()
+            .zip(&rhs2_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(diff2 < 1e-13, "restored diag solve diff={diff2:.3e}");
+
+        // Complex `inv_piv` polish + diag restore parity.
+        let orig_c_slots: Vec<Complex64> = orig_slots
+            .iter()
+            .map(|&v| Complex64::new(v, 0.1 * lcg(&mut seed)))
+            .collect();
+        let orig_c_rhs: Vec<Complex64> = orig_rhs
+            .iter()
+            .map(|&v| Complex64::new(v, lcg(&mut seed)))
+            .collect();
+        let mut c_slots = orig_c_slots.clone();
+        let mut c_rhs = orig_c_rhs.clone();
+        let mut ok_c = [false];
+        assert_eq!(
+            cpu_taped_complex(&tape, &mut c_slots, &mut c_rhs, 1, 1, 1e-18, &mut ok_c),
+            1
+        );
+
+        // Invert diagonal slots & quantize to Complex32 to mirror GPU D2H state.
+        let mut c32_slots: Vec<Complex64> = c_slots
+            .iter()
+            .map(|z| Complex64::new(f64::from(z.re as f32), f64::from(z.im as f32)))
+            .collect();
+
+        for &d in tape.diag_slots() {
+            let z = c32_slots[d as usize];
+            c32_slots[d as usize] = Complex64::ONE / z;
+        }
+
+        let mut c32_rhs: Vec<Complex64> = c_rhs
+            .iter()
+            .map(|z| Complex64::new(f64::from(z.re as f32), f64::from(z.im as f32)))
+            .collect();
+        let mut cx_s = vec![Complex64::ZERO; n];
+        let mut cdx_s = vec![Complex64::ZERO; n];
+        let mut cxc_s = vec![Complex64::ZERO; n];
+        let mut cabs_s = vec![0.0_f64; n];
+
+        let c_berr = polish_taped_complex_lane_scratch(
+            &tape,
+            &orig_c_slots,
+            &orig_c_rhs,
+            &c32_slots,
+            &mut c32_rhs,
+            0,
+            1,
+            4,
+            &mut cx_s,
+            &mut cdx_s,
+            &mut cxc_s,
+            &mut cabs_s,
+        );
+        assert!(c_berr < 1e-14, "complex inv_piv polish berr={c_berr:.3e}");
+
+        restore_complex_diag_pivots_lane(&tape, &mut c32_slots, 0, 1);
+
+        for &d in tape.diag_slots() {
+            let restored = c32_slots[d as usize];
+            let orig_u = c_slots[d as usize];
+            let rel = cabs_fast(restored - orig_u) / cabs_fast(orig_u).max(1.0);
+            assert!(rel < 1e-6, "restored complex diag rel err={rel:.3e}");
+        }
+    }
+
+    #[test]
+    fn cooperative_lds_budget_selection_respects_64kib_limit() {
+        // Real FP32 (`elem = 4`, 128 B/slot): num_slots + n <= 512 fits in 64 KiB.
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp32, false, 400, 112, 0),
+            Some(65_536)
+        );
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp32, false, 401, 112, 0),
+            None
+        );
+        // Mode 1 (factor-only) does not stage `rhs`, so 512 slots fits exactly!
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp32, false, 512, 64, 1),
+            Some(65_536)
+        );
+        // Mode 2 (single-RHS solve-only) uses full-VRAM streaming kernel.
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp32, false, 100, 20, 2),
+            None
+        );
+
+        // Real DoubleSingle & Complex32 (`elem = 8`, 256 B/slot): num_slots + n <= 256 fits.
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::DoubleSingle, false, 200, 56, 0),
+            Some(65_536)
+        );
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::DoubleSingle, false, 201, 56, 0),
+            None
+        );
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp32, true, 200, 56, 0),
+            Some(65_536)
+        );
+
+        // Complex DoubleSingle (`elem = 16`, 512 B/slot): num_slots + n <= 128 fits.
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::DoubleSingle, true, 100, 28, 0),
+            Some(65_536)
+        );
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::DoubleSingle, true, 101, 28, 0),
+            None
+        );
+
+        // Native FP64 always selects full-VRAM kernel.
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp64, false, 64, 16, 0),
+            None
+        );
+        assert_eq!(
+            taped_lds_bytes_if_eligible(HipGpuPrecision::Fp64, true, 64, 16, 0),
+            None
+        );
+    }
 }
