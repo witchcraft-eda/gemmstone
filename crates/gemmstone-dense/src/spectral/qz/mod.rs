@@ -23,8 +23,8 @@ pub(crate) use reorder::{householder_qr_small_real, solve_small_complete_pivot_s
 
 use alloc::vec::Vec;
 use gemmstone_core::{
-    Arithmetic, Complex, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
-    Scaled, StackReq, Zero,
+    Arithmetic, Complex, Executor, Float, KernelScalar, MatrixView, MemStack, One, Scaled,
+    StackReq, Zero,
 };
 
 use crate::equilibrate::checked_div_field;
@@ -32,8 +32,11 @@ use crate::error::SolveError;
 use crate::mat::Mat;
 
 use eigenvectors::{qz_left_eigenvectors, qz_right_eigenvectors};
-use hessenberg::{canonicalize_zero, normalize_t_diag_phase, reduce_to_hessenberg_triangular};
-use iterate::{qz_iterate_complex, qz_iterate_real};
+use hessenberg::{
+    canonicalize_zero, hessenberg_scratch_req, normalize_t_diag_phase,
+    reduce_to_hessenberg_triangular,
+};
+use iterate::{iterate_scratch_req, qz_iterate_complex, qz_iterate_real};
 use reorder::reorder_qz_in_place;
 use separation::qz_deflating_subspace_sep;
 use standardize::extract_generalized_eigenvalues_into;
@@ -96,12 +99,12 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
 
 impl<T: KernelScalar> GeneralizedSchur<T> {
     /// Scratch memory required for [`Self::compute`] and [`GeneralizedSchurWorkspace::compute`].
-    pub fn compute_scratch_req(n: usize, _exec: Executor<'_>) -> StackReq {
+    pub fn compute_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
         if n == 0 {
             return StackReq::EMPTY;
         }
 
-        StackReq::new_aligned::<T>(n, LANE_ALIGN)
+        hessenberg_scratch_req::<T>(n, exec).or(iterate_scratch_req::<T>(n, exec))
     }
 
     /// Compute the Generalized Schur (`QZ`) decomposition of square pencil `(a, b)` with
@@ -327,23 +330,36 @@ impl<T: KernelScalar> GeneralizedSchur<T> {
             T::Real::ONE
         };
 
-        let (mut work, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
-
         // Stage 1: Reduce `(S, T)` to Hessenberg-Triangular form `(H, R)`.
         reduce_to_hessenberg_triangular(
             &mut self.s,
             &mut self.t,
             &mut self.q,
             &mut self.z,
-            &mut work,
             exec,
+            stack,
         )?;
 
-        // Stage 2 & 3: Implicit QZ iteration with zero-T_kk infinite-eigenvalue deflation.
+        // Stage 2 & 3: Implicit QZ iteration with zero-T_kk infinite-eigenvalue deflation,
+        // Kågström–Kressner Aggressive Early Deflation (`LAQZ3`), and multi-shift chasing (`LAQZ4`).
         if is_real_field {
-            qz_iterate_real(&mut self.s, &mut self.t, &mut self.q, &mut self.z, exec)?;
+            qz_iterate_real(
+                &mut self.s,
+                &mut self.t,
+                &mut self.q,
+                &mut self.z,
+                exec,
+                stack,
+            )?;
         } else {
-            qz_iterate_complex(&mut self.s, &mut self.t, &mut self.q, &mut self.z, exec)?;
+            qz_iterate_complex(
+                &mut self.s,
+                &mut self.t,
+                &mut self.q,
+                &mut self.z,
+                exec,
+                stack,
+            )?;
         }
 
         for i in 0..n {

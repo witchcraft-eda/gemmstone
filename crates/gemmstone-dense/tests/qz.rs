@@ -898,3 +898,66 @@ fn qz_medium_pencils_and_embedded_multiscale_poles() {
         "embedded 2e17 multi-scale pole was lost: {fin:?}"
     );
 }
+
+#[test]
+fn qz_blocked_dgghd3_and_aed_large_pencils_real_and_complex() {
+    for &n in &[64usize, 72] {
+        let a_real = Mat::from_fn(n, n, |r, c| f64::sample(r, c, n + 17));
+        let b_real = Mat::from_fn(n, n, |r, c| {
+            let v = f64::sample(r + 5, c + 3, n + 23);
+            if r == c { v + 2.5 } else { v }
+        });
+        verify_qz_invariants(a_real.view(), b_real.view());
+
+        let a_cplx = Mat::from_fn(n, n, |r, c| Complex::<f64>::sample(r, c, n + 29));
+        let b_cplx = Mat::from_fn(n, n, |r, c| {
+            let v = Complex::<f64>::sample(r + 3, c + 7, n + 31);
+            if r == c {
+                v + Complex::from_cartesian(2.5, 0.0)
+            } else {
+                v
+            }
+        });
+        verify_qz_invariants(a_cplx.view(), b_cplx.view());
+    }
+
+    // Verify B=I parity with Schur on a blocked (n = 68) real pencil.
+    let n = 68usize;
+    let a = Mat::from_fn(n, n, |r, c| {
+        if r + 1 == c {
+            2.2_f64
+        } else if r == c + 1 {
+            -1.7
+        } else {
+            f64::sample(r, c, n + 7) * 0.35
+        }
+    });
+    let id = Mat::<f64>::identity(n);
+    let qz = verify_qz_invariants(a.view(), id.view());
+
+    let mut sbuf = MemBuffer::new(Schur::<f64>::compute_scratch_req(n, Executor::Seq));
+    let schur = Schur::compute(a.view(), Executor::Seq, MemStack::new(&mut sbuf)).unwrap();
+
+    let mut qz_eigs = qz.finite_eigenvalues(1e-12);
+    let mut rs_eigs = schur.eigenvalues();
+    assert_eq!(qz_eigs.len(), n);
+    assert_eq!(rs_eigs.len(), n);
+
+    let cmp = |x: &Complex<f64>, y: &Complex<f64>| {
+        if (x.re - y.re).abs() > 1e-8 {
+            x.re.total_cmp(&y.re)
+        } else {
+            x.im.total_cmp(&y.im)
+        }
+    };
+    qz_eigs.sort_by(cmp);
+    rs_eigs.sort_by(cmp);
+
+    for (e_qz, e_rs) in qz_eigs.iter().zip(rs_eigs.iter()) {
+        let err = (*e_qz - *e_rs).abs();
+        assert!(
+            err < 1e-10,
+            "blocked B=I QZ eigenvalue {e_qz:?} drifted from Schur {e_rs:?} (err={err})"
+        );
+    }
+}

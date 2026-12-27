@@ -1,5 +1,5 @@
 use alloc::vec;
-use gemmstone_core::{Arithmetic, Magnitude};
+use gemmstone_core::{Arithmetic, Elementary, Magnitude};
 
 use super::*;
 use crate::MemBuffer;
@@ -606,4 +606,599 @@ fn deflating_subspace_sep_exact_bounds_and_validation() {
         sep_cmplx > 0.5 && sep_cmplx.is_finite(),
         "sep_cmplx = {sep_cmplx}"
     );
+}
+
+fn check_ht_reduction_invariants<T: KernelScalar>(
+    a: &Mat<T>,
+    b: &Mat<T>,
+    tol: T::Real,
+    label: &str,
+) {
+    use gemmstone_core::MemBuffer;
+    use gemmstone_kernels::{Accum, Conj, gemm, gemm_conj, gemm_scratch_req};
+
+    let n = a.nrows();
+    let mut s = a.clone();
+    let mut t = b.clone();
+    let mut q = Mat::<T>::identity(n);
+    let mut z = Mat::<T>::identity(n);
+
+    let req = hessenberg::hessenberg_scratch_req::<T>(n, Executor::Seq);
+    let mut buf = MemBuffer::new(req);
+
+    reduce_to_hessenberg_triangular(
+        &mut s,
+        &mut t,
+        &mut q,
+        &mut z,
+        Executor::Seq,
+        MemStack::new(&mut buf),
+    )
+    .expect(label);
+
+    // 1. S strictly upper Hessenberg, T strictly upper triangular.
+    for i in 0..n {
+        for j in 0..i {
+            assert_eq!(t[(i, j)], T::ZERO, "{label}: T[{i},{j}] != 0");
+            if i > j + 1 {
+                assert_eq!(s[(i, j)], T::ZERO, "{label}: S[{i},{j}] != 0");
+            }
+        }
+    }
+
+    // 2. Verify ||Q S Z^H - A||_F / ||A||_F, ||Q T Z^H - B||_F / ||B||_F,
+    //    ||Q^H Q - I||_F, and ||Z^H Z - I||_F using BLAS-3 GEMM.
+    let mut gbuf = MemBuffer::new(gemm_scratch_req::<T>(n, n, n, Executor::Seq));
+    let mut qs = Mat::<T>::zeros(n, n);
+    let mut qszh = Mat::<T>::zeros(n, n);
+    let mut qt = Mat::<T>::zeros(n, n);
+    let mut qtzh = Mat::<T>::zeros(n, n);
+    let mut qhq = Mat::<T>::zeros(n, n);
+    let mut zhz = Mat::<T>::zeros(n, n);
+
+    gemm(
+        q.view(),
+        s.view(),
+        qs.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        qs.view(),
+        Conj::No,
+        z.view().transpose(),
+        Conj::Yes,
+        qszh.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    gemm(
+        q.view(),
+        t.view(),
+        qt.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        qt.view(),
+        Conj::No,
+        z.view().transpose(),
+        Conj::Yes,
+        qtzh.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    gemm_conj(
+        q.view().transpose(),
+        Conj::Yes,
+        q.view(),
+        Conj::No,
+        qhq.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        z.view().transpose(),
+        Conj::Yes,
+        z.view(),
+        Conj::No,
+        zhz.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    let mut diff_a_sq = T::Real::ZERO;
+    let mut norm_a_sq = T::Real::ZERO;
+    let mut diff_b_sq = T::Real::ZERO;
+    let mut norm_b_sq = T::Real::ZERO;
+    let mut q_err_sq = T::Real::ZERO;
+    let mut z_err_sq = T::Real::ZERO;
+
+    for i in 0..n {
+        for j in 0..n {
+            diff_a_sq += (qszh[(i, j)] - a[(i, j)]).abs_sq();
+            norm_a_sq += a[(i, j)].abs_sq();
+            diff_b_sq += (qtzh[(i, j)] - b[(i, j)]).abs_sq();
+            norm_b_sq += b[(i, j)].abs_sq();
+            let id = if i == j { T::ONE } else { T::ZERO };
+            q_err_sq += (qhq[(i, j)] - id).abs_sq();
+            z_err_sq += (zhz[(i, j)] - id).abs_sq();
+        }
+    }
+
+    let err_a = if norm_a_sq > T::Real::ZERO {
+        diff_a_sq.sqrt() / norm_a_sq.sqrt()
+    } else {
+        diff_a_sq.sqrt()
+    };
+    let err_b = if norm_b_sq > T::Real::ZERO {
+        diff_b_sq.sqrt() / norm_b_sq.sqrt()
+    } else {
+        diff_b_sq.sqrt()
+    };
+    let q_err = q_err_sq.sqrt();
+    let z_err = z_err_sq.sqrt();
+
+    assert!(err_a < tol, "{label} (n={n}): A residual = {err_a:?}");
+    assert!(err_b < tol, "{label} (n={n}): B residual = {err_b:?}");
+    assert!(q_err < tol, "{label} (n={n}): Q ortho err = {q_err:?}");
+    assert!(z_err < tol, "{label} (n={n}): Z ortho err = {z_err:?}");
+}
+
+#[test]
+fn blocked_dgghd3_hessenberg_triangular_invariants_all_types() {
+    let sample = |r: usize, c: usize, salt: usize| -> f64 {
+        let h = ((r * 17 + c * 29 + salt * 13) % 41) as f64 - 20.0;
+        let h2 = ((r * 7 + c * 19 + salt * 5) % 23) as f64 - 11.0;
+        h * 0.1 + h2 * 0.03
+    };
+
+    for &n in &[64usize, 65, 96, 127, 128, 192, 256] {
+        let a64 = Mat::from_fn(n, n, |r, c| sample(r, c, n + 11));
+        let b64 = Mat::from_fn(n, n, |r, c| {
+            let v = sample(r + 5, c + 3, n + 19);
+            if r == c { v + 2.5 } else { v }
+        });
+        check_ht_reduction_invariants(&a64, &b64, 1e-13, "f64");
+
+        let ac64 = Mat::from_fn(n, n, |r, c| {
+            Complex::from_cartesian(sample(r, c, n + 23), sample(c + 4, r + 7, n + 31))
+        });
+        let bc64 = Mat::from_fn(n, n, |r, c| {
+            let v =
+                Complex::from_cartesian(sample(r + 3, c + 7, n + 29), sample(c + 5, r + 2, n + 37));
+            if r == c {
+                v + Complex::from_cartesian(2.5, 0.0)
+            } else {
+                v
+            }
+        });
+        check_ht_reduction_invariants(&ac64, &bc64, 1e-13, "Complex<f64>");
+
+        if n <= 128 {
+            let a32 = Mat::from_fn(n, n, |r, c| a64[(r, c)] as f32);
+            let b32 = Mat::from_fn(n, n, |r, c| b64[(r, c)] as f32);
+            check_ht_reduction_invariants(&a32, &b32, 5e-5, "f32");
+
+            let ac32 = Mat::from_fn(n, n, |r, c| {
+                Complex::from_cartesian(ac64[(r, c)].re as f32, ac64[(r, c)].im as f32)
+            });
+            let bc32 = Mat::from_fn(n, n, |r, c| {
+                Complex::from_cartesian(bc64[(r, c)].re as f32, bc64[(r, c)].im as f32)
+            });
+            check_ht_reduction_invariants(&ac32, &bc32, 5e-5, "Complex<f32>");
+        }
+    }
+
+    // Singular B (rank-deficient) and already-Hessenberg A at n = 96.
+    let n = 96;
+    let a = Mat::from_fn(n, n, |r, c| sample(r, c, 77));
+    let mut b_sing = Mat::from_fn(n, n, |r, c| sample(r + 1, c + 2, 83));
+    for c in 0..n {
+        b_sing[(0, c)] = 0.0;
+        b_sing[(n / 2, c)] = 0.0;
+        b_sing[(n - 1, c)] = b_sing[(1, c)];
+    }
+    check_ht_reduction_invariants(&a, &b_sing, 1e-13, "f64_singular_b");
+
+    let a_hess = Mat::from_fn(n, n, |r, c| if r > c + 1 { 0.0 } else { sample(r, c, 91) });
+    let b_tri = Mat::from_fn(n, n, |r, c| if r > c { 0.0 } else { sample(r, c, 97) });
+    check_ht_reduction_invariants(&a_hess, &b_tri, 1e-13, "f64_already_ht");
+}
+
+fn check_full_qz_large_invariants<T: KernelScalar>(
+    a: &Mat<T>,
+    b: &Mat<T>,
+    tol: T::Real,
+    label: &str,
+) -> GeneralizedSchur<T> {
+    use gemmstone_kernels::{Accum, Conj, gemm, gemm_conj, gemm_scratch_req};
+
+    let n = a.nrows();
+    let mut buf = MemBuffer::new(GeneralizedSchur::<T>::compute_scratch_req(n, Executor::Seq));
+    let qz = GeneralizedSchur::compute(a.view(), b.view(), Executor::Seq, MemStack::new(&mut buf))
+        .expect(label);
+
+    assert_eq!(qz.eigenvalues().len(), n);
+
+    let (q, z, s, t) = (qz.q(), qz.z(), qz.s(), qz.t());
+
+    for i in 0..n {
+        assert!(
+            t[(i, i)].real() >= T::Real::ZERO && t[(i, i)].imag() == T::Real::ZERO,
+            "{label} (n={n}): T[{i},{i}] = {:?} not real non-negative",
+            t[(i, i)]
+        );
+        for j in 0..i {
+            assert_eq!(t[(i, j)], T::ZERO, "{label} (n={n}): T[{i},{j}] != 0");
+            if !T::IS_REAL || i > j + 1 {
+                assert_eq!(s[(i, j)], T::ZERO, "{label} (n={n}): S[{i},{j}] != 0");
+            }
+        }
+        if T::IS_REAL && i + 2 < n && s[(i + 1, i)] != T::ZERO {
+            assert_eq!(
+                s[(i + 2, i + 1)],
+                T::ZERO,
+                "{label} (n={n}): adjacent 2x2 Schur blocks at {i}"
+            );
+        }
+    }
+
+    let mut gbuf = MemBuffer::new(gemm_scratch_req::<T>(n, n, n, Executor::Seq));
+    let mut qs = Mat::<T>::zeros(n, n);
+    let mut qszh = Mat::<T>::zeros(n, n);
+    let mut qt = Mat::<T>::zeros(n, n);
+    let mut qtzh = Mat::<T>::zeros(n, n);
+    let mut qhq = Mat::<T>::zeros(n, n);
+    let mut zhz = Mat::<T>::zeros(n, n);
+
+    gemm(
+        q,
+        s,
+        qs.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        qs.view(),
+        Conj::No,
+        z.transpose(),
+        Conj::Yes,
+        qszh.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    gemm(
+        q,
+        t,
+        qt.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        qt.view(),
+        Conj::No,
+        z.transpose(),
+        Conj::Yes,
+        qtzh.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    gemm_conj(
+        q.transpose(),
+        Conj::Yes,
+        q,
+        Conj::No,
+        qhq.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+    gemm_conj(
+        z.transpose(),
+        Conj::Yes,
+        z,
+        Conj::No,
+        zhz.view_mut(),
+        Accum::Replace,
+        T::ONE,
+        Executor::Seq,
+        MemStack::new(&mut gbuf),
+    )
+    .unwrap();
+
+    let mut diff_a_sq = T::Real::ZERO;
+    let mut norm_a_sq = T::Real::ZERO;
+    let mut diff_b_sq = T::Real::ZERO;
+    let mut norm_b_sq = T::Real::ZERO;
+    let mut q_err_sq = T::Real::ZERO;
+    let mut z_err_sq = T::Real::ZERO;
+
+    for i in 0..n {
+        for j in 0..n {
+            diff_a_sq += (qszh[(i, j)] - a[(i, j)]).abs_sq();
+            norm_a_sq += a[(i, j)].abs_sq();
+            diff_b_sq += (qtzh[(i, j)] - b[(i, j)]).abs_sq();
+            norm_b_sq += b[(i, j)].abs_sq();
+            let id = if i == j { T::ONE } else { T::ZERO };
+            q_err_sq += (qhq[(i, j)] - id).abs_sq();
+            z_err_sq += (zhz[(i, j)] - id).abs_sq();
+        }
+    }
+
+    let err_a = if norm_a_sq > T::Real::ZERO {
+        diff_a_sq.sqrt() / norm_a_sq.sqrt()
+    } else {
+        diff_a_sq.sqrt()
+    };
+    let err_b = if norm_b_sq > T::Real::ZERO {
+        diff_b_sq.sqrt() / norm_b_sq.sqrt()
+    } else {
+        diff_b_sq.sqrt()
+    };
+    let q_err = q_err_sq.sqrt();
+    let z_err = z_err_sq.sqrt();
+
+    assert!(err_a < tol, "{label} (n={n}): A residual = {err_a:?}");
+    assert!(err_b < tol, "{label} (n={n}): B residual = {err_b:?}");
+    assert!(q_err < tol, "{label} (n={n}): Q ortho err = {q_err:?}");
+    assert!(z_err < tol, "{label} (n={n}): Z ortho err = {z_err:?}");
+
+    qz
+}
+
+#[test]
+fn blocked_qz_with_aed_and_multishift_large_invariants_all_types() {
+    let sample = |r: usize, c: usize, salt: usize| -> f64 {
+        let h = ((r * 17 + c * 29 + salt * 13) % 41) as f64 - 20.0;
+        let h2 = ((r * 7 + c * 19 + salt * 5) % 23) as f64 - 11.0;
+        h * 0.1 + h2 * 0.03
+    };
+
+    for &n in &[64usize, 65, 96, 128, 192] {
+        let a64 = Mat::from_fn(n, n, |r, c| sample(r, c, n + 11));
+        let b64 = Mat::from_fn(n, n, |r, c| {
+            let v = sample(r + 5, c + 3, n + 19);
+            if r == c { v + 2.5 } else { v }
+        });
+        check_full_qz_large_invariants(&a64, &b64, 5e-12, "f64");
+
+        let ac64 = Mat::from_fn(n, n, |r, c| {
+            Complex::from_cartesian(sample(r, c, n + 23), sample(c + 4, r + 7, n + 31))
+        });
+        let bc64 = Mat::from_fn(n, n, |r, c| {
+            let v =
+                Complex::from_cartesian(sample(r + 3, c + 7, n + 29), sample(c + 5, r + 2, n + 37));
+            if r == c {
+                v + Complex::from_cartesian(2.5, 0.0)
+            } else {
+                v
+            }
+        });
+        check_full_qz_large_invariants(&ac64, &bc64, 5e-12, "Complex<f64>");
+
+        if n <= 128 {
+            let a32 = Mat::from_fn(n, n, |r, c| a64[(r, c)] as f32);
+            let b32 = Mat::from_fn(n, n, |r, c| b64[(r, c)] as f32);
+            check_full_qz_large_invariants(&a32, &b32, 3e-4, "f32");
+
+            let ac32 = Mat::from_fn(n, n, |r, c| {
+                Complex::from_cartesian(ac64[(r, c)].re as f32, ac64[(r, c)].im as f32)
+            });
+            let bc32 = Mat::from_fn(n, n, |r, c| {
+                Complex::from_cartesian(bc64[(r, c)].re as f32, bc64[(r, c)].im as f32)
+            });
+            check_full_qz_large_invariants(&ac32, &bc32, 3e-4, "Complex<f32>");
+        }
+    }
+
+    // Large singular B + embedded 1e-17 multi-scale finite pole at n = 96.
+    let n = 96usize;
+    let mut a = Mat::<f64>::zeros(n, n);
+    let mut b = Mat::<f64>::zeros(n, n);
+
+    for i in 0..(n - 3) {
+        for j in 0..(n - 3) {
+            a[(i, j)] = sample(i, j, 51);
+            b[(i, j)] = sample(i + 2, j + 5, 59) + if i == j { 2.5 } else { 0.0 };
+        }
+    }
+
+    // Embedded multi-scale 2e17 finite pole + two exact infinite poles.
+    a[(n - 3, n - 3)] = 2.0;
+    b[(n - 3, n - 3)] = 1.0e-17;
+    a[(n - 2, n - 2)] = 3.0;
+    b[(n - 2, n - 2)] = 0.0;
+    a[(n - 1, n - 1)] = -4.0;
+    b[(n - 1, n - 1)] = 0.0;
+
+    let qz = check_full_qz_large_invariants(&a, &b, 5e-12, "f64_multiscale_singular_96");
+    let zero_betas = qz
+        .eigenvalues()
+        .iter()
+        .filter(|&&(_, be)| be == 0.0)
+        .count();
+    assert_eq!(zero_betas, 2, "expected 2 exact infinite eigenvalues");
+    let fin = qz.finite_eigenvalues(0.0);
+    assert_eq!(fin.len(), n - 2);
+    assert!(
+        fin.iter()
+            .any(|lam| (lam.re - 2.0e17).abs() / 2.0e17 < 1e-11 && lam.im.abs() < 1e6),
+        "embedded 2e17 multi-scale pole lost at n=96"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_qz_stage_timings() {
+    use std::time::Instant;
+
+    let sample_f64 = |r: usize, c: usize, salt: usize| -> f64 {
+        let h = ((r * 17 + c * 29 + salt * 13) % 41) as f64 - 20.0;
+        let h2 = ((r * 7 + c * 19 + salt * 5) % 23) as f64 - 11.0;
+        h * 0.1 + h2 * 0.03
+    };
+
+    for &n in &[128usize, 256, 384] {
+        let a_r = Mat::from_fn(n, n, |r, c| sample_f64(r, c, n + 11));
+        let b_r = Mat::from_fn(n, n, |r, c| {
+            let v = sample_f64(r + 5, c + 3, n + 19);
+            if r == c { v + 2.5 } else { v }
+        });
+        let a_c = Mat::from_fn(n, n, |r, c| {
+            Complex::from_cartesian(sample_f64(r, c, n + 23), sample_f64(c + 4, r + 7, n + 31))
+        });
+        let b_c = Mat::from_fn(n, n, |r, c| {
+            let v = Complex::from_cartesian(
+                sample_f64(r + 3, c + 7, n + 29),
+                sample_f64(c + 5, r + 2, n + 37),
+            );
+            if r == c {
+                v + Complex::from_cartesian(2.5, 0.0)
+            } else {
+                v
+            }
+        });
+
+        let mut buf_r = MemBuffer::new(GeneralizedSchur::<f64>::compute_scratch_req(
+            n,
+            Executor::Seq,
+        ));
+        let mut ws_r = GeneralizedSchurWorkspace::<f64>::new();
+        // Warmup once for n=128 only to init CPU/SME state
+        if n == 128 {
+            let _ = ws_r
+                .compute(
+                    a_r.view(),
+                    b_r.view(),
+                    (Executor::Seq, MemStack::new(&mut buf_r)),
+                )
+                .unwrap();
+        }
+        let t0 = Instant::now();
+        let mut s = a_r.clone();
+        let mut t = b_r.clone();
+        let mut q = Mat::identity(n);
+        let mut z = Mat::identity(n);
+        reduce_to_hessenberg_triangular(
+            &mut s,
+            &mut t,
+            &mut q,
+            &mut z,
+            Executor::Seq,
+            MemStack::new(&mut buf_r),
+        )
+        .unwrap();
+        let ht_r = t0.elapsed();
+        let t1 = Instant::now();
+        qz_iterate_real(
+            &mut s,
+            &mut t,
+            &mut q,
+            &mut z,
+            Executor::Seq,
+            MemStack::new(&mut buf_r),
+        )
+        .unwrap();
+        let iter_r = t1.elapsed();
+        let t2 = Instant::now();
+        let _ = ws_r
+            .compute(
+                a_r.view(),
+                b_r.view(),
+                (Executor::Seq, MemStack::new(&mut buf_r)),
+            )
+            .unwrap();
+        let tot_r = t2.elapsed();
+
+        let mut buf_c = MemBuffer::new(GeneralizedSchur::<Complex<f64>>::compute_scratch_req(
+            n,
+            Executor::Seq,
+        ));
+        let mut ws_c = GeneralizedSchurWorkspace::<Complex<f64>>::new();
+        let t0 = Instant::now();
+        let mut sc = a_c.clone();
+        let mut tc = b_c.clone();
+        let mut qc = Mat::identity(n);
+        let mut zc = Mat::identity(n);
+        reduce_to_hessenberg_triangular(
+            &mut sc,
+            &mut tc,
+            &mut qc,
+            &mut zc,
+            Executor::Seq,
+            MemStack::new(&mut buf_c),
+        )
+        .unwrap();
+        let ht_c = t0.elapsed();
+        let t1 = Instant::now();
+        qz_iterate_complex(
+            &mut sc,
+            &mut tc,
+            &mut qc,
+            &mut zc,
+            Executor::Seq,
+            MemStack::new(&mut buf_c),
+        )
+        .unwrap();
+        let iter_c = t1.elapsed();
+        let t2 = Instant::now();
+        let _ = ws_c
+            .compute(
+                a_c.view(),
+                b_c.view(),
+                (Executor::Seq, MemStack::new(&mut buf_c)),
+            )
+            .unwrap();
+        let tot_c = t2.elapsed();
+
+        std::println!(
+            "n={n:3} REAL    ht={:8.2}ms  iter={:8.2}ms  total={:8.2}ms",
+            ht_r.as_secs_f64() * 1e3,
+            iter_r.as_secs_f64() * 1e3,
+            tot_r.as_secs_f64() * 1e3
+        );
+        std::println!(
+            "n={n:3} COMPLEX ht={:8.2}ms  iter={:8.2}ms  total={:8.2}ms",
+            ht_c.as_secs_f64() * 1e3,
+            iter_c.as_secs_f64() * 1e3,
+            tot_c.as_secs_f64() * 1e3
+        );
+    }
 }
