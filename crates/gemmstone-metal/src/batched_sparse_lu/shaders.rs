@@ -71,8 +71,8 @@ inline float2 c32_fnma(float2 a, float2 b, float2 c) {
     return float2(re, im);
 }
 
-inline float2 c32_div(float2 a, float2 b) {
-    if (!c32_is_finite(a) || !c32_is_finite(b)) {
+inline float2 c32_rcp(float2 b) {
+    if (!c32_is_finite(b)) {
         return float2(NAN, NAN);
     }
     float abr = metal::fabs(b.x);
@@ -81,18 +81,12 @@ inline float2 c32_div(float2 a, float2 b) {
     if (mb == 0.0f) {
         return float2(NAN, NAN);
     }
-    float ma = metal::fmax(metal::fabs(a.x), metal::fabs(a.y));
     int shift = 0;
-    if (mb > 1.0e35f || mb < 1.0e-35f || ma > 1.0e35f || (ma > 0.0f && ma < 1.0e-35f)) {
+    if (mb > 1.0e35f || mb < 1.0e-35f) {
         int eb = 0;
-        int ea = 0;
         (void)metal::frexp(mb, eb);
         b = float2(metal::ldexp(b.x, -eb), metal::ldexp(b.y, -eb));
-        if (ma > 0.0f) {
-            (void)metal::frexp(ma, ea);
-            a = float2(metal::ldexp(a.x, -ea), metal::ldexp(a.y, -ea));
-        }
-        shift = ea - eb;
+        shift = -eb;
         abr = metal::fabs(b.x);
         abi = metal::fabs(b.y);
     }
@@ -100,17 +94,11 @@ inline float2 c32_div(float2 a, float2 b) {
     if (abr >= abi) {
         float r = b.y / b.x;
         float d = metal::fma(b.y, r, b.x);
-        q = float2(
-            metal::fma(a.y, r, a.x) / d,
-            metal::fma(-a.x, r, a.y) / d
-        );
+        q = float2(1.0f / d, -r / d);
     } else {
         float r = b.x / b.y;
         float d = metal::fma(b.x, r, b.y);
-        q = float2(
-            metal::fma(a.x, r, a.y) / d,
-            metal::fma(a.y, r, -a.x) / d
-        );
+        q = float2(r / d, -1.0f / d);
     }
     if (shift != 0) {
         q = float2(metal::ldexp(q.x, shift), metal::ldexp(q.y, shift));
@@ -361,7 +349,7 @@ kernel void batched_sparse_lu_c32(
                     ok = 0u;
                     break;
                 }
-                float2 inv_piv = c32_div(float2(1.0f, 0.0f), piv);
+                float2 inv_piv = c32_rcp(piv);
                 if (!c32_is_finite(inv_piv)) {
                     ok = 0u;
                     break;
@@ -702,7 +690,7 @@ kernel void batched_sparse_lu_coop_c32(
                         if (piv_abs == 0.0f || piv_abs < min_piv || piv_abs < 1.0e-35f || piv_abs > 1.0e35f) {
                             step_ok = 0u;
                         } else {
-                            inv_piv = c32_div(float2(1.0f, 0.0f), piv);
+                            inv_piv = c32_rcp(piv);
                             if (!c32_is_finite(inv_piv)) {
                                 step_ok = 0u;
                             } else {
@@ -860,7 +848,7 @@ pub(super) fn batched_sparse_lu_pipelines(
     get_or_compile_pipelines(&BATCHED_SPARSE_LU_PIPELINES, "batched_sparse_lu", || {
         let [f32_pipe, c32_pipe, coop_f32_pipe, coop_c32_pipe] = compile_exact_pipelines(
             ctx,
-            "gemmstone_batched_sparse_lu_f32_c32_v12",
+            "gemmstone_batched_sparse_lu_f32_c32_v13",
             BATCHED_SPARSE_LU_MSL_F32_C32,
             &[
                 "batched_sparse_lu_f32",
@@ -879,7 +867,7 @@ pub(super) fn batched_sparse_lu_pipelines(
             coop_c32_ir_pipe,
         ] = compile_ds_pipelines(
             ctx,
-            "gemmstone_batched_sparse_lu_ds_dsc_v12",
+            "gemmstone_batched_sparse_lu_ds_dsc_v13",
             BATCHED_SPARSE_LU_MSL_DS_DSC_BODY,
             &[
                 "batched_sparse_lu_ds",

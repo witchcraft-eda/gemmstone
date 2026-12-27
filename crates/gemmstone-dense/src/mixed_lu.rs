@@ -29,14 +29,19 @@ use gemmstone_core::{
 };
 use gemmstone_kernels::{
     Accum, LowPrecFormat, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
-    f64_to_bf16_bits, f64_to_f16_bits, gemm_lowprec_to_f32,
+    f64_to_bf16_bits, f64_to_f16_bits, gemm_lowprec_to_f32, gemv,
 };
 use gemmstone_krylov::cycle::FlexibleArnoldiCycle;
 
-const LOWPREC_TILE: usize = 128;
+/// Tile edge for complex low-precision Schur complement buffers (`256` matches Apple Silicon SME2
+/// `LOWPREC_NC = 256` strip width while keeping scratch bounded on very large matrices; real
+/// matrices update `a22` directly at full matrix width with zero tile buffer).
+const COMPLEX_LOWPREC_TILE: usize = 256;
 const FP16_MAX: f64 = 65_504.0;
 const FP16_SAFE_THETA_MAX: f64 = 0.1 * FP16_MAX;
 const DEFAULT_SCRATCH_FGMRES_STEPS: usize = 24;
+const GEMV_SCALE_MIN: f64 = 1.0e-60;
+const GEMV_SCALE_MAX: f64 = 1.0e60;
 
 /// Inner factorization precision for mixed-precision dense solvers ([`MixedLu`] and
 /// [`crate::MixedCholesky`]).
@@ -238,15 +243,256 @@ pub struct MixedSolveReport {
 }
 
 mod sealed {
+    use super::*;
+
     pub trait Sealed {}
     impl Sealed for f64 {}
     impl Sealed for gemmstone_core::Complex<f64> {}
+
+    /// Internal low-precision Schur complement dispatch for `f32` (direct full-width `Accum::Add`
+    /// onto `a22`) and `Complex<f32>` (256-wide SME2-aligned column-major tiles).
+    pub trait LowPrecInner: KernelScalar<Real = f32> {
+        fn lowprec_schur_scratch_req(rem: usize, nb: usize) -> StackReq;
+
+        fn lowprec_schur_update(
+            format: LowPrecFormat,
+            l21: MatrixViewMut<'_, Self>,
+            u12: MatrixViewMut<'_, Self>,
+            a22: MatrixViewMut<'_, Self>,
+            exec: Executor<'_>,
+            stack: &mut MemStack,
+        ) -> Result<(), SolveError>;
+    }
+
+    impl LowPrecInner for f32 {
+        fn lowprec_schur_scratch_req(rem: usize, nb: usize) -> StackReq {
+            let panel_elems = rem.saturating_mul(nb);
+
+            StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
+                .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+        }
+
+        fn lowprec_schur_update(
+            format: LowPrecFormat,
+            mut l21: MatrixViewMut<'_, f32>,
+            mut u12: MatrixViewMut<'_, f32>,
+            mut a22: MatrixViewMut<'_, f32>,
+            exec: Executor<'_>,
+            stack: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            let (rem, kb) = l21.shape();
+            let (mut l_bits, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+            let (mut u_bits, _) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+
+            for k in 0..kb {
+                let col_off = k * rem;
+
+                for i in 0..rem {
+                    let bits = encode_f32_lowprec(l21[(i, k)], format);
+                    let q = decode_lowprec_f32(bits, format);
+
+                    if !q.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    l_bits[col_off + i] = bits;
+                    l21[(i, k)] = q;
+                }
+            }
+
+            for j in 0..rem {
+                let col_off = j * kb;
+
+                for k in 0..kb {
+                    let bits = encode_f32_lowprec(u12[(k, j)], format);
+                    let q = decode_lowprec_f32(bits, format);
+
+                    if !q.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    u_bits[col_off + k] = bits;
+                    u12[(k, j)] = q;
+                }
+            }
+
+            let l_view = MatrixView::from_col_major(&l_bits, rem, kb)?;
+            let u_view = MatrixView::from_col_major(&u_bits, kb, rem)?;
+
+            // Full-width direct `Accum::Add` into trailing `a22` so Apple Silicon SME2
+            // `FMOPA`/`BFMOPA` runs at full matrix width with zero temporary `c_tile` copy.
+            gemm_lowprec_to_f32(
+                format,
+                l_view,
+                u_view,
+                a22.reborrow(),
+                Accum::Add,
+                -1.0_f32,
+                exec,
+            )?;
+
+            for j in 0..rem {
+                let col = a22.as_view().column(j)?;
+
+                if let Some(slice) = col.as_slice() {
+                    if slice.iter().any(|v| !v.is_finite()) {
+                        return Err(SolveError::OutOfRange);
+                    }
+                } else {
+                    for i in 0..rem {
+                        if !col[i].is_finite() {
+                            return Err(SolveError::OutOfRange);
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    impl LowPrecInner for Complex<f32> {
+        fn lowprec_schur_scratch_req(rem: usize, nb: usize) -> StackReq {
+            let panel_elems = rem.saturating_mul(nb);
+            let tile = rem.min(COMPLEX_LOWPREC_TILE);
+            let tile_elems = tile.saturating_mul(tile);
+
+            StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
+                .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+                .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+                .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
+                .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
+                .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
+        }
+
+        fn lowprec_schur_update(
+            format: LowPrecFormat,
+            mut l21: MatrixViewMut<'_, Complex<f32>>,
+            mut u12: MatrixViewMut<'_, Complex<f32>>,
+            mut a22: MatrixViewMut<'_, Complex<f32>>,
+            exec: Executor<'_>,
+            stack: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            let (rem, kb) = l21.shape();
+            let tile = rem.min(COMPLEX_LOWPREC_TILE);
+
+            let (mut l_re, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+            let (mut l_im, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
+            let (mut u_re, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+            let (mut u_im, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
+            let (mut c_re, stack) =
+                stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
+            let (mut c_im, _) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
+
+            for k in 0..kb {
+                let col_off = k * rem;
+
+                for i in 0..rem {
+                    let v = l21[(i, k)];
+                    let rb = encode_f32_lowprec(v.re, format);
+                    let ib = encode_f32_lowprec(v.im, format);
+                    let rq = decode_lowprec_f32(rb, format);
+                    let iq = decode_lowprec_f32(ib, format);
+
+                    if !rq.is_finite() || !iq.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    l_re[col_off + i] = rb;
+                    l_im[col_off + i] = ib;
+                    l21[(i, k)] = Complex::from_cartesian(rq, iq);
+                }
+            }
+
+            for j in 0..rem {
+                let col_off = j * kb;
+
+                for k in 0..kb {
+                    let v = u12[(k, j)];
+                    let rb = encode_f32_lowprec(v.re, format);
+                    let ib = encode_f32_lowprec(v.im, format);
+                    let rq = decode_lowprec_f32(rb, format);
+                    let iq = decode_lowprec_f32(ib, format);
+
+                    if !rq.is_finite() || !iq.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    u_re[col_off + k] = rb;
+                    u_im[col_off + k] = ib;
+                    u12[(k, j)] = Complex::from_cartesian(rq, iq);
+                }
+            }
+
+            let lr_view = MatrixView::from_col_major(&l_re, rem, kb)?;
+            let li_view = MatrixView::from_col_major(&l_im, rem, kb)?;
+            let ur_view = MatrixView::from_col_major(&u_re, kb, rem)?;
+            let ui_view = MatrixView::from_col_major(&u_im, kb, rem)?;
+
+            for bj in (0..rem).step_by(tile) {
+                let bn = tile.min(rem - bj);
+                let ur_sub = ur_view.slice(0..kb, bj..bj + bn)?;
+                let ui_sub = ui_view.slice(0..kb, bj..bj + bn)?;
+
+                for bi in (0..rem).step_by(tile) {
+                    let bm = tile.min(rem - bi);
+                    let lr_sub = lr_view.slice(bi..bi + bm, 0..kb)?;
+                    let li_sub = li_view.slice(bi..bi + bm, 0..kb)?;
+
+                    // C_re = -(L_re * U_re - L_im * U_im) in column-major layout for contiguous
+                    // accumulation into column-major `a22`.
+                    let mut cr = MatrixViewMut::from_col_major(&mut c_re[..bm * bn], bm, bn)?;
+                    gemm_lowprec_to_f32(
+                        format,
+                        lr_sub,
+                        ur_sub,
+                        cr.reborrow(),
+                        Accum::Replace,
+                        -1.0_f32,
+                        exec,
+                    )?;
+                    gemm_lowprec_to_f32(format, li_sub, ui_sub, cr, Accum::Add, 1.0_f32, exec)?;
+
+                    // C_im = -(L_re * U_im + L_im * U_re)
+                    let mut ci = MatrixViewMut::from_col_major(&mut c_im[..bm * bn], bm, bn)?;
+                    gemm_lowprec_to_f32(
+                        format,
+                        lr_sub,
+                        ui_sub,
+                        ci.reborrow(),
+                        Accum::Replace,
+                        -1.0_f32,
+                        exec,
+                    )?;
+                    gemm_lowprec_to_f32(format, li_sub, ur_sub, ci, Accum::Add, -1.0_f32, exec)?;
+
+                    for j in 0..bn {
+                        let col_off = j * bm;
+
+                        for i in 0..bm {
+                            let delta =
+                                Complex::from_cartesian(c_re[col_off + i], c_im[col_off + i]);
+                            let updated = a22[(bi + i, bj + j)] + delta;
+
+                            if !updated.is_finite() {
+                                return Err(SolveError::OutOfRange);
+                            }
+
+                            a22[(bi + i, bj + j)] = updated;
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }
+    }
 }
 
 /// Sealed trait linking `FP64` outer scalars (`f64`, `Complex<f64>`) to their `FP32` inner types.
 pub trait MixedPrecisionScalar: sealed::Sealed + KernelScalar<Real = f64> {
     /// Single-precision counterpart used for factorization.
-    type Inner: KernelScalar<Real = f32>;
+    type Inner: KernelScalar<Real = f32> + sealed::LowPrecInner;
 
     /// Smallest matrix order for automatic mixed-precision dispatch.
     fn default_min_dim(exec: Executor<'_>) -> usize;
@@ -350,10 +596,12 @@ pub(crate) fn demote_scaled_lowprec<T: MixedPrecisionScalar>(
     }
 }
 
-fn lowprec_lu_factor_scratch_req<T: MixedPrecisionScalar>(
+pub(crate) fn lowprec_lu_factor_scratch_req<T: MixedPrecisionScalar>(
     n: usize,
     exec: Executor<'_>,
 ) -> StackReq {
+    use sealed::LowPrecInner;
+
     let nb = lowprec_block_size(n);
 
     if n <= nb {
@@ -363,22 +611,7 @@ fn lowprec_lu_factor_scratch_req<T: MixedPrecisionScalar>(
     let rem = n - nb;
     let pivots_req = StackReq::new::<usize>(nb);
     let trsm_req = trsm_scratch_req::<T::Inner>(OpSide::Left, nb, rem, exec);
-    let tile = rem.min(LOWPREC_TILE);
-    let panel_elems = rem.saturating_mul(nb);
-    let tile_elems = tile.saturating_mul(tile);
-
-    let gemm_req = if T::IS_REAL {
-        StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
-            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
-            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
-    } else {
-        StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN)
-            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
-            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
-            .and(StackReq::new_aligned::<u16>(panel_elems, LANE_ALIGN))
-            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
-            .and(StackReq::new_aligned::<f32>(tile_elems, LANE_ALIGN))
-    };
+    let gemm_req = T::Inner::lowprec_schur_scratch_req(rem, nb);
 
     pivots_req.and(trsm_req.or(gemm_req))
 }
@@ -465,185 +698,23 @@ fn lowprec_lu_panel_fp32<S: KernelScalar<Real = f32>>(
 /// Quantize `l21` (`rem × kb`) and `u12` (`kb × rem`) into `format` bits (writing quantized
 /// values back into `l21`/`u12` for factor consistency) and execute `a22 -= l21 * u12` via
 /// [`gemm_lowprec_to_f32`] (live Apple Silicon SME2 `FMOPA`/`BFMOPA`).
+#[inline]
 fn lowprec_lu_schur_update<T: MixedPrecisionScalar>(
     format: LowPrecFormat,
-    mut l21: MatrixViewMut<'_, T::Inner>,
-    mut u12: MatrixViewMut<'_, T::Inner>,
-    mut a22: MatrixViewMut<'_, T::Inner>,
+    l21: MatrixViewMut<'_, T::Inner>,
+    u12: MatrixViewMut<'_, T::Inner>,
+    a22: MatrixViewMut<'_, T::Inner>,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
-    let (rem, kb) = l21.shape();
-    let tile = rem.min(LOWPREC_TILE);
+    use sealed::LowPrecInner;
 
-    if T::IS_REAL {
-        let (mut l_bits, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
-        let (mut u_bits, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
-        let (mut c_tile, _) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
-
-        for i in 0..rem {
-            for k in 0..kb {
-                let bits = encode_f32_lowprec(l21[(i, k)].real(), format);
-                let q = decode_lowprec_f32(bits, format);
-
-                if !q.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-
-                l_bits[i * kb + k] = bits;
-                l21[(i, k)] = T::Inner::from_real(q);
-            }
-        }
-
-        for k in 0..kb {
-            for j in 0..rem {
-                let bits = encode_f32_lowprec(u12[(k, j)].real(), format);
-                let q = decode_lowprec_f32(bits, format);
-
-                if !q.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-
-                u_bits[k * rem + j] = bits;
-                u12[(k, j)] = T::Inner::from_real(q);
-            }
-        }
-
-        let l_view = MatrixView::from_row_major(&l_bits, rem, kb)?;
-        let u_view = MatrixView::from_row_major(&u_bits, kb, rem)?;
-
-        for bi in (0..rem).step_by(tile) {
-            let bm = tile.min(rem - bi);
-            let l_sub = l_view.slice(bi..bi + bm, 0..kb)?;
-
-            for bj in (0..rem).step_by(tile) {
-                let bn = tile.min(rem - bj);
-                let u_sub = u_view.slice(0..kb, bj..bj + bn)?;
-                let c_view = MatrixViewMut::from_row_major(&mut c_tile[..bm * bn], bm, bn)?;
-
-                gemm_lowprec_to_f32(format, l_sub, u_sub, c_view, Accum::Replace, -1.0_f32, exec)?;
-
-                for i in 0..bm {
-                    for j in 0..bn {
-                        let updated =
-                            a22[(bi + i, bj + j)] + T::Inner::from_real(c_tile[i * bn + j]);
-
-                        if !updated.is_finite() {
-                            return Err(SolveError::OutOfRange);
-                        }
-
-                        a22[(bi + i, bj + j)] = updated;
-                    }
-                }
-            }
-        }
-    } else {
-        let (mut l_re, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
-        let (mut l_im, stack) = stack.make_aligned_with::<u16>(rem * kb, LANE_ALIGN, |_| 0);
-        let (mut u_re, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
-        let (mut u_im, stack) = stack.make_aligned_with::<u16>(kb * rem, LANE_ALIGN, |_| 0);
-        let (mut c_re, stack) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
-        let (mut c_im, _) = stack.make_aligned_with::<f32>(tile * tile, LANE_ALIGN, |_| 0.0);
-
-        for i in 0..rem {
-            for k in 0..kb {
-                let v = l21[(i, k)];
-                let rb = encode_f32_lowprec(v.real(), format);
-                let ib = encode_f32_lowprec(v.imag(), format);
-                let rq = decode_lowprec_f32(rb, format);
-                let iq = decode_lowprec_f32(ib, format);
-
-                if !rq.is_finite() || !iq.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-
-                l_re[i * kb + k] = rb;
-                l_im[i * kb + k] = ib;
-                l21[(i, k)] = T::Inner::from_real_imag(rq, iq);
-            }
-        }
-
-        for k in 0..kb {
-            for j in 0..rem {
-                let v = u12[(k, j)];
-                let rb = encode_f32_lowprec(v.real(), format);
-                let ib = encode_f32_lowprec(v.imag(), format);
-                let rq = decode_lowprec_f32(rb, format);
-                let iq = decode_lowprec_f32(ib, format);
-
-                if !rq.is_finite() || !iq.is_finite() {
-                    return Err(SolveError::OutOfRange);
-                }
-
-                u_re[k * rem + j] = rb;
-                u_im[k * rem + j] = ib;
-                u12[(k, j)] = T::Inner::from_real_imag(rq, iq);
-            }
-        }
-
-        let lr_view = MatrixView::from_row_major(&l_re, rem, kb)?;
-        let li_view = MatrixView::from_row_major(&l_im, rem, kb)?;
-        let ur_view = MatrixView::from_row_major(&u_re, kb, rem)?;
-        let ui_view = MatrixView::from_row_major(&u_im, kb, rem)?;
-
-        for bi in (0..rem).step_by(tile) {
-            let bm = tile.min(rem - bi);
-            let lr_sub = lr_view.slice(bi..bi + bm, 0..kb)?;
-            let li_sub = li_view.slice(bi..bi + bm, 0..kb)?;
-
-            for bj in (0..rem).step_by(tile) {
-                let bn = tile.min(rem - bj);
-                let ur_sub = ur_view.slice(0..kb, bj..bj + bn)?;
-                let ui_sub = ui_view.slice(0..kb, bj..bj + bn)?;
-
-                // C_re = -(L_re * U_re - L_im * U_im)
-                let mut cr = MatrixViewMut::from_row_major(&mut c_re[..bm * bn], bm, bn)?;
-                gemm_lowprec_to_f32(
-                    format,
-                    lr_sub,
-                    ur_sub,
-                    cr.reborrow(),
-                    Accum::Replace,
-                    -1.0_f32,
-                    exec,
-                )?;
-                gemm_lowprec_to_f32(format, li_sub, ui_sub, cr, Accum::Add, 1.0_f32, exec)?;
-
-                // C_im = -(L_re * U_im + L_im * U_re)
-                let mut ci = MatrixViewMut::from_row_major(&mut c_im[..bm * bn], bm, bn)?;
-                gemm_lowprec_to_f32(
-                    format,
-                    lr_sub,
-                    ui_sub,
-                    ci.reborrow(),
-                    Accum::Replace,
-                    -1.0_f32,
-                    exec,
-                )?;
-                gemm_lowprec_to_f32(format, li_sub, ur_sub, ci, Accum::Add, -1.0_f32, exec)?;
-
-                for i in 0..bm {
-                    for j in 0..bn {
-                        let delta = T::Inner::from_real_imag(c_re[i * bn + j], c_im[i * bn + j]);
-                        let updated = a22[(bi + i, bj + j)] + delta;
-
-                        if !updated.is_finite() {
-                            return Err(SolveError::OutOfRange);
-                        }
-
-                        a22[(bi + i, bj + j)] = updated;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
+    T::Inner::lowprec_schur_update(format, l21, u12, a22, exec, stack)
 }
 
 /// Higham–Pranesh–Zounon (2019) blocked low-precision LU factorization using `FP32` panels and
 /// `FP16`/`BF16` SME2-accelerated Schur complement updates.
-fn factor_lowprec_lu_blocked<T: MixedPrecisionScalar>(
+pub(crate) fn factor_lowprec_lu_blocked<T: MixedPrecisionScalar>(
     format: LowPrecFormat,
     mut mat: MatrixViewMut<'_, T::Inner>,
     row_perm: &mut [usize],
@@ -849,10 +920,93 @@ pub(crate) fn add_scaled_row_product<T: MixedPrecisionScalar>(
     );
 }
 
+/// Return `true` when all equilibration row/column scales lie comfortably inside normal `FP64`
+/// range so inner GMRES Arnoldi can execute BLAS-2 [`gemv`] directly without overflow/underflow.
+#[inline]
+pub(crate) fn equilibration_gemv_safe(eq: &Equilibration<f64>) -> bool {
+    eq.row_scales
+        .iter()
+        .chain(&eq.col_scales)
+        .all(|&s| (GEMV_SCALE_MIN..=GEMV_SCALE_MAX).contains(&s))
+}
+
+/// Compute `w = D_r^{-1} * (original * zj)` inside inner GMRES Arnoldi in working `FP64`
+/// precision using SIMD BLAS-2 [`gemv`] + `O(n)` row-scale division (Carson–Higham 2017/2018:
+/// extra precision is only needed for the outer residual `r = b - A x`). Falls back seamlessly to
+/// overflow/underflow-guarded [`add_scaled_row_product`] on extreme-exponent inputs.
+pub(crate) fn apply_equilibrated_matvec<T: MixedPrecisionScalar>(
+    original: MatrixView<'_, T>,
+    eq: &Equilibration<f64>,
+    gemv_scales_safe: bool,
+    zj: &[T],
+    w: &mut [T],
+) -> Result<(), SolveError> {
+    let mut zj_max = 0.0_f64;
+
+    for &zv in zj {
+        let a = zv.abs();
+
+        if a > zj_max {
+            zj_max = a;
+        }
+    }
+
+    if zj_max == 0.0 {
+        w.fill(T::ZERO);
+        return Ok(());
+    }
+
+    if gemv_scales_safe && zj_max.is_finite() && (GEMV_SCALE_MIN..=GEMV_SCALE_MAX).contains(&zj_max)
+    {
+        gemv(
+            original,
+            ConjTrans::NoTrans,
+            VectorView::from_slice(zj),
+            VectorViewMut::from_slice(w),
+            Accum::Replace,
+            T::ONE,
+        )?;
+
+        let mut all_finite = true;
+
+        for (w_slot, &dr) in w.iter_mut().zip(&eq.row_scales) {
+            let scaled = if dr == 1.0 {
+                *w_slot
+            } else {
+                KernelScalar::div_fast(*w_slot, T::from_real(dr))
+            };
+
+            if !scaled.is_finite() {
+                all_finite = false;
+                break;
+            }
+
+            *w_slot = scaled;
+        }
+
+        if all_finite {
+            return Ok(());
+        }
+    }
+
+    for (i, w_slot) in w.iter_mut().enumerate() {
+        let dr = eq.row_scales[i];
+        let mut acc = ProductAccumulator::<T>::new();
+
+        for (col, &z_col) in zj.iter().enumerate() {
+            add_scaled_row_product(&mut acc, original[(i, col)], z_col, dr);
+        }
+
+        *w_slot = acc.rounded();
+    }
+
+    Ok(())
+}
+
 /// Compute extended-precision equilibrated residual `r_eq = D_r^{-1} (b - A * x)` in `FP64`
 /// using [`ProductAccumulator`] directly in row-equilibrated space so tiny row scales never
 /// underflow `A[i, j] * x[j]` before dividing by `D_r[i]`.
-fn compute_equilibrated_residual_fp64<T: MixedPrecisionScalar>(
+fn compute_equilibrated_residual_fp64_guarded<T: MixedPrecisionScalar>(
     a: MatrixView<'_, T>,
     b: VectorView<'_, T>,
     x: &[T],
@@ -896,6 +1050,110 @@ fn compute_equilibrated_residual_fp64<T: MixedPrecisionScalar>(
     }
 
     Ok(max_eq)
+}
+
+/// Compute extended-precision equilibrated residual `r_eq = D_r^{-1} (b - A * x)` in `FP64`
+/// using exact [`ProductAccumulator`] arithmetic. Uses a zero-allocation 16-row column-streaming
+/// fast path on column-major matrices in normal exponent range (avoiding `O(n^2)` divisions and
+/// cache-strided reads) and falls back to [`compute_equilibrated_residual_fp64_guarded`] for
+/// extreme exponents.
+pub(crate) fn compute_equilibrated_residual_fp64<T: MixedPrecisionScalar>(
+    a: MatrixView<'_, T>,
+    b: VectorView<'_, T>,
+    x: &[T],
+    eq: &Equilibration<f64>,
+    r_eq_out: &mut [T],
+) -> Result<f64, SolveError> {
+    const STRIP: usize = 16;
+
+    let n = x.len();
+    let mut x_max = 0.0_f64;
+    let mut b_max = 0.0_f64;
+
+    for i in 0..n {
+        let ax = x[i].abs();
+
+        if ax > x_max {
+            x_max = ax;
+        }
+
+        let ab = b[i].abs();
+
+        if ab > b_max {
+            b_max = ab;
+        }
+    }
+
+    let safe_direct = equilibration_gemv_safe(eq)
+        && x_max.is_finite()
+        && b_max.is_finite()
+        && (x_max == 0.0 || (GEMV_SCALE_MIN..=GEMV_SCALE_MAX).contains(&x_max))
+        && (b_max == 0.0 || (GEMV_SCALE_MIN..=GEMV_SCALE_MAX).contains(&b_max));
+
+    if safe_direct && a.layout().row_stride() == 1 {
+        let mut max_eq = 0.0_f64;
+        let mut i0 = 0usize;
+
+        while i0 < n {
+            let rows = STRIP.min(n - i0);
+            let mut accs = core::array::from_fn::<_, STRIP, _>(|_| ProductAccumulator::<T>::new());
+
+            for (r, acc) in accs.iter_mut().enumerate().take(rows) {
+                let bi = b[i0 + r];
+
+                if bi != T::ZERO {
+                    acc.add_term(bi);
+                }
+            }
+
+            for (j, &xj) in x.iter().enumerate() {
+                if xj == T::ZERO {
+                    continue;
+                }
+
+                let col = a.column(j)?;
+
+                if let Some(col_slice) = col.as_slice() {
+                    let strip = &col_slice[i0..i0 + rows];
+
+                    for (acc, &aij) in accs.iter_mut().zip(strip) {
+                        acc.sub_product(aij, xj);
+                    }
+                } else {
+                    for (r, acc) in accs.iter_mut().enumerate().take(rows) {
+                        acc.sub_product(col[i0 + r], xj);
+                    }
+                }
+            }
+
+            for (r, acc) in accs.into_iter().enumerate().take(rows) {
+                let raw = acc.rounded();
+                let dr = eq.row_scales[i0 + r];
+                let val = if dr == 1.0 {
+                    raw
+                } else {
+                    KernelScalar::div_fast(raw, T::from_real(dr))
+                };
+
+                if !val.is_finite() {
+                    return compute_equilibrated_residual_fp64_guarded(a, b, x, eq, r_eq_out);
+                }
+
+                r_eq_out[i0 + r] = val;
+                let av = val.abs();
+
+                if av > max_eq {
+                    max_eq = av;
+                }
+            }
+
+            i0 += rows;
+        }
+
+        return Ok(max_eq);
+    }
+
+    compute_equilibrated_residual_fp64_guarded(a, b, x, eq, r_eq_out)
 }
 
 /// Apply equilibrated low-precision LU solve `z = factor_scale * D_c^{-1} (L U)^{-1} P r_eq` into
@@ -1540,6 +1798,8 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
         let mut fgmres_iters = 0usize;
 
         if options.max_fgmres_steps > 0 {
+            let gemv_scales_safe = equilibration_gemv_safe(&self.equilibration);
+
             if !omega.is_finite() || omega > 1.0 {
                 x.fill(T::ZERO);
                 omega = componentwise_backward_error(original, rhs, VectorView::from_slice(&x))?;
@@ -1568,6 +1828,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                             return Ok(());
                         };
                         let beta = cycle.beta();
+                        let mut converged_cand_omega: Option<f64> = None;
 
                         loop {
                             exec.check_cancelled()?;
@@ -1583,23 +1844,13 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                                     sub_stack,
                                 )?;
 
-                                for (i, w_slot) in w.iter_mut().enumerate() {
-                                    let dr = self.equilibration.row_scales[i];
-                                    let mut acc = ProductAccumulator::<T>::new();
-
-                                    for (col, &z_col) in zj.iter().enumerate() {
-                                        add_scaled_row_product(
-                                            &mut acc,
-                                            original[(i, col)],
-                                            z_col,
-                                            dr,
-                                        );
-                                    }
-
-                                    *w_slot = acc.rounded();
-                                }
-
-                                Ok(())
+                                apply_equilibrated_matvec(
+                                    original,
+                                    &self.equilibration,
+                                    gemv_scales_safe,
+                                    zj,
+                                    w,
+                                )
                             });
 
                             let step = match result {
@@ -1623,6 +1874,7 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                                 )
                                 && co <= target_tol
                             {
+                                converged_cand_omega = Some(co);
                                 break;
                             }
 
@@ -1631,7 +1883,12 @@ impl<T: MixedPrecisionScalar> MixedLu<T> {
                             }
                         }
 
-                        if cycle.steps_done() > 0
+                        if let Some(cand_omega) = converged_cand_omega {
+                            if cand_omega < omega {
+                                x.copy_from_slice(&cand);
+                                omega = cand_omega;
+                            }
+                        } else if cycle.steps_done() > 0
                             && cycle.write_candidate(&x, &mut cand).is_ok()
                             && let Ok(cand_omega) = componentwise_backward_error(
                                 original,

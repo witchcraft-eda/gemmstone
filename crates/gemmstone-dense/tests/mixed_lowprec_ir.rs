@@ -770,3 +770,169 @@ fn mixed_cholesky_diagonal_shift_and_edge_sizes() {
         .unwrap();
     assert!(rep0.converged);
 }
+
+#[test]
+fn mixed_lu_full_width_schur_large_real_and_complex() {
+    // Real n = 320 (trailing Schur width rem = 256 > old 128 tile) exercising direct full-width
+    // `gemm_lowprec_to_f32(..., Accum::Add)` and BLAS-2 `gemv` inner Arnoldi in FP16 and BF16.
+    let n_real = 320usize;
+    let mut a_real = Mat::<f64>::zeros(n_real, n_real);
+
+    for j in 0..n_real {
+        let mut col_sum = 0.0_f64;
+
+        for i in 0..n_real {
+            if i == j {
+                continue;
+            }
+
+            let sgn = if ((i * 17 + j * 13) & 1) == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let v = sgn * 0.15 / (1.0 + i.abs_diff(j) as f64);
+            a_real[(i, j)] = v;
+            col_sum += v.abs();
+        }
+
+        let scale = 1.0 + 40.0 * (j as f64 / (n_real - 1) as f64);
+        a_real[(j, j)] = (col_sum + 0.35) * scale;
+    }
+
+    let x_true_real: Vec<f64> = (0..n_real)
+        .map(|i| 1.0 + 0.1 * ((i % 11) as f64 - 5.0))
+        .collect();
+    let mut b_real = vec![0.0_f64; n_real];
+
+    for i in 0..n_real {
+        let mut s = 0.0_f64;
+
+        for j in 0..n_real {
+            s += a_real[(i, j)] * x_true_real[j];
+        }
+
+        b_real[i] = s;
+    }
+
+    for precision in [MixedFactorPrecision::Fp16, MixedFactorPrecision::Bf16] {
+        let opts = MixedLuOptions::default()
+            .factor_precision(precision)
+            .max_ir_steps(0)
+            .force_mixed(true);
+        let mut x = vec![0.0_f64; n_real];
+        let mut buf = MemBuffer::new(MixedLu::<f64>::scratch_req_with_options(
+            n_real,
+            opts,
+            Executor::Seq,
+        ));
+
+        let rep = MixedLu::solve_equilibrated_with_options(
+            a_real.view(),
+            VectorView::from_slice(&b_real),
+            VectorViewMut::from_slice(&mut x),
+            opts,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .expect("large real MixedLu lowprec solve must succeed");
+
+        let tol = 64.0 * (n_real as f64) * f64::EPSILON;
+        let omega = componentwise_backward_error(
+            a_real.view(),
+            VectorView::from_slice(&b_real),
+            VectorView::from_slice(&x),
+        )
+        .unwrap();
+
+        assert!(rep.converged);
+        assert!(rep.fgmres_iterations > 0);
+        assert_ne!(rep.mode, MixedSolveMode::Fp64Direct);
+        assert!(
+            omega <= tol,
+            "real n={n_real} {precision:?}: omega={omega:e} > tol={tol:e}"
+        );
+    }
+
+    // Complex n = 288 (trailing Schur width rem = 224 > old 128 tile) exercising 256-wide
+    // column-major complex Schur updates and BLAS-2 `gemv` inner Arnoldi.
+    let n_cplx = 288usize;
+    let mut a_cplx = Mat::<Complex<f64>>::zeros(n_cplx, n_cplx);
+
+    for j in 0..n_cplx {
+        let mut col_sum = 0.0_f64;
+
+        for i in 0..n_cplx {
+            if i == j {
+                continue;
+            }
+
+            let re = if ((i ^ j) & 1) == 0 { 0.12 } else { -0.12 } / (1.0 + i.abs_diff(j) as f64);
+            let im = if ((i + j) & 2) == 0 { 0.09 } else { -0.09 } / (1.0 + i.abs_diff(j) as f64);
+            a_cplx[(i, j)] = Complex::from_cartesian(re, im);
+            col_sum += re.hypot(im);
+        }
+
+        let scale = 1.0 + 25.0 * (j as f64 / (n_cplx - 1) as f64);
+        a_cplx[(j, j)] = Complex::from_cartesian((col_sum + 0.4) * scale, 0.25 * scale);
+    }
+
+    let x_true_cplx: Vec<Complex<f64>> = (0..n_cplx)
+        .map(|i| {
+            Complex::from_cartesian(
+                0.8 + 0.05 * ((i % 9) as f64 - 4.0),
+                -0.3 + 0.04 * ((i % 7) as f64 - 3.0),
+            )
+        })
+        .collect();
+    let mut b_cplx = vec![Complex::from_cartesian(0.0, 0.0); n_cplx];
+
+    for i in 0..n_cplx {
+        let mut s = Complex::from_cartesian(0.0, 0.0);
+
+        for j in 0..n_cplx {
+            s += a_cplx[(i, j)] * x_true_cplx[j];
+        }
+
+        b_cplx[i] = s;
+    }
+
+    for precision in [MixedFactorPrecision::Fp16, MixedFactorPrecision::Bf16] {
+        let opts = MixedLuOptions::default()
+            .factor_precision(precision)
+            .max_ir_steps(0)
+            .force_mixed(true);
+        let mut x = vec![Complex::from_cartesian(0.0, 0.0); n_cplx];
+        let mut buf = MemBuffer::new(MixedLu::<Complex<f64>>::scratch_req_with_options(
+            n_cplx,
+            opts,
+            Executor::Seq,
+        ));
+
+        let rep = MixedLu::solve_equilibrated_with_options(
+            a_cplx.view(),
+            VectorView::from_slice(&b_cplx),
+            VectorViewMut::from_slice(&mut x),
+            opts,
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .expect("large complex MixedLu lowprec solve must succeed");
+
+        let tol = 64.0 * (n_cplx as f64) * f64::EPSILON;
+        let omega = componentwise_backward_error(
+            a_cplx.view(),
+            VectorView::from_slice(&b_cplx),
+            VectorView::from_slice(&x),
+        )
+        .unwrap();
+
+        assert!(rep.converged);
+        assert!(rep.fgmres_iterations > 0);
+        assert_ne!(rep.mode, MixedSolveMode::Fp64Direct);
+        assert!(
+            omega <= tol,
+            "complex n={n_cplx} {precision:?}: omega={omega:e} > tol={tol:e}"
+        );
+    }
+}

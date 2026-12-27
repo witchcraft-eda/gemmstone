@@ -417,14 +417,20 @@ impl std::fmt::Debug for MetalBatchedSparseLu {
     }
 }
 
-trait BatchSliceInput<T> {
+trait BatchSliceInput<T>: Sync {
     fn vals_lane(&self, lane: usize) -> &[T];
     fn rhs_lane(&self, lane: usize) -> &[T];
+}
+
+enum OutputChunkMut<'a, T> {
+    Contiguous { slice: &'a mut [T], nr: usize },
+    PerCircuit(&'a mut [Vec<T>]),
 }
 
 trait BatchSliceOutput<T> {
     fn lane(&self, lane: usize) -> &[T];
     fn lane_mut(&mut self, lane: usize) -> &mut [T];
+    fn chunk_mut(&mut self, start: usize, len: usize) -> OutputChunkMut<'_, T>;
 }
 
 struct ContiguousInput<'a, T> {
@@ -434,7 +440,7 @@ struct ContiguousInput<'a, T> {
     rhs: &'a [T],
 }
 
-impl<T> BatchSliceInput<T> for ContiguousInput<'_, T> {
+impl<T: Sync> BatchSliceInput<T> for ContiguousInput<'_, T> {
     #[inline]
     fn vals_lane(&self, lane: usize) -> &[T] {
         let base = lane * self.nnz;
@@ -465,6 +471,16 @@ impl<T> BatchSliceOutput<T> for ContiguousOutput<'_, T> {
         let base = lane * self.nr;
         &mut self.out[base..base + self.nr]
     }
+
+    #[inline]
+    fn chunk_mut(&mut self, start: usize, len: usize) -> OutputChunkMut<'_, T> {
+        let base = start * self.nr;
+        let end = (start + len) * self.nr;
+        OutputChunkMut::Contiguous {
+            slice: &mut self.out[base..end],
+            nr: self.nr,
+        }
+    }
 }
 
 struct PerCircuitInput<'a, T> {
@@ -472,7 +488,7 @@ struct PerCircuitInput<'a, T> {
     rhs: &'a [&'a [T]],
 }
 
-impl<T> BatchSliceInput<T> for PerCircuitInput<'_, T> {
+impl<T: Sync> BatchSliceInput<T> for PerCircuitInput<'_, T> {
     #[inline]
     fn vals_lane(&self, lane: usize) -> &[T] {
         self.values[lane]
@@ -497,6 +513,11 @@ impl<T> BatchSliceOutput<T> for PerCircuitOutput<'_, T> {
     #[inline]
     fn lane_mut(&mut self, lane: usize) -> &mut [T] {
         &mut self.out[lane]
+    }
+
+    #[inline]
+    fn chunk_mut(&mut self, start: usize, len: usize) -> OutputChunkMut<'_, T> {
+        OutputChunkMut::PerCircuit(&mut self.out[start..start + len])
     }
 }
 

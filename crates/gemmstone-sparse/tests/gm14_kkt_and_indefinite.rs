@@ -1322,3 +1322,111 @@ fn kkt_validation_and_multi_rhs_factorization_trait() {
     let h_full: &CompressedMat<f64> = sys_tri.h();
     assert_eq!(h_full.get(0, 1), Some(&-0.5));
 }
+
+#[test]
+fn sparse_ldlt_zero_diag_kkt_precheck_preserves_hermiticity_and_singularity_errors() {
+    // 1. Complex zero-diagonal KKT system with a non-Hermitian imaginary diagonal on another row
+    //    must still report `SolveError::NotHermitian`.
+    let mut coo_nh = Coo::<Complex64>::new(4, 4);
+    coo_nh.push(0, 0, Complex64::new(3.0, 0.5));
+    coo_nh.push(1, 1, Complex64::new(2.0, 0.0));
+    coo_nh.push(2, 2, Complex64::new(4.0, 0.0));
+    // Row/col 3 has zero diagonal and off-diagonal couplings (KKT signature).
+    coo_nh.push(3, 0, Complex64::new(1.0, 0.2));
+    coo_nh.push(0, 3, Complex64::new(1.0, -0.2));
+    coo_nh.push(3, 1, Complex64::new(-0.5, 0.1));
+    coo_nh.push(1, 3, Complex64::new(-0.5, -0.1));
+    let (mat_nh, _) = coo_nh.compile_csc().unwrap();
+
+    let err_nh = SparseLdlt::new(mat_nh.as_view()).unwrap_err();
+    assert_eq!(err_nh, SolveError::NotHermitian);
+
+    // 2. Truly singular matrix with an isolated zero row/col must report `Singular`.
+    let mut coo_iso = Coo::<f64>::new(3, 3);
+    coo_iso.push(0, 0, 2.0);
+    coo_iso.push(1, 1, 3.0);
+    let (mat_iso, _) = coo_iso.compile_csc().unwrap();
+
+    let err_iso = SparseLdlt::new(mat_iso.as_view()).unwrap_err();
+    assert!(
+        matches!(
+            err_iso,
+            SolveError::Numeric(gemmstone_core::NumericError::Singular { .. })
+        ),
+        "expected Singular for isolated zero row/col, got {err_iso:?}"
+    );
+
+    // 3. Rank-deficient zero-diagonal KKT matrix (duplicate constraint rows) must report `Singular`.
+    let mut coo_dep = Coo::<f64>::new(4, 4);
+    coo_dep.push(0, 0, 4.0);
+    coo_dep.push(1, 1, 5.0);
+    for d in [2usize, 3] {
+        coo_dep.push(d, 0, 1.0);
+        coo_dep.push(0, d, 1.0);
+        coo_dep.push(d, 1, -1.0);
+        coo_dep.push(1, d, -1.0);
+    }
+    let (mat_dep, _) = coo_dep.compile_csc().unwrap();
+
+    let err_dep = SparseLdlt::new(mat_dep.as_view()).unwrap_err();
+    assert!(
+        matches!(
+            err_dep,
+            SolveError::Numeric(gemmstone_core::NumericError::Singular { .. })
+        ),
+        "expected Singular for rank-deficient KKT, got {err_dep:?}"
+    );
+
+    // 4. Forced-supernodal symbolic on a zero-diagonal Stokes KKT system bypasses the static
+    //    supernodal pass immediately via the pre-check and solves to < 1e-13 backward error.
+    let sys = build_stokes_2d_system(10, 8, 1.25, 1.0);
+    let k_csc = sys.assemble_csc().unwrap();
+    let sym_sn = SymbolicCholesky::analyze_with_supernodal(
+        k_csc.pattern(),
+        gemmstone_sparse::CholeskyOptions::default(),
+        Some(true),
+        Executor::Seq,
+        MemStack::new(&mut []),
+    )
+    .unwrap();
+    assert!(sym_sn.uses_supernodal());
+
+    let mut buf = MemBuffer::new(
+        sym_sn
+            .factor_scratch_req::<f64>(Executor::Seq)
+            .or(sym_sn.solve_scratch_req::<f64>(1, Executor::Seq)),
+    );
+    let ldlt = SparseLdlt::factor(
+        k_csc.as_view(),
+        &sym_sn,
+        Executor::Seq,
+        MemStack::new(&mut buf),
+    )
+    .unwrap();
+
+    assert_eq!(ldlt.inertia(), (sys.primal_dim(), sys.dual_dim(), 0));
+    assert!(ldlt.num_2x2_pivots() > 0);
+
+    let rhs: Vec<f64> = (0..sys.dim())
+        .map(|i| ((i as f64) * 0.19).sin() + 0.1)
+        .collect();
+    let mut x = rhs.clone();
+    ldlt.solve_vec_in_place(
+        VectorViewMut::from_slice(&mut x),
+        Executor::Seq,
+        MemStack::new(&mut buf),
+    )
+    .unwrap();
+
+    let berr = sparse_componentwise_backward_error_trans(
+        k_csc.as_view(),
+        ConjTrans::NoTrans,
+        VectorView::from_slice(&rhs),
+        VectorView::from_slice(&x),
+    )
+    .unwrap();
+    assert!(
+        berr < 1e-13,
+        "forced-supernodal KKT pre-check backward error={berr:e}"
+    );
+}

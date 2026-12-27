@@ -973,3 +973,180 @@ fn feast_validation_and_error_handling() {
         })
     ));
 }
+
+#[test]
+fn feast_adaptive_subspace_expansion_recovers_all_modes_from_undersized_m0() {
+    // 1. Hermitian real-symmetric generalized pencil: 7x7 Laplacian + mass has >= 6 interior
+    //    eigenvalues, yet we deliberately start with an undersized `subspace_dim = 3`!
+    let (a_csc, b_csr) = build_2d_laplacian_and_mass(7, 7);
+    let gen_oracle = GeneralizedHermitianEigen::new(
+        sparse_to_dense_f64(a_csc.as_view()).view(),
+        sparse_to_dense_f64(b_csr.as_view()).view(),
+        Side::Lower,
+    )
+    .expect("dense gen oracle");
+    let contour_gen = FeastContour::RealInterval {
+        lower: 0.9,
+        upper: 2.6,
+    };
+    let expected_gen: Vec<Complex64> = gen_oracle
+        .eigenvalues()
+        .iter()
+        .copied()
+        .filter(|&lam| contour_gen.contains(Complex64::new(lam, 0.0)))
+        .map(|lam| Complex64::new(lam, 0.0))
+        .collect();
+    assert!(
+        expected_gen.len() >= 6,
+        "need >= 6 interior modes to test expansion from m0=3"
+    );
+
+    let res_herm = feast_hermitian_generalized(
+        a_csc.as_view(),
+        Some(b_csr.as_view()),
+        contour_gen,
+        FeastOptions::default()
+            .with_subspace_dim(3)
+            .with_quadrature_nodes(8)
+            .with_max_refinements(15)
+            .with_rtol(1e-11),
+        Executor::Seq,
+    )
+    .expect("adaptive Hermitian FEAST");
+
+    assert!(
+        res_herm.converged,
+        "adaptive Hermitian FEAST did not converge"
+    );
+    assert_eq!(res_herm.eigenvalues.len(), expected_gen.len());
+    assert!(match_complex_spectra(&res_herm.eigenvalues, &expected_gen) < 1e-11);
+    assert!(res_herm.residuals.iter().all(|&r| r < 1e-11));
+
+    // 2. General non-Hermitian singular-mass MNA pencil: ALL 12 finite poles inside ellipse,
+    //    starting from deliberately undersized `subspace_dim = 4`!
+    let (a_mna, b_mna) = build_mna_singular_mass_pencil();
+    let oracle_mna = btf_qz(
+        a_mna.as_view(),
+        b_mna.as_view(),
+        BtfQzOptions::default(),
+        Executor::Seq,
+    )
+    .expect("mna btf_qz oracle");
+    let all_ellipse = FeastContour::Ellipse {
+        center: Complex64::new(-3.5, 0.0),
+        radius_re: 5.5,
+        radius_im: 5.0,
+        rotation_rad: 0.0,
+    };
+    let expected_mna: Vec<Complex64> = oracle_mna
+        .finite_eigenvalues(1e-11)
+        .into_iter()
+        .filter(|&z| all_ellipse.contains(z))
+        .collect();
+    assert_eq!(expected_mna.len(), 12);
+
+    let res_mna = feast_general(
+        a_mna.as_view(),
+        Some(b_mna.as_view()),
+        all_ellipse,
+        FeastOptions::default_general()
+            .with_subspace_dim(4)
+            .with_quadrature_nodes(16)
+            .with_max_refinements(15)
+            .with_rtol(1e-11),
+        Executor::Seq,
+    )
+    .expect("adaptive general FEAST on MNA");
+
+    assert!(res_mna.converged, "adaptive general FEAST did not converge");
+    assert_eq!(res_mna.eigenvalues.len(), 12);
+    assert!(match_complex_spectra(&res_mna.eigenvalues, &expected_mna) < 1e-11);
+    assert!(res_mna.residuals.iter().all(|&r| r < 1e-11));
+}
+
+#[test]
+fn shift_invert_retains_sq_keep_across_restarts_and_handles_tight_subspace() {
+    // 1. Larger 10x10 generalized Laplacian (n = 100) with small subspace_dim = 14 forcing
+    //    multiple restarts so S*Q_keep retention measurably reduces total sparse triangular solves.
+    let (a_lap, b_lap) = build_2d_laplacian_and_mass(10, 10);
+    let oracle = GeneralizedHermitianEigen::new(
+        sparse_to_dense_f64(a_lap.as_view()).view(),
+        sparse_to_dense_f64(b_lap.as_view()).view(),
+        Side::Lower,
+    )
+    .expect("10x10 dense oracle");
+
+    let shift = Complex64::new(2.05, 0.0);
+    let mut all_eigs: Vec<Complex64> = oracle
+        .eigenvalues()
+        .iter()
+        .map(|&v| Complex64::new(v, 0.0))
+        .collect();
+    all_eigs.sort_by(|a, b| (a - shift).abs().total_cmp(&(b - shift).abs()));
+    let expected = &all_eigs[..5];
+
+    let max_subspace = 14usize;
+    let res = shift_invert_eigenvalues(
+        a_lap.as_view(),
+        Some(b_lap.as_view()),
+        shift,
+        ShiftInvertOptions::default()
+            .with_num_eigenvalues(5)
+            .with_subspace_dim(max_subspace)
+            .with_max_restarts(40)
+            .with_rtol(1e-11),
+        Executor::Seq,
+    )
+    .expect("shift-invert 10x10");
+
+    assert!(res.converged);
+    assert_eq!(res.eigenvalues.len(), 5);
+    assert!(match_complex_spectra(&res.eigenvalues, expected) < 1e-11);
+    assert!(res.residuals.iter().all(|&r| r < 1e-11));
+
+    if res.iterations >= 2 {
+        // Without S*Q_keep retention, `iterations` restarts would require `iterations * max_subspace`
+        // solves; retaining `block_size = 9` vectors saves `9` solves on every restart after #1.
+        let unretained_solves = res.iterations * max_subspace;
+        assert!(
+            res.total_linear_solves < unretained_solves,
+            "expected S*Q_keep retention to reduce solves ({} vs unretained {})",
+            res.total_linear_solves,
+            unretained_solves
+        );
+    }
+
+    // 2. Degenerate `subspace_dim == num_eigenvalues` still converges cleanly without stalling.
+    let (a6, b6) = build_2d_laplacian_and_mass(6, 6);
+    let oracle6 = GeneralizedHermitianEigen::new(
+        sparse_to_dense_f64(a6.as_view()).view(),
+        sparse_to_dense_f64(b6.as_view()).view(),
+        Side::Lower,
+    )
+    .expect("6x6 oracle");
+    let shift6 = Complex64::new(1.85, 0.0);
+    let mut all6: Vec<Complex64> = oracle6
+        .eigenvalues()
+        .iter()
+        .map(|&v| Complex64::new(v, 0.0))
+        .collect();
+    all6.sort_by(|a, b| (a - shift6).abs().total_cmp(&(b - shift6).abs()));
+    let expected6 = &all6[..3];
+
+    let res_tight = shift_invert_eigenvalues(
+        a6.as_view(),
+        Some(b6.as_view()),
+        shift6,
+        ShiftInvertOptions::default()
+            .with_num_eigenvalues(3)
+            .with_subspace_dim(3)
+            .with_max_restarts(80)
+            .with_rtol(1e-10),
+        Executor::Seq,
+    )
+    .expect("tight subspace shift-invert");
+
+    assert!(res_tight.converged);
+    assert_eq!(res_tight.eigenvalues.len(), 3);
+    assert!(match_complex_spectra(&res_tight.eigenvalues, expected6) < 1e-10);
+}

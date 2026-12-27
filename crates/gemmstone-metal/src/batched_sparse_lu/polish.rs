@@ -8,10 +8,13 @@ use gemmstone_sparse::{CompressedView, NumericLuOptions, SparseLu};
 
 use crate::batched_harness::IR_MAX_ITERS;
 
-use super::pack::{read_lu_lane_real, read_rhs_io_real};
+use super::pack::{
+    PARALLEL_PACK_MIN_LANES, read_lu_lane_real, read_rhs_io_real, unpack_rhs_chunk_real,
+};
 use super::schedule::{CsrResidualMap, MetalChunkSlot};
 use super::{
-    BatchSliceInput, BatchSliceOutput, BatchedSparsePrecision, SparseHostState, VramLaneState,
+    BatchSliceInput, BatchSliceOutput, BatchedSparsePrecision, OutputChunkMut, SparseHostState,
+    VramLaneState,
 };
 
 pub(super) struct ChunkPolishStats {
@@ -35,6 +38,7 @@ impl SparseHostState {
         output: &mut O,
         slot: &MetalChunkSlot,
         singular_lanes: &mut Vec<usize>,
+        exec: Executor<'_>,
     ) -> ChunkPolishStats
     where
         I: BatchSliceInput<f64>,
@@ -51,6 +55,22 @@ impl SparseHostState {
         };
         let polish = self.options.polish_fp64;
         let target_berr = self.options.target_berr;
+
+        let pre_unpacked = nrhs > 0 && exec.lanes() > 1 && chunk_len >= PARALLEL_PACK_MIN_LANES;
+        if pre_unpacked {
+            unpack_rhs_chunk_real(
+                io_precision,
+                use_coop_sram,
+                &slot.rhs_io,
+                status,
+                None,
+                chunk_len,
+                slot_stride,
+                nr,
+                output.chunk_mut(chunk_start, chunk_len),
+                exec,
+            );
+        }
 
         let mut stats = ChunkPolishStats {
             converged: 0,
@@ -71,16 +91,18 @@ impl SparseHostState {
                 && status[local + 3] >= 1
             {
                 let l0 = chunk_start + local;
-                for k in 0..4 {
-                    read_rhs_io_real(
-                        io_precision,
-                        use_coop_sram,
-                        &slot.rhs_io,
-                        local + k,
-                        slot_stride,
-                        n,
-                        output.lane_mut(l0 + k),
-                    );
+                if !pre_unpacked {
+                    for k in 0..4 {
+                        read_rhs_io_real(
+                            io_precision,
+                            use_coop_sram,
+                            &slot.rhs_io,
+                            local + k,
+                            slot_stride,
+                            n,
+                            output.lane_mut(l0 + k),
+                        );
+                    }
                 }
 
                 let berrs = verify_4lanes_real_cberr(
@@ -181,15 +203,17 @@ impl SparseHostState {
                     continue;
                 }
 
-                read_rhs_io_real(
-                    io_precision,
-                    use_coop_sram,
-                    &slot.rhs_io,
-                    local,
-                    slot_stride,
-                    nr,
-                    x_lane,
-                );
+                if !pre_unpacked {
+                    read_rhs_io_real(
+                        io_precision,
+                        use_coop_sram,
+                        &slot.rhs_io,
+                        local,
+                        slot_stride,
+                        nr,
+                        x_lane,
+                    );
+                }
 
                 let (ok, lane_pol, lane_berr) = self.verify_and_polish_lane_real(
                     precision,
@@ -253,10 +277,39 @@ impl SparseHostState {
         vram_slots: &SharedMetalBuffer,
         rhs_io: &SharedMetalBuffer,
         singular_lanes: &mut Vec<usize>,
+        exec: Executor<'_>,
     ) -> ChunkPolishStats {
         let n = self.dim;
         let nnz = self.nnz_pattern;
         let nr = n * nrhs;
+        let use_coop_sram = self.use_coop_sram;
+        let io_precision = if self.use_gpu_ir {
+            precision.to_ds_domain()
+        } else {
+            precision
+        };
+        let io_stride = chunk_len.next_multiple_of(32);
+        let polish = self.options.polish_fp64;
+        let target_berr = self.options.target_berr;
+
+        let pre_unpacked = nrhs > 0 && exec.lanes() > 1 && chunk_len >= PARALLEL_PACK_MIN_LANES;
+        if pre_unpacked {
+            unpack_rhs_chunk_real(
+                io_precision,
+                use_coop_sram,
+                rhs_io,
+                status,
+                Some(&self.vram_lane_state[chunk_start..chunk_start + chunk_len]),
+                chunk_len,
+                io_stride,
+                nr,
+                OutputChunkMut::Contiguous {
+                    slice: &mut x_out[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                    nr,
+                },
+                exec,
+            );
+        }
 
         let mut stats = ChunkPolishStats {
             converged: 0,
@@ -265,32 +318,147 @@ impl SparseHostState {
             max_berr: 0.0,
         };
 
-        for (local, &st) in status.iter().enumerate().take(chunk_len) {
-            let lane = chunk_start + local;
+        let mut local = 0usize;
+
+        while local < chunk_len {
+            let l0 = chunk_start + local;
+
+            if nrhs == 1
+                && local + 4 <= chunk_len
+                && self.vram_lane_state[l0] == VramLaneState::GpuFactored
+                && self.vram_lane_state[l0 + 1] == VramLaneState::GpuFactored
+                && self.vram_lane_state[l0 + 2] == VramLaneState::GpuFactored
+                && self.vram_lane_state[l0 + 3] == VramLaneState::GpuFactored
+                && status[local] >= 1
+                && status[local + 1] >= 1
+                && status[local + 2] >= 1
+                && status[local + 3] >= 1
+            {
+                if !pre_unpacked {
+                    for k in 0..4 {
+                        let lane = l0 + k;
+                        read_rhs_io_real(
+                            io_precision,
+                            use_coop_sram,
+                            rhs_io,
+                            local + k,
+                            io_stride,
+                            n,
+                            &mut x_out[lane * n..(lane + 1) * n],
+                        );
+                    }
+                }
+
+                let berrs = verify_4lanes_real_cberr(
+                    &self.csr_map,
+                    [
+                        &self.vram_values_f64[l0 * nnz..(l0 + 1) * nnz],
+                        &self.vram_values_f64[(l0 + 1) * nnz..(l0 + 2) * nnz],
+                        &self.vram_values_f64[(l0 + 2) * nnz..(l0 + 3) * nnz],
+                        &self.vram_values_f64[(l0 + 3) * nnz..(l0 + 4) * nnz],
+                    ],
+                    [
+                        &rhs_batch[l0 * n..(l0 + 1) * n],
+                        &rhs_batch[(l0 + 1) * n..(l0 + 2) * n],
+                        &rhs_batch[(l0 + 2) * n..(l0 + 3) * n],
+                        &rhs_batch[(l0 + 3) * n..(l0 + 4) * n],
+                    ],
+                    [
+                        &x_out[l0 * n..(l0 + 1) * n],
+                        &x_out[(l0 + 1) * n..(l0 + 2) * n],
+                        &x_out[(l0 + 2) * n..(l0 + 3) * n],
+                        &x_out[(l0 + 3) * n..(l0 + 4) * n],
+                    ],
+                );
+
+                for k in 0..4 {
+                    let berr = berrs[k];
+                    if berr.is_finite() && (!polish || berr <= target_berr) {
+                        stats.converged += 1;
+                        if status[local + k] == 2 {
+                            stats.polished += 1;
+                        }
+                        if berr > stats.max_berr {
+                            stats.max_berr = berr;
+                        }
+                        continue;
+                    }
+
+                    let lane = l0 + k;
+                    let rhs_lane = &rhs_batch[lane * n..(lane + 1) * n];
+                    let x_lane = &mut x_out[lane * n..(lane + 1) * n];
+                    let vals_start = lane * nnz;
+                    let vals_end = vals_start + nnz;
+
+                    let (ok, lane_pol, lane_berr) = self.verify_and_polish_vram_lane_real(
+                        precision,
+                        vals_start..vals_end,
+                        rhs_lane,
+                        x_lane,
+                        1,
+                        vram_slots,
+                        vram_stride,
+                        lane,
+                    );
+
+                    if ok {
+                        stats.converged += 1;
+                        if lane_pol || status[local + k] == 2 {
+                            stats.polished += 1;
+                        }
+                        if lane_berr > stats.max_berr {
+                            stats.max_berr = lane_berr;
+                        }
+                        continue;
+                    }
+
+                    let vals_copy = self.vram_values_f64[vals_start..vals_end].to_vec();
+                    let (cpu_ok, cpu_pol, cpu_berr) =
+                        self.cpu_solve_lane_real(&vals_copy, 1, rhs_lane, x_lane);
+
+                    if cpu_ok {
+                        stats.converged += 1;
+                        stats.fallback += 1;
+                        if cpu_pol {
+                            stats.polished += 1;
+                        }
+                        if cpu_berr > stats.max_berr {
+                            stats.max_berr = cpu_berr;
+                        }
+                    } else {
+                        x_lane.fill(0.0);
+                        singular_lanes.push(lane);
+                    }
+                }
+
+                local += 4;
+                continue;
+            }
+
+            let st = status[local];
+            let lane = l0;
             let rhs_lane = &rhs_batch[lane * nr..(lane + 1) * nr];
             let x_lane = &mut x_out[lane * nr..(lane + 1) * nr];
 
             if self.vram_lane_state[lane] == VramLaneState::Singular {
                 x_lane.fill(0.0);
                 singular_lanes.push(lane);
+                local += 1;
                 continue;
             }
 
             if self.vram_lane_state[lane] == VramLaneState::GpuFactored && st >= 1 {
-                let io_precision = if self.use_gpu_ir {
-                    precision.to_ds_domain()
-                } else {
-                    precision
-                };
-                read_rhs_io_real(
-                    io_precision,
-                    self.use_coop_sram,
-                    rhs_io,
-                    local,
-                    chunk_len.next_multiple_of(32),
-                    nr,
-                    x_lane,
-                );
+                if !pre_unpacked {
+                    read_rhs_io_real(
+                        io_precision,
+                        use_coop_sram,
+                        rhs_io,
+                        local,
+                        io_stride,
+                        nr,
+                        x_lane,
+                    );
+                }
 
                 let vals_start = lane * nnz;
                 let vals_end = vals_start + nnz;
@@ -313,6 +481,7 @@ impl SparseHostState {
                     if lane_berr > stats.max_berr {
                         stats.max_berr = lane_berr;
                     }
+                    local += 1;
                     continue;
                 }
             }
@@ -341,6 +510,8 @@ impl SparseHostState {
                 x_lane.fill(0.0);
                 singular_lanes.push(lane);
             }
+
+            local += 1;
         }
 
         stats

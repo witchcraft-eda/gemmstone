@@ -835,3 +835,66 @@ fn qz_stiff_complex_unitary_rotated_pencil_avoids_shift_cancellation() {
         assert!((fin_exact[1] - exp_l).abs() / exp_l.abs() < 1e-13);
     }
 }
+
+#[test]
+fn qz_medium_pencils_and_embedded_multiscale_poles() {
+    // Larger real and complex pencils exercising the O(1) T-deflation fast-path bypass
+    // and vigilant mid-block start across dozens of implicit QZ sweeps.
+    for &n in &[32usize, 48] {
+        let a_real = Mat::from_fn(n, n, |r, c| f64::sample(r, c, n + 11));
+        let b_real = Mat::from_fn(n, n, |r, c| {
+            let v = f64::sample(r + 5, c + 3, n + 19);
+            if r == c { v + 2.5 } else { v }
+        });
+        verify_qz_invariants(a_real.view(), b_real.view());
+
+        let a_cplx = Mat::from_fn(n, n, |r, c| Complex::<f64>::sample(r, c, n + 23));
+        let b_cplx = Mat::from_fn(n, n, |r, c| {
+            let v = Complex::<f64>::sample(r + 3, c + 7, n + 29);
+            if r == c {
+                v + Complex::from_cartesian(2.5, 0.0)
+            } else {
+                v
+            }
+        });
+        verify_qz_invariants(a_cplx.view(), b_cplx.view());
+    }
+
+    // 24x24 real pencil with an isolated 1e-17 multi-scale finite pole embedded alongside
+    // O(1) coupled modes and one exact singular B row: the O(1) Frobenius fast-path bypass
+    // must still invoke the exact row/col scan on the tiny T entry and preserve the 2e17 pole.
+    let n = 24usize;
+    let mut a = Mat::<f64>::zeros(n, n);
+    let mut b = Mat::<f64>::zeros(n, n);
+
+    for i in 0..(n - 2) {
+        for j in 0..(n - 2) {
+            a[(i, j)] = f64::sample(i, j, 7);
+            b[(i, j)] = f64::sample(i + 2, j + 5, 13) + if i == j { 2.0 } else { 0.0 };
+        }
+    }
+
+    // Isolated multi-scale finite pole: 2.0 / 1e-17 = 2e17.
+    a[(n - 2, n - 2)] = 2.0;
+    b[(n - 2, n - 2)] = 1.0e-17;
+
+    // Exact infinite pole: 3.0 / 0.0.
+    a[(n - 1, n - 1)] = 3.0;
+    b[(n - 1, n - 1)] = 0.0;
+
+    let qz = verify_qz_invariants(a.view(), b.view());
+    let zero_betas = qz
+        .eigenvalues()
+        .iter()
+        .filter(|&&(_, beta)| beta == 0.0)
+        .count();
+    assert_eq!(zero_betas, 1, "expected 1 exact infinite eigenvalue");
+
+    let fin = qz.finite_eigenvalues(0.0);
+    assert_eq!(fin.len(), n - 1);
+    assert!(
+        fin.iter()
+            .any(|lam| (lam.re - 2.0e17).abs() / 2.0e17 < 1e-12 && lam.im.abs() < 1e5),
+        "embedded 2e17 multi-scale pole was lost: {fin:?}"
+    );
+}

@@ -1078,3 +1078,82 @@ fn adaptive_types_serde_roundtrip() {
 
     assert_eq!(rep_decoded, rep);
 }
+
+#[cfg(feature = "mixed-lu")]
+#[test]
+fn bf16_gmres_ir_certifies_moderately_conditioned_systems_above_cond_64() {
+    // Regression test for the BF16 certification gate (`u_bf16 = 2^-8 ~ 3.9e-3`):
+    // previously `cond_est * u_bf16 < 0.25` rejected every matrix with `cond_est >= 64`
+    // whenever `cond_est * omega > target_forward_error`. Verify BF16 GMRES-IR certifies
+    // real and complex systems with `64 < cond_est <= 500` directly with 0 escalations.
+    let n = 80usize;
+
+    for &kappa in &[20.0_f64, 50.0] {
+        let (a_real, b_real, x_real_true) = build_real_conditioned(n, kappa);
+        let (x_real, rep_real) = AdaptiveSolver::solve_with_options(
+            a_real.view(),
+            b_real.view(),
+            AdaptiveOptions::default()
+                .prefer_bf16_over_fp16(true)
+                .target_forward_error(1.0e-14),
+            Executor::Seq,
+        )
+        .expect("BF16 GMRES-IR must certify real system with cond_est in 64..500");
+
+        let fwd_real = rel_err_f64(x_real.as_slice(), x_real_true.as_slice());
+
+        assert!(
+            rep_real.estimated_cond_1 > 64.0 && rep_real.estimated_cond_1 <= 500.0,
+            "expected 64 < cond_est <= 500 on kappa={kappa}, got {:.2e}",
+            rep_real.estimated_cond_1
+        );
+        assert_eq!(
+            rep_real.mode,
+            AdaptiveMode::Bf16GmresIr,
+            "kappa={kappa} (cond_1={:.2e}) escalated instead of certifying in BF16",
+            rep_real.estimated_cond_1
+        );
+        assert_eq!(rep_real.escalations, 0);
+        assert!(rep_real.backward_error < 1.0e-14);
+        assert!(rep_real.estimated_forward_error <= 1.0e-14);
+        assert!(fwd_real < 1.0e-13, "real BF16 fwd_err = {fwd_real:e}");
+    }
+
+    let (a_cplx, b_cplx, x_cplx_true) = build_complex_conditioned(n, 40.0);
+    let (x_cplx, rep_cplx) = AdaptiveSolver::solve_with_options(
+        a_cplx.view(),
+        b_cplx.view(),
+        AdaptiveOptions::default()
+            .prefer_bf16_over_fp16(true)
+            .target_forward_error(1.0e-14),
+        Executor::Seq,
+    )
+    .expect("BF16 GMRES-IR must certify complex system with cond_est in 64..500");
+
+    let fwd_cplx = rel_err_complex(x_cplx.as_slice(), x_cplx_true.as_slice());
+
+    assert!(
+        rep_cplx.estimated_cond_1 > 64.0 && rep_cplx.estimated_cond_1 <= 500.0,
+        "expected complex 64 < cond_est <= 500, got {:.2e}",
+        rep_cplx.estimated_cond_1
+    );
+    assert_eq!(rep_cplx.mode, AdaptiveMode::Bf16GmresIr);
+    assert_eq!(rep_cplx.escalations, 0);
+    assert!(rep_cplx.backward_error < 1.0e-14);
+    assert!(rep_cplx.estimated_forward_error <= 1.0e-14);
+    assert!(fwd_cplx < 1.0e-13, "complex BF16 fwd_err = {fwd_cplx:e}");
+
+    // Higher condition number (`kappa = 1e4`) must still cleanly escalate from BF16 to FP32.
+    let (a_hi, b_hi, _) = build_real_conditioned(n, 1.0e4);
+    let (_, rep_hi) = AdaptiveSolver::solve_with_options(
+        a_hi.view(),
+        b_hi.view(),
+        AdaptiveOptions::default().prefer_bf16_over_fp16(true),
+        Executor::Seq,
+    )
+    .expect("BF16 must cleanly escalate on kappa=1e4");
+
+    assert_eq!(rep_hi.mode, AdaptiveMode::Fp32GmresIr);
+    assert_eq!(rep_hi.escalations, 1);
+    assert!(rep_hi.backward_error < 1.0e-14);
+}

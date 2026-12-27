@@ -3,28 +3,37 @@
 //! - [`feast_hermitian_generalized`] solves Hermitian / real-symmetric generalized sparse
 //!   eigenproblems `A x = λ B x` (`A = Aᴴ`, `B = Bᴴ ≻ 0` or `B = I`) inside a [`FeastContour`],
 //!   exploiting conjugate symmetry over the upper half-contour with Gauss–Legendre quadrature so
-//!   each shifted `SparseLu` factor `(z_q B − A)` serves both `z_q` (`NoTrans`) and `z̄_q`
-//!   (`ConjTrans`).
+//!   each shifted factor `(z_q B − A)` serves both `z_q` (`NoTrans`) and `z̄_q` (`ConjTrans`).
+//!   For real-symmetric pencils (`f32`/`f64`), each complex-symmetric shift `z_q B − A` is
+//!   factored via [`SparseComplexSymmetricLdlt`] (with transparent `SparseLu` fallback), halving
+//!   factor memory and FLOPs, and Polizzi's `1.5×` adaptive subspace expansion automatically grows
+//!   a saturated search subspace while reusing all already-factored shifts.
 //! - [`feast_general`] solves general non-Hermitian real or complex sparse pencils `A x = λ B x`
 //!   (including singular-mass DAE / MNA circuit pencils) inside circular or elliptical contours via
 //!   two-sided Petrov–Galerkin `FEAST`, reusing each shifted `SparseLu` factor across both right
-//!   (`NoTrans`) and left (`ConjTrans`) spectral projectors.
+//!   (`NoTrans`) and left (`ConjTrans`) spectral projectors and automatically expanding saturated
+//!   subspaces by `1.5×` without re-factoring.
 //! - [`shift_invert_eigenvalues`] targets the `k` eigenvalues nearest a complex shift `σ` via
-//!   restarted block shift-invert Arnoldi reusing a single `SparseLu` factorization of `A − σ B`.
+//!   thick-restarted block shift-invert Arnoldi reusing both a single `SparseLu` factorization of
+//!   `A − σ B` and retained `S · Q_keep` vectors across restarts.
 #![forbid(unsafe_code)]
 
+use crate::complex_symmetric::{
+    ComplexSymmetricOptions, SparseComplexSymmetricLdlt, SymbolicComplexSymmetric,
+};
 use crate::compressed::{CompressedMat, CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::{LuOptions, SparseLu, SymbolicLu};
 use crate::spmv::{spmm, spmv};
 use gemmstone_core::{
-    Accum, Arithmetic, Complex, ConjTrans, Executor, Float, KernelReal, KernelScalar, Magnitude,
-    MatrixView, MemBuffer, MemStack, NumericError, Side, SolveError, StackReq, VectorView,
-    VectorViewMut,
+    Accum, Arithmetic, Complex, Conj, ConjTrans, Executor, Float, KernelReal, KernelScalar,
+    Magnitude, MatrixView, MatrixViewMut, MemBuffer, MemStack, NumericError, Side, SolveError,
+    StackReq, VectorView, VectorViewMut,
 };
 use gemmstone_dense::{
     Eigen, GeneralizedEigen, GeneralizedHermitianEigen, HermitianEigen, QzOptions, Svd, SvdJob,
 };
+use gemmstone_kernels::{gemm, gemm_conj, gemm_scratch_req};
 use gemmstone_matrix::Mat;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -457,10 +466,12 @@ impl ShiftInvertOptions {
 /// `contour` using Polizzi's `FEAST` contour-integral eigensolver.
 ///
 /// Both `a` and `b` must store the full Hermitian matrix (both triangles) in CSC or CSR format.
-/// Shifted matrices `z_q B − A` share one symbolic sparse LU analysis, are factored once in
-/// parallel across `exec`, and are reused across all refinement iterations. For real-axis
-/// symmetric contours, each upper-half Gauss–Legendre node `z_q` serves both `z_q` (`NoTrans`)
-/// and `z̄_q` (`ConjTrans`) from a single `SparseLu` factorization.
+/// Shifted matrices `z_q B − A` share one symbolic analysis, are factored once in parallel across
+/// `exec`, and are reused across all refinement iterations (including automatic `1.5×` subspace
+/// expansion when `interior.len() >= m_0 - 1`). For real-symmetric pencils (`f32`/`f64`), each
+/// complex-symmetric shift `z_q B − A` is factored via [`SparseComplexSymmetricLdlt`] (with
+/// transparent [`SparseLu`] fallback), and for real-axis symmetric contours each upper-half
+/// Gauss–Legendre node `z_q` serves both `z_q` (`NoTrans`) and `z̄_q` (`ConjTrans`).
 ///
 /// # Errors
 ///
@@ -491,22 +502,17 @@ where
     }
 
     let (nodes, use_half_symmetry) = build_hermitian_quadrature(contour, options.quadrature_nodes);
+    let factors =
+        factor_shifted_nodes_hermitian(&pencil, &nodes, options.lu_options, T::IS_REAL, exec)?;
 
-    let mut sym_buf = MemBuffer::new(StackReq::EMPTY);
-    let symbolic = SymbolicLu::analyze(
-        &pencil.union_pattern,
-        options.lu_options.symbolic,
-        exec,
-        &mut sym_buf,
-    )?;
-
-    let factors = factor_shifted_nodes(&pencil, &symbolic, &nodes, options.lu_options, exec)?;
-    let m0 = options.subspace_dim.min(n);
-    let mut y = build_initial_subspace(n, m0, options.seed)?;
+    let mut m_cur = options.subspace_dim.min(n);
+    let mut expand_seed = options.seed ^ 0xA5A5_5A5A_1234_5678;
+    let mut y = build_initial_subspace(n, m_cur, options.seed)?;
 
     let mut total_linear_solves = 0usize;
     let mut prev_count = usize::MAX;
     let mut prev_empty = false;
+    let mut last_saturated = false;
     let mut last_pairs: Vec<(Complex<f64>, Vec<Complex<f64>>, f64)> = Vec::new();
 
     for iter in 1..=options.max_refinements {
@@ -534,28 +540,39 @@ where
         let au = pencil.mul_a_dense(u_r.view())?;
         let bu = pencil.mul_b_dense(u_r.view())?;
 
-        let a_q = hermitian_gram(u_r.view(), au.view());
-        let b_q = hermitian_gram(u_r.view(), bu.view());
+        let a_q = hermitian_gram(u_r.view(), au.view(), exec);
+        let b_q = hermitian_gram(u_r.view(), bu.view(), exec);
 
-        let (ritz_vals, ritz_w) = solve_reduced_hermitian_pencil(a_q.view(), b_q.view())?;
-        let r_eff = ritz_vals.len();
+        let (ritz_vals, ritz_w) = solve_reduced_hermitian_pencil(a_q.view(), b_q.view(), exec)?;
 
-        let mut interior = Vec::with_capacity(r_eff);
+        let mut interior_meta: Vec<(usize, Complex<f64>)> = Vec::with_capacity(ritz_vals.len());
 
         for (j, &lam_re) in ritz_vals.iter().enumerate() {
             let lam = Complex::new(lam_re, 0.0);
 
-            if !contour.contains_with_margin(lam, 1e-6) {
-                continue;
+            if contour.contains_with_margin(lam, 1e-6) {
+                interior_meta.push((j, lam));
             }
+        }
 
-            let x_raw = lift_vector(u_r.view(), ritz_w.view(), j);
-            let x_unit = normalize_vec(&x_raw);
-            let res = pencil.scaled_residual(lam, &x_unit)?;
-            interior.push((lam, x_unit, res));
+        let mut interior = Vec::with_capacity(interior_meta.len());
+
+        if !interior_meta.is_empty() {
+            let w_selected = gather_cols(ritz_w.view(), &interior_meta);
+            let x_lifted = dense_mul(u_r.view(), w_selected.view(), exec);
+
+            for (col_idx, &(_, lam)) in interior_meta.iter().enumerate() {
+                let x_unit = extract_normalized_col(x_lifted.view(), col_idx);
+                let res = pencil.scaled_residual(lam, &x_unit)?;
+                interior.push((lam, x_unit, res));
+            }
         }
 
         interior.sort_by(|lhs, rhs_item| lhs.0.re.total_cmp(&rhs_item.0.re));
+
+        let saturated =
+            !interior.is_empty() && interior.len().saturating_add(1) >= m_cur && m_cur < n;
+        last_saturated = saturated;
 
         if interior.is_empty() {
             last_pairs.clear();
@@ -566,6 +583,16 @@ where
 
             prev_empty = true;
             prev_count = 0;
+        } else if saturated && iter < options.max_refinements {
+            // Polizzi 1.5x adaptive subspace expansion reusing all already-factored shifts.
+            prev_empty = false;
+            prev_count = usize::MAX;
+            last_pairs = interior;
+
+            let next_m = (m_cur + m_cur.div_ceil(2)).max(m_cur + 2).min(n);
+            y = expand_subspace_orthogonal(u_r.view(), next_m, &mut expand_seed, exec)?;
+            m_cur = y.ncols();
+            continue;
         } else {
             prev_empty = false;
             let max_res = interior.iter().map(|p| p.2).fold(0.0_f64, f64::max);
@@ -573,7 +600,7 @@ where
                 || (iter >= 2 && prev_count == interior.len())
                 || (nrhs == n && max_res <= options.rtol);
 
-            if max_res <= options.rtol && stabilized {
+            if !saturated && max_res <= options.rtol && stabilized {
                 return Ok(assemble_feast_result(
                     n,
                     interior,
@@ -590,7 +617,8 @@ where
         y = u_r;
     }
 
-    let converged = !last_pairs.is_empty() && last_pairs.iter().all(|p| p.2 <= options.rtol);
+    let converged =
+        !last_pairs.is_empty() && !last_saturated && last_pairs.iter().all(|p| p.2 <= options.rtol);
     Ok(assemble_feast_result(
         n,
         last_pairs,
@@ -606,9 +634,10 @@ where
 ///
 /// Shifted matrices `z_q B − A` share one symbolic sparse LU analysis, are factored once in
 /// parallel across `exec`, and are reused for both right (`NoTrans`) and left (`ConjTrans`)
-/// spectral contour projectors at every refinement iteration. Singular mass matrices `B` (e.g.
-/// algebraic DAE / MNA circuit nodes) are handled natively because infinite modes are holomorphic
-/// inside the contour integral and annihilated by Cauchy's theorem.
+/// spectral contour projectors at every refinement iteration (including automatic `1.5×` subspace
+/// expansion when `interior.len() >= m_0 - 1`). Singular mass matrices `B` (e.g. algebraic DAE /
+/// MNA circuit nodes) are handled natively because infinite modes are holomorphic inside the
+/// contour integral and annihilated by Cauchy's theorem.
 ///
 /// # Errors
 ///
@@ -647,14 +676,17 @@ where
         &mut sym_buf,
     )?;
 
-    let factors = factor_shifted_nodes(&pencil, &symbolic, &nodes, options.lu_options, exec)?;
-    let m0 = options.subspace_dim.min(n);
-    let mut y_r = build_initial_subspace(n, m0, options.seed)?;
+    let factors = factor_shifted_nodes_lu(&pencil, &symbolic, &nodes, options.lu_options, exec)?;
+    let mut m_cur = options.subspace_dim.min(n);
+    let mut expand_seed_r = options.seed ^ 0xA5A5_5A5A_1234_5678;
+    let mut expand_seed_l = options.seed ^ 0x5A5A_A5A5_8765_4321;
+    let mut y_r = build_initial_subspace(n, m_cur, options.seed)?;
     let mut y_l = y_r.clone();
 
     let mut total_linear_solves = 0usize;
     let mut prev_count = usize::MAX;
     let mut prev_empty = false;
+    let mut last_saturated = false;
     let mut last_pairs: Vec<(Complex<f64>, Vec<Complex<f64>>, f64)> = Vec::new();
 
     for iter in 1..=options.max_refinements {
@@ -684,8 +716,8 @@ where
         let a_ur = pencil.mul_a_dense(u_r.view())?;
         let b_ur = pencil.mul_b_dense(u_r.view())?;
 
-        let a_q = dense_conj_trans_mul(u_l.view(), a_ur.view());
-        let b_q = dense_conj_trans_mul(u_l.view(), b_ur.view());
+        let a_q = dense_conj_trans_mul(u_l.view(), a_ur.view(), exec);
+        let b_q = dense_conj_trans_mul(u_l.view(), b_ur.view(), exec);
 
         let geig = GeneralizedEigen::new_with_options(
             a_q.view(),
@@ -698,7 +730,7 @@ where
         let max_beta = pairs.iter().map(|&(_, beta)| beta).fold(0.0_f64, f64::max);
         let beta_floor = 1e-12 * max_beta;
 
-        let mut interior = Vec::with_capacity(rank);
+        let mut interior_meta: Vec<(usize, Complex<f64>)> = Vec::with_capacity(rank);
 
         for (j, &(alpha, beta)) in pairs.iter().enumerate() {
             if max_beta == 0.0 || beta <= beta_floor {
@@ -711,10 +743,20 @@ where
                 continue;
             }
 
-            let x_raw = lift_vector(u_r.view(), w_vecs, j);
-            let x_unit = normalize_vec(&x_raw);
-            let res = pencil.scaled_residual(lam, &x_unit)?;
-            interior.push((lam, x_unit, res));
+            interior_meta.push((j, lam));
+        }
+
+        let mut interior = Vec::with_capacity(interior_meta.len());
+
+        if !interior_meta.is_empty() {
+            let w_selected = gather_cols(w_vecs, &interior_meta);
+            let x_lifted = dense_mul(u_r.view(), w_selected.view(), exec);
+
+            for (col_idx, &(_, lam)) in interior_meta.iter().enumerate() {
+                let x_unit = extract_normalized_col(x_lifted.view(), col_idx);
+                let res = pencil.scaled_residual(lam, &x_unit)?;
+                interior.push((lam, x_unit, res));
+            }
         }
 
         interior.sort_by(|lhs, rhs_item| {
@@ -723,6 +765,10 @@ where
                 .total_cmp(&rhs_item.0.re)
                 .then_with(|| lhs.0.im.total_cmp(&rhs_item.0.im))
         });
+
+        let saturated =
+            !interior.is_empty() && interior.len().saturating_add(1) >= m_cur && m_cur < n;
+        last_saturated = saturated;
 
         if interior.is_empty() {
             last_pairs.clear();
@@ -733,6 +779,20 @@ where
 
             prev_empty = true;
             prev_count = 0;
+        } else if saturated && iter < options.max_refinements {
+            // Polizzi 1.5x adaptive subspace expansion reusing all already-factored LU shifts.
+            prev_empty = false;
+            prev_count = usize::MAX;
+            last_pairs = interior;
+
+            let next_m = (m_cur + m_cur.div_ceil(2)).max(m_cur + 2).min(n);
+            let exp_r = expand_subspace_orthogonal(u_r.view(), next_m, &mut expand_seed_r, exec)?;
+            let exp_l = expand_subspace_orthogonal(u_l.view(), next_m, &mut expand_seed_l, exec)?;
+            let common = exp_r.ncols().min(exp_l.ncols());
+            y_r = extract_leading_cols(exp_r.view(), common);
+            y_l = extract_leading_cols(exp_l.view(), common);
+            m_cur = common;
+            continue;
         } else {
             prev_empty = false;
             let max_res = interior.iter().map(|p| p.2).fold(0.0_f64, f64::max);
@@ -740,7 +800,7 @@ where
                 || (iter >= 2 && prev_count == interior.len())
                 || (nrhs == n && max_res <= options.rtol);
 
-            if max_res <= options.rtol && stabilized {
+            if !saturated && max_res <= options.rtol && stabilized {
                 return Ok(assemble_feast_result(
                     n,
                     interior,
@@ -758,7 +818,8 @@ where
         y_l = u_l;
     }
 
-    let converged = !last_pairs.is_empty() && last_pairs.iter().all(|p| p.2 <= options.rtol);
+    let converged =
+        !last_pairs.is_empty() && !last_saturated && last_pairs.iter().all(|p| p.2 <= options.rtol);
     Ok(assemble_feast_result(
         n,
         last_pairs,
@@ -769,10 +830,11 @@ where
 }
 
 /// Compute the `k` eigenvalues and unit-norm right eigenvectors of `A x = λ B x` nearest a
-/// complex target `shift` (`σ`) using restarted block shift-invert Arnoldi.
+/// complex target `shift` (`σ`) using thick-restarted block shift-invert Arnoldi.
 ///
-/// Factors `A − σ B` once via [`SparseLu`] and reuses that single factorization across all
-/// Krylov steps and restarts. Returned eigenpairs are ordered by ascending distance `|λ − σ|`.
+/// Factors `A − σ B` once via [`SparseLu`] and reuses both that factorization and the retained
+/// `S · Q_keep = (S · Q_r) U_Y` vectors across restarts, avoiding redundant triangular solves
+/// for kept Ritz directions. Returned eigenpairs are ordered by ascending distance `|λ − σ|`.
 ///
 /// # Errors
 ///
@@ -832,7 +894,8 @@ where
     )?;
 
     let mut solve_buf = MemBuffer::new(StackReq::EMPTY);
-    let mut start_block = build_initial_subspace(n, block_size, options.seed)?;
+    let mut start_block = Some(build_initial_subspace(n, block_size, options.seed)?);
+    let mut retained: Option<RetainedBasis> = None;
     let mut total_linear_solves = 0usize;
     let mut last_pairs: Vec<(Complex<f64>, Vec<Complex<f64>>, f64)> = Vec::new();
 
@@ -841,10 +904,35 @@ where
 
         let mut q_cols: Vec<Vec<Complex<f64>>> = Vec::with_capacity(max_subspace);
         let mut sq_cols: Vec<Vec<Complex<f64>>> = Vec::with_capacity(max_subspace);
-        let mut current = start_block;
         let mut invariant_closed = false;
 
-        loop {
+        // Reuse retained `(Q_keep, S · Q_keep)` directly without re-solving `(A − σ B)⁻¹ B Q_keep`.
+        let mut current_opt = if let Some((q_keep, sq_keep)) = retained.take() {
+            let kept_cols = q_keep.ncols();
+
+            for c in 0..kept_cols {
+                q_cols.push((0..n).map(|r| q_keep[(r, c)]).collect());
+                sq_cols.push((0..n).map(|r| sq_keep[(r, c)]).collect());
+            }
+
+            if q_cols.len() < max_subspace {
+                let remaining = max_subspace - q_cols.len();
+                let next_cols = orthogonalize_block_against(&sq_keep, &q_cols, remaining);
+
+                if next_cols.is_empty() {
+                    invariant_closed = true;
+                    None
+                } else {
+                    Some(cols_to_mat(n, &next_cols))
+                }
+            } else {
+                None
+            }
+        } else {
+            start_block.take()
+        };
+
+        while let Some(current) = current_opt {
             exec.check_cancelled()?;
 
             let mut w_mat = pencil.mul_b_dense(current.view())?;
@@ -869,7 +957,7 @@ where
                 break;
             }
 
-            current = cols_to_mat(n, &next_cols);
+            current_opt = Some(cols_to_mat(n, &next_cols));
         }
 
         let r = q_cols.len();
@@ -878,14 +966,11 @@ where
             return Ok(empty_feast_result(n, restart, true, total_linear_solves));
         }
 
-        // Form Rayleigh–Ritz matrix `H = Qᴴ (S Q)` (`r × r`).
-        let mut h_mat = Mat::<Complex<f64>>::zeros(r, r);
+        let q_mat = cols_to_mat(n, &q_cols);
+        let sq_mat = cols_to_mat(n, &sq_cols);
 
-        for i in 0..r {
-            for j in 0..r {
-                h_mat[(i, j)] = dot_conj(&q_cols[i], &sq_cols[j]);
-            }
-        }
+        // Form Rayleigh–Ritz matrix `H = Qᴴ (S Q)` (`r × r`) via BLAS-3 `gemm_conj`.
+        let h_mat = dense_conj_trans_mul(q_mat.view(), sq_mat.view(), exec);
 
         let eig = Eigen::new(h_mat.view())?;
         let thetas = eig.eigenvalues();
@@ -901,10 +986,10 @@ where
         let max_theta = order.first().map_or(0.0, |&idx| thetas[idx].abs());
         let theta_floor = 1e-14 * max_theta;
 
-        let mut candidates: Vec<(Complex<f64>, Vec<Complex<f64>>, f64)> = Vec::with_capacity(k);
+        let mut cand_meta: Vec<(usize, Complex<f64>)> = Vec::with_capacity(k);
 
         for &idx in &order {
-            if candidates.len() >= k {
+            if cand_meta.len() >= k {
                 break;
             }
 
@@ -920,10 +1005,21 @@ where
                 continue;
             }
 
-            let x_raw = combine_cols(n, &q_cols, y_vecs, idx);
-            let x_unit = normalize_vec(&x_raw);
-            let res = pencil.scaled_residual(lam, &x_unit)?;
-            candidates.push((lam, x_unit, res));
+            cand_meta.push((idx, lam));
+        }
+
+        let mut candidates: Vec<(Complex<f64>, Vec<Complex<f64>>, f64)> =
+            Vec::with_capacity(cand_meta.len());
+
+        if !cand_meta.is_empty() {
+            let y_cand = gather_cols(y_vecs, &cand_meta);
+            let x_lifted = dense_mul(q_mat.view(), y_cand.view(), exec);
+
+            for (col_idx, &(_, lam)) in cand_meta.iter().enumerate() {
+                let x_unit = extract_normalized_col(x_lifted.view(), col_idx);
+                let res = pencil.scaled_residual(lam, &x_unit)?;
+                candidates.push((lam, x_unit, res));
+            }
         }
 
         candidates.sort_by(|lhs, rhs_item| {
@@ -954,21 +1050,41 @@ where
 
         last_pairs = candidates;
 
-        // Thick-restart with an orthonormal basis for the top `block_size` Ritz vectors.
+        // Thick-restart in small `r × keep` Ritz coordinates: since `Q_r` is orthonormal, an
+        // orthonormal basis `U_Y` for `Y_keep` yields both orthonormal `Q_keep = Q_r U_Y` and
+        // exact `S · Q_keep = (S · Q_r) U_Y` via two BLAS-3 GEMMs with zero sparse solves!
         let keep = block_size.min(r);
-        let mut restart_raw = Mat::<Complex<f64>>::zeros(n, keep);
+        let mut y_keep_raw = Mat::<Complex<f64>>::zeros(r, keep);
 
         for (col_out, &idx) in order.iter().take(keep).enumerate() {
-            let x_vec = normalize_vec(&combine_cols(n, &q_cols, y_vecs, idx));
+            let col_norm = col_norm_2(y_vecs, idx);
+            let inv_norm = if col_norm > 0.0 && col_norm.is_finite() {
+                1.0 / col_norm
+            } else {
+                1.0
+            };
 
-            for row in 0..n {
-                restart_raw[(row, col_out)] = x_vec[row];
+            for row in 0..r {
+                y_keep_raw[(row, col_out)] = y_vecs[(row, idx)].scale(inv_norm);
             }
         }
 
-        let svd_restart = Svd::new(restart_raw.view(), SvdJob::Thin)?;
-        let r_keep = truncated_rank(svd_restart.singular_values(), 1.0, 1e-13, 1e-15).max(1);
-        start_block = extract_leading_cols(svd_restart.u(), r_keep);
+        let svd_y = Svd::new(y_keep_raw.view(), SvdJob::Thin)?;
+        let r_keep = truncated_rank(svd_y.singular_values(), 1.0, 1e-13, 1e-15).max(1);
+        let u_y = extract_leading_cols(svd_y.u(), r_keep);
+
+        let q_keep = dense_mul(q_mat.view(), u_y.view(), exec);
+        let sq_keep = dense_mul(sq_mat.view(), u_y.view(), exec);
+
+        if r_keep < max_subspace {
+            retained = Some((q_keep, sq_keep));
+        } else {
+            // Degenerate user configuration (`subspace_dim == block_size < n`): advance one
+            // subspace-iteration step using `sq_keep` so the next restart still makes progress.
+            let svd_sq = Svd::new(sq_keep.view(), SvdJob::Thin)?;
+            let r_sq = truncated_rank(svd_sq.singular_values(), 1.0, 1e-13, 1e-15).max(1);
+            start_block = Some(extract_leading_cols(svd_sq.u(), r_sq));
+        }
     }
 
     let converged = last_pairs.len() == k && last_pairs.iter().all(|p| p.2 <= options.rtol);
@@ -1580,7 +1696,29 @@ fn build_full_contour_quadrature(contour: FeastContour, num_nodes: usize) -> Vec
     nodes
 }
 
-fn factor_shifted_nodes(
+type RetainedBasis = (Mat<Complex<f64>>, Mat<Complex<f64>>);
+
+enum ShiftedFactor {
+    ComplexSym(Box<SparseComplexSymmetricLdlt<f64, usize>>),
+    Lu(SparseLu<Complex<f64>, usize>),
+}
+
+impl ShiftedFactor {
+    fn solve_in_place(
+        &self,
+        rhs: MatrixViewMut<'_, Complex<f64>>,
+        mode: ConjTrans,
+        exec: Executor<'_>,
+        solve_buf: &mut MemBuffer,
+    ) -> Result<(), SolveError> {
+        match self {
+            Self::ComplexSym(fac) => fac.solve_in_place(rhs, mode, exec, solve_buf),
+            Self::Lu(lu) => lu.solve_in_place(rhs, mode, exec, solve_buf),
+        }
+    }
+}
+
+fn factor_shifted_nodes_lu(
     pencil: &SparseComplexPencil,
     symbolic: &SymbolicLu<usize>,
     nodes: &[QuadratureNode],
@@ -1614,8 +1752,111 @@ fn factor_shifted_nodes(
     Ok(slots.into_iter().map(Option::unwrap).collect())
 }
 
+fn factor_shifted_nodes_hermitian(
+    pencil: &SparseComplexPencil,
+    nodes: &[QuadratureNode],
+    lu_options: LuOptions,
+    is_real_symmetric: bool,
+    exec: Executor<'_>,
+) -> Result<Vec<ShiftedFactor>, SolveError> {
+    let num_nodes = nodes.len();
+
+    if is_real_symmetric {
+        let csym_opts =
+            ComplexSymmetricOptions::default().with_ordering(lu_options.symbolic.ordering);
+        let mut sym_buf = MemBuffer::new(StackReq::EMPTY);
+
+        match SymbolicComplexSymmetric::analyze(
+            &pencil.union_pattern,
+            csym_opts,
+            exec,
+            &mut sym_buf,
+        ) {
+            Ok(sym_csym) => {
+                let mut slots: Vec<Option<ShiftedFactor>> = (0..num_nodes).map(|_| None).collect();
+                let mut par_buf = MemBuffer::new(exec.fission_scratch_req(StackReq::EMPTY));
+
+                par_for_slice(
+                    0,
+                    &mut slots,
+                    exec,
+                    MemStack::new(&mut par_buf),
+                    &|q, slot, lane_exec| {
+                        let shifted = pencil.build_z_b_minus_a(nodes[q].z)?;
+                        let mut local_buf = MemBuffer::new(StackReq::EMPTY);
+
+                        match SparseComplexSymmetricLdlt::factor(
+                            shifted.as_view(),
+                            &sym_csym,
+                            csym_opts,
+                            lane_exec,
+                            &mut local_buf,
+                        ) {
+                            Ok(fac) => {
+                                *slot = Some(ShiftedFactor::ComplexSym(Box::new(fac)));
+                                Ok(())
+                            }
+                            Err(SolveError::Cancelled) => Err(SolveError::Cancelled),
+                            Err(_) => Ok(()),
+                        }
+                    },
+                )?;
+
+                if slots.iter().any(Option::is_none) {
+                    let mut lu_sym_buf = MemBuffer::new(StackReq::EMPTY);
+                    let symbolic_lu = SymbolicLu::analyze(
+                        &pencil.union_pattern,
+                        lu_options.symbolic,
+                        exec,
+                        &mut lu_sym_buf,
+                    )?;
+                    let mut par_lu_buf = MemBuffer::new(exec.fission_scratch_req(StackReq::EMPTY));
+
+                    par_for_slice(
+                        0,
+                        &mut slots,
+                        exec,
+                        MemStack::new(&mut par_lu_buf),
+                        &|q, slot, lane_exec| {
+                            if slot.is_some() {
+                                return Ok(());
+                            }
+
+                            let shifted = pencil.build_z_b_minus_a(nodes[q].z)?;
+                            let mut local_buf = MemBuffer::new(StackReq::EMPTY);
+                            let lu = SparseLu::factor(
+                                shifted.as_view(),
+                                &symbolic_lu,
+                                lu_options.numeric,
+                                lane_exec,
+                                &mut local_buf,
+                            )?;
+                            *slot = Some(ShiftedFactor::Lu(lu));
+                            Ok(())
+                        },
+                    )?;
+                }
+
+                return Ok(slots.into_iter().map(Option::unwrap).collect());
+            }
+            Err(SolveError::Cancelled) => return Err(SolveError::Cancelled),
+            Err(_) => {}
+        }
+    }
+
+    let mut sym_buf = MemBuffer::new(StackReq::EMPTY);
+    let symbolic = SymbolicLu::analyze(
+        &pencil.union_pattern,
+        lu_options.symbolic,
+        exec,
+        &mut sym_buf,
+    )?;
+    let lu_factors = factor_shifted_nodes_lu(pencil, &symbolic, nodes, lu_options, exec)?;
+    Ok(lu_factors.into_iter().map(ShiftedFactor::Lu).collect())
+}
+
 fn apply_half_symmetric_filter(
-    factors: &[SparseLu<Complex<f64>, usize>],
+    factors: &[ShiftedFactor],
     nodes: &[QuadratureNode],
     rhs: MatrixView<'_, Complex<f64>>,
     exec: Executor<'_>,
@@ -1684,7 +1925,7 @@ fn apply_half_symmetric_filter(
 }
 
 fn apply_one_sided_filter(
-    factors: &[SparseLu<Complex<f64>, usize>],
+    factors: &[ShiftedFactor],
     nodes: &[QuadratureNode],
     rhs: MatrixView<'_, Complex<f64>>,
     adjoint: bool,
@@ -1858,6 +2099,7 @@ where
 fn solve_reduced_hermitian_pencil(
     a_q: MatrixView<'_, Complex<f64>>,
     b_q: MatrixView<'_, Complex<f64>>,
+    exec: Executor<'_>,
 ) -> Result<(Vec<f64>, Mat<Complex<f64>>), SolveError> {
     match GeneralizedHermitianEigen::new(a_q, b_q, Side::Lower) {
         Ok(geig) => Ok(geig.into_parts()),
@@ -1898,13 +2140,13 @@ fn solve_reduced_hermitian_pencil(
                 }
             }
 
-            let a_s = dense_mul(a_q, s_mat.view());
-            let mut reduced = dense_conj_trans_mul(s_mat.view(), a_s.view());
+            let a_s = dense_mul(a_q, s_mat.view(), exec);
+            let mut reduced = dense_conj_trans_mul(s_mat.view(), a_s.view(), exec);
             symmetrize_hermitian_in_place(&mut reduced);
 
             let eig = HermitianEigen::new(reduced.view(), Side::Lower)?;
             let (vals, z_vecs) = eig.into_parts();
-            let w_vecs = dense_mul(s_mat.view(), z_vecs.view());
+            let w_vecs = dense_mul(s_mat.view(), z_vecs.view(), exec);
             Ok((vals, w_vecs))
         }
         Err(err) => Err(err),
@@ -1914,8 +2156,9 @@ fn solve_reduced_hermitian_pencil(
 fn hermitian_gram(
     left: MatrixView<'_, Complex<f64>>,
     right: MatrixView<'_, Complex<f64>>,
+    exec: Executor<'_>,
 ) -> Mat<Complex<f64>> {
-    let mut out = dense_conj_trans_mul(left, right);
+    let mut out = dense_conj_trans_mul(left, right, exec);
     symmetrize_hermitian_in_place(&mut out);
     out
 }
@@ -1934,52 +2177,195 @@ fn symmetrize_hermitian_in_place(mat: &mut Mat<Complex<f64>>) {
     }
 }
 
+/// Compute `leftᴴ * right` via BLAS-3 [`gemm_conj`].
 fn dense_conj_trans_mul(
     left: MatrixView<'_, Complex<f64>>,
     right: MatrixView<'_, Complex<f64>>,
+    exec: Executor<'_>,
 ) -> Mat<Complex<f64>> {
     let m = left.ncols();
     let k = left.nrows();
     let n = right.ncols();
     let mut out = Mat::<Complex<f64>>::zeros(m, n);
 
-    for i in 0..m {
-        for j in 0..n {
-            let mut sum = Complex::<f64>::ZERO;
-
-            for p in 0..k {
-                sum = Arithmetic::mul_add(left[(p, i)].conj(), right[(p, j)], sum);
-            }
-
-            out[(i, j)] = sum;
-        }
+    if m == 0 || n == 0 || k == 0 {
+        return out;
     }
+
+    let left_t = left.transpose();
+    let mut buf = MemBuffer::new(gemm_scratch_req::<Complex<f64>>(m, k, n, exec));
+    gemm_conj(
+        left_t,
+        Conj::Yes,
+        right,
+        Conj::No,
+        out.view_mut(),
+        Accum::Replace,
+        Complex::ONE,
+        exec,
+        MemStack::new(&mut buf),
+    )
+    .expect("gemm_conj dimensions verified");
 
     out
 }
 
+/// Compute `left * right` via BLAS-3 [`gemm`].
 fn dense_mul(
     left: MatrixView<'_, Complex<f64>>,
     right: MatrixView<'_, Complex<f64>>,
+    exec: Executor<'_>,
 ) -> Mat<Complex<f64>> {
     let m = left.nrows();
     let k = left.ncols();
     let n = right.ncols();
     let mut out = Mat::<Complex<f64>>::zeros(m, n);
 
-    for i in 0..m {
-        for j in 0..n {
-            let mut sum = Complex::<f64>::ZERO;
+    if m == 0 || n == 0 || k == 0 {
+        return out;
+    }
 
-            for p in 0..k {
-                sum = Arithmetic::mul_add(left[(i, p)], right[(p, j)], sum);
-            }
+    let mut buf = MemBuffer::new(gemm_scratch_req::<Complex<f64>>(m, k, n, exec));
+    gemm(
+        left,
+        right,
+        out.view_mut(),
+        Accum::Replace,
+        Complex::ONE,
+        exec,
+        MemStack::new(&mut buf),
+    )
+    .expect("gemm dimensions verified");
 
-            out[(i, j)] = sum;
+    out
+}
+
+/// Expand orthonormal basis `u_r` (`n × cur`) up to `target_dim <= n` by appending random
+/// probe columns orthogonalized via twice-is-enough BLAS-3 DGKS projection and thin SVD.
+fn expand_subspace_orthogonal(
+    u_r: MatrixView<'_, Complex<f64>>,
+    target_dim: usize,
+    prng_state: &mut u64,
+    exec: Executor<'_>,
+) -> Result<Mat<Complex<f64>>, SolveError> {
+    let n = u_r.nrows();
+    let cur = u_r.ncols();
+    let target = target_dim.min(n);
+
+    if target <= cur {
+        return Ok(copy_mat(u_r));
+    }
+
+    if target >= n {
+        return Ok(Mat::<Complex<f64>>::identity(n));
+    }
+
+    let extra = target - cur;
+    let mut raw = Mat::<Complex<f64>>::zeros(n, extra);
+
+    for j in 0..extra {
+        for i in 0..n {
+            let re = splitmix_signed(prng_state);
+            let im = splitmix_signed(prng_state);
+            raw[(i, j)] = Complex::new(re, im);
+        }
+    }
+
+    if cur > 0 {
+        let mut gemm_buf = MemBuffer::new(gemm_scratch_req::<Complex<f64>>(n, cur, extra, exec));
+
+        for _ in 0..2 {
+            let proj = dense_conj_trans_mul(u_r, raw.view(), exec);
+            gemm(
+                u_r,
+                proj.view(),
+                raw.view_mut(),
+                Accum::Add,
+                -Complex::<f64>::ONE,
+                exec,
+                MemStack::new(&mut gemm_buf),
+            )
+            .expect("gemm projection dimensions verified");
+        }
+    }
+
+    let svd = Svd::new(raw.view(), SvdJob::Thin)?;
+    let add_rank = truncated_rank(svd.singular_values(), 1.0, 1e-13, 1e-15).min(extra);
+    let mut out = Mat::<Complex<f64>>::zeros(n, cur + add_rank);
+
+    for i in 0..n {
+        for j in 0..cur {
+            out[(i, j)] = u_r[(i, j)];
+        }
+
+        for j in 0..add_rank {
+            out[(i, cur + j)] = svd.u()[(i, j)];
+        }
+    }
+
+    Ok(out)
+}
+
+fn gather_cols(
+    src: MatrixView<'_, Complex<f64>>,
+    selected: &[(usize, Complex<f64>)],
+) -> Mat<Complex<f64>> {
+    let nrows = src.nrows();
+    let mut out = Mat::<Complex<f64>>::zeros(nrows, selected.len());
+
+    for (dst_col, &(src_col, _)) in selected.iter().enumerate() {
+        for row in 0..nrows {
+            out[(row, dst_col)] = src[(row, src_col)];
         }
     }
 
     out
+}
+
+fn col_norm_2(mat: MatrixView<'_, Complex<f64>>, col: usize) -> f64 {
+    let mut scale = 0.0_f64;
+    let mut ssq = 1.0_f64;
+
+    for row in 0..mat.nrows() {
+        let mag = mat[(row, col)].abs();
+
+        if mag == 0.0 {
+            continue;
+        }
+
+        if scale < mag {
+            let ratio = scale / mag;
+            ssq = 1.0 + ssq * ratio * ratio;
+            scale = mag;
+        } else {
+            let ratio = mag / scale;
+            ssq += ratio * ratio;
+        }
+    }
+
+    if scale == 0.0 {
+        0.0
+    } else {
+        scale * ssq.sqrt()
+    }
+}
+
+fn extract_normalized_col(mat: MatrixView<'_, Complex<f64>>, col: usize) -> Vec<Complex<f64>> {
+    let n = mat.nrows();
+    let norm = col_norm_2(mat, col);
+
+    if norm == 0.0 || !norm.is_finite() {
+        let mut out = vec![Complex::<f64>::ZERO; n];
+
+        if !out.is_empty() {
+            out[0] = Complex::ONE;
+        }
+
+        return out;
+    }
+
+    let inv = 1.0 / norm;
+    (0..n).map(|row| mat[(row, col)].scale(inv)).collect()
 }
 
 fn truncated_rank(sigmas: &[f64], quad_scale: f64, rel_tol: f64, scale_floor: f64) -> usize {
@@ -2014,47 +2400,6 @@ fn extract_leading_cols(mat: MatrixView<'_, Complex<f64>>, cols: usize) -> Mat<C
     for i in 0..nrows {
         for j in 0..cols {
             out[(i, j)] = mat[(i, j)];
-        }
-    }
-
-    out
-}
-
-fn lift_vector(
-    basis: MatrixView<'_, Complex<f64>>,
-    coeffs: MatrixView<'_, Complex<f64>>,
-    col_idx: usize,
-) -> Vec<Complex<f64>> {
-    let n = basis.nrows();
-    let r = basis.ncols();
-    let mut out = vec![Complex::<f64>::ZERO; n];
-
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut sum = Complex::<f64>::ZERO;
-
-        for p in 0..r {
-            sum = Arithmetic::mul_add(basis[(i, p)], coeffs[(p, col_idx)], sum);
-        }
-
-        *slot = sum;
-    }
-
-    out
-}
-
-fn combine_cols(
-    n: usize,
-    cols: &[Vec<Complex<f64>>],
-    coeffs: MatrixView<'_, Complex<f64>>,
-    col_idx: usize,
-) -> Vec<Complex<f64>> {
-    let mut out = vec![Complex::<f64>::ZERO; n];
-
-    for (p, basis_col) in cols.iter().enumerate() {
-        let weight = coeffs[(p, col_idx)];
-
-        for i in 0..n {
-            out[i] = Arithmetic::mul_add(basis_col[i], weight, out[i]);
         }
     }
 
@@ -2266,23 +2611,6 @@ fn vec_norm_2(v: &[Complex<f64>]) -> f64 {
     } else {
         scale * ssq.sqrt()
     }
-}
-
-fn normalize_vec(v: &[Complex<f64>]) -> Vec<Complex<f64>> {
-    let norm = vec_norm_2(v);
-
-    if norm == 0.0 || !norm.is_finite() {
-        let mut out = vec![Complex::<f64>::ZERO; v.len()];
-
-        if !out.is_empty() {
-            out[0] = Complex::ONE;
-        }
-
-        return out;
-    }
-
-    let inv = 1.0 / norm;
-    v.iter().map(|&z| z.scale(inv)).collect()
 }
 
 #[inline]

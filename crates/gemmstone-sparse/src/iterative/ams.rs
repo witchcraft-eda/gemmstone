@@ -36,14 +36,18 @@ const UNASSIGNED: usize = usize::MAX;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AmsCycle {
-    /// Symmetric multiplicative Hiptmair–Xu cycle (`0-2x-2y-2z-1-2z-2y-2x-0ᵀ`):
-    /// forward edge Gauss–Seidel pre-smoothing, sequential vector Poisson corrections
-    /// (`x → y → z`), centered scalar potential correction (`φ`), mirrored vector Poisson
-    /// corrections (`z → y → x`), and backward edge Gauss–Seidel post-smoothing.
+    /// Symmetric multiplicative Hiptmair–Xu cycle (`0-2(add)-1-2(add)-0ᵀ`):
+    /// forward edge Gauss–Seidel pre-smoothing, damped parallel additive vector Poisson
+    /// correction (`ω_v Σ_c Π_c B_{v,c} Π_cᵀ`), centered scalar potential correction (`φ`),
+    /// mirrored damped parallel additive vector Poisson correction, and backward edge
+    /// Gauss–Seidel post-smoothing.
     ///
-    /// Unconditionally symmetric positive definite for any SPD matrix `A`, while placing the
-    /// `O(1/β)`-scaled scalar potential solve once at the center to minimize cancellation
-    /// roundoff for small `β`.
+    /// Performs only `3` fine-grid residual SpMVs (or `1` in zero-beta mode) while running
+    /// all active vector Poisson solves concurrently via [`Executor`]. Automatic edge-axis
+    /// overlap damping guarantees unconditional symmetric positive definiteness for any SPD
+    /// matrix `A` on both axis-aligned Cartesian and arbitrary unstructured 3D meshes, while
+    /// placing the `O(1/β)`-scaled scalar potential solve once at the center to minimize
+    /// cancellation roundoff for small `β`.
     #[default]
     SymmetricMultiplicative,
     /// Additive Hiptmair–Xu cycle:
@@ -603,6 +607,18 @@ impl AuxSubspace {
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
+        self.apply_correction_scaled(res_edge, x, 1.0, exec, stack)
+    }
+
+    /// Accumulate `x += alpha * P B Pᵀ res_edge` using caller scratch with zero heap allocations.
+    fn apply_correction_scaled(
+        &self,
+        res_edge: &[f64],
+        x: &mut [f64],
+        alpha: f64,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
         let m = self.dim();
         let (mut rhs_sub, stack) = stack.make_aligned_with::<f64>(m, LANE_ALIGN, |_| 0.0);
         let (mut sol_sub, stack) = stack.make_aligned_with::<f64>(m, LANE_ALIGN, |_| 0.0);
@@ -625,7 +641,7 @@ impl AuxSubspace {
             VectorView::from_slice(&sol_sub),
             VectorViewMut::from_slice(x),
             Accum::Add,
-            1.0,
+            alpha,
             exec,
         )
     }
@@ -665,6 +681,7 @@ pub struct AmsPreconditioner {
     a_inv_diag: Vec<f64>,
     potential: Option<AuxSubspace>,
     vector: [Option<AuxSubspace>; 3],
+    vector_damping: f64,
     num_nodes: usize,
     options: AmsOptions,
 }
@@ -789,11 +806,48 @@ impl AmsPreconditioner {
             AuxSubspace::build(&a_csr, pz, options)?,
         ];
 
+        // Detect maximum per-edge coordinate-axis overlap across active Π_x, Π_y, Π_z in O(nnz)
+        // to select an unconditionally SPD damping factor `ω_v` for the parallel additive vector
+        // Poisson stage `B_vec = ω_v Σ_c Π_c B_{v,c} Π_cᵀ`:
+        // - `<= 1` active axis: `ω_v = 1.0` (`B_vec ⪯ A⁻¹`).
+        // - Disjoint edge supports (`max_axis_overlap <= 1`, e.g. Cartesian/hexahedral meshes):
+        //   active spectrum of `Σ_c Π_c A_{v,c}⁻¹ Π_cᵀ A` lies in `[1, 2]` with global upper bound
+        //   `<= active_vec_count <= 3`; `ω_v = 2/3` is Chebyshev-optimal on `[1, 2]` and satisfies
+        //   `3 * ω_v <= 2` so `0 ⪯ B_vec ⪯ 2 A⁻¹` unconditionally.
+        // - Overlapping edge supports (`max_axis_overlap >= 2`, e.g. unstructured tetrahedral or
+        //   rotated meshes): spectrum can reach `active_vec_count <= 3`, so `ω_v = 0.5` is
+        //   Chebyshev-optimal on `[1, 3]` and guarantees `0 ⪯ B_vec ⪯ 1.5 A⁻¹ ≺ 2 A⁻¹`.
+        let n_edges = a_csr.nrows();
+        let mut edge_axis_count = vec![0u8; n_edges];
+        let mut active_vec_count = 0usize;
+
+        for sub in vector.iter().flatten() {
+            active_vec_count += 1;
+            let p_view = sub.p_csr.as_view();
+
+            for (e, count_e) in edge_axis_count.iter_mut().enumerate() {
+                let (_, vals) = p_view.lane(e);
+                if vals.iter().any(|&v| v != 0.0) {
+                    *count_e += 1;
+                }
+            }
+        }
+
+        let max_axis_overlap = edge_axis_count.into_iter().max().unwrap_or(0) as usize;
+        let vector_damping = if active_vec_count <= 1 {
+            1.0
+        } else if max_axis_overlap <= 1 {
+            2.0 / 3.0
+        } else {
+            0.5
+        };
+
         Ok(Self {
             a_csr,
             a_inv_diag,
             potential,
             vector,
+            vector_damping,
             num_nodes,
             options,
         })
@@ -848,6 +902,93 @@ impl AmsPreconditioner {
         req
     }
 
+    fn vector_block_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        let mut count = 0usize;
+        let mut total_dim = 0usize;
+        let mut max_seq = StackReq::EMPTY;
+        let mut per_lane = StackReq::EMPTY;
+
+        for sub in self.vector.iter().flatten() {
+            count += 1;
+            total_dim += sub.dim();
+            max_seq = max_seq.or(sub.apply_scratch_req(exec));
+            per_lane = per_lane.or(sub.solve_only_scratch_req(Executor::Seq));
+        }
+
+        if exec.lanes() > 1 && count > 1 && total_dim > 0 {
+            StackReq::new_aligned::<f64>(total_dim, LANE_ALIGN)
+                .and(exec.fission_scratch_req(per_lane))
+        } else {
+            max_seq
+        }
+    }
+
+    fn apply_vector_block(
+        &self,
+        res_edge: &[f64],
+        z: &mut [f64],
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let mut active: [Option<&AuxSubspace>; 3] = [None; 3];
+        let mut count = 0usize;
+
+        for sub in self.vector.iter().flatten() {
+            active[count] = Some(sub);
+            count += 1;
+        }
+
+        if count == 0 {
+            return Ok(());
+        }
+
+        let omega = self.vector_damping;
+
+        if exec.lanes() <= 1 || count == 1 {
+            for sub in active[..count].iter().flatten() {
+                exec.check_cancelled()?;
+                sub.apply_correction_scaled(res_edge, z, omega, exec, stack)?;
+            }
+
+            return Ok(());
+        }
+
+        let mut offsets = [0usize; 4];
+        for i in 0..count {
+            offsets[i + 1] = offsets[i] + active[i].map_or(0, AuxSubspace::dim);
+        }
+
+        let total_dim = offsets[count];
+        let (mut aux_sols, stack) = stack.make_aligned_with::<f64>(total_dim, LANE_ALIGN, |_| 0.0);
+
+        solve_aux_subspaces_parallel(
+            &active[..count],
+            &offsets[..=count],
+            0,
+            res_edge,
+            &mut aux_sols,
+            exec,
+            stack,
+        )?;
+
+        for i in 0..count {
+            if let Some(sub) = active[i] {
+                let sol_slice = &aux_sols[offsets[i]..offsets[i + 1]];
+                spmv_with_executor(
+                    sub.p_csr.as_view(),
+                    ConjTrans::NoTrans,
+                    VectorView::from_slice(sol_slice),
+                    VectorViewMut::from_slice(z),
+                    Accum::Add,
+                    omega,
+                    exec,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     fn apply_slices(
         &self,
         r: &[f64],
@@ -883,37 +1024,63 @@ impl AmsPreconditioner {
             exec,
         )?;
 
-        let (mut res, stack) = stack.make_aligned_with::<f64>(n, LANE_ALIGN, |_| 0.0);
+        let has_vec = self.vector.iter().any(Option::is_some);
+        let has_pot = self.potential.is_some();
 
-        // Mirrored subspace sequence: x -> y -> z -> phi -> z -> y -> x.
-        // Placing the O(1/β)-scaled scalar potential solve `phi` once at the center avoids
-        // amplifying `K_curl (G e_φ)` cancellation roundoff through a second `phi` solve.
-        let order: [Option<&AuxSubspace>; 7] = [
-            self.vector[0].as_ref(),
-            self.vector[1].as_ref(),
-            self.vector[2].as_ref(),
-            self.potential.as_ref(),
-            self.vector[2].as_ref(),
-            self.vector[1].as_ref(),
-            self.vector[0].as_ref(),
-        ];
+        if has_vec || has_pot {
+            let (mut res, stack) = stack.make_aligned_with::<f64>(n, LANE_ALIGN, |_| 0.0);
 
-        for sub in order.into_iter().flatten() {
-            exec.check_cancelled()?;
-            res.copy_from_slice(r);
-            spmv_with_executor(
-                self.a_csr.as_view(),
-                ConjTrans::NoTrans,
-                VectorView::from_slice(z),
-                VectorViewMut::from_slice(&mut res),
-                Accum::Add,
-                -1.0,
-                exec,
-            )?;
-            sub.apply_correction(&res, z, exec, stack)?;
+            // Step 1: Parallel damped additive vector Poisson block `ω_v Σ_c Π_c B_{v,c} Π_cᵀ`.
+            if has_vec {
+                exec.check_cancelled()?;
+                res.copy_from_slice(r);
+                spmv_with_executor(
+                    self.a_csr.as_view(),
+                    ConjTrans::NoTrans,
+                    VectorView::from_slice(z),
+                    VectorViewMut::from_slice(&mut res),
+                    Accum::Add,
+                    -1.0,
+                    exec,
+                )?;
+                self.apply_vector_block(&res, z, exec, stack)?;
+            }
+
+            // Step 2: Centered scalar potential solve `G B_φ Gᵀ` (applied once to avoid
+            // amplifying `K_curl (G e_φ)` cancellation roundoff for tiny `β`), followed by
+            // the mirrored Step 3 parallel vector Poisson block when both stages are active.
+            if let Some(pot) = self.potential.as_ref() {
+                exec.check_cancelled()?;
+                res.copy_from_slice(r);
+                spmv_with_executor(
+                    self.a_csr.as_view(),
+                    ConjTrans::NoTrans,
+                    VectorView::from_slice(z),
+                    VectorViewMut::from_slice(&mut res),
+                    Accum::Add,
+                    -1.0,
+                    exec,
+                )?;
+                pot.apply_correction(&res, z, exec, stack)?;
+
+                if has_vec {
+                    exec.check_cancelled()?;
+                    res.copy_from_slice(r);
+                    spmv_with_executor(
+                        self.a_csr.as_view(),
+                        ConjTrans::NoTrans,
+                        VectorView::from_slice(z),
+                        VectorViewMut::from_slice(&mut res),
+                        Accum::Add,
+                        -1.0,
+                        exec,
+                    )?;
+                    self.apply_vector_block(&res, z, exec, stack)?;
+                }
+            }
         }
 
-        // Step 0ᵀ: Backward Gauss–Seidel post-smoothing on A.
+        // Step 0ᵀ: Backward Gauss–Seidel post-smoothing on A (computes `r - A z` inline).
         gs_backward_csr(
             self.a_csr.as_view(),
             &self.a_inv_diag,
@@ -1039,7 +1206,20 @@ impl Preconditioner<f64> for AmsPreconditioner {
         let copy_req = edge_vec.and(edge_vec);
         let cycle_req = match self.options.cycle {
             AmsCycle::SymmetricMultiplicative => {
-                StackReq::new_aligned::<f64>(n, LANE_ALIGN).and(self.max_subspace_apply_req(exec))
+                let has_vec = self.vector.iter().any(Option::is_some);
+                let has_pot = self.potential.is_some();
+
+                if has_vec || has_pot {
+                    let pot_req = self
+                        .potential
+                        .as_ref()
+                        .map_or(StackReq::EMPTY, |sub| sub.apply_scratch_req(exec));
+                    let vec_req = self.vector_block_scratch_req(exec);
+
+                    StackReq::new_aligned::<f64>(n, LANE_ALIGN).and(vec_req.or(pot_req))
+                } else {
+                    StackReq::EMPTY
+                }
             }
             AmsCycle::Additive => {
                 let mut total_aux_dim = self.potential.as_ref().map_or(0, AuxSubspace::dim);

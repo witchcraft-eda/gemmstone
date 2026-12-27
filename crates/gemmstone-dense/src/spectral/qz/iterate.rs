@@ -149,36 +149,49 @@ fn homogeneous_wilkinson_shift_2x2<T: KernelScalar>(
     }
 }
 
-/// Execute one single-shift implicit Givens QZ bulge-chasing sweep from `l` to `iu`
-/// using homogeneous shift `(alpha, beta)` without dividing `alpha / beta`.
+/// Execute one single-shift implicit Givens QZ bulge-chasing sweep from `m_start` to `iu`
+/// (within active block `l..=iu`) using homogeneous shift `(alpha, beta)` without dividing
+/// `alpha / beta`.
+#[allow(clippy::too_many_arguments)]
 fn single_shift_qz_sweep<T: KernelScalar>(
     s: &mut Mat<T>,
     t: &mut Mat<T>,
     q: &mut Mat<T>,
     z: &mut Mat<T>,
     l: usize,
+    m_start: usize,
     iu: usize,
     (alpha, beta): (T, T),
 ) {
     let n = s.nrows();
-    let mut x0 = KernelScalar::mul_fast(beta, s[(l, l)]) - KernelScalar::mul_fast(alpha, t[(l, l)]);
-    let mut x1 = KernelScalar::mul_fast(beta, s[(l + 1, l)]);
+    let mut x0 = KernelScalar::mul_fast(beta, s[(m_start, m_start)])
+        - KernelScalar::mul_fast(alpha, t[(m_start, m_start)]);
+    let mut x1 = KernelScalar::mul_fast(beta, s[(m_start + 1, m_start)]);
 
-    for k in l..iu {
-        if k > l {
+    for k in m_start..iu {
+        if k > m_start {
             x0 = s[(k, k - 1)];
             x1 = s[(k + 1, k - 1)];
         }
 
         let (gl, rl) = Givens::lartg(x0, x1);
-        let s_start = if k > l { k - 1 } else { l };
+
+        if k == m_start && m_start > l {
+            // Apply the exact `(0, 0)` component of `gl` to `s[(m_start, m_start - 1)]`;
+            // vigilant start guaranteed the dropped `(1, 0)` fill-in is `<= eps * tst`.
+            s[(m_start, m_start - 1)] = s[(m_start, m_start - 1)].scale(gl.c);
+        }
+
+        let s_start = if k > m_start { k - 1 } else { m_start };
         apply_left_qz_givens(s, t, q, k, k + 1, gl, s_start, k, n);
-        if k > l {
+
+        if k > m_start {
             s[(k, k - 1)] = rl;
             s[(k + 1, k - 1)] = T::ZERO;
         }
 
         let tx = t[(k + 1, k)];
+
         if tx != T::ZERO {
             let ty = t[(k + 1, k + 1)];
             let (gr, rr) = Givens::lartg_eliminate_first_col(tx, ty);
@@ -188,6 +201,47 @@ fn single_shift_qz_sweep<T: KernelScalar>(
             t[(k + 1, k + 1)] = rr;
         }
     }
+}
+
+/// Find the lowest vigilant mid-block start `m_start` in `(l + 1)..iu` for a single-shift QZ
+/// sweep `(alpha, beta)`, or `l` when no interior subdiagonal satisfies the backward-error test.
+#[inline]
+fn single_shift_vigilant_start<T: KernelScalar>(
+    s: &Mat<T>,
+    t: &Mat<T>,
+    l: usize,
+    iu: usize,
+    (alpha, beta): (T, T),
+    eps: T::Real,
+    s_frob: T::Real,
+) -> usize {
+    if iu < l + 2 {
+        return l;
+    }
+
+    let quick_ratio = T::Real::from_f64(0.01);
+
+    for m in ((l + 1)..iu).rev() {
+        let h_sub = s[(m, m - 1)].abs();
+        let mut tst = s[(m - 1, m - 1)].abs() + s[(m, m)].abs();
+
+        if tst == T::Real::ZERO {
+            tst = s_frob;
+        }
+
+        if h_sub > quick_ratio * tst {
+            continue;
+        }
+
+        let x0 = KernelScalar::mul_fast(beta, s[(m, m)]) - KernelScalar::mul_fast(alpha, t[(m, m)]);
+        let x1 = KernelScalar::mul_fast(beta, s[(m + 1, m)]);
+
+        if h_sub * x1.abs() <= eps * x0.abs() * tst {
+            return m;
+        }
+    }
+
+    l
 }
 
 /// Complex single-shift implicit QZ iteration (`zhgeqz`).
@@ -200,11 +254,15 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
 ) -> Result<(), SolveError> {
     let n = s.nrows();
     let eps = T::Real::EPSILON;
-    let small_num = KernelScalar::div_fast(
-        T::Real::MIN_POSITIVE * T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE),
-        eps,
-    );
+    let n_real = T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE);
+    let small_num = KernelScalar::div_fast(T::Real::MIN_POSITIVE * n_real, eps);
     let s_frob = frob_est(s).max(T::Real::ONE);
+
+    // By Cauchy–Schwarz, the off-diagonal 1-norm of row `k` + column `k` in `T[l..=iu, l..=iu]`
+    // has `iu - l < n` distinct entries and is bounded by `sqrt(n) * ||T||_F`. The `sqrt(2n)`
+    // factor safely absorbs unitary rounding drift while bypassing >99% of exact row/col scans.
+    let t_frob_bound =
+        (eps * (T::Real::from_f64(2.0) * n_real).sqrt() * frob_est(t)).max(small_num);
 
     let max_total_iter = 80 * n.max(10);
     let mut total_iter = 0usize;
@@ -215,12 +273,15 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
         exec.check_cancelled()?;
 
         let mut l = 0usize;
+
         for i in (1..=iu).rev() {
             let sub = s[(i, i - 1)].abs();
             let mut tst = s[(i - 1, i - 1)].abs() + s[(i, i)].abs();
+
             if tst == T::Real::ZERO {
                 tst = s_frob;
             }
+
             if sub <= (eps * tst).max(small_num) {
                 s[(i, i - 1)] = T::ZERO;
                 l = i;
@@ -234,20 +295,28 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
             } else {
                 normalize_t_diag_phase(s, t, q, iu, n);
             }
+
             if iu == 0 {
                 break;
             }
+
             iu -= 1;
             block_iter = 0;
             continue;
         }
 
         let mut zero_k = None;
+
         for k in (l..=iu).rev() {
-            let tol_k = local_t_deflation_tol(t, k, l, iu, eps, small_num);
-            if t[(k, k)].abs() <= tol_k {
-                zero_k = Some(k);
-                break;
+            let tkk_abs = t[(k, k)].abs();
+
+            if tkk_abs <= t_frob_bound {
+                let tol_k = local_t_deflation_tol(t, k, l, iu, eps, small_num);
+
+                if tkk_abs <= tol_k {
+                    zero_k = Some(k);
+                    break;
+                }
             }
         }
 
@@ -258,14 +327,17 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
 
         total_iter += 1;
         block_iter += 1;
+
         if total_iter > max_total_iter {
             return Err(SolveError::ConvergenceFailure);
         }
 
-        let (alpha, beta) = if block_iter.is_multiple_of(10) {
+        let exceptional = block_iter.is_multiple_of(10);
+        let (alpha, beta) = if exceptional {
             let t1 = t[(iu - 1, iu - 1)];
             let t2 = t[(iu, iu)];
             let tm = t1.abs().max(t2.abs());
+
             if tm == T::Real::ZERO {
                 (T::ONE, T::ZERO)
             } else {
@@ -279,6 +351,7 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
                     + KernelScalar::mul_fast(unit.scale(s[(iu, iu - 1)].abs()), b2);
                 let raw_b = b2.scale(b1_abs * tm);
                 let ab = raw_a.abs().max(raw_b.abs());
+
                 if ab == T::Real::ZERO {
                     (T::ZERO, T::ONE)
                 } else {
@@ -293,7 +366,13 @@ pub(super) fn qz_iterate_complex<T: KernelScalar>(
             (al, be)
         };
 
-        single_shift_qz_sweep(s, t, q, z, l, iu, (alpha, beta));
+        let m_start = if exceptional {
+            l
+        } else {
+            single_shift_vigilant_start(s, t, l, iu, (alpha, beta), eps, s_frob)
+        };
+
+        single_shift_qz_sweep(s, t, q, z, l, m_start, iu, (alpha, beta));
     }
 
     Ok(())
@@ -310,11 +389,15 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
 ) -> Result<(), SolveError> {
     let n = s.nrows();
     let eps = T::Real::EPSILON;
-    let small_num = KernelScalar::div_fast(
-        T::Real::MIN_POSITIVE * T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE),
-        eps,
-    );
+    let n_real = T::Real::from_usize(n.max(1)).unwrap_or(T::Real::ONE);
+    let small_num = KernelScalar::div_fast(T::Real::MIN_POSITIVE * n_real, eps);
     let s_frob = frob_est(s).max(T::Real::ONE);
+
+    // Guaranteed Cauchy–Schwarz upper bound for `local_t_deflation_tol`, skipping O(iu - l)
+    // row/col scans whenever `|T[k, k]|` is clearly above deflation range.
+    let t_frob_bound =
+        (eps * (T::Real::from_f64(2.0) * n_real).sqrt() * frob_est(t)).max(small_num);
+    let quick_ratio = T::Real::from_f64(0.01);
 
     let max_total_iter = 80 * n.max(10);
     let mut total_iter = 0usize;
@@ -325,12 +408,15 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
         exec.check_cancelled()?;
 
         let mut l = 0usize;
+
         for i in (1..=iu).rev() {
             let sub = s[(i, i - 1)].abs();
             let mut tst = s[(i - 1, i - 1)].abs() + s[(i, i)].abs();
+
             if tst == T::Real::ZERO {
                 tst = s_frob;
             }
+
             if sub <= (eps * tst).max(small_num) {
                 s[(i, i - 1)] = T::ZERO;
                 l = i;
@@ -344,20 +430,28 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
             } else {
                 normalize_t_diag_phase(s, t, q, iu, n);
             }
+
             if iu == 0 {
                 break;
             }
+
             iu -= 1;
             block_iter = 0;
             continue;
         }
 
         let mut zero_k = None;
+
         for k in (l..=iu).rev() {
-            let tol_k = local_t_deflation_tol(t, k, l, iu, eps, small_num);
-            if t[(k, k)].abs() <= tol_k {
-                zero_k = Some(k);
-                break;
+            let tkk_abs = t[(k, k)].abs();
+
+            if tkk_abs <= t_frob_bound {
+                let tol_k = local_t_deflation_tol(t, k, l, iu, eps, small_num);
+
+                if tkk_abs <= tol_k {
+                    zero_k = Some(k);
+                    break;
+                }
             }
         }
 
@@ -368,12 +462,15 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
 
         if l == iu - 1 {
             let split = standardize_real_qz_2x2(s, t, q, z, l, n, small_num);
+
             if split {
                 continue;
             }
+
             if l == 0 {
                 break;
             }
+
             iu = l - 1;
             block_iter = 0;
             continue;
@@ -381,30 +478,72 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
 
         total_iter += 1;
         block_iter += 1;
+
         if total_iter > max_total_iter {
             return Err(SolveError::ConvergenceFailure);
         }
 
+        let exceptional = block_iter.is_multiple_of(10);
+
         // When the trailing 2x2 has disparate T diagonal scales and real eigenvalues, a real
         // homogeneous single-shift Givens sweep deflates the extreme pole without mixing scales
         // across a 3x3 double-shift reflector.
-        if !block_iter.is_multiple_of(10) {
+        if !exceptional {
             let t1_abs = t[(iu - 1, iu - 1)].abs();
             let t2_abs = t[(iu, iu)].abs();
+
             if t1_abs.min(t2_abs) <= eps.sqrt() * t1_abs.max(t2_abs) {
                 let (alpha, beta, real_disc) = homogeneous_wilkinson_shift_2x2(s, t, iu, true);
+
                 if real_disc {
-                    single_shift_qz_sweep(s, t, q, z, l, iu, (alpha, beta));
+                    let m_start =
+                        single_shift_vigilant_start(s, t, l, iu, (alpha, beta), eps, s_frob);
+                    single_shift_qz_sweep(s, t, q, z, l, m_start, iu, (alpha, beta));
                     continue;
                 }
             }
         }
 
-        let mut v = compute_real_double_shift_bulge(s, t, l, iu, block_iter);
+        let mut m_start = l;
+        let mut v = [T::Real::ZERO; 3];
 
-        for k in l..iu {
+        if !exceptional && iu >= l + 3 {
+            let mut found = false;
+
+            for m in ((l + 1)..=(iu - 2)).rev() {
+                let h_sub = s[(m, m - 1)].abs();
+                let mut tst = s[(m - 1, m - 1)].abs() + s[(m, m)].abs() + s[(m + 1, m + 1)].abs();
+
+                if tst == T::Real::ZERO {
+                    tst = s_frob;
+                }
+
+                if h_sub > quick_ratio * tst {
+                    continue;
+                }
+
+                let cand = compute_real_double_shift_bulge(s, t, m, iu, block_iter);
+                let tail = cand[1].abs() + cand[2].abs();
+
+                if h_sub * tail <= eps * cand[0].abs() * tst {
+                    m_start = m;
+                    v = cand;
+                    found = true;
+                    break;
+                }
+            }
+
+            if !found {
+                v = compute_real_double_shift_bulge(s, t, l, iu, block_iter);
+            }
+        } else {
+            v = compute_real_double_shift_bulge(s, t, l, iu, block_iter);
+        }
+
+        for k in m_start..iu {
             let nr = (iu - k + 1).min(3);
-            if k > l {
+
+            if k > m_start {
                 v[0] = s[(k, k - 1)].real();
                 v[1] = s[(k + 1, k - 1)].real();
                 v[2] = if nr == 3 {
@@ -415,19 +554,29 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
             }
 
             let (refl, tau_r, alpha_r) = householder_small_real(&v, nr);
+
             if tau_r != T::Real::ZERO {
-                if k > l {
+                if k > m_start {
                     s[(k, k - 1)] = T::from_real(alpha_r);
                     s[(k + 1, k - 1)] = T::ZERO;
+
                     if nr == 3 {
                         s[(k + 2, k - 1)] = T::ZERO;
                     }
+                } else if m_start > l {
+                    // Apply the exact `(0, 0)` reflection factor `1 - tau * v0^2` to the
+                    // subdiagonal entry entering `m_start`; vigilant start bounded the dropped
+                    // bulge components below `eps * tst`.
+                    let h = s[(k, k - 1)];
+                    s[(k, k - 1)] = h - h.scale(tau_r * refl[0] * refl[0]);
                 }
+
                 apply_left_small_householder_real(s, t, q, k, nr, &refl, tau_r, k, k, n);
             }
 
             if nr == 3 {
                 let t20 = t[(k + 2, k)];
+
                 if t20 != T::ZERO {
                     let t21 = t[(k + 2, k + 1)];
                     let (gr, rr) = Givens::lartg_eliminate_first_col(t20, t21);
@@ -437,6 +586,7 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
                 }
 
                 let t21 = t[(k + 2, k + 1)];
+
                 if t21 != T::ZERO {
                     let t22 = t[(k + 2, k + 2)];
                     let (gr, rr) = Givens::lartg_eliminate_first_col(t21, t22);
@@ -447,6 +597,7 @@ pub(super) fn qz_iterate_real<T: KernelScalar>(
             }
 
             let t10 = t[(k + 1, k)];
+
             if t10 != T::ZERO {
                 let t11 = t[(k + 1, k + 1)];
                 let (gr, rr) = Givens::lartg_eliminate_first_col(t10, t11);
@@ -698,11 +849,25 @@ fn apply_left_small_householder_real<T: KernelScalar>(
             t[(k + 2, c)] -= dot.scale(t2);
         }
 
-        for r in 0..n {
-            let dot = q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1) + q[(r, k + 2)].scale(v2);
-            q[(r, k)] -= dot.scale(t0);
-            q[(r, k + 1)] -= dot.scale(t1);
-            q[(r, k + 2)] -= dot.scale(t2);
+        if let Some(q_data) = q.as_col_major_slice_mut() {
+            let (_, tail) = q_data.split_at_mut(k * n);
+            let (q0, tail) = tail.split_at_mut(n);
+            let (q1, tail) = tail.split_at_mut(n);
+            let q2 = &mut tail[..n];
+
+            for ((r0, r1), r2) in q0.iter_mut().zip(q1.iter_mut()).zip(q2.iter_mut()) {
+                let dot = r0.scale(v0) + r1.scale(v1) + r2.scale(v2);
+                *r0 -= dot.scale(t0);
+                *r1 -= dot.scale(t1);
+                *r2 -= dot.scale(t2);
+            }
+        } else {
+            for r in 0..n {
+                let dot = q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1) + q[(r, k + 2)].scale(v2);
+                q[(r, k)] -= dot.scale(t0);
+                q[(r, k + 1)] -= dot.scale(t1);
+                q[(r, k + 2)] -= dot.scale(t2);
+            }
         }
     } else {
         let (v0, v1) = (v[0], v[1]);
@@ -720,10 +885,22 @@ fn apply_left_small_householder_real<T: KernelScalar>(
             t[(k + 1, c)] -= dot.scale(t1);
         }
 
-        for r in 0..n {
-            let dot = q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1);
-            q[(r, k)] -= dot.scale(t0);
-            q[(r, k + 1)] -= dot.scale(t1);
+        if let Some(q_data) = q.as_col_major_slice_mut() {
+            let (_, tail) = q_data.split_at_mut(k * n);
+            let (q0, tail) = tail.split_at_mut(n);
+            let q1 = &mut tail[..n];
+
+            for (r0, r1) in q0.iter_mut().zip(q1.iter_mut()) {
+                let dot = r0.scale(v0) + r1.scale(v1);
+                *r0 -= dot.scale(t0);
+                *r1 -= dot.scale(t1);
+            }
+        } else {
+            for r in 0..n {
+                let dot = q[(r, k)].scale(v0) + q[(r, k + 1)].scale(v1);
+                q[(r, k)] -= dot.scale(t0);
+                q[(r, k + 1)] -= dot.scale(t1);
+            }
         }
     }
 }
@@ -731,9 +908,11 @@ fn apply_left_small_householder_real<T: KernelScalar>(
 fn frob_est<T: KernelScalar>(m: &Mat<T>) -> T::Real {
     let n = m.nrows();
     let mut scale = T::Real::ZERO;
-    for i in 0..n {
-        for j in 0..n {
+
+    for j in 0..n {
+        for i in 0..n {
             let a = m[(i, j)].abs();
+
             if a > scale {
                 scale = a;
             }
@@ -746,8 +925,9 @@ fn frob_est<T: KernelScalar>(m: &Mat<T>) -> T::Real {
 
     let st = T::from_real(scale);
     let mut sum = T::Real::ZERO;
-    for i in 0..n {
-        for j in 0..n {
+
+    for j in 0..n {
+        for i in 0..n {
             let v = KernelScalar::div_fast(m[(i, j)], st);
             sum += v.abs_sq();
         }

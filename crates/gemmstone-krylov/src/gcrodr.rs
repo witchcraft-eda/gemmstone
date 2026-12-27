@@ -12,13 +12,18 @@ use crate::{
     IterativeOutcome, KrylovError, StoppingNorm, TerminationReason, inner_product as dot_conj,
     norm_inf, norm2, stopping_norm, view_stopping_norm,
 };
-use alloc::{vec, vec::Vec};
+#[cfg(test)]
+use alloc::vec;
+use alloc::vec::Vec;
 use gemmstone_core::{
     Accum, Arithmetic, Complex, Elementary, ExecContext, Executor, Float, Givens, KernelReal,
-    KernelScalar, LinOp, Magnitude, MemBuffer, MemStack, One, Preconditioner, Scratch, SolveError,
-    StackReq, VectorView, VectorViewMut, Zero, lanv2_real_canonical,
+    KernelScalar, LANE_ALIGN, LinOp, Magnitude, MemBuffer, MemStack, One, Preconditioner, Scratch,
+    ShapeError, SolveError, StackReq, VectorView, VectorViewMut, Zero, lanv2_real_canonical,
 };
 use gemmstone_matrix::Col;
+
+/// L1-friendly row strip length for blocked 4-way basis orthogonalization and linear combinations.
+const BASIS_TILE: usize = 1024;
 
 /// Configuration options for [`GcroDr`] (Parks et al., 2006).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -139,8 +144,9 @@ impl<R: KernelReal> GcroDrOptions<R> {
 #[derive(Clone, Debug)]
 pub struct GcroDr<T: KernelScalar> {
     dim: usize,
-    u_cols: Vec<Vec<T>>,
-    c_cols: Vec<Vec<T>>,
+    recycled_cols: usize,
+    u_data: Vec<T>,
+    c_data: Vec<T>,
     options: GcroDrOptions<T::Real>,
 }
 
@@ -157,8 +163,9 @@ impl<T: KernelScalar> GcroDr<T> {
     pub fn new(options: GcroDrOptions<T::Real>) -> Self {
         Self {
             dim: 0,
-            u_cols: Vec::new(),
-            c_cols: Vec::new(),
+            recycled_cols: 0,
+            u_data: Vec::new(),
+            c_data: Vec::new(),
             options,
         }
     }
@@ -179,14 +186,15 @@ impl<T: KernelScalar> GcroDr<T> {
     #[inline]
     pub fn clear_subspace(&mut self) {
         self.dim = 0;
-        self.u_cols.clear();
-        self.c_cols.clear();
+        self.recycled_cols = 0;
+        self.u_data.clear();
+        self.c_data.clear();
     }
 
     /// Number of harmonic Ritz basis vectors `k` currently retained in the recycled subspace.
     #[inline]
     pub fn recycled_dim(&self) -> usize {
-        self.u_cols.len()
+        self.recycled_cols
     }
 
     /// Problem dimension `n` associated with the currently stored recycled subspace (`0` if empty).
@@ -198,13 +206,23 @@ impl<T: KernelScalar> GcroDr<T> {
     /// Borrow the `index`-th recycled preconditioned-space basis column `u_index` of `U_k`.
     #[inline]
     pub fn u_column(&self, index: usize) -> Option<&[T]> {
-        self.u_cols.get(index).map(Vec::as_slice)
+        if index < self.recycled_cols {
+            let start = index * self.dim;
+            Some(&self.u_data[start..start + self.dim])
+        } else {
+            None
+        }
     }
 
     /// Borrow the `index`-th recycled image basis column `c_index` of `C_k` (`A M⁻¹ u_index = c_index`).
     #[inline]
     pub fn c_column(&self, index: usize) -> Option<&[T]> {
-        self.c_cols.get(index).map(Vec::as_slice)
+        if index < self.recycled_cols {
+            let start = index * self.dim;
+            Some(&self.c_data[start..start + self.dim])
+        } else {
+            None
+        }
     }
 
     /// Transient scratch required by [`Self::solve_in_place`] for operator `op` and
@@ -221,6 +239,34 @@ impl<T: KernelScalar> GcroDr<T> {
 
         op.apply_scratch_req(exec)
             .or(precond.apply_scratch_req(exec))
+    }
+
+    /// Transient scratch required by [`Self::solve_same_operator_in_place`] (and zero-allocation
+    /// warm solves with [`Self::solve_in_place`]) for operator `op`, preconditioner `precond`,
+    /// and the current [`Self::options`] under executor `exec`.
+    #[inline]
+    pub fn solve_same_operator_scratch_req<A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
+        &self,
+        op: &A,
+        precond: &P,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        let n = op.nrows();
+        let m = self.options.subspace_dim.min(n);
+
+        if n == 0 || m == 0 {
+            return StackReq::EMPTY;
+        }
+
+        let op_precond_req = Self::scratch_req(op, precond, exec);
+
+        full_solve_scratch_req::<T>(
+            n,
+            self.options.subspace_dim,
+            self.options.recycle_dim,
+            op_precond_req,
+            false,
+        )
     }
 
     /// Start from a zero initial guess and return both the iterate and [`IterativeOutcome`],
@@ -296,7 +342,7 @@ impl<T: KernelScalar> GcroDr<T> {
         op: &A,
         precond: &P,
         rhs: VectorView<'_, T>,
-        mut x: VectorViewMut<'_, T>,
+        x: VectorViewMut<'_, T>,
         exec: Executor<'_>,
         scratch: impl Into<Scratch<'s>>,
     ) -> Result<IterativeOutcome<T::Real>, SolveError> {
@@ -313,8 +359,93 @@ impl<T: KernelScalar> GcroDr<T> {
             });
         }
 
+        let min_req = Self::scratch_req(op, precond, exec);
         let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(Self::scratch_req(op, precond, exec))?;
+        let stack = scratch.try_as_stack(min_req)?;
+
+        let full_req = full_solve_scratch_req::<T>(
+            n,
+            self.options.subspace_dim,
+            self.options.recycle_dim,
+            min_req,
+            true,
+        );
+
+        if stack.can_hold(full_req) {
+            self.solve_core(op, precond, rhs, x, false, exec, stack)
+        } else {
+            let mut owned_buf = MemBuffer::new(full_req);
+
+            self.solve_core(
+                op,
+                precond,
+                rhs,
+                x,
+                false,
+                exec,
+                MemStack::new(&mut owned_buf),
+            )
+        }
+    }
+
+    /// Solve `A x = b` in place for a new right-hand side with the **exact same** `(op, precond)`
+    /// pair as the previous solve, skipping the `k` redundant operator and preconditioner applies
+    /// used to re-project `U_k` onto a changed operator.
+    ///
+    /// When `scratch` is sized via [`Self::solve_same_operator_scratch_req`] and the recycled
+    /// subspace storage is already warmed up for the current dimension and options, this fast path
+    /// executes with **zero heap allocations**.
+    ///
+    /// Callers must only use this method when `(op, precond)` is identical to the pair that
+    /// produced the stored `(U_k, C_k)` subspace; use [`Self::solve_in_place`] whenever `op` or
+    /// `precond` has changed.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `op` is non-square, `precond`, `rhs`, or `x` has mismatched
+    /// length, `options` are invalid, tolerance scaling overflows, `scratch` is insufficient for
+    /// [`Self::solve_same_operator_scratch_req`], execution is cancelled, or an operator /
+    /// preconditioner call fails.
+    pub fn solve_same_operator_in_place<'s, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
+        &mut self,
+        op: &A,
+        precond: &P,
+        rhs: VectorView<'_, T>,
+        x: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<IterativeOutcome<T::Real>, SolveError> {
+        exec.check_cancelled()?;
+        let n = validate_system(op, precond, rhs.len(), x.len())?;
+        self.options.validate()?;
+
+        if n == 0 {
+            self.clear_subspace();
+
+            return Ok(IterativeOutcome::Converged {
+                iterations: 0,
+                residual: T::Real::ZERO,
+            });
+        }
+
+        let req = self.solve_same_operator_scratch_req(op, precond, exec);
+        let mut scratch = scratch.into();
+        let stack = scratch.try_as_stack(req)?;
+
+        self.solve_core(op, precond, rhs, x, true, exec, stack)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_core<A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
+        &mut self,
+        op: &A,
+        precond: &P,
+        rhs: VectorView<'_, T>,
+        mut x: VectorViewMut<'_, T>,
+        same_operator: bool,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<IterativeOutcome<T::Real>, SolveError> {
+        let n = op.nrows();
 
         let b_norm = view_stopping_norm(rhs, self.options.norm);
         if !b_norm.is_finite()
@@ -330,7 +461,28 @@ impl<T: KernelScalar> GcroDr<T> {
 
         let tol = compute_tolerance(self.options, b_norm)?;
 
-        let mut r = vec![T::ZERO; n];
+        let m = self.options.subspace_dim.min(n);
+        let k_target = self.options.recycle_dim.min(m.saturating_sub(1));
+        let k_max = max_recycled_dim::<T>(m, k_target);
+        let k_slot = k_max.max(1);
+
+        let (mut r, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut z, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut dx_u, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut v_basis, stack) =
+            stack.make_aligned_with::<T>((m + 1) * n, LANE_ALIGN, |_| T::ZERO);
+        let (mut h_raw, stack) = stack.make_aligned_with::<T>((m + 1) * m, LANE_ALIGN, |_| T::ZERO);
+        let (mut h_rot, stack) = stack.make_aligned_with::<T>((m + 1) * m, LANE_ALIGN, |_| T::ZERO);
+        let (mut b_mat, stack) = stack.make_aligned_with::<T>(k_slot * m, LANE_ALIGN, |_| T::ZERO);
+        let (mut rotations, stack) = stack.make_with::<Givens<T>>(m, |_| Givens::IDENTITY);
+        let (mut g_rhs, stack) = stack.make_aligned_with::<T>(m + 1, LANE_ALIGN, |_| T::ZERO);
+        let (mut y_v, stack) = stack.make_aligned_with::<T>(m, LANE_ALIGN, |_| T::ZERO);
+        let (mut hy, stack) = stack.make_aligned_with::<T>(m + 1, LANE_ALIGN, |_| T::ZERO);
+        let (mut t_u, stack) = stack.make_aligned_with::<T>(k_slot, LANE_ALIGN, |_| T::ZERO);
+        let (mut delta_c, stack) = stack.make_aligned_with::<T>(k_slot, LANE_ALIGN, |_| T::ZERO);
+        let (mut delta_v, stack) = stack.make_aligned_with::<T>(m + 1, LANE_ALIGN, |_| T::ZERO);
+
         compute_true_residual(op, rhs, x.as_view(), &mut r, exec, stack)?;
 
         let init_res = stopping_norm(&r, self.options.norm);
@@ -357,25 +509,21 @@ impl<T: KernelScalar> GcroDr<T> {
             });
         }
 
-        let m = self.options.subspace_dim.min(n);
-        let k_target = self.options.recycle_dim.min(m.saturating_sub(1));
-
         if self.dim != n || k_target == 0 {
             self.clear_subspace();
-        } else if self.u_cols.len() > k_target {
-            self.u_cols.truncate(k_target);
-            self.c_cols.truncate(k_target);
+        } else if self.recycled_cols > k_max {
+            self.recycled_cols = k_max;
+            self.u_data.truncate(k_max * n);
+            self.c_data.truncate(k_max * n);
         }
 
-        let mut z = vec![T::ZERO; n];
-        let mut w = vec![T::ZERO; n];
-        let mut dx_u = vec![T::ZERO; n];
-
-        // Phase 1: Refresh any stored recycled subspace for the new `(op, precond)` so
-        // `A M⁻¹ U_k = C_k` and `C_kᴴ C_k = I_k` hold to machine precision, then project `r`.
-        if !self.u_cols.is_empty() {
-            if let Err(reason) =
-                self.refresh_recycled_subspace(op, precond, &mut z, &mut w, exec, stack)?
+        // Phase 1: Unless `same_operator` is set (so `A M⁻¹ U_k = C_k` and `C_kᴴ C_k = I_k`
+        // already hold), refresh any stored recycled subspace for the new `(op, precond)`.
+        // Then project `r` orthogonally to `C_k`.
+        if self.recycled_cols > 0 {
+            if !same_operator
+                && let Err(reason) =
+                    self.refresh_recycled_subspace(op, precond, &mut z, &mut w, exec, stack)?
             {
                 return Ok(IterativeOutcome::NotConverged {
                     reason,
@@ -384,13 +532,14 @@ impl<T: KernelScalar> GcroDr<T> {
                 });
             }
 
-            if !self.u_cols.is_empty() {
+            if self.recycled_cols > 0 {
                 if let Err(reason) = self.project_residual_onto_recycled(
                     precond,
                     &mut r,
                     x.reborrow(),
                     &mut dx_u,
                     &mut z,
+                    &mut delta_c,
                     exec,
                     stack,
                 )? {
@@ -436,6 +585,7 @@ impl<T: KernelScalar> GcroDr<T> {
                         x.reborrow(),
                         &mut dx_u,
                         &mut z,
+                        &mut delta_c,
                         exec,
                         stack,
                     )? {
@@ -449,21 +599,11 @@ impl<T: KernelScalar> GcroDr<T> {
             }
         }
 
-        // Reusable cycle workspaces sized for the worst-case cycle width `m`.
-        let mut v_basis = vec![T::ZERO; (m + 1) * n];
-        let mut h_raw = vec![T::ZERO; (m + 1) * m];
-        let mut h_rot = vec![T::ZERO; (m + 1) * m];
-        let mut b_mat = vec![T::ZERO; k_target.max(1) * m];
-        let mut rotations = vec![Givens::<T>::IDENTITY; m];
-        let mut g_rhs = vec![T::ZERO; m + 1];
-        let mut y_v = vec![T::ZERO; m];
-        let mut hy = vec![T::ZERO; m + 1];
-        let mut t_u = vec![T::ZERO; k_target.max(1)];
-
         let mut total_iters = 0usize;
         let mut prev_cycle_beta = T::Real::ZERO;
         let mut stagnant_cycles = 0usize;
         let mut completed_cycles = 0usize;
+        let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
         loop {
             exec.check_cancelled()?;
@@ -501,13 +641,14 @@ impl<T: KernelScalar> GcroDr<T> {
                     });
                 }
 
-                if !self.u_cols.is_empty()
+                if self.recycled_cols > 0
                     && let Err(reason) = self.project_residual_onto_recycled(
                         precond,
                         &mut r,
                         x.reborrow(),
                         &mut dx_u,
                         &mut z,
+                        &mut delta_c,
                         exec,
                         stack,
                     )?
@@ -571,7 +712,7 @@ impl<T: KernelScalar> GcroDr<T> {
             prev_cycle_beta = beta;
             let last_res = cur_res;
 
-            let k = self.u_cols.len();
+            let k = self.recycled_cols;
             let s_max = (m - k).min(self.options.max_iterations - total_iters);
             let h_stride = s_max + 1;
 
@@ -581,17 +722,17 @@ impl<T: KernelScalar> GcroDr<T> {
             if k > 0 {
                 let v0 = &mut v_basis[..n];
 
-                for c_col in self.c_cols.iter().take(k) {
-                    let proj = dot_conj(c_col, v0)?;
-                    if !proj.is_finite() {
-                        return Ok(IterativeOutcome::NotConverged {
-                            reason: TerminationReason::NonFinite,
-                            iterations: total_iters,
-                            last_residual: last_res,
-                        });
-                    }
-                    axpy_neg(v0, proj, c_col);
+                basis_dot_conj_tiled(&self.c_data, n, k, v0, T::Real::ONE, &mut delta_c[..k])?;
+
+                if delta_c[..k].iter().any(|val| !val.is_finite()) {
+                    return Ok(IterativeOutcome::NotConverged {
+                        reason: TerminationReason::NonFinite,
+                        iterations: total_iters,
+                        last_residual: last_res,
+                    });
                 }
+
+                basis_axpy_sub_tiled(&self.c_data, n, k, &delta_c[..k], v0);
 
                 let v0_norm = norm2(v0);
                 if !v0_norm.is_finite() || v0_norm == T::Real::ZERO {
@@ -615,10 +756,9 @@ impl<T: KernelScalar> GcroDr<T> {
             let mut steps = 0usize;
             let mut est_res = beta;
             let mut happy_breakdown = false;
-            let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
             // Inner right-preconditioned Arnoldi cycle (standard when k == 0,
-            // deflated against C_k when k > 0).
+            // deflated against C_k when k > 0) with blocked 4-way BLAS-2 DGKS.
             for j in 0..s_max {
                 exec.check_cancelled()?;
                 total_iters += 1;
@@ -657,36 +797,46 @@ impl<T: KernelScalar> GcroDr<T> {
                     });
                 }
 
-                // Two-pass DGKS MGS orthogonalization against [C_k, V_{0..=j}].
+                // Blocked 4-way tiled DGKS (CGS2) orthogonalization against [C_k, V_{0..=j}].
+                let mut cur_norm = w_norm;
                 let mut h_next = T::Real::ZERO;
 
-                for pass in 0..2 {
-                    for i in 0..k {
-                        let proj = dot_conj(&self.c_cols[i], &w)?;
-                        if !proj.is_finite() {
+                for _pass in 0..3 {
+                    if k > 0 {
+                        basis_dot_conj_tiled(&self.c_data, n, k, &w, cur_norm, &mut delta_c[..k])?;
+
+                        if delta_c[..k].iter().any(|val| !val.is_finite()) {
                             return Ok(IterativeOutcome::NotConverged {
                                 reason: TerminationReason::NonFinite,
                                 iterations: total_iters,
                                 last_residual: last_res,
                             });
                         }
-                        b_mat[j * k + i] += proj;
-                        axpy_neg(&mut w, proj, &self.c_cols[i]);
+
+                        for i in 0..k {
+                            b_mat[j * k + i] += delta_c[i];
+                        }
+                    }
+
+                    basis_dot_conj_tiled(&v_basis, n, j + 1, &w, cur_norm, &mut delta_v[..=j])?;
+
+                    if delta_v[..=j].iter().any(|val| !val.is_finite()) {
+                        return Ok(IterativeOutcome::NotConverged {
+                            reason: TerminationReason::NonFinite,
+                            iterations: total_iters,
+                            last_residual: last_res,
+                        });
                     }
 
                     for i in 0..=j {
-                        let vi = &v_basis[i * n..(i + 1) * n];
-                        let proj = dot_conj(vi, &w)?;
-                        if !proj.is_finite() {
-                            return Ok(IterativeOutcome::NotConverged {
-                                reason: TerminationReason::NonFinite,
-                                iterations: total_iters,
-                                last_residual: last_res,
-                            });
-                        }
-                        h_raw[j * h_stride + i] += proj;
-                        axpy_neg(&mut w, proj, vi);
+                        h_raw[j * h_stride + i] += delta_v[i];
                     }
+
+                    if k > 0 {
+                        basis_axpy_sub_tiled(&self.c_data, n, k, &delta_c[..k], &mut w);
+                    }
+
+                    basis_axpy_sub_tiled(&v_basis, n, j + 1, &delta_v[..=j], &mut w);
 
                     h_next = norm2(&w);
                     if !h_next.is_finite() {
@@ -697,9 +847,11 @@ impl<T: KernelScalar> GcroDr<T> {
                         });
                     }
 
-                    if pass == 0 && h_next >= dgks_eta * w_norm {
+                    if h_next >= dgks_eta * cur_norm || h_next <= T::Real::EPSILON * w_norm {
                         break;
                     }
+
+                    cur_norm = h_next;
                 }
 
                 let is_breakdown = h_next <= T::Real::EPSILON * w_norm;
@@ -775,11 +927,7 @@ impl<T: KernelScalar> GcroDr<T> {
 
             // Form preconditioned-space update `dx_u = V_steps y_v - U_k (B_steps y_v)`.
             dx_u.fill(T::ZERO);
-
-            for (j, &yj) in y_v.iter().enumerate().take(steps) {
-                let vj = &v_basis[j * n..(j + 1) * n];
-                axpy_pos(&mut dx_u, yj, vj);
-            }
+            basis_axpy_add_tiled(&v_basis, n, steps, &y_v[..steps], &mut dx_u);
 
             if k > 0 {
                 for (i, slot) in t_u.iter_mut().enumerate().take(k) {
@@ -792,9 +940,7 @@ impl<T: KernelScalar> GcroDr<T> {
                     *slot = acc;
                 }
 
-                for (i, &ti) in t_u.iter().enumerate().take(k) {
-                    axpy_neg(&mut dx_u, ti, &self.u_cols[i]);
-                }
+                basis_axpy_sub_tiled(&self.u_data, n, k, &t_u[..k], &mut dx_u);
             }
 
             precond.apply(
@@ -835,22 +981,22 @@ impl<T: KernelScalar> GcroDr<T> {
                 }
             }
 
-            for (i, &hy_i) in hy.iter().enumerate().take(steps + 1) {
-                let vi = &v_basis[i * n..(i + 1) * n];
-                axpy_neg(&mut r, hy_i, vi);
-            }
+            basis_axpy_sub_tiled(&v_basis, n, steps + 1, &hy[..=steps], &mut r);
 
             // ALWAYS update the recycled harmonic Ritz subspace (both at restarts AND upon
             // convergence!) so subsequent linear systems receive the refined subspace.
             if k_target > 0 && steps > 0 {
                 self.update_harmonic_ritz_subspace(
                     n,
+                    m,
                     &v_basis[..(steps + 1) * n],
                     &b_mat[..k * steps],
                     &h_raw,
                     h_stride,
                     steps,
                     k_target,
+                    k_max,
+                    stack,
                 )?;
             }
 
@@ -890,13 +1036,14 @@ impl<T: KernelScalar> GcroDr<T> {
 
                 // True residual drifted above tolerance: project against updated `C_k` before
                 // continuing into the next cycle.
-                if !self.u_cols.is_empty()
+                if self.recycled_cols > 0
                     && let Err(reason) = self.project_residual_onto_recycled(
                         precond,
                         &mut r,
                         x.reborrow(),
                         &mut dx_u,
                         &mut z,
+                        &mut delta_c,
                         exec,
                         stack,
                     )?
@@ -914,7 +1061,7 @@ impl<T: KernelScalar> GcroDr<T> {
     }
 
     /// Recompute `W_k = A M⁻¹ U_k` for the current `(op, precond)` and simultaneously orthonormalize
-    /// `W_k = C_k R_k` via two-pass DGKS MGS while applying `R_k⁻¹` to `U_k` and deflating any
+    /// `W_k = C_k R_k` via blocked two-pass DGKS while applying `R_k⁻¹` to `U_k` and deflating any
     /// numerically dependent columns.
     fn refresh_recycled_subspace<A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
         &mut self,
@@ -926,19 +1073,25 @@ impl<T: KernelScalar> GcroDr<T> {
         stack: &mut MemStack,
     ) -> Result<Result<(), TerminationReason>, SolveError> {
         let n = self.dim;
-        let old_u = core::mem::take(&mut self.u_cols);
-        self.c_cols.clear();
+        let old_k = self.recycled_cols;
+        let k_slot = old_k.max(1);
 
-        let mut new_u: Vec<Vec<T>> = Vec::with_capacity(old_u.len());
-        let mut new_c: Vec<Vec<T>> = Vec::with_capacity(old_u.len());
+        let (mut new_u, stack) = stack.make_aligned_with::<T>(k_slot * n, LANE_ALIGN, |_| T::ZERO);
+        let (mut new_c, stack) = stack.make_aligned_with::<T>(k_slot * n, LANE_ALIGN, |_| T::ZERO);
+        let (mut u_cand, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut proj, stack) = stack.make_aligned_with::<T>(k_slot, LANE_ALIGN, |_| T::ZERO);
+
+        let mut new_cols = 0usize;
         let defl_tol = T::Real::EPSILON * T::Real::from_f64(1024.0);
 
-        for mut u_cand in old_u {
+        for col in 0..old_k {
             exec.check_cancelled()?;
+
+            u_cand.copy_from_slice(&self.u_data[col * n..(col + 1) * n]);
 
             let u_norm = norm2(&u_cand);
             if !u_norm.is_finite() {
-                self.dim = 0;
+                self.clear_subspace();
 
                 return Ok(Err(TerminationReason::NonFinite));
             }
@@ -955,7 +1108,7 @@ impl<T: KernelScalar> GcroDr<T> {
             )?;
 
             if z.iter().any(|val| !val.is_finite()) {
-                self.dim = 0;
+                self.clear_subspace();
 
                 return Ok(Err(TerminationReason::NonFinite));
             }
@@ -971,7 +1124,7 @@ impl<T: KernelScalar> GcroDr<T> {
 
             let w_init = norm2(w);
             if !w_init.is_finite() {
-                self.dim = 0;
+                self.clear_subspace();
 
                 return Ok(Err(TerminationReason::NonFinite));
             }
@@ -979,23 +1132,41 @@ impl<T: KernelScalar> GcroDr<T> {
                 continue;
             }
 
-            // Two-pass DGKS MGS preserving `A M⁻¹ u_cand = w` at every subtraction.
-            for _pass in 0..2 {
-                for i in 0..new_c.len() {
-                    let proj = dot_conj(&new_c[i], w)?;
-                    if !proj.is_finite() {
-                        self.dim = 0;
+            // Two-pass blocked DGKS preserving `A M⁻¹ u_cand = w` at every subtraction.
+            if new_cols > 0 {
+                let mut cur_w_norm = w_init;
+
+                for _pass in 0..2 {
+                    basis_dot_conj_tiled(
+                        &new_c,
+                        n,
+                        new_cols,
+                        w,
+                        cur_w_norm,
+                        &mut proj[..new_cols],
+                    )?;
+
+                    if proj[..new_cols].iter().any(|val| !val.is_finite()) {
+                        self.clear_subspace();
 
                         return Ok(Err(TerminationReason::NonFinite));
                     }
-                    axpy_neg(w, proj, &new_c[i]);
-                    axpy_neg(&mut u_cand, proj, &new_u[i]);
+
+                    basis_axpy_sub_tiled(&new_c, n, new_cols, &proj[..new_cols], w);
+                    basis_axpy_sub_tiled(&new_u, n, new_cols, &proj[..new_cols], &mut u_cand);
+
+                    cur_w_norm = norm2(w);
+                    if !cur_w_norm.is_finite() {
+                        self.clear_subspace();
+
+                        return Ok(Err(TerminationReason::NonFinite));
+                    }
                 }
             }
 
             let rem = norm2(w);
             if !rem.is_finite() {
-                self.dim = 0;
+                self.clear_subspace();
 
                 return Ok(Err(TerminationReason::NonFinite));
             }
@@ -1003,30 +1174,34 @@ impl<T: KernelScalar> GcroDr<T> {
                 continue;
             }
 
-            let mut c_col = vec![T::ZERO; n];
-            scale_div_slice(w, rem, &mut c_col);
-            scale_div_in_place(&mut u_cand, rem);
+            let dst_c = &mut new_c[new_cols * n..(new_cols + 1) * n];
+            let dst_u = &mut new_u[new_cols * n..(new_cols + 1) * n];
+            scale_div_slice(w, rem, dst_c);
+            scale_div_slice(&u_cand, rem, dst_u);
 
-            if u_cand.iter().any(|val| !val.is_finite()) || c_col.iter().any(|val| !val.is_finite())
+            if dst_u.iter().any(|val| !val.is_finite()) || dst_c.iter().any(|val| !val.is_finite())
             {
                 continue;
             }
 
-            new_u.push(u_cand);
-            new_c.push(c_col);
+            new_cols += 1;
         }
 
-        if new_u.is_empty() {
-            self.dim = 0;
+        if new_cols == 0 {
+            self.clear_subspace();
         } else {
-            self.u_cols = new_u;
-            self.c_cols = new_c;
+            let total = new_cols * n;
+            self.u_data.clear();
+            self.u_data.extend_from_slice(&new_u[..total]);
+            self.c_data.clear();
+            self.c_data.extend_from_slice(&new_c[..total]);
+            self.recycled_cols = new_cols;
         }
 
         Ok(Ok(()))
     }
 
-    /// Project residual `r` orthogonally to `C_k` (two passes) and update `x <- x + M⁻¹ U_k γ`.
+    /// Project residual `r` orthogonally to `C_k` (two blocked passes) and update `x <- x + M⁻¹ U_k γ`.
     #[allow(clippy::too_many_arguments)]
     fn project_residual_onto_recycled<P: Preconditioner<T> + ?Sized>(
         &self,
@@ -1035,10 +1210,11 @@ impl<T: KernelScalar> GcroDr<T> {
         mut x: VectorViewMut<'_, T>,
         dx_u: &mut [T],
         z: &mut [T],
+        gamma: &mut [T],
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<Result<(), TerminationReason>, SolveError> {
-        let k = self.u_cols.len();
+        let k = self.recycled_cols;
         if k == 0 {
             return Ok(Ok(()));
         }
@@ -1046,17 +1222,22 @@ impl<T: KernelScalar> GcroDr<T> {
         dx_u.fill(T::ZERO);
 
         for _pass in 0..2 {
-            for i in 0..k {
-                let gamma = dot_conj(&self.c_cols[i], r)?;
-                if !gamma.is_finite() {
-                    return Ok(Err(TerminationReason::NonFinite));
-                }
-
-                if gamma != T::ZERO {
-                    axpy_neg(r, gamma, &self.c_cols[i]);
-                    axpy_pos(dx_u, gamma, &self.u_cols[i]);
-                }
+            let r_norm = norm2(r);
+            if !r_norm.is_finite() {
+                return Ok(Err(TerminationReason::NonFinite));
             }
+            if r_norm == T::Real::ZERO {
+                break;
+            }
+
+            basis_dot_conj_tiled(&self.c_data, n_of(r), k, r, r_norm, &mut gamma[..k])?;
+
+            if gamma[..k].iter().any(|val| !val.is_finite()) {
+                return Ok(Err(TerminationReason::NonFinite));
+            }
+
+            basis_axpy_sub_tiled(&self.c_data, n_of(r), k, &gamma[..k], r);
+            basis_axpy_add_tiled(&self.u_data, n_of(r), k, &gamma[..k], dx_u);
         }
 
         precond.apply(
@@ -1082,20 +1263,24 @@ impl<T: KernelScalar> GcroDr<T> {
     }
 
     /// Solve the exact Parks et al. (2006) harmonic Ritz problem on the combined `(k + s)`-dim
-    /// subspace and update `(self.u_cols, self.c_cols)` to the `<= k_target` smallest-magnitude
-    /// harmonic Ritz vectors while preserving `A M⁻¹ U_k = C_k` and `C_kᴴ C_k = I_k`.
+    /// subspace and update `(self.u_data, self.c_data)` to the smallest-magnitude harmonic Ritz
+    /// vectors (preserving real `2 × 2` conjugate pairs whenever `k_target + 1 < subspace_dim`)
+    /// while maintaining `A M⁻¹ U_k = C_k` and `C_kᴴ C_k = I_k`.
     #[allow(clippy::too_many_arguments)]
     fn update_harmonic_ritz_subspace(
         &mut self,
         n: usize,
+        subspace_dim: usize,
         v_basis: &[T],
         b_mat: &[T],
         h_raw: &[T],
         h_stride: usize,
         steps: usize,
         k_target: usize,
+        k_max: usize,
+        stack: &mut MemStack,
     ) -> Result<(), SolveError> {
-        let k = self.u_cols.len();
+        let k = self.recycled_cols;
         let p = k + steps;
         let rows = p + 1;
 
@@ -1103,11 +1288,16 @@ impl<T: KernelScalar> GcroDr<T> {
             return Ok(());
         }
 
-        // Compute `D_k = diag(1 / ||u_i||_2)` normalizing `U_k` for numerical conditioning.
-        let mut d_scales = vec![T::Real::ONE; k];
+        let k_slot = k_max.max(1);
+        let (mut d_scales, stack) = stack.make_with::<T::Real>(k_slot, |_| T::Real::ONE);
+        let (mut g_hat, stack) = stack.make_aligned_with::<T>(rows * p, LANE_ALIGN, |_| T::ZERO);
+        let (mut q_g, stack) = stack.make_aligned_with::<T>(rows * p, LANE_ALIGN, |_| T::ZERO);
+        let (mut r_g, stack) = stack.make_aligned_with::<T>(p * p, LANE_ALIGN, |_| T::ZERO);
+        let (mut z_k, stack) = stack.make_aligned_with::<T>(p * p, LANE_ALIGN, |_| T::ZERO);
 
+        // Compute `D_k = diag(1 / ||u_i||_2)` normalizing `U_k` for numerical conditioning.
         for i in 0..k {
-            let un = norm2(&self.u_cols[i]);
+            let un = norm2(&self.u_data[i * n..(i + 1) * n]);
             if !un.is_finite() || un == T::Real::ZERO {
                 return Ok(());
             }
@@ -1115,8 +1305,6 @@ impl<T: KernelScalar> GcroDr<T> {
         }
 
         // Assemble `(p + 1) × p` column-major `G_hat = [[D_k, B_s], [0, H_bar_s]]`.
-        let mut g_hat = vec![T::ZERO; rows * p];
-
         for i in 0..k {
             g_hat[i * rows + i] = T::from_real(d_scales[i]);
         }
@@ -1134,10 +1322,10 @@ impl<T: KernelScalar> GcroDr<T> {
         }
 
         // Thin Householder QR: `G_hat = Q_G * R_G` (`Q_G`: `(p+1) × p`, `R_G`: `p × p`).
-        let (q_g, r_g) = small_householder_qr_tall(&g_hat, rows, p);
+        small_householder_qr_tall_in_place(&g_hat, rows, p, &mut q_g, &mut r_g, stack);
 
         let mut r_norm_sq = T::Real::ZERO;
-        for &entry in &r_g {
+        for &entry in r_g.iter() {
             r_norm_sq += entry.abs_sq();
         }
         let r_norm = r_norm_sq.sqrt();
@@ -1154,33 +1342,33 @@ impl<T: KernelScalar> GcroDr<T> {
             }
         }
 
-        // Determine invariant subspace basis `Z_k` (`p × k_keep`) for the `<= k_target`
-        // largest-magnitude eigenvalues of `S = (Q_Gᴴ M_hat) R_G⁻¹` (= smallest harmonic Ritz).
-        let (z_k, k_keep) = if p <= k_target {
-            let mut eye = vec![T::ZERO; p * p];
+        // Determine invariant subspace basis `Z_k` (`p × k_keep`) for the largest-magnitude
+        // eigenvalues of `S = (Q_Gᴴ M_hat) R_G⁻¹` (= smallest harmonic Ritz).
+        let k_keep = if p <= k_target {
             for i in 0..p {
-                eye[i * p + i] = T::ONE;
+                z_k[i * p + i] = T::ONE;
             }
-            (eye, p)
+            p
         } else {
             // Assemble `(p + 1) × p` matrix `M_hat = V_hatᴴ W_hat`:
             // left `k` cols: `[C_kᴴ (U_k D_k); V_{s+1}ᴴ (U_k D_k)]`,
             // right `steps` cols: `[0; [I_steps; 0]]`.
-            let mut m_hat = vec![T::ZERO; rows * p];
+            let (mut m_hat, stack) =
+                stack.make_aligned_with::<T>(rows * p, LANE_ALIGN, |_| T::ZERO);
+            let (mut a1, stack) = stack.make_aligned_with::<T>(p * p, LANE_ALIGN, |_| T::ZERO);
+            let (mut s_mat, stack) = stack.make_aligned_with::<T>(p * p, LANE_ALIGN, |_| T::ZERO);
 
             for j in 0..k {
-                let uj = &self.u_cols[j];
+                let uj = &self.u_data[j * n..(j + 1) * n];
                 let dj = d_scales[j];
+                let u_norm = KernelScalar::div_fast(T::Real::ONE, dj);
+                let col_slice = &mut m_hat[j * rows..(j + 1) * rows];
 
-                for i in 0..k {
-                    let dot = dot_conj(&self.c_cols[i], uj)?;
-                    m_hat[j * rows + i] = dot.scale(dj);
-                }
+                basis_dot_conj_tiled(&self.c_data, n, k, uj, u_norm, &mut col_slice[..k])?;
+                basis_dot_conj_tiled(v_basis, n, steps + 1, uj, u_norm, &mut col_slice[k..rows])?;
 
-                for i in 0..=steps {
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let dot = dot_conj(vi, uj)?;
-                    m_hat[j * rows + (k + i)] = dot.scale(dj);
+                for slot in col_slice.iter_mut() {
+                    *slot = slot.scale(dj);
                 }
             }
 
@@ -1189,8 +1377,6 @@ impl<T: KernelScalar> GcroDr<T> {
             }
 
             // `A1 = Q_Gᴴ * M_hat` (`p × p`, column-major).
-            let mut a1 = vec![T::ZERO; p * p];
-
             for c in 0..p {
                 for r in 0..p {
                     let mut sum = T::ZERO;
@@ -1205,8 +1391,6 @@ impl<T: KernelScalar> GcroDr<T> {
             }
 
             // `S = A1 * R_G⁻¹` (`p × p`, column-major): solve `S * R_G = A1` by forward sweep.
-            let mut s_mat = vec![T::ZERO; p * p];
-
             for c in 0..p {
                 let diag = r_g[c * p + c];
 
@@ -1225,20 +1409,38 @@ impl<T: KernelScalar> GcroDr<T> {
                 return Ok(());
             }
 
-            let Ok(ordered) = small_schur_largest_mag(&mut s_mat, p, k_target) else {
+            let Ok(moved_dim) = small_schur_largest_mag_in_place(
+                &mut s_mat,
+                &mut z_k,
+                p,
+                k_target,
+                subspace_dim,
+                stack,
+            ) else {
                 return Ok(());
             };
 
-            if ordered.k_keep == 0 {
+            if moved_dim == 0 {
                 return Ok(());
             }
 
-            (ordered.u, ordered.k_keep)
+            moved_dim.min(k_max)
         };
 
-        // Solve `R_G * P_k = Z_k[:, 0..k_keep]` (`p × k_keep`).
-        let mut p_mat = vec![T::ZERO; p * k_keep];
+        // Post-Schur reconstruction using caller scratch (zero heap allocations).
+        let (mut p_mat, stack) = stack.make_aligned_with::<T>(p * k_keep, LANE_ALIGN, |_| T::ZERO);
+        let (mut gp, stack) = stack.make_aligned_with::<T>(rows * k_keep, LANE_ALIGN, |_| T::ZERO);
+        let (mut q_final, stack) =
+            stack.make_aligned_with::<T>(rows * k_keep, LANE_ALIGN, |_| T::ZERO);
+        let (mut p_final, stack) =
+            stack.make_aligned_with::<T>(p * k_keep, LANE_ALIGN, |_| T::ZERO);
+        let (mut gp_col, stack) = stack.make_aligned_with::<T>(rows, LANE_ALIGN, |_| T::ZERO);
+        let (mut p_col, stack) = stack.make_aligned_with::<T>(p, LANE_ALIGN, |_| T::ZERO);
+        let (mut new_u, stack) = stack.make_aligned_with::<T>(k_keep * n, LANE_ALIGN, |_| T::ZERO);
+        let (mut new_c, stack) = stack.make_aligned_with::<T>(k_keep * n, LANE_ALIGN, |_| T::ZERO);
+        let (mut u_coeffs, _) = stack.make_aligned_with::<T>(k_slot, LANE_ALIGN, |_| T::ZERO);
 
+        // Solve `R_G * P_k = Z_k[:, 0..k_keep]` (`p × k_keep`).
         for col in 0..k_keep {
             let rhs_col = &z_k[col * p..(col + 1) * p];
             let dst_col = &mut p_mat[col * p..(col + 1) * p];
@@ -1251,8 +1453,6 @@ impl<T: KernelScalar> GcroDr<T> {
         // Compute `GP = G_hat * P_k` (`rows × k_keep`) and run two-pass MGS QR on `GP = Q_tilde R`
         // while applying `R⁻¹` to `P_k`, guaranteeing `G_hat * P_k = Q_tilde` and
         // `Q_tildeᴴ Q_tilde = I` to machine precision.
-        let mut gp = vec![T::ZERO; rows * k_keep];
-
         for col in 0..k_keep {
             for c in 0..p {
                 let coeff = p_mat[col * p + c];
@@ -1267,13 +1467,12 @@ impl<T: KernelScalar> GcroDr<T> {
             }
         }
 
-        let mut q_final: Vec<Vec<T>> = Vec::with_capacity(k_keep);
-        let mut p_final: Vec<Vec<T>> = Vec::with_capacity(k_keep);
+        let mut k_new = 0usize;
         let defl_tol = T::Real::EPSILON * T::Real::from_f64(1024.0);
 
         for col in 0..k_keep {
-            let mut gp_col = gp[col * rows..(col + 1) * rows].to_vec();
-            let mut p_col = p_mat[col * p..(col + 1) * p].to_vec();
+            gp_col.copy_from_slice(&gp[col * rows..(col + 1) * rows]);
+            p_col.copy_from_slice(&p_mat[col * p..(col + 1) * p]);
 
             let init_norm = norm2(&gp_col);
             if !init_norm.is_finite() || init_norm == T::Real::ZERO {
@@ -1281,13 +1480,15 @@ impl<T: KernelScalar> GcroDr<T> {
             }
 
             for _pass in 0..2 {
-                for i in 0..q_final.len() {
-                    let proj = dot_conj(&q_final[i], &gp_col)?;
+                for i in 0..k_new {
+                    let qi = &q_final[i * rows..(i + 1) * rows];
+                    let pi = &p_final[i * p..(i + 1) * p];
+                    let proj = dot_conj(qi, &gp_col)?;
                     if !proj.is_finite() {
                         return Ok(());
                     }
-                    axpy_neg(&mut gp_col, proj, &q_final[i]);
-                    axpy_neg(&mut p_col, proj, &p_final[i]);
+                    axpy_neg(&mut gp_col, proj, qi);
+                    axpy_neg(&mut p_col, proj, pi);
                 }
             }
 
@@ -1304,65 +1505,393 @@ impl<T: KernelScalar> GcroDr<T> {
                 continue;
             }
 
-            q_final.push(gp_col);
-            p_final.push(p_col);
+            q_final[k_new * rows..(k_new + 1) * rows].copy_from_slice(&gp_col);
+            p_final[k_new * p..(k_new + 1) * p].copy_from_slice(&p_col);
+            k_new += 1;
         }
 
-        if q_final.is_empty() {
+        if k_new == 0 {
             return Ok(());
         }
 
-        // Reconstruct `U_new = W_hat * P_final` and `C_new = V_hat * Q_final`.
-        let k_new = q_final.len();
-        let mut new_u: Vec<Vec<T>> = Vec::with_capacity(k_new);
-        let mut new_c: Vec<Vec<T>> = Vec::with_capacity(k_new);
-
+        // Reconstruct `U_new = W_hat * P_final` and `C_new = V_hat * Q_final` using tiled 4-way
+        // BLAS-2 updates over contiguous column-major basis slabs.
         for col in 0..k_new {
-            let mut u_col = vec![T::ZERO; n];
-            let p_col = &p_final[col];
+            let p_c = &p_final[col * p..(col + 1) * p];
+            let q_c = &q_final[col * rows..(col + 1) * rows];
+            let u_dst = &mut new_u[col * n..(col + 1) * n];
+            let c_dst = &mut new_c[col * n..(col + 1) * n];
 
-            for i in 0..k {
-                let coeff = p_col[i].scale(d_scales[i]);
-                axpy_pos(&mut u_col, coeff, &self.u_cols[i]);
+            if k > 0 {
+                for i in 0..k {
+                    u_coeffs[i] = p_c[i].scale(d_scales[i]);
+                }
+
+                basis_axpy_add_tiled(&self.u_data, n, k, &u_coeffs[..k], u_dst);
+                basis_axpy_add_tiled(&self.c_data, n, k, &q_c[..k], c_dst);
             }
 
-            for j in 0..steps {
-                let vj = &v_basis[j * n..(j + 1) * n];
-                axpy_pos(&mut u_col, p_col[k + j], vj);
-            }
+            basis_axpy_add_tiled(v_basis, n, steps, &p_c[k..p], u_dst);
+            basis_axpy_add_tiled(v_basis, n, steps + 1, &q_c[k..rows], c_dst);
 
-            let mut c_col = vec![T::ZERO; n];
-            let q_col = &q_final[col];
-
-            for i in 0..k {
-                axpy_pos(&mut c_col, q_col[i], &self.c_cols[i]);
-            }
-
-            for j in 0..=steps {
-                let vj = &v_basis[j * n..(j + 1) * n];
-                axpy_pos(&mut c_col, q_col[k + j], vj);
-            }
-
-            if u_col.iter().any(|val| !val.is_finite()) || c_col.iter().any(|val| !val.is_finite())
+            if u_dst.iter().any(|val| !val.is_finite()) || c_dst.iter().any(|val| !val.is_finite())
             {
                 return Ok(());
             }
-
-            new_u.push(u_col);
-            new_c.push(c_col);
         }
 
+        // Reserve `k_max * n` capacity once so warm same-operator solves never reallocate even
+        // when `recycled_cols` fluctuates up to `k_max`.
+        let cap_needed = k_max.saturating_mul(n);
+        let total = k_new * n;
+
+        self.u_data.clear();
+        if self.u_data.capacity() < cap_needed {
+            self.u_data.try_reserve_exact(cap_needed).map_err(|_| {
+                SolveError::from(ShapeError::AllocationFailed {
+                    elements: cap_needed,
+                })
+            })?;
+        }
+        self.u_data.extend_from_slice(&new_u[..total]);
+
+        self.c_data.clear();
+        if self.c_data.capacity() < cap_needed {
+            self.c_data.try_reserve_exact(cap_needed).map_err(|_| {
+                SolveError::from(ShapeError::AllocationFailed {
+                    elements: cap_needed,
+                })
+            })?;
+        }
+        self.c_data.extend_from_slice(&new_c[..total]);
+
         self.dim = n;
-        self.u_cols = new_u;
-        self.c_cols = new_c;
+        self.recycled_cols = k_new;
 
         Ok(())
     }
 }
 
 // ---------------------------------------------------------------------------
-// Vector, residual, and tolerance helpers
+// Scratch requirements, blocked 4-way basis kernels, and vector helpers
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn n_of<T>(slice: &[T]) -> usize {
+    slice.len()
+}
+
+#[inline]
+fn max_recycled_dim<T: KernelScalar>(m: usize, k_target: usize) -> usize {
+    if T::IS_REAL && k_target > 0 && k_target + 1 < m {
+        k_target + 1
+    } else {
+        k_target
+    }
+}
+
+fn harmonic_ritz_scratch_req<T: KernelScalar>(n: usize, m: usize, k_max: usize) -> StackReq {
+    if k_max == 0 || m == 0 {
+        return StackReq::EMPTY;
+    }
+
+    let p_max = m;
+    let rows_max = m + 1;
+    let k_slot = k_max.max(1);
+
+    let base = StackReq::new::<T::Real>(k_slot)
+        .and(StackReq::new_aligned::<T>(rows_max * p_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(rows_max * p_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(p_max * p_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(p_max * p_max, LANE_ALIGN));
+
+    let qr_sub = StackReq::new_aligned::<T>(rows_max * p_max, LANE_ALIGN)
+        .and(StackReq::new_aligned::<T>(rows_max * p_max, LANE_ALIGN))
+        .and(StackReq::new::<T::Real>(p_max));
+
+    let schur_reorder = StackReq::new::<(usize, usize)>(p_max)
+        .and(StackReq::new::<Complex<T::Real>>(p_max))
+        .and(StackReq::new::<usize>(p_max))
+        .and(StackReq::new::<bool>(p_max))
+        .and(StackReq::new::<(usize, usize, bool)>(p_max));
+
+    let schur_sub = StackReq::new_aligned::<T>(rows_max * p_max, LANE_ALIGN)
+        .and(StackReq::new_aligned::<T>(p_max * p_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(p_max * p_max, LANE_ALIGN))
+        .and(StackReq::new::<T>(p_max).or(schur_reorder));
+
+    let recon_sub = StackReq::new_aligned::<T>(p_max * k_slot, LANE_ALIGN)
+        .and(StackReq::new_aligned::<T>(rows_max * k_slot, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(rows_max * k_slot, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(p_max * k_slot, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(rows_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(p_max, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot * n, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot * n, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot, LANE_ALIGN));
+
+    base.and(qr_sub.or(schur_sub).or(recon_sub))
+}
+
+fn full_solve_scratch_req<T: KernelScalar>(
+    n: usize,
+    subspace_dim: usize,
+    recycle_dim: usize,
+    op_precond_req: StackReq,
+    include_refresh: bool,
+) -> StackReq {
+    let m = subspace_dim.min(n);
+
+    if n == 0 || m == 0 {
+        return StackReq::EMPTY;
+    }
+
+    let k_target = recycle_dim.min(m.saturating_sub(1));
+    let k_max = max_recycled_dim::<T>(m, k_target);
+    let k_slot = k_max.max(1);
+
+    let vec_n = StackReq::new_aligned::<T>(n, LANE_ALIGN);
+    let top = vec_n
+        .and(vec_n)
+        .and(vec_n)
+        .and(vec_n)
+        .and(StackReq::new_aligned::<T>((m + 1) * n, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>((m + 1) * m, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>((m + 1) * m, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot * m, LANE_ALIGN))
+        .and(StackReq::new::<Givens<T>>(m))
+        .and(StackReq::new_aligned::<T>(m + 1, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(m, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(m + 1, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(k_slot, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(m + 1, LANE_ALIGN));
+
+    let hr_req = harmonic_ritz_scratch_req::<T>(n, m, k_max);
+    let sub = if include_refresh && k_max > 0 {
+        let refresh_req = StackReq::new_aligned::<T>(k_slot * n, LANE_ALIGN)
+            .and(StackReq::new_aligned::<T>(k_slot * n, LANE_ALIGN))
+            .and(vec_n)
+            .and(StackReq::new_aligned::<T>(k_slot, LANE_ALIGN))
+            .and(op_precond_req);
+
+        op_precond_req.or(hr_req).or(refresh_req)
+    } else {
+        op_precond_req.or(hr_req)
+    };
+
+    top.and(sub)
+}
+
+#[inline]
+fn is_safe_dot_scale<R: KernelReal>(norm: R) -> bool {
+    let lo = R::MIN_POSITIVE * R::from_f64(1e6);
+    let hi = R::MAX.sqrt() * R::from_f64(1e-4);
+
+    norm.is_finite() && norm >= lo && norm <= hi
+}
+
+/// Compute `out[c] = <basis_c, v>` (conjugate-linear in `basis_c`, linear in `v`) for `c in 0..ncols`
+/// over a contiguous column-major basis slab using L1-tiled 4-column unrolled inner products so `v`
+/// is loaded from memory once per tile rather than `ncols` times.
+fn basis_dot_conj_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    v: &[T],
+    v_norm: T::Real,
+    out: &mut [T],
+) -> Result<(), SolveError> {
+    if ncols == 0 {
+        return Ok(());
+    }
+
+    if n == 0 || v_norm == T::Real::ZERO {
+        out[..ncols].fill(T::ZERO);
+
+        return Ok(());
+    }
+
+    if !is_safe_dot_scale(v_norm) {
+        for (c, slot) in out.iter_mut().enumerate().take(ncols) {
+            *slot = dot_conj(&basis[c * n..(c + 1) * n], v)?;
+        }
+
+        return Ok(());
+    }
+
+    out[..ncols].fill(T::ZERO);
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let v_tile = &v[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let b0 = &basis[c * n + r0..][..len];
+            let b1 = &basis[(c + 1) * n + r0..][..len];
+            let b2 = &basis[(c + 2) * n + r0..][..len];
+            let b3 = &basis[(c + 3) * n + r0..][..len];
+
+            let mut s0 = T::ZERO;
+            let mut s1 = T::ZERO;
+            let mut s2 = T::ZERO;
+            let mut s3 = T::ZERO;
+
+            for ((((&a0, &a1), &a2), &a3), &vr) in b0.iter().zip(b1).zip(b2).zip(b3).zip(v_tile) {
+                s0 = Arithmetic::mul_add(a0.conj(), vr, s0);
+                s1 = Arithmetic::mul_add(a1.conj(), vr, s1);
+                s2 = Arithmetic::mul_add(a2.conj(), vr, s2);
+                s3 = Arithmetic::mul_add(a3.conj(), vr, s3);
+            }
+
+            out[c] += s0;
+            out[c + 1] += s1;
+            out[c + 2] += s2;
+            out[c + 3] += s3;
+            c += 4;
+        }
+
+        while c < ncols {
+            let bc = &basis[c * n + r0..][..len];
+            let mut s = T::ZERO;
+
+            for (&a, &vr) in bc.iter().zip(v_tile) {
+                s = Arithmetic::mul_add(a.conj(), vr, s);
+            }
+
+            out[c] += s;
+            c += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Update `dst += basis[:, 0..ncols] * coeffs[0..ncols]` using L1-tiled 4-column unrolled loops
+/// over a contiguous column-major basis slab.
+fn basis_axpy_add_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T],
+    dst: &mut [T],
+) {
+    if n == 0 || ncols == 0 {
+        return;
+    }
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let d_tile = &mut dst[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let a0 = coeffs[c];
+            let a1 = coeffs[c + 1];
+            let a2 = coeffs[c + 2];
+            let a3 = coeffs[c + 3];
+
+            if a0 != T::ZERO || a1 != T::ZERO || a2 != T::ZERO || a3 != T::ZERO {
+                let b0 = &basis[c * n + r0..][..len];
+                let b1 = &basis[(c + 1) * n + r0..][..len];
+                let b2 = &basis[(c + 2) * n + r0..][..len];
+                let b3 = &basis[(c + 3) * n + r0..][..len];
+
+                for ((((d, &q0), &q1), &q2), &q3) in
+                    d_tile.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3)
+                {
+                    let mut val = *d;
+                    val = Arithmetic::mul_add(a0, q0, val);
+                    val = Arithmetic::mul_add(a1, q1, val);
+                    val = Arithmetic::mul_add(a2, q2, val);
+                    val = Arithmetic::mul_add(a3, q3, val);
+                    *d = val;
+                }
+            }
+
+            c += 4;
+        }
+
+        while c < ncols {
+            let a = coeffs[c];
+
+            if a != T::ZERO {
+                let bc = &basis[c * n + r0..][..len];
+
+                for (d, &q) in d_tile.iter_mut().zip(bc) {
+                    *d = Arithmetic::mul_add(a, q, *d);
+                }
+            }
+
+            c += 1;
+        }
+    }
+}
+
+/// Update `dst -= basis[:, 0..ncols] * coeffs[0..ncols]` using L1-tiled 4-column unrolled loops
+/// over a contiguous column-major basis slab.
+fn basis_axpy_sub_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T],
+    dst: &mut [T],
+) {
+    if n == 0 || ncols == 0 {
+        return;
+    }
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let d_tile = &mut dst[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let a0 = -coeffs[c];
+            let a1 = -coeffs[c + 1];
+            let a2 = -coeffs[c + 2];
+            let a3 = -coeffs[c + 3];
+
+            if a0 != T::ZERO || a1 != T::ZERO || a2 != T::ZERO || a3 != T::ZERO {
+                let b0 = &basis[c * n + r0..][..len];
+                let b1 = &basis[(c + 1) * n + r0..][..len];
+                let b2 = &basis[(c + 2) * n + r0..][..len];
+                let b3 = &basis[(c + 3) * n + r0..][..len];
+
+                for ((((d, &q0), &q1), &q2), &q3) in
+                    d_tile.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3)
+                {
+                    let mut val = *d;
+                    val = Arithmetic::mul_add(a0, q0, val);
+                    val = Arithmetic::mul_add(a1, q1, val);
+                    val = Arithmetic::mul_add(a2, q2, val);
+                    val = Arithmetic::mul_add(a3, q3, val);
+                    *d = val;
+                }
+            }
+
+            c += 4;
+        }
+
+        while c < ncols {
+            let a = -coeffs[c];
+
+            if a != T::ZERO {
+                let bc = &basis[c * n + r0..][..len];
+
+                for (d, &q) in d_tile.iter_mut().zip(bc) {
+                    *d = Arithmetic::mul_add(a, q, *d);
+                }
+            }
+
+            c += 1;
+        }
+    }
+}
 
 fn validate_system<T: KernelScalar, A: LinOp<T> + ?Sized, P: Preconditioner<T> + ?Sized>(
     op: &A,
@@ -1433,17 +1962,6 @@ fn compute_true_residual<T: KernelScalar, A: LinOp<T> + ?Sized>(
         exec,
         stack,
     )
-}
-
-#[inline]
-fn axpy_pos<T: KernelScalar>(dst: &mut [T], alpha: T, src: &[T]) {
-    if alpha == T::ZERO {
-        return;
-    }
-
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d = Arithmetic::mul_add(alpha, s, *d);
-    }
 }
 
 #[inline]
@@ -1531,16 +2049,19 @@ fn solve_upper_triangular<T: KernelScalar>(
 // Self-contained small dense `m × m` QR + Schur + Reordering helpers
 // ---------------------------------------------------------------------------
 
-/// Compute thin Householder QR `A = Q * R` for a tall `(rows × cols)` column-major matrix
-/// with `rows >= cols`. Returns `(Q (rows × cols), R (cols × cols))`.
-fn small_householder_qr_tall<T: KernelScalar>(
+/// Compute thin Householder QR `A = Q * R` into `q_out` (`rows × cols`) and `r_out` (`cols × cols`)
+/// for a tall `(rows × cols)` column-major matrix (`rows >= cols`) using `stack` (zero heap allocations).
+fn small_householder_qr_tall_in_place<T: KernelScalar>(
     a: &[T],
     rows: usize,
     cols: usize,
-) -> (Vec<T>, Vec<T>) {
-    let mut r_work = a.to_vec();
-    let mut v_store = vec![T::ZERO; rows * cols];
-    let mut taus = vec![T::Real::ZERO; cols];
+    q_out: &mut [T],
+    r_out: &mut [T],
+    stack: &mut MemStack,
+) {
+    let (mut r_work, stack) = stack.make_aligned_with::<T>(rows * cols, LANE_ALIGN, |idx| a[idx]);
+    let (mut v_store, stack) = stack.make_aligned_with::<T>(rows * cols, LANE_ALIGN, |_| T::ZERO);
+    let (mut taus, _) = stack.make_with::<T::Real>(cols, |_| T::Real::ZERO);
 
     for j in 0..cols {
         let len = rows - j;
@@ -1605,7 +2126,7 @@ fn small_householder_qr_tall<T: KernelScalar>(
         }
     }
 
-    let mut r_out = vec![T::ZERO; cols * cols];
+    r_out[..cols * cols].fill(T::ZERO);
 
     for c in 0..cols {
         for r in 0..=c {
@@ -1613,7 +2134,7 @@ fn small_householder_qr_tall<T: KernelScalar>(
         }
     }
 
-    let mut q_out = vec![T::ZERO; rows * cols];
+    q_out[..rows * cols].fill(T::ZERO);
 
     for c in 0..cols {
         q_out[c * rows + c] = T::ONE;
@@ -1643,8 +2164,6 @@ fn small_householder_qr_tall<T: KernelScalar>(
             }
         }
     }
-
-    (q_out, r_out)
 }
 
 #[inline]
@@ -1665,17 +2184,22 @@ fn cmp_real<R: KernelReal>(a: R, b: R) -> core::cmp::Ordering {
     })
 }
 
-fn small_hessenberg_reduce<T: KernelScalar>(h: &mut [T], m: usize) -> Vec<T> {
-    let mut u = vec![T::ZERO; m * m];
+fn small_hessenberg_reduce_in_place<T: KernelScalar>(
+    h: &mut [T],
+    u: &mut [T],
+    m: usize,
+    stack: &mut MemStack,
+) {
+    u[..m * m].fill(T::ZERO);
     for i in 0..m {
         u[i * m + i] = T::ONE;
     }
 
     if m <= 2 {
-        return u;
+        return;
     }
 
-    let mut v = vec![T::ZERO; m];
+    let (mut v, _) = stack.make_with::<T>(m, |_| T::ZERO);
 
     for k in 0..(m - 2) {
         let start = k + 1;
@@ -1751,8 +2275,6 @@ fn small_hessenberg_reduce<T: KernelScalar>(h: &mut [T], m: usize) -> Vec<T> {
             }
         }
     }
-
-    u
 }
 
 fn standardize_small_real_2x2<T: KernelScalar>(h: &mut [T], u: &mut [T], m: usize, k: usize) {
@@ -2160,25 +2682,30 @@ fn small_schur_qr_complex<T: KernelScalar>(
     Ok(())
 }
 
-fn small_schur_blocks<T: KernelScalar>(t: &[T], m: usize) -> Vec<(usize, usize)> {
-    let mut blocks = Vec::with_capacity(m);
+fn small_schur_blocks_into<T: KernelScalar>(
+    t: &[T],
+    m: usize,
+    out: &mut [(usize, usize)],
+) -> usize {
+    let mut count = 0usize;
     let mut i = 0usize;
 
     while i < m {
         if T::IS_REAL && i + 1 < m && t[i * m + (i + 1)] != T::ZERO {
-            blocks.push((i, 2));
+            out[count] = (i, 2);
+            count += 1;
             i += 2;
         } else {
-            blocks.push((i, 1));
+            out[count] = (i, 1);
+            count += 1;
             i += 1;
         }
     }
 
-    blocks
+    count
 }
 
-fn small_schur_eigenvalues<T: KernelScalar>(t: &[T], m: usize) -> Vec<Complex<T::Real>> {
-    let mut out = Vec::with_capacity(m);
+fn small_schur_eigenvalues_into<T: KernelScalar>(t: &[T], m: usize, out: &mut [Complex<T::Real>]) {
     let half = T::Real::from_f64(0.5);
     let mut i = 0usize;
 
@@ -2194,22 +2721,20 @@ fn small_schur_eigenvalues<T: KernelScalar>(t: &[T], m: usize) -> Vec<Complex<T:
 
             if disc < T::Real::ZERO {
                 let im = (-disc).sqrt();
-                out.push(Complex::from_cartesian(tr, im));
-                out.push(Complex::from_cartesian(tr, -im));
+                out[i] = Complex::from_cartesian(tr, im);
+                out[i + 1] = Complex::from_cartesian(tr, -im);
             } else {
                 let root = disc.sqrt();
-                out.push(Complex::from_cartesian(tr + root, T::Real::ZERO));
-                out.push(Complex::from_cartesian(tr - root, T::Real::ZERO));
+                out[i] = Complex::from_cartesian(tr + root, T::Real::ZERO);
+                out[i + 1] = Complex::from_cartesian(tr - root, T::Real::ZERO);
             }
 
             i += 2;
         } else {
-            out.push(to_complex(t[i * m + i]));
+            out[i] = to_complex(t[i * m + i]);
             i += 1;
         }
     }
-
-    out
 }
 
 fn solve_tiny_4x4<R: KernelReal>(
@@ -2491,48 +3016,74 @@ fn swap_small_schur_blocks<T: KernelScalar>(
     Ok(())
 }
 
-struct SmallOrderedSchur<T: KernelScalar> {
-    u: Vec<T>,
-    k_keep: usize,
-}
-
-/// Compute ordered Schur decomposition `S = U T Uᴴ`, moving up to `k_want` highest-magnitude
-/// eigenvalue blocks (respecting real `2 × 2` conjugate pairs without splitting) to the top-left.
-fn small_schur_largest_mag<T: KernelScalar>(
+/// Compute ordered Schur decomposition `S = U T Uᴴ` into `u_out`, moving up to `k_want`
+/// highest-magnitude eigenvalue blocks to the top-left without splitting real `2 × 2` conjugate
+/// pairs (expanding to `k_eff = k_want + 1` whenever a dominant `2 × 2` block lands at
+/// `picked_dim == k_want - 1` and `k_want + 1 < subspace_dim`). Returns the retained dimension
+/// `k_keep` using zero heap allocations.
+fn small_schur_largest_mag_in_place<T: KernelScalar>(
     s: &mut [T],
+    u_out: &mut [T],
     m: usize,
     k_want: usize,
-) -> Result<SmallOrderedSchur<T>, SolveError> {
-    let mut u = small_hessenberg_reduce(s, m);
+    subspace_dim: usize,
+    stack: &mut MemStack,
+) -> Result<usize, SolveError> {
+    small_hessenberg_reduce_in_place(s, u_out, m, stack);
 
     if T::IS_REAL {
-        small_schur_qr_real(s, &mut u, m)?;
+        small_schur_qr_real(s, u_out, m)?;
     } else {
-        small_schur_qr_complex(s, &mut u, m)?;
+        small_schur_qr_complex(s, u_out, m)?;
     }
 
-    let raw_blocks = small_schur_blocks(s, m);
-    let eigs = small_schur_eigenvalues(s, m);
+    let (mut raw_blocks, stack) = stack.make_with::<(usize, usize)>(m, |_| (0, 0));
+    let (mut eigs, stack) = stack.make_with::<Complex<T::Real>>(m, |_| Complex::ZERO);
+    let (mut ranked, stack) = stack.make_with::<usize>(m, |idx| idx);
+    let (mut selected, stack) = stack.make_with::<bool>(m, |_| false);
+    let (mut blocks, _) = stack.make_with::<(usize, usize, bool)>(m, |_| (0, 0, false));
 
-    let mut ranked: Vec<usize> = (0..raw_blocks.len()).collect();
-    ranked.sort_by(|&a, &b| {
-        let ea = eigs[raw_blocks[a].0];
-        let eb = eigs[raw_blocks[b].0];
-        cmp_real(eb.abs(), ea.abs())
-            .then_with(|| cmp_real(eb.im.abs(), ea.im.abs()))
-            .then_with(|| cmp_real(eb.im, ea.im))
-    });
+    let num_blocks = small_schur_blocks_into(s, m, &mut raw_blocks);
+    small_schur_eigenvalues_into(s, m, &mut eigs);
 
-    let mut selected = vec![false; raw_blocks.len()];
+    // Zero-allocation stable insertion sort ranking Schur blocks by descending magnitude.
+    for i in 1..num_blocks {
+        let key = ranked[i];
+        let ek = eigs[raw_blocks[key].0];
+        let mut j = i;
+
+        while j > 0 {
+            let prev = ranked[j - 1];
+            let ep = eigs[raw_blocks[prev].0];
+            let ord = cmp_real(ek.abs(), ep.abs())
+                .then_with(|| cmp_real(ek.im.abs(), ep.im.abs()))
+                .then_with(|| cmp_real(ek.im, ep.im));
+
+            if ord == core::cmp::Ordering::Greater {
+                ranked[j] = prev;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+
+        ranked[j] = key;
+    }
+
+    let can_expand_pair = k_want + 1 < subspace_dim;
     let mut picked_dim = 0usize;
 
-    for &b_idx in &ranked {
+    for &b_idx in ranked.iter().take(num_blocks) {
         if picked_dim >= k_want {
             break;
         }
 
         let sz = raw_blocks[b_idx].1;
         if picked_dim + sz > k_want {
+            if sz == 2 && picked_dim + 2 == k_want + 1 && can_expand_pair {
+                selected[b_idx] = true;
+                break;
+            }
             continue;
         }
 
@@ -2540,16 +3091,15 @@ fn small_schur_largest_mag<T: KernelScalar>(
         picked_dim += sz;
     }
 
-    let mut blocks: Vec<(usize, usize, bool)> = raw_blocks
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (start, sz))| (start, sz, selected[idx]))
-        .collect();
+    for idx in 0..num_blocks {
+        let (start, sz) = raw_blocks[idx];
+        blocks[idx] = (start, sz, selected[idx]);
+    }
 
     let mut target_block = 0usize;
     let mut moved_dim = 0usize;
 
-    for b in 0..blocks.len() {
+    for b in 0..num_blocks {
         if !blocks[b].2 {
             continue;
         }
@@ -2561,7 +3111,7 @@ fn small_schur_largest_mag<T: KernelScalar>(
             let n1 = blocks[prev].1;
             let n2 = blocks[cur].1;
 
-            if swap_small_schur_blocks(s, &mut u, m, j1, n1, n2).is_err() {
+            if swap_small_schur_blocks(s, u_out, m, j1, n1, n2).is_err() {
                 break;
             }
 
@@ -2578,10 +3128,7 @@ fn small_schur_largest_mag<T: KernelScalar>(
         }
     }
 
-    Ok(SmallOrderedSchur {
-        u,
-        k_keep: moved_dim,
-    })
+    Ok(moved_dim)
 }
 
 #[cfg(test)]
@@ -2638,7 +3185,24 @@ mod tests {
             }
         }
 
-        let (q, r) = small_householder_qr_tall(&a, rows, cols);
+        let mut q = vec![Complex::<f64>::ZERO; rows * cols];
+        let mut r = vec![Complex::<f64>::ZERO; cols * cols];
+        let qr_req = StackReq::new_aligned::<Complex<f64>>(rows * cols, LANE_ALIGN)
+            .and(StackReq::new_aligned::<Complex<f64>>(
+                rows * cols,
+                LANE_ALIGN,
+            ))
+            .and(StackReq::new::<f64>(cols));
+        let mut qr_buf = MemBuffer::new(qr_req);
+
+        small_householder_qr_tall_in_place(
+            &a,
+            rows,
+            cols,
+            &mut q,
+            &mut r,
+            MemStack::new(&mut qr_buf),
+        );
 
         for i in 0..cols {
             for j in 0..cols {
@@ -2693,7 +3257,9 @@ mod tests {
 
         assert!(outcome.is_converged());
         assert!(outcome.residual() < 1e-11);
-        assert!(solver.recycled_dim() > 0 && solver.recycled_dim() <= 2);
+        // `a` has smallest real eigenvalue ~3.0 followed by a complex conjugate pair ~4.5 +/- 0.5i,
+        // so `recycle_dim = 2` expands cleanly to `k_eff = 3 < subspace_dim = 4`.
+        assert!(solver.recycled_dim() > 0 && solver.recycled_dim() <= 3);
 
         let mut check = [0.0_f64; 4];
         let mut buf = MemBuffer::new(a.apply_scratch_req(Executor::Seq));

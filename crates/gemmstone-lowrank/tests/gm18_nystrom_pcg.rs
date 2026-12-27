@@ -961,6 +961,312 @@ fn edge_cases_and_validation_errors() {
         .expect("empty KernelLinOp");
 }
 
+#[test]
+fn apply_trans_fused_and_kahan_parlett_paths_preserve_precision_at_extreme_condition() {
+    let n = 64usize;
+    let pts = sample_point_cloud_3d(n, 0x7711);
+    let k = build_complex_hermitian_kernel::<f64>(&pts, KernelKind::Rbf, 0.85, [1.3, -0.7, 0.6]);
+    let mu = 1e-11_f64;
+    let opts = NystromPcgOptions::new(16)
+        .with_oversampling(6)
+        .with_adaptive_rank_doubling(false);
+
+    let solver = NystromPcg::fit(k.view(), mu, opts, Executor::Seq).expect("fit extreme mu");
+    let u = solver.eigenvectors();
+    let eigs = solver.eigenvalues();
+    let tail = solver.tail_eigenvalue();
+    let r = solver.retained_rank();
+    assert!(r >= 8);
+
+    // Verify `P * (P⁻¹ v) == v` where `P = (λ̂_ℓ + μ)⁻¹ U (Λ̂ + μ I) Uᴴ + (I - U Uᴴ)` (well-
+    // conditioned forward multiply) AND `P⁻¹ u_0 == ((λ̂_ℓ + μ) / (λ̂_0 + μ)) u_0` without
+    // cancellation at extreme λ_1 / μ!
+    let mut p_fwd = Mat::<Complex64>::identity(n);
+
+    for col in 0..r {
+        let factor = (eigs[col] - tail) / (tail + mu);
+
+        for i in 0..n {
+            for j in 0..n {
+                p_fwd[(i, j)] += (u[(i, col)] * u[(j, col)].conj()).scale(factor);
+            }
+        }
+    }
+
+    let mut p_fwd_t = Mat::<Complex64>::zeros(n, n);
+
+    for i in 0..n {
+        for j in 0..n {
+            p_fwd_t[(i, j)] = p_fwd[(j, i)];
+        }
+    }
+
+    // 1. Common non-reorthogonalized path (||Uᴴ r||² <= 0.75 ||r||²).
+    let v_common = sample_rhs::<Complex64>(n, 0x8811);
+
+    // 2. Near-collinear with leading eigenvector u_0 (||Uᴴ r||² > 0.75 ||r||² -> Kahan–Parlett).
+    let mut v_collinear = Col::<Complex64>::zeros(n);
+
+    for i in 0..n {
+        v_collinear[i] = u[(i, 0)] + v_common[i].scale(1e-7);
+    }
+
+    // 3. Near-collinear with conj(u_0) to trigger Kahan–Parlett specifically for `ConjTrans::Trans`.
+    let mut v_collinear_conj = Col::<Complex64>::zeros(n);
+
+    for i in 0..n {
+        v_collinear_conj[i] = u[(i, 0)].conj() + v_common[i].scale(1e-7);
+    }
+
+    let mut buf = MemBuffer::new(solver.apply_scratch_req(Executor::Seq));
+
+    // Exact FTU inverse check on the common non-reorthogonalized vector (fused 2-GEMV path).
+    let mut p_inv = Mat::<Complex64>::identity(n);
+
+    for col in 0..r {
+        let factor = (eigs[col] - tail) / (eigs[col] + mu);
+
+        for i in 0..n {
+            for j in 0..n {
+                p_inv[(i, j)] -= (u[(i, col)] * u[(j, col)].conj()).scale(factor);
+            }
+        }
+    }
+
+    let mut p_inv_t = Mat::<Complex64>::zeros(n, n);
+
+    for i in 0..n {
+        for j in 0..n {
+            p_inv_t[(i, j)] = p_inv[(j, i)];
+        }
+    }
+
+    for (mode, expected) in [
+        (ConjTrans::NoTrans, &p_inv * &v_common),
+        (ConjTrans::ConjTrans, &p_inv * &v_common),
+        (ConjTrans::Trans, &p_inv_t * &v_common),
+    ] {
+        let mut z = Col::zeros(n);
+        solver
+            .apply_trans(
+                mode,
+                v_common.view(),
+                z.view_mut(),
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .expect("apply_trans common");
+
+        let err = rel_error_vec(&z, &expected);
+        assert!(
+            err < 1e-13,
+            "mode={mode:?}: common fused apply_trans rel_err={err:.3e}"
+        );
+    }
+
+    // Exact eigenvalue action on pure u_0 / conj(u_0) (Kahan–Parlett path at extreme condition).
+    let scale0 = (tail + mu) / (eigs[0] + mu);
+    let u0 = Col::from_fn(n, |i| u[(i, 0)]);
+    let u0_conj = Col::from_fn(n, |i| u[(i, 0)].conj());
+    let expected_u0 = Col::from_fn(n, |i| u0[i].scale(scale0));
+    let expected_u0_conj = Col::from_fn(n, |i| u0_conj[i].scale(scale0));
+
+    for (mode, vec_in, expected) in [
+        (ConjTrans::NoTrans, &u0, &expected_u0),
+        (ConjTrans::ConjTrans, &u0, &expected_u0),
+        (ConjTrans::Trans, &u0_conj, &expected_u0_conj),
+    ] {
+        let mut z = Col::zeros(n);
+        solver
+            .apply_trans(
+                mode,
+                vec_in.view(),
+                z.view_mut(),
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .expect("apply_trans eigenvector");
+
+        let err = rel_error_vec(&z, expected);
+        assert!(
+            err < 1e-11,
+            "mode={mode:?}: Kahan-Parlett eigenvector rel_err={err:.3e}"
+        );
+    }
+
+    // Forward-inverse consistency `op(P) * (op(P⁻¹) v) == v` across all vectors and modes.
+    for v in [&v_common, &v_collinear, &v_collinear_conj] {
+        for (mode, p_mat) in [
+            (ConjTrans::NoTrans, &p_fwd),
+            (ConjTrans::ConjTrans, &p_fwd),
+            (ConjTrans::Trans, &p_fwd_t),
+        ] {
+            let mut z = Col::zeros(n);
+            solver
+                .apply_trans(
+                    mode,
+                    v.view(),
+                    z.view_mut(),
+                    Executor::Seq,
+                    MemStack::new(&mut buf),
+                )
+                .expect("apply_trans");
+
+            let recon = p_mat * &z;
+            let err = rel_error_vec(&recon, v);
+            assert!(
+                err < 1e-12,
+                "mode={mode:?}: forward-inverse consistency rel_err={err:.3e}"
+            );
+        }
+    }
+
+    // Verify Hermitian positive definiteness on the near-collinear eigenvector: Re(vᴴ P⁻¹ v) > 0.
+    let mut z_col = Col::zeros(n);
+    solver
+        .apply(
+            v_collinear.view(),
+            z_col.view_mut(),
+            Executor::Seq,
+            MemStack::new(&mut buf),
+        )
+        .expect("apply collinear");
+
+    let mut quad = Complex64::new(0.0, 0.0);
+
+    for i in 0..n {
+        quad += v_collinear[i].conj() * z_col[i];
+    }
+
+    assert!(
+        quad.re > 0.0 && quad.im.abs() < 1e-14 * quad.re.max(1.0),
+        "HPD violated on collinear vector: quad={quad:?}"
+    );
+}
+
+#[test]
+fn outer_cg_adaptive_retry_preserves_sketch_without_recomputing_columns() {
+    use gemmstone_core::{MatrixView, MatrixViewMut, StackReq, VectorView, VectorViewMut};
+
+    struct CountingSketchOp<'a> {
+        k: MatrixView<'a, f64>,
+        sketch_cols_applied: AtomicUsize,
+        single_applies: AtomicUsize,
+    }
+
+    impl LinOp<f64> for CountingSketchOp<'_> {
+        fn nrows(&self) -> usize {
+            self.k.nrows()
+        }
+
+        fn ncols(&self) -> usize {
+            self.k.ncols()
+        }
+
+        fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+            self.k.apply_scratch_req(exec)
+        }
+
+        fn apply_block_scratch_req(
+            &self,
+            trans: ConjTrans,
+            nrhs: usize,
+            exec: Executor<'_>,
+        ) -> StackReq {
+            self.k.apply_block_scratch_req(trans, nrhs, exec)
+        }
+
+        fn apply(
+            &self,
+            x: VectorView<'_, f64>,
+            y: VectorViewMut<'_, f64>,
+            accum: Accum,
+            alpha: f64,
+            exec: Executor<'_>,
+            scratch: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            self.single_applies.fetch_add(1, Ordering::Relaxed);
+            self.k.apply(x, y, accum, alpha, exec, scratch)
+        }
+
+        fn apply_block(
+            &self,
+            trans: ConjTrans,
+            x: MatrixView<'_, f64>,
+            y: MatrixViewMut<'_, f64>,
+            accum: Accum,
+            alpha: f64,
+            exec: Executor<'_>,
+            scratch: &mut MemStack,
+        ) -> Result<(), SolveError> {
+            self.sketch_cols_applied
+                .fetch_add(x.ncols(), Ordering::Relaxed);
+            self.k.apply_block(trans, x, y, accum, alpha, exec, scratch)
+        }
+    }
+
+    let n = 160usize;
+    let pts = sample_point_cloud_3d(n, 0x9911);
+    let k = build_real_kernel_matrix::<f64>(&pts, KernelKind::Rbf, 0.75);
+    let x_true = sample_rhs::<f64>(n, 0x9922);
+    let mu = 1e-5_f64;
+    let rhs = &(&k * &x_true) + &(&x_true * mu);
+    let x_ref = cholesky_reference(&k, mu, &rhs);
+
+    let counting = CountingSketchOp {
+        k: k.view(),
+        sketch_cols_applied: AtomicUsize::new(0),
+        single_applies: AtomicUsize::new(0),
+    };
+
+    // High max_tail_ratio forces initial fit to stop at rank 8, while tight max_iterations = 4
+    // forces outer CG retries (8 -> 16 -> 32 -> 64) so incremental sketch reuse is exercised!
+    let opts = NystromPcgOptions::new(8)
+        .with_oversampling(4)
+        .with_max_tail_ratio(1e9)
+        .with_adaptive_rank_doubling(true)
+        .with_max_sketch_rank(64)
+        .with_max_iterations(4)
+        .with_rtol(1e-11);
+
+    let (x, report) =
+        nystrom_pcg_solve_op(&counting, mu, rhs.view(), opts, Executor::Seq).expect("retry solve");
+
+    assert!(
+        report.sketch_rank > 8,
+        "expected outer CG retries to increase sketch_rank above 8, got {}",
+        report.sketch_rank
+    );
+
+    let expected_total_sketch_cols = (report.sketch_rank + opts.oversampling).min(n);
+    let actual_sketch_cols = counting.sketch_cols_applied.load(Ordering::Relaxed);
+
+    assert_eq!(
+        actual_sketch_cols, expected_total_sketch_cols,
+        "outer CG retries must reuse prior (Omega, Y) columns without re-sketching: \
+         applied {actual_sketch_cols} cols, expected exactly {expected_total_sketch_cols}"
+    );
+
+    // Also verify dense `nystrom_pcg_solve` with the same retry path converges accurately.
+    let opts_conv = opts.with_rtol(1e-14).with_max_iterations(12);
+    let (x_dense, rep_dense) =
+        nystrom_pcg_solve(k.view(), mu, rhs.view(), opts_conv, Executor::Seq)
+            .expect("dense retry solve");
+
+    assert!(rep_dense.converged, "dense retry report={rep_dense:?}");
+    assert!(
+        rep_dense.sketch_rank > 8,
+        "expected dense outer retry to double sketch_rank, got {}",
+        rep_dense.sketch_rank
+    );
+    let dense_err = rel_error_vec(&x_dense, &x_ref);
+    assert!(
+        dense_err < 1e-8,
+        "dense retry rel_error={dense_err:.3e}, report={rep_dense:?}"
+    );
+    assert!(x.as_slice().iter().all(|v| v.is_finite()));
+}
+
 #[cfg(not(debug_assertions))]
 #[test]
 fn release_n10000_gp_kernel_speedup_beats_dense_cholesky_by_10x() {

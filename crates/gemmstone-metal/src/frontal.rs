@@ -1,12 +1,20 @@
 //! Supernodal frontal BLAS-3 GPU offload (`frontal_gemm`, `frontal_syrk_lower`,
-//! `frontal_trsm_right_lower_trans`) and blocked dense frontal factorizations (`potrf_lower_in_place`,
-//! `lu_in_place`) over Apple Silicon Unified Memory.
+//! `frontal_trsm_right_lower_trans`) and UMA-resident blocked dense frontal factorizations
+//! (`potrf_lower_in_place`, `lu_in_place`) over Apple Silicon Unified Memory.
 //!
 //! Offloads large frontal Schur-complement updates (`N_front >= min_front_dim`, default `512`)
-//! onto `16 × 16` threadgroup shared-memory tiled Metal compute kernels in either `Fp32` or
-//! ~`48`-bit `DoubleSingle` (`float2(hi, lo)`), while keeping small fronts (`N_front < 512`),
-//! diagonal panel factorizations (`nb = 64`), and `CAULDRUN_DISABLE_METAL=1` executions on a
-//! cache-friendly CPU `FP64` path.
+//! onto Apple Silicon Metal compute kernels:
+//! - `Fp32`: hardware `simdgroup_float8x8` (`32 × 32 × 32` tiled) GEMM & lower-triangle SYRK
+//!   using `simdgroup_load` / `simdgroup_multiply_accumulate` / `simdgroup_store` with padded
+//!   threadgroup SRAM (`+4` stride).
+//! - `DoubleSingle`: ~`48`-bit `float2(hi, lo)` `4 × 4` register-blocked (`32 × 32 × 16` output
+//!   tile per `8 × 8` threadgroup) GEMM & lower-triangle SYRK with `+1` padded threadgroup SRAM.
+//!
+//! Blocked `potrf_lower_in_place` and `lu_in_place` keep the frontal matrix UMA-resident in a
+//! single `SharedMetalBuffer` (uploading once and downloading once, with in-place strided
+//! sub-window GPU updates), while keeping small fronts (`N_front < min_front_dim`), diagonal
+//! panel factorizations (`nb = 64`), and `CAULDRUN_DISABLE_METAL=1` executions on a cache-friendly
+//! CPU `FP64` path.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::{Arc, OnceLock};
@@ -15,18 +23,22 @@ use gemmstone_core::{MatrixView, MatrixViewMut, NumericError, SolveError};
 
 use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec,
-    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, ds_to_f64, f64_to_ds,
+    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalArena, SharedMetalBuffer, ds_to_f64,
+    f64_to_ds,
 };
 
 #[cfg(feature = "sparse")]
 use gemmstone_sparse::{CompressedView, Major, SparseIndex, SymbolicCholesky};
 
-const TILE_DIM: usize = 16;
+const GEMM_SYRK_TILE_DIM: usize = 32;
+const FP32_TG_THREADS: usize = 128;
+const DS_TG_DIM: usize = 8;
+const TRSM_TILE_DIM: usize = 16;
 
 /// Numeric precision selected for Metal GPU frontal BLAS-3 compute kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MetalFrontalPrecision {
-    /// IEEE-754 single precision (`f32`, ~`24`-bit mantissa, maximum GPU throughput).
+    /// IEEE-754 single precision (`f32`, ~`24`-bit mantissa, hardware `simdgroup_float8x8`).
     Fp32,
     /// ~`48`-bit double-single (`float2(hi, lo)`), preserving `< 1e-11` accuracy on `FP64` fronts.
     #[default]
@@ -93,6 +105,7 @@ impl MetalFrontalOptions {
                 requirement: ">= 1",
             });
         }
+
         Ok(())
     }
 }
@@ -118,11 +131,19 @@ struct FrontalGemmF32Params {
     m: u32,
     n: u32,
     k: u32,
-    _pad0: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    a_row_off: u32,
+    a_col_off: u32,
+    b_row_off: u32,
+    b_col_off: u32,
+    c_row_off: u32,
+    c_col_off: u32,
     alpha: f32,
     beta: f32,
+    _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 }
 
 #[repr(C, align(8))]
@@ -131,7 +152,15 @@ struct FrontalGemmDsParams {
     m: u32,
     n: u32,
     k: u32,
-    _pad0: u32,
+    lda: u32,
+    ldb: u32,
+    ldc: u32,
+    a_row_off: u32,
+    a_col_off: u32,
+    b_row_off: u32,
+    b_col_off: u32,
+    c_row_off: u32,
+    c_col_off: u32,
     alpha: [f32; 2],
     beta: [f32; 2],
 }
@@ -141,12 +170,16 @@ struct FrontalGemmDsParams {
 struct FrontalSyrkF32Params {
     m: u32,
     k: u32,
-    _pad0: u32,
-    _pad1: u32,
+    lda: u32,
+    ldc: u32,
+    a_row_off: u32,
+    a_col_off: u32,
+    c_row_off: u32,
+    c_col_off: u32,
     alpha: f32,
     beta: f32,
-    _pad2: u32,
-    _pad3: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C, align(8))]
@@ -154,8 +187,12 @@ struct FrontalSyrkF32Params {
 struct FrontalSyrkDsParams {
     m: u32,
     k: u32,
-    _pad0: u32,
-    _pad1: u32,
+    lda: u32,
+    ldc: u32,
+    a_row_off: u32,
+    a_col_off: u32,
+    c_row_off: u32,
+    c_col_off: u32,
     alpha: [f32; 2],
     beta: [f32; 2],
 }
@@ -165,24 +202,28 @@ struct FrontalSyrkDsParams {
 struct FrontalTrsmParams {
     m: u32,
     k: u32,
-    _pad0: u32,
-    _pad1: u32,
+    ldl: u32,
+    ldb: u32,
+    l_row_off: u32,
+    l_col_off: u32,
+    b_row_off: u32,
+    b_col_off: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FrontalGemmF32Params>() == 32);
-    assert!(std::mem::size_of::<FrontalGemmDsParams>() == 32);
+    assert!(std::mem::size_of::<FrontalGemmF32Params>() == 64);
+    assert!(std::mem::size_of::<FrontalGemmDsParams>() == 64);
     assert!(std::mem::align_of::<FrontalGemmDsParams>() == 8);
-    assert!(std::mem::offset_of!(FrontalGemmDsParams, alpha) == 16);
-    assert!(std::mem::offset_of!(FrontalGemmDsParams, beta) == 24);
+    assert!(std::mem::offset_of!(FrontalGemmDsParams, alpha) == 48);
+    assert!(std::mem::offset_of!(FrontalGemmDsParams, beta) == 56);
 
-    assert!(std::mem::size_of::<FrontalSyrkF32Params>() == 32);
-    assert!(std::mem::size_of::<FrontalSyrkDsParams>() == 32);
+    assert!(std::mem::size_of::<FrontalSyrkF32Params>() == 48);
+    assert!(std::mem::size_of::<FrontalSyrkDsParams>() == 48);
     assert!(std::mem::align_of::<FrontalSyrkDsParams>() == 8);
-    assert!(std::mem::offset_of!(FrontalSyrkDsParams, alpha) == 16);
-    assert!(std::mem::offset_of!(FrontalSyrkDsParams, beta) == 24);
+    assert!(std::mem::offset_of!(FrontalSyrkDsParams, alpha) == 32);
+    assert!(std::mem::offset_of!(FrontalSyrkDsParams, beta) == 40);
 
-    assert!(std::mem::size_of::<FrontalTrsmParams>() == 16);
+    assert!(std::mem::size_of::<FrontalTrsmParams>() == 32);
 };
 
 // SAFETY: Every params struct above is `#[repr(C)]` composed exclusively of initialized
@@ -198,18 +239,34 @@ struct FrontalGemmF32Params {
     uint m;
     uint n;
     uint k;
-    uint _pad0;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint a_row_off;
+    uint a_col_off;
+    uint b_row_off;
+    uint b_col_off;
+    uint c_row_off;
+    uint c_col_off;
     float alpha;
     float beta;
+    uint _pad0;
     uint _pad1;
-    uint _pad2;
 };
 
 struct FrontalGemmDsParams {
     uint m;
     uint n;
     uint k;
-    uint _pad0;
+    uint lda;
+    uint ldb;
+    uint ldc;
+    uint a_row_off;
+    uint a_col_off;
+    uint b_row_off;
+    uint b_col_off;
+    uint c_row_off;
+    uint c_col_off;
     float2 alpha;
     float2 beta;
 };
@@ -217,19 +274,27 @@ struct FrontalGemmDsParams {
 struct FrontalSyrkF32Params {
     uint m;
     uint k;
-    uint _pad0;
-    uint _pad1;
+    uint lda;
+    uint ldc;
+    uint a_row_off;
+    uint a_col_off;
+    uint c_row_off;
+    uint c_col_off;
     float alpha;
     float beta;
-    uint _pad2;
-    uint _pad3;
+    uint _pad0;
+    uint _pad1;
 };
 
 struct FrontalSyrkDsParams {
     uint m;
     uint k;
-    uint _pad0;
-    uint _pad1;
+    uint lda;
+    uint ldc;
+    uint a_row_off;
+    uint a_col_off;
+    uint c_row_off;
+    uint c_col_off;
     float2 alpha;
     float2 beta;
 };
@@ -237,58 +302,142 @@ struct FrontalSyrkDsParams {
 struct FrontalTrsmParams {
     uint m;
     uint k;
-    uint _pad0;
-    uint _pad1;
+    uint ldl;
+    uint ldb;
+    uint l_row_off;
+    uint l_col_off;
+    uint b_row_off;
+    uint b_col_off;
 };
 
-static_assert(sizeof(FrontalGemmF32Params) == 32, "FrontalGemmF32Params size");
-static_assert(sizeof(FrontalGemmDsParams) == 32, "FrontalGemmDsParams size");
-static_assert(sizeof(FrontalSyrkF32Params) == 32, "FrontalSyrkF32Params size");
-static_assert(sizeof(FrontalSyrkDsParams) == 32, "FrontalSyrkDsParams size");
-static_assert(sizeof(FrontalTrsmParams) == 16, "FrontalTrsmParams size");
+static_assert(sizeof(FrontalGemmF32Params) == 64, "FrontalGemmF32Params size");
+static_assert(sizeof(FrontalGemmDsParams) == 64, "FrontalGemmDsParams size");
+static_assert(sizeof(FrontalSyrkF32Params) == 48, "FrontalSyrkF32Params size");
+static_assert(sizeof(FrontalSyrkDsParams) == 48, "FrontalSyrkDsParams size");
+static_assert(sizeof(FrontalTrsmParams) == 32, "FrontalTrsmParams size");
 
+inline float2 frontal_ds_fma_fast(float2 a, float2 b, float2 c) {
+    float p_hi = a.x * b.x;
+    float p_lo = metal::fma(a.x, b.x, -p_hi);
+    float p_c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p_lo));
+    float s = c.x + p_hi;
+    float bb = s - c.x;
+    float e = (c.x - (s - bb)) + (p_hi - bb);
+    float t = e + (c.y + p_c);
+    float r_hi = s + t;
+    float r_lo = t - (r_hi - s);
+    return float2(r_hi, r_lo);
+}
+
+inline float2 frontal_ds_fnma_fast(float2 a, float2 b, float2 c) {
+    float p_hi = a.x * b.x;
+    float p_lo = metal::fma(a.x, b.x, -p_hi);
+    float p_c = metal::fma(a.x, b.y, metal::fma(a.y, b.x, p_lo));
+    float s = c.x - p_hi;
+    float bb = s - c.x;
+    float e = (c.x - (s - bb)) - (p_hi + bb);
+    float t = e + (c.y - p_c);
+    float r_hi = s + t;
+    float r_lo = t - (r_hi - s);
+    return float2(r_hi, r_lo);
+}
+
+// Hardware `simdgroup_float8x8` FP32 GEMM: `32 × 32` output tile, `BK = 32`, `128` threads
+// (`4` simdgroups, `2 × 2` grid of `16 × 16` simdgroup tiles), padded `+4` SRAM stride.
 kernel void frontal_gemm_f32(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
     device float* c [[buffer(2)]],
     constant FrontalGemmF32Params& p [[buffer(3)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
-    uint2 lid [[thread_position_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float As[16][17];
-    threadgroup float Bs[16][17];
+    threadgroup float As[32][36];
+    threadgroup float Bs[32][36];
 
-    const uint row = tg_id.y * 16u + lid.y;
-    const uint col = tg_id.x * 16u + lid.x;
-    const uint num_tiles = (p.k + 15u) / 16u;
+    const uint tg_row = tg_id.y * 32u;
+    const uint tg_col = tg_id.x * 32u;
 
-    float acc = 0.0f;
+    const uint sg_row = (sg_id >> 1u) * 16u;
+    const uint sg_col = (sg_id & 1u) * 16u;
+
+    const uint lr = tid >> 5u;
+    const uint lc = tid & 31u;
+
+    metal::simdgroup_float8x8 acc00 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc01 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc10 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc11 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint num_tiles = (p.k + 31u) / 32u;
+    const uint b_col = tg_col + lc;
+
     for (uint t = 0u; t < num_tiles; ++t) {
-        const uint a_col = t * 16u + lid.x;
-        const uint b_row = t * 16u + lid.y;
+        const uint k0 = t * 32u;
+        const uint a_col = k0 + lc;
 
-        As[lid.y][lid.x] = (row < p.m && a_col < p.k) ? a[row * p.k + a_col] : 0.0f;
-        Bs[lid.y][lid.x] = (b_row < p.k && col < p.n) ? b[b_row * p.n + col] : 0.0f;
+        for (uint r = lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            As[r][lc] = (g_row < p.m && a_col < p.k)
+                ? a[ulong(p.a_row_off + g_row) * ulong(p.lda) + ulong(p.a_col_off + a_col)]
+                : 0.0f;
+
+            const uint g_k = k0 + r;
+            Bs[r][lc] = (g_k < p.k && b_col < p.n)
+                ? b[ulong(p.b_row_off + g_k) * ulong(p.ldb) + ulong(p.b_col_off + b_col)]
+                : 0.0f;
+        }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (uint q = 0u; q < 16u; ++q) {
-            acc = metal::fma(As[lid.y][q], Bs[q][lid.x], acc);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            metal::simdgroup_float8x8 fa0;
+            metal::simdgroup_float8x8 fa1;
+            metal::simdgroup_float8x8 fb0;
+            metal::simdgroup_float8x8 fb1;
+
+            metal::simdgroup_load(fa0, &As[sg_row][kk], 36u);
+            metal::simdgroup_load(fa1, &As[sg_row + 8u][kk], 36u);
+            metal::simdgroup_load(fb0, &Bs[kk][sg_col], 36u);
+            metal::simdgroup_load(fb1, &Bs[kk][sg_col + 8u], 36u);
+
+            metal::simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+            metal::simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+            metal::simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+            metal::simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 
-    if (row < p.m && col < p.n) {
-        const uint idx = row * p.n + col;
-        if (p.beta == 0.0f) {
-            c[idx] = p.alpha * acc;
-        } else {
-            c[idx] = metal::fma(p.alpha, acc, p.beta * c[idx]);
+    // Reuse `As` (`32 × 36`) as staging tile for coalesced bounds-guarded global stores.
+    metal::simdgroup_store(acc00, &As[sg_row][sg_col], 36u);
+    metal::simdgroup_store(acc01, &As[sg_row][sg_col + 8u], 36u);
+    metal::simdgroup_store(acc10, &As[sg_row + 8u][sg_col], 36u);
+    metal::simdgroup_store(acc11, &As[sg_row + 8u][sg_col + 8u], 36u);
+
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    if (b_col < p.n) {
+        for (uint r = lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            if (g_row < p.m) {
+                const ulong c_idx =
+                    ulong(p.c_row_off + g_row) * ulong(p.ldc) + ulong(p.c_col_off + b_col);
+                const float val = As[r][lc];
+                if (p.beta == 0.0f) {
+                    c[c_idx] = p.alpha * val;
+                } else {
+                    c[c_idx] = metal::fma(p.alpha, val, p.beta * c[c_idx]);
+                }
+            }
         }
     }
 }
 
+// `4 × 4` register-blocked `DoubleSingle` (`float2`) GEMM: `32 × 32` output tile per `8 × 8`
+// threadgroup (`64` threads), `BK = 16`, padded `+1` SRAM stride.
 kernel void frontal_gemm_ds(
     device const float2* a [[buffer(0)]],
     device const float2* b [[buffer(1)]],
@@ -297,87 +446,206 @@ kernel void frontal_gemm_ds(
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint2 lid [[thread_position_in_threadgroup]])
 {
-    threadgroup float2 As[16][17];
-    threadgroup float2 Bs[16][17];
+    threadgroup float2 As[32][17];
+    threadgroup float2 Bs[16][33];
 
-    const uint row = tg_id.y * 16u + lid.y;
-    const uint col = tg_id.x * 16u + lid.x;
+    const uint tid = lid.y * 8u + lid.x;
+    const uint tg_row = tg_id.y * 32u;
+    const uint tg_col = tg_id.x * 32u;
+
+    const uint a_lr = tid >> 4u;
+    const uint a_lc = tid & 15u;
+    const uint b_lr = tid >> 5u;
+    const uint b_lc = tid & 31u;
+    const uint b_col = tg_col + b_lc;
+
+    float2 acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = float2(0.0f, 0.0f);
+        }
+    }
+
     const uint num_tiles = (p.k + 15u) / 16u;
-
-    float2 acc = float2(0.0f, 0.0f);
     for (uint t = 0u; t < num_tiles; ++t) {
-        const uint a_col = t * 16u + lid.x;
-        const uint b_row = t * 16u + lid.y;
+        const uint k0 = t * 16u;
+        const uint a_col = k0 + a_lc;
 
-        As[lid.y][lid.x] = (row < p.m && a_col < p.k) ? a[row * p.k + a_col] : float2(0.0f, 0.0f);
-        Bs[lid.y][lid.x] = (b_row < p.k && col < p.n) ? b[b_row * p.n + col] : float2(0.0f, 0.0f);
+        for (uint r = a_lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            As[r][a_lc] = (g_row < p.m && a_col < p.k)
+                ? a[ulong(p.a_row_off + g_row) * ulong(p.lda) + ulong(p.a_col_off + a_col)]
+                : float2(0.0f, 0.0f);
+        }
+
+        for (uint r = b_lr; r < 16u; r += 2u) {
+            const uint g_k = k0 + r;
+            Bs[r][b_lc] = (g_k < p.k && b_col < p.n)
+                ? b[ulong(p.b_row_off + g_k) * ulong(p.ldb) + ulong(p.b_col_off + b_col)]
+                : float2(0.0f, 0.0f);
+        }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         for (uint q = 0u; q < 16u; ++q) {
-            acc = ds_fma(As[lid.y][q], Bs[q][lid.x], acc);
+            float2 a_reg[4];
+            float2 b_reg[4];
+
+            a_reg[0] = As[lid.y][q];
+            a_reg[1] = As[lid.y + 8u][q];
+            a_reg[2] = As[lid.y + 16u][q];
+            a_reg[3] = As[lid.y + 24u][q];
+
+            b_reg[0] = Bs[q][lid.x];
+            b_reg[1] = Bs[q][lid.x + 8u];
+            b_reg[2] = Bs[q][lid.x + 16u];
+            b_reg[3] = Bs[q][lid.x + 24u];
+
+            for (uint i = 0u; i < 4u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = frontal_ds_fma_fast(a_reg[i], b_reg[j], acc[i][j]);
+                }
+            }
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 
-    if (row < p.m && col < p.n) {
-        const uint idx = row * p.n + col;
-        float2 scaled = ds_mul(p.alpha, acc);
-        if (p.beta.x == 0.0f && p.beta.y == 0.0f) {
-            c[idx] = scaled;
-        } else {
-            c[idx] = ds_add(scaled, ds_mul(p.beta, c[idx]));
+    const bool beta_zero = (p.beta.x == 0.0f && p.beta.y == 0.0f);
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint g_row = tg_row + lid.y + i * 8u;
+        if (g_row >= p.m) {
+            continue;
+        }
+        const ulong row_base = ulong(p.c_row_off + g_row) * ulong(p.ldc) + ulong(p.c_col_off);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint g_col = tg_col + lid.x + j * 8u;
+            if (g_col < p.n) {
+                const ulong c_idx = row_base + ulong(g_col);
+                float2 scaled = ds_mul(p.alpha, acc[i][j]);
+                if (beta_zero) {
+                    c[c_idx] = scaled;
+                } else {
+                    c[c_idx] = ds_add(scaled, ds_mul(p.beta, c[c_idx]));
+                }
+            }
         }
     }
 }
 
+// Hardware `simdgroup_float8x8` lower-triangle FP32 SYRK: `32 × 32` output tile, `BK = 32`,
+// `128` threads (`4` simdgroups), half-FLOP uniform upper-tile exit, padded `+4` SRAM stride.
 kernel void frontal_syrk_lower_f32(
     device const float* a [[buffer(0)]],
     device float* c [[buffer(1)]],
     constant FrontalSyrkF32Params& p [[buffer(2)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
-    uint2 lid [[thread_position_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]])
 {
-    // Entire tile lies strictly above the diagonal -> uniform early exit (half the FLOPs of GEMM).
     if (tg_id.x > tg_id.y) {
         return;
     }
 
-    threadgroup float As[16][17];
-    threadgroup float Bs[16][17];
+    threadgroup float As[32][36];
+    threadgroup float Bs[32][36];
 
-    const uint row = tg_id.y * 16u + lid.y;
-    const uint col = tg_id.x * 16u + lid.x;
-    const uint col_load = tg_id.x * 16u + lid.y;
-    const uint num_tiles = (p.k + 15u) / 16u;
+    const bool diag_tile = (tg_id.x == tg_id.y);
+    const uint tg_row = tg_id.y * 32u;
+    const uint tg_col = tg_id.x * 32u;
 
-    float acc = 0.0f;
+    const uint sg_row = (sg_id >> 1u) * 16u;
+    const uint sg_col = (sg_id & 1u) * 16u;
+    const bool active_sg = !(diag_tile && sg_id == 1u);
+
+    const uint lr = tid >> 5u;
+    const uint lc = tid & 31u;
+
+    metal::simdgroup_float8x8 acc00 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc01 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc10 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    metal::simdgroup_float8x8 acc11 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint num_tiles = (p.k + 31u) / 32u;
     for (uint t = 0u; t < num_tiles; ++t) {
-        const uint p_col = t * 16u + lid.x;
+        const uint k0 = t * 32u;
+        const uint p_col = k0 + lc;
 
-        As[lid.y][lid.x] = (row < p.m && p_col < p.k) ? a[row * p.k + p_col] : 0.0f;
-        Bs[lid.y][lid.x] = (col_load < p.m && p_col < p.k) ? a[col_load * p.k + p_col] : 0.0f;
+        for (uint r = lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            As[r][lc] = (g_row < p.m && p_col < p.k)
+                ? a[ulong(p.a_row_off + g_row) * ulong(p.lda) + ulong(p.a_col_off + p_col)]
+                : 0.0f;
+        }
+
+        if (!diag_tile) {
+            for (uint r = lr; r < 32u; r += 4u) {
+                const uint g_col = tg_col + r;
+                Bs[r][lc] = (g_col < p.m && p_col < p.k)
+                    ? a[ulong(p.a_row_off + g_col) * ulong(p.lda) + ulong(p.a_col_off + p_col)]
+                    : 0.0f;
+            }
+        }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-        for (uint q = 0u; q < 16u; ++q) {
-            acc = metal::fma(As[lid.y][q], Bs[lid.x][q], acc);
+        if (active_sg) {
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                metal::simdgroup_float8x8 fa0;
+                metal::simdgroup_float8x8 fa1;
+                metal::simdgroup_float8x8 fb0;
+                metal::simdgroup_float8x8 fb1;
+
+                metal::simdgroup_load(fa0, &As[sg_row][kk], 36u);
+                metal::simdgroup_load(fa1, &As[sg_row + 8u][kk], 36u);
+
+                if (diag_tile) {
+                    metal::simdgroup_load(fb0, &As[sg_col][kk], 36u, ulong2(0u, 0u), true);
+                    metal::simdgroup_load(fb1, &As[sg_col + 8u][kk], 36u, ulong2(0u, 0u), true);
+                } else {
+                    metal::simdgroup_load(fb0, &Bs[sg_col][kk], 36u, ulong2(0u, 0u), true);
+                    metal::simdgroup_load(fb1, &Bs[sg_col + 8u][kk], 36u, ulong2(0u, 0u), true);
+                }
+
+                metal::simdgroup_multiply_accumulate(acc00, fa0, fb0, acc00);
+                metal::simdgroup_multiply_accumulate(acc01, fa0, fb1, acc01);
+                metal::simdgroup_multiply_accumulate(acc10, fa1, fb0, acc10);
+                metal::simdgroup_multiply_accumulate(acc11, fa1, fb1, acc11);
+            }
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 
-    if (row < p.m && col < p.m && row >= col) {
-        const uint idx = row * p.m + col;
-        if (p.beta == 0.0f) {
-            c[idx] = p.alpha * acc;
-        } else {
-            c[idx] = metal::fma(p.alpha, acc, p.beta * c[idx]);
+    if (active_sg) {
+        metal::simdgroup_store(acc00, &As[sg_row][sg_col], 36u);
+        metal::simdgroup_store(acc01, &As[sg_row][sg_col + 8u], 36u);
+        metal::simdgroup_store(acc10, &As[sg_row + 8u][sg_col], 36u);
+        metal::simdgroup_store(acc11, &As[sg_row + 8u][sg_col + 8u], 36u);
+    }
+
+    metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+    const uint g_col = tg_col + lc;
+    if (g_col < p.m) {
+        for (uint r = lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            if (g_row < p.m && g_row >= g_col) {
+                const ulong c_idx =
+                    ulong(p.c_row_off + g_row) * ulong(p.ldc) + ulong(p.c_col_off + g_col);
+                const float val = As[r][lc];
+                if (p.beta == 0.0f) {
+                    c[c_idx] = p.alpha * val;
+                } else {
+                    c[c_idx] = metal::fma(p.alpha, val, p.beta * c[c_idx]);
+                }
+            }
         }
     }
 }
 
+// `4 × 4` register-blocked `DoubleSingle` (`float2`) lower-triangle SYRK: `32 × 32` output tile
+// per `8 × 8` threadgroup (`64` threads), `BK = 16`, padded `+1` SRAM stride.
 kernel void frontal_syrk_lower_ds(
     device const float2* a [[buffer(0)]],
     device float2* c [[buffer(1)]],
@@ -385,43 +653,100 @@ kernel void frontal_syrk_lower_ds(
     uint2 tg_id [[threadgroup_position_in_grid]],
     uint2 lid [[thread_position_in_threadgroup]])
 {
-    // Entire tile lies strictly above the diagonal -> uniform early exit (half the FLOPs of GEMM).
     if (tg_id.x > tg_id.y) {
         return;
     }
 
-    threadgroup float2 As[16][17];
-    threadgroup float2 Bs[16][17];
+    threadgroup float2 As[32][17];
+    threadgroup float2 Bs[32][17];
 
-    const uint row = tg_id.y * 16u + lid.y;
-    const uint col = tg_id.x * 16u + lid.x;
-    const uint col_load = tg_id.x * 16u + lid.y;
+    const bool diag_tile = (tg_id.x == tg_id.y);
+    const uint tid = lid.y * 8u + lid.x;
+    const uint tg_row = tg_id.y * 32u;
+    const uint tg_col = tg_id.x * 32u;
+
+    const uint a_lr = tid >> 4u;
+    const uint a_lc = tid & 15u;
+
+    float2 acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = float2(0.0f, 0.0f);
+        }
+    }
+
     const uint num_tiles = (p.k + 15u) / 16u;
-
-    float2 acc = float2(0.0f, 0.0f);
     for (uint t = 0u; t < num_tiles; ++t) {
-        const uint p_col = t * 16u + lid.x;
+        const uint k0 = t * 16u;
+        const uint p_col = k0 + a_lc;
 
-        As[lid.y][lid.x] = (row < p.m && p_col < p.k) ? a[row * p.k + p_col] : float2(0.0f, 0.0f);
-        Bs[lid.y][lid.x] =
-            (col_load < p.m && p_col < p.k) ? a[col_load * p.k + p_col] : float2(0.0f, 0.0f);
+        for (uint r = a_lr; r < 32u; r += 4u) {
+            const uint g_row = tg_row + r;
+            As[r][a_lc] = (g_row < p.m && p_col < p.k)
+                ? a[ulong(p.a_row_off + g_row) * ulong(p.lda) + ulong(p.a_col_off + p_col)]
+                : float2(0.0f, 0.0f);
+        }
+
+        if (!diag_tile) {
+            for (uint r = a_lr; r < 32u; r += 4u) {
+                const uint g_col = tg_col + r;
+                Bs[r][a_lc] = (g_col < p.m && p_col < p.k)
+                    ? a[ulong(p.a_row_off + g_col) * ulong(p.lda) + ulong(p.a_col_off + p_col)]
+                    : float2(0.0f, 0.0f);
+            }
+        }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         for (uint q = 0u; q < 16u; ++q) {
-            acc = ds_fma(As[lid.y][q], Bs[lid.x][q], acc);
+            float2 a_reg[4];
+            float2 b_reg[4];
+
+            a_reg[0] = As[lid.y][q];
+            a_reg[1] = As[lid.y + 8u][q];
+            a_reg[2] = As[lid.y + 16u][q];
+            a_reg[3] = As[lid.y + 24u][q];
+
+            if (diag_tile) {
+                b_reg[0] = As[lid.x][q];
+                b_reg[1] = As[lid.x + 8u][q];
+                b_reg[2] = As[lid.x + 16u][q];
+                b_reg[3] = As[lid.x + 24u][q];
+            } else {
+                b_reg[0] = Bs[lid.x][q];
+                b_reg[1] = Bs[lid.x + 8u][q];
+                b_reg[2] = Bs[lid.x + 16u][q];
+                b_reg[3] = Bs[lid.x + 24u][q];
+            }
+
+            for (uint i = 0u; i < 4u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = frontal_ds_fma_fast(a_reg[i], b_reg[j], acc[i][j]);
+                }
+            }
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 
-    if (row < p.m && col < p.m && row >= col) {
-        const uint idx = row * p.m + col;
-        float2 scaled = ds_mul(p.alpha, acc);
-        if (p.beta.x == 0.0f && p.beta.y == 0.0f) {
-            c[idx] = scaled;
-        } else {
-            c[idx] = ds_add(scaled, ds_mul(p.beta, c[idx]));
+    const bool beta_zero = (p.beta.x == 0.0f && p.beta.y == 0.0f);
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint g_row = tg_row + lid.y + i * 8u;
+        if (g_row >= p.m) {
+            continue;
+        }
+        const ulong row_base = ulong(p.c_row_off + g_row) * ulong(p.ldc) + ulong(p.c_col_off);
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint g_col = tg_col + lid.x + j * 8u;
+            if (g_col < p.m && g_row >= g_col) {
+                const ulong c_idx = row_base + ulong(g_col);
+                float2 scaled = ds_mul(p.alpha, acc[i][j]);
+                if (beta_zero) {
+                    c[c_idx] = scaled;
+                } else {
+                    c[c_idx] = ds_add(scaled, ds_mul(p.beta, c[c_idx]));
+                }
+            }
         }
     }
 }
@@ -444,14 +769,19 @@ kernel void frontal_trsm_right_lower_trans_f32(
         const uint tile_cols = metal::min(16u, p.k - j0);
         const uint col_j = j0 + lid.x;
 
-        float acc = (row < p.m && col_j < p.k) ? b[row * p.k + col_j] : 0.0f;
+        float acc = (row < p.m && col_j < p.k)
+            ? b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + col_j)]
+            : 0.0f;
 
         for (uint qb = 0u; qb < tb; ++qb) {
             const uint q0 = qb * 16u;
 
-            Xs[lid.y][lid.x] = (row < p.m && q0 + lid.x < p.k) ? b[row * p.k + (q0 + lid.x)] : 0.0f;
-            Ls[lid.y][lid.x] =
-                (j0 + lid.y < p.k && q0 + lid.x < p.k) ? l[(j0 + lid.y) * p.k + (q0 + lid.x)] : 0.0f;
+            Xs[lid.y][lid.x] = (row < p.m && q0 + lid.x < p.k)
+                ? b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + q0 + lid.x)]
+                : 0.0f;
+            Ls[lid.y][lid.x] = (j0 + lid.y < p.k && q0 + lid.x < p.k)
+                ? l[ulong(p.l_row_off + j0 + lid.y) * ulong(p.ldl) + ulong(p.l_col_off + q0 + lid.x)]
+                : 0.0f;
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -462,8 +792,10 @@ kernel void frontal_trsm_right_lower_trans_f32(
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
 
-        Ls[lid.y][lid.x] =
-            (j0 + lid.y < p.k && j0 + lid.x < p.k) ? l[(j0 + lid.y) * p.k + (j0 + lid.x)] : 0.0f;
+        // Read strictly lower triangle of diagonal block `L_11`.
+        Ls[lid.y][lid.x] = (j0 + lid.y < p.k && lid.x <= lid.y)
+            ? l[ulong(p.l_row_off + j0 + lid.y) * ulong(p.ldl) + ulong(p.l_col_off + j0 + lid.x)]
+            : 0.0f;
         Xs[lid.y][lid.x] = acc;
 
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -483,7 +815,7 @@ kernel void frontal_trsm_right_lower_trans_f32(
         }
 
         if (row < p.m && col_j < p.k) {
-            b[row * p.k + col_j] = Xs[lid.y][lid.x];
+            b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + col_j)] = Xs[lid.y][lid.x];
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_device);
@@ -508,30 +840,32 @@ kernel void frontal_trsm_right_lower_trans_ds(
         const uint tile_cols = metal::min(16u, p.k - j0);
         const uint col_j = j0 + lid.x;
 
-        float2 acc =
-            (row < p.m && col_j < p.k) ? b[row * p.k + col_j] : float2(0.0f, 0.0f);
+        float2 acc = (row < p.m && col_j < p.k)
+            ? b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + col_j)]
+            : float2(0.0f, 0.0f);
 
         for (uint qb = 0u; qb < tb; ++qb) {
             const uint q0 = qb * 16u;
 
             Xs[lid.y][lid.x] = (row < p.m && q0 + lid.x < p.k)
-                ? b[row * p.k + (q0 + lid.x)]
+                ? b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + q0 + lid.x)]
                 : float2(0.0f, 0.0f);
             Ls[lid.y][lid.x] = (j0 + lid.y < p.k && q0 + lid.x < p.k)
-                ? l[(j0 + lid.y) * p.k + (q0 + lid.x)]
+                ? l[ulong(p.l_row_off + j0 + lid.y) * ulong(p.ldl) + ulong(p.l_col_off + q0 + lid.x)]
                 : float2(0.0f, 0.0f);
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             for (uint q = 0u; q < 16u; ++q) {
-                acc = ds_sub(acc, ds_mul(Xs[lid.y][q], Ls[lid.x][q]));
+                acc = frontal_ds_fnma_fast(Xs[lid.y][q], Ls[lid.x][q], acc);
             }
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
 
-        Ls[lid.y][lid.x] = (j0 + lid.y < p.k && j0 + lid.x < p.k)
-            ? l[(j0 + lid.y) * p.k + (j0 + lid.x)]
+        // Read strictly lower triangle of diagonal block `L_11`.
+        Ls[lid.y][lid.x] = (j0 + lid.y < p.k && lid.x <= lid.y)
+            ? l[ulong(p.l_row_off + j0 + lid.y) * ulong(p.ldl) + ulong(p.l_col_off + j0 + lid.x)]
             : float2(0.0f, 0.0f);
         Xs[lid.y][lid.x] = acc;
 
@@ -545,14 +879,14 @@ kernel void frontal_trsm_right_lower_trans_ds(
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
             if (lid.x > jj && lid.x < tile_cols) {
-                Xs[lid.y][lid.x] = ds_sub(Xs[lid.y][lid.x], ds_mul(Xs[lid.y][jj], Ls[lid.x][jj]));
+                Xs[lid.y][lid.x] = frontal_ds_fnma_fast(Xs[lid.y][jj], Ls[lid.x][jj], Xs[lid.y][lid.x]);
             }
 
             metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
 
         if (row < p.m && col_j < p.k) {
-            b[row * p.k + col_j] = Xs[lid.y][lid.x];
+            b[ulong(p.b_row_off + row) * ulong(p.ldb) + ulong(p.b_col_off + col_j)] = Xs[lid.y][lid.x];
         }
 
         metal::threadgroup_barrier(metal::mem_flags::mem_device);
@@ -573,7 +907,9 @@ static FRONTAL_PIPELINES: OnceLock<Result<FrontalPipelines, String>> = OnceLock:
 
 fn frontal_pipelines(ctx: &MetalContext) -> Result<&'static FrontalPipelines, MetalError> {
     let res = FRONTAL_PIPELINES.get_or_init(|| {
-        let src = format!("#include <metal_stdlib>\n{DS_FLOAT2_MSL_HEADER}\n{FRONTAL_MSL_BODY}");
+        let src = format!(
+            "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\n{DS_FLOAT2_MSL_HEADER}\n{FRONTAL_MSL_BODY}"
+        );
         let names = [
             "frontal_gemm_f32",
             "frontal_gemm_ds",
@@ -585,7 +921,7 @@ fn frontal_pipelines(ctx: &MetalContext) -> Result<&'static FrontalPipelines, Me
 
         // Compile with `fast_math = false` so Knuth/Dekker EFTs in `ds_float2` retain exact IEEE rounding.
         let pipes = ctx
-            .compile_library_kernels_with_options("gemmstone_frontal_msl_v1", &src, &names, false)
+            .compile_library_kernels_with_options("gemmstone_frontal_msl_v2", &src, &names, false)
             .map_err(|e| e.to_string())?;
         let [gemm_f32, gemm_ds, syrk_f32, syrk_ds, trsm_f32, trsm_ds]: [Arc<MetalPipeline>; 6] =
             pipes
@@ -614,13 +950,27 @@ struct FrontalGpuState {
     arena: SharedMetalArena,
 }
 
+impl FrontalGpuState {
+    #[inline]
+    fn supports_fp32_simdgroup(&self, pipe: &MetalPipeline) -> bool {
+        pipe.thread_execution_width() == 32 && pipe.max_threads_per_threadgroup() >= FP32_TG_THREADS
+    }
+}
+
+/// Outcome of attempting UMA-resident GPU factorization.
+enum UmaAttempt {
+    Completed(MetalFrontalStats),
+    FallbackToCpu,
+}
+
 /// Reusable Apple Silicon Metal GPU / CPU offload engine for large supernodal frontal BLAS-3
-/// operations (`GEMM`, lower `SYRK`, right lower-transpose `TRSM`) and blocked dense frontal
-/// Cholesky / LU factorizations.
+/// operations (`GEMM`, lower `SYRK`, right lower-transpose `TRSM`) and UMA-resident blocked dense
+/// frontal Cholesky / LU factorizations.
 ///
 /// Automatically offloads fronts with dimension `>= options.min_front_dim` (default `512`) onto
-/// `16 × 16` tiled Metal shaders over Unified Memory, and falls back transparently to CPU `FP64`
-/// below the cutoff or whenever Metal is unavailable / disabled (`CAULDRUN_DISABLE_METAL=1`).
+/// hardware `simdgroup_float8x8` (`Fp32`) or `4 × 4` register-blocked `DoubleSingle` Metal shaders
+/// over Unified Memory, and falls back transparently to CPU `FP64` below the cutoff or whenever
+/// Metal is unavailable / disabled (`CAULDRUN_DISABLE_METAL=1`).
 pub struct MetalFrontalOffload {
     options: MetalFrontalOptions,
     gpu: Option<FrontalGpuState>,
@@ -678,9 +1028,10 @@ impl MetalFrontalOffload {
 
     /// Compute `C <- alpha * A * B + beta * C` (`A` is `m × k`, `B` is `k × n`, `C` is `m × n`).
     ///
-    /// Dispatches to the `16 × 16` shared-memory tiled Metal kernel when
-    /// `max(m, n) >= options.min_front_dim` and Metal is active, falling back transparently to
-    /// CPU `FP64` below the cutoff or when Metal is disabled.
+    /// Dispatches to the `32 × 32` hardware `simdgroup_float8x8` (`Fp32`) or `4 × 4`
+    /// register-blocked `DoubleSingle` Metal kernel when `max(m, n) >= options.min_front_dim` and
+    /// Metal is active, falling back transparently to CPU `FP64` below the cutoff or when Metal is
+    /// disabled.
     ///
     /// # Errors
     ///
@@ -696,6 +1047,7 @@ impl MetalFrontalOffload {
     ) -> Result<MetalFrontalStats, SolveError> {
         let (m, k) = a.shape();
         let (bk, n) = b.shape();
+
         if k != bk {
             return Err(SolveError::DimensionMismatch {
                 expected: (k, n),
@@ -733,22 +1085,20 @@ impl MetalFrontalOffload {
             return Ok(stats);
         }
 
-        let a_rm = pack_view_row_major(a);
-        let b_rm = pack_view_row_major(b);
-        let mut c_rm = pack_view_row_major(c.as_view());
-
         let try_gpu = front_dim >= self.options.min_front_dim && self.gpu.is_some();
         if try_gpu
             && let Ok(gpu_us) =
-                self.dispatch_gemm_gpu(m, n, k, alpha, &a_rm, &b_rm, beta, &mut c_rm)
+                self.dispatch_gemm_views_gpu(m, n, k, alpha, a, b, beta, c.reborrow())
         {
-            unpack_row_major_to_view(&c_rm, m, n, c.reborrow());
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
             stats.total_gpu_us = gpu_us;
             return Ok(stats);
         }
 
+        let a_rm = pack_view_row_major(a);
+        let b_rm = pack_view_row_major(b);
+        let mut c_rm = pack_view_row_major(c.as_view());
         cpu_gemm_rm(m, n, k, alpha, &a_rm, &b_rm, beta, &mut c_rm);
         unpack_row_major_to_view(&c_rm, m, n, c);
         stats.cpu_fallbacks = 1;
@@ -758,7 +1108,7 @@ impl MetalFrontalOffload {
     /// Compute the lower-triangle symmetric rank-`k` update `C <- beta * C + alpha * A * A^T`
     /// (`A` is `m × k`, `C` is `m × m`, reading and writing only `row >= col`).
     ///
-    /// Dispatches to the half-FLOP `16 × 16` lower-triangle Metal kernel when
+    /// Dispatches to the half-FLOP `32 × 32` lower-triangle Metal kernel when
     /// `m >= options.min_front_dim` and Metal is active, falling back transparently to CPU `FP64`
     /// otherwise.
     ///
@@ -807,20 +1157,19 @@ impl MetalFrontalOffload {
             return Ok(stats);
         }
 
-        let a_rm = pack_view_row_major(a);
-        let mut c_rm = pack_lower_row_major(c.as_view());
-
         let try_gpu = m >= self.options.min_front_dim && self.gpu.is_some();
         if try_gpu
-            && let Ok(gpu_us) = self.dispatch_syrk_lower_gpu(m, k, alpha, &a_rm, beta, &mut c_rm)
+            && let Ok(gpu_us) =
+                self.dispatch_syrk_lower_views_gpu(m, k, alpha, a, beta, c.reborrow())
         {
-            unpack_lower_row_major_to_view(&c_rm, m, c.reborrow());
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
             stats.total_gpu_us = gpu_us;
             return Ok(stats);
         }
 
+        let a_rm = pack_view_row_major(a);
+        let mut c_rm = pack_lower_row_major(c.as_view());
         cpu_syrk_lower_rm(m, k, alpha, &a_rm, beta, &mut c_rm);
         unpack_lower_row_major_to_view(&c_rm, m, c);
         stats.cpu_fallbacks = 1;
@@ -863,9 +1212,8 @@ impl MetalFrontalOffload {
             return Ok(stats);
         }
 
-        let l_rm = pack_view_row_major(l);
         for j in 0..k {
-            let d = l_rm[j * k + j];
+            let d = *l.get(j, j).unwrap();
             if !d.is_finite() {
                 return Err(SolveError::Numeric(NumericError::NonFinite));
             }
@@ -874,19 +1222,16 @@ impl MetalFrontalOffload {
             }
         }
 
-        let mut b_rm = pack_view_row_major(b.as_view());
-
         let try_gpu = m >= self.options.min_front_dim && self.gpu.is_some();
-        if try_gpu
-            && let Ok(gpu_us) = self.dispatch_trsm_right_lower_trans_gpu(m, k, &l_rm, &mut b_rm)
-        {
-            unpack_row_major_to_view(&b_rm, m, k, b.reborrow());
+        if try_gpu && let Ok(gpu_us) = self.dispatch_trsm_views_gpu(m, k, l, b.reborrow()) {
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
             stats.total_gpu_us = gpu_us;
             return Ok(stats);
         }
 
+        let l_rm = pack_view_row_major(l);
+        let mut b_rm = pack_view_row_major(b.as_view());
         cpu_trsm_right_lower_trans_rm(m, k, &l_rm, &mut b_rm)?;
         unpack_row_major_to_view(&b_rm, m, k, b);
         stats.cpu_fallbacks = 1;
@@ -897,11 +1242,12 @@ impl MetalFrontalOffload {
     /// symmetric positive-definite frontal matrix (reading and overwriting only the lower
     /// triangle `row >= col`).
     ///
-    /// Factors each `nb × nb` (`nb = options.panel_width`, default `64`) diagonal block in `FP64`
-    /// on CPU, solves the off-diagonal panel `A_21 <- A_21 L_11^{-T}`, and offloads the trailing
-    /// Schur complement `A_22 <- A_22 - A_21 A_21^T` onto Apple Metal GPU whenever the active
-    /// frontal dimension `n - k >= options.min_front_dim` (with seamless CPU `FP64` fallback
-    /// below cutoff or when `CAULDRUN_DISABLE_METAL=1`).
+    /// When `n >= options.min_front_dim` and Metal is active, uploads the lower triangle **once**
+    /// into a UMA-resident [`SharedMetalBuffer`], factors each `nb × nb` (`nb = options.panel_width`)
+    /// diagonal block in `FP64` on CPU, dispatches `TRSM` + lower-triangle `SYRK` directly
+    /// in-place on sub-windows of the resident buffer while `n - k >= options.min_front_dim`, and
+    /// downloads the completed factor **once** (completing any small tail below `min_front_dim`
+    /// transparently in `FP64` on CPU).
     ///
     /// # Errors
     ///
@@ -926,111 +1272,21 @@ impl MetalFrontalOffload {
             return Ok(stats);
         }
 
-        let mut work = pack_lower_row_major(front.as_view());
         let panel_w = self.options.panel_width;
         let min_front = self.options.min_front_dim;
 
-        let mut l11 = vec![0.0_f64; panel_w * panel_w];
-        let mut a21 = Vec::<f64>::new();
-        let mut a22 = Vec::<f64>::new();
-
-        let mut k = 0usize;
-        while k < n {
-            let rem = n - k;
-            let nb = panel_w.min(rem);
-            let trail = rem - nb;
-
-            // 1. Factor diagonal `nb × nb` block `A_11` in `FP64` on CPU.
-            cpu_potrf_lower_diag_block(&mut work, n, k, nb)?;
-
-            if trail > 0 {
-                let use_gpu = rem >= min_front && self.gpu.is_some();
-
-                // Pack `L_11` (`nb × nb`) and `A_21` (`trail × nb`).
-                for r in 0..nb {
-                    for c in 0..=r {
-                        l11[r * nb + c] = work[(k + r) * n + (k + c)];
-                    }
-                    for c in (r + 1)..nb {
-                        l11[r * nb + c] = 0.0;
-                    }
-                }
-
-                a21.resize(trail * nb, 0.0);
-                for r in 0..trail {
-                    let src_row = (k + nb + r) * n + k;
-                    a21[r * nb..(r + 1) * nb].copy_from_slice(&work[src_row..src_row + nb]);
-                }
-
-                // 2. Solve off-diagonal panel `A_21 <- A_21 L_11^{-T}`.
-                if use_gpu
-                    && let Ok(trsm_us) = self.dispatch_trsm_right_lower_trans_gpu(
-                        trail,
-                        nb,
-                        &l11[..nb * nb],
-                        &mut a21[..trail * nb],
-                    )
-                {
-                    stats.gpu_dispatches += 1;
-                    stats.used_gpu = true;
-                    stats.total_gpu_us = stats.total_gpu_us.saturating_add(trsm_us);
-                } else {
-                    cpu_trsm_right_lower_trans_rm(
-                        trail,
-                        nb,
-                        &l11[..nb * nb],
-                        &mut a21[..trail * nb],
-                    )?;
-                }
-
-                // Store solved panel `L_21` back into `work`.
-                for r in 0..trail {
-                    let dst_row = (k + nb + r) * n + k;
-                    work[dst_row..dst_row + nb].copy_from_slice(&a21[r * nb..(r + 1) * nb]);
-                }
-
-                // 3. Trailing Schur complement `A_22 <- A_22 - L_21 L_21^T` (lower triangle only).
-                if use_gpu {
-                    a22.resize(trail * trail, 0.0);
-                    for r in 0..trail {
-                        let src_row = (k + nb + r) * n + (k + nb);
-                        a22[r * trail..r * trail + r + 1]
-                            .copy_from_slice(&work[src_row..src_row + r + 1]);
-                    }
-
-                    match self.dispatch_syrk_lower_gpu(
-                        trail,
-                        nb,
-                        -1.0,
-                        &a21[..trail * nb],
-                        1.0,
-                        &mut a22[..trail * trail],
-                    ) {
-                        Ok(syrk_us) => {
-                            for r in 0..trail {
-                                let dst_row = (k + nb + r) * n + (k + nb);
-                                work[dst_row..dst_row + r + 1]
-                                    .copy_from_slice(&a22[r * trail..r * trail + r + 1]);
-                            }
-                            stats.gpu_dispatches += 1;
-                            stats.used_gpu = true;
-                            stats.total_gpu_us = stats.total_gpu_us.saturating_add(syrk_us);
-                        }
-                        Err(_) => {
-                            cpu_syrk_lower_submatrix(&mut work, n, k + nb, trail, nb, &a21);
-                            stats.cpu_fallbacks += 1;
-                        }
-                    }
-                } else {
-                    cpu_syrk_lower_submatrix(&mut work, n, k + nb, trail, nb, &a21);
-                    stats.cpu_fallbacks += 1;
-                }
+        if n >= min_front && n > panel_w && self.gpu.is_some() {
+            match self.potrf_lower_uma(n, front.reborrow())? {
+                UmaAttempt::Completed(uma_stats) => return Ok(uma_stats),
+                UmaAttempt::FallbackToCpu => {}
             }
-
-            k += nb;
         }
 
-        unpack_lower_row_major_to_view(&work, n, front.reborrow());
+        let mut work = pack_lower_row_major(front.as_view());
+        let cpu_fallbacks = cpu_potrf_blocked_in_place(&mut work, n, panel_w, 0)?;
+        stats.cpu_fallbacks = cpu_fallbacks;
+        unpack_lower_row_major_to_view(&work, n, front);
+
         Ok(stats)
     }
 
@@ -1042,9 +1298,12 @@ impl MetalFrontalOffload {
     /// (`piv[k]` is the row swapped with row `k` at step `k`, so applying swaps `k = 0..n` in
     /// order to `A` yields `P A = L U`).
     ///
-    /// Offloads the trailing Schur complement `A_22 <- A_22 - L_21 U_12` onto Apple Metal GPU
-    /// whenever the active frontal dimension `n - k >= options.min_front_dim`, falling back
-    /// seamlessly to CPU `FP64` below cutoff or when `CAULDRUN_DISABLE_METAL=1`.
+    /// When `n >= options.min_front_dim` and Metal is active, uploads the frontal matrix **once**
+    /// into a UMA-resident [`SharedMetalBuffer`], factors each `rem × nb` panel and `L_11 U_12 = A_12`
+    /// in `FP64` on CPU, applies row swaps directly in UMA memory, dispatches the trailing
+    /// `A_22 <- A_22 - L_21 U_12` Schur complement in-place on sub-windows of the resident buffer
+    /// while `n - k >= options.min_front_dim`, and reads back **once** (completing any small tail
+    /// below `min_front_dim` seamlessly in `FP64` on CPU).
     ///
     /// # Errors
     ///
@@ -1078,149 +1337,21 @@ impl MetalFrontalOffload {
             return Ok(stats);
         }
 
-        let mut work = pack_view_row_major(front.as_view());
         let panel_w = self.options.panel_width;
         let min_front = self.options.min_front_dim;
 
-        let mut l21 = Vec::<f64>::new();
-        let mut u12 = Vec::<f64>::new();
-        let mut a22 = Vec::<f64>::new();
-
-        let mut k = 0usize;
-        while k < n {
-            let rem = n - k;
-            let nb = panel_w.min(rem);
-            let trail = rem - nb;
-
-            // 1. Panel LU factorization of columns `k..k+nb` with full-row pivoting in `FP64` on CPU.
-            for j in 0..nb {
-                let col = k + j;
-                let mut piv_row = col;
-                let v0 = work[col * n + col];
-                if !v0.is_finite() {
-                    return Err(SolveError::Numeric(NumericError::NonFinite));
-                }
-                let mut max_abs = v0.abs();
-
-                for r in (col + 1)..n {
-                    let vc = work[r * n + col];
-                    if !vc.is_finite() {
-                        return Err(SolveError::Numeric(NumericError::NonFinite));
-                    }
-                    let cand = vc.abs();
-                    if cand > max_abs {
-                        max_abs = cand;
-                        piv_row = r;
-                    }
-                }
-
-                if max_abs == 0.0 {
-                    return Err(SolveError::Numeric(NumericError::Singular { pivot: col }));
-                }
-
-                piv[col] = piv_row;
-
-                if piv_row != col {
-                    let r0 = col * n;
-                    let r1 = piv_row * n;
-                    for c in 0..n {
-                        work.swap(r0 + c, r1 + c);
-                    }
-                }
-
-                let inv_diag = 1.0_f64 / work[col * n + col];
-                if !inv_diag.is_finite() {
-                    return Err(SolveError::Numeric(NumericError::Singular { pivot: col }));
-                }
-
-                for r in (col + 1)..n {
-                    let l_rc = work[r * n + col] * inv_diag;
-                    if !l_rc.is_finite() {
-                        return Err(SolveError::Numeric(NumericError::NonFinite));
-                    }
-                    work[r * n + col] = l_rc;
-
-                    let piv_base = col * n;
-                    let row_base = r * n;
-                    for c in (col + 1)..(k + nb) {
-                        work[row_base + c] =
-                            (-l_rc).mul_add(work[piv_base + c], work[row_base + c]);
-                    }
-                }
+        if n >= min_front && n > panel_w && self.gpu.is_some() {
+            match self.lu_uma(n, front.reborrow(), piv)? {
+                UmaAttempt::Completed(uma_stats) => return Ok(uma_stats),
+                UmaAttempt::FallbackToCpu => {}
             }
-
-            if trail > 0 {
-                // 2. Solve `L_11 U_12 = A_12` (`nb × trail`) in `FP64` on CPU.
-                for i in 1..nb {
-                    let row_i = (k + i) * n;
-                    for p in 0..i {
-                        let l_ip = work[row_i + (k + p)];
-                        if l_ip != 0.0 {
-                            let row_p = (k + p) * n;
-                            for c in (k + nb)..n {
-                                work[row_i + c] = (-l_ip).mul_add(work[row_p + c], work[row_i + c]);
-                            }
-                        }
-                    }
-                }
-
-                // 3. Trailing Schur complement `A_22 <- A_22 - L_21 U_12` (`trail × trail`).
-                let use_gpu = rem >= min_front && self.gpu.is_some();
-
-                l21.resize(trail * nb, 0.0);
-                for r in 0..trail {
-                    let src = (k + nb + r) * n + k;
-                    l21[r * nb..(r + 1) * nb].copy_from_slice(&work[src..src + nb]);
-                }
-
-                u12.resize(nb * trail, 0.0);
-                for r in 0..nb {
-                    let src = (k + r) * n + (k + nb);
-                    u12[r * trail..(r + 1) * trail].copy_from_slice(&work[src..src + trail]);
-                }
-
-                if use_gpu {
-                    a22.resize(trail * trail, 0.0);
-                    for r in 0..trail {
-                        let src = (k + nb + r) * n + (k + nb);
-                        a22[r * trail..(r + 1) * trail].copy_from_slice(&work[src..src + trail]);
-                    }
-
-                    match self.dispatch_gemm_gpu(
-                        trail,
-                        trail,
-                        nb,
-                        -1.0,
-                        &l21[..trail * nb],
-                        &u12[..nb * trail],
-                        1.0,
-                        &mut a22[..trail * trail],
-                    ) {
-                        Ok(gemm_us) => {
-                            for r in 0..trail {
-                                let dst = (k + nb + r) * n + (k + nb);
-                                work[dst..dst + trail]
-                                    .copy_from_slice(&a22[r * trail..(r + 1) * trail]);
-                            }
-                            stats.gpu_dispatches += 1;
-                            stats.used_gpu = true;
-                            stats.total_gpu_us = stats.total_gpu_us.saturating_add(gemm_us);
-                        }
-                        Err(_) => {
-                            cpu_gemm_submatrix(&mut work, n, k + nb, trail, nb, &l21, &u12);
-                            stats.cpu_fallbacks += 1;
-                        }
-                    }
-                } else {
-                    cpu_gemm_submatrix(&mut work, n, k + nb, trail, nb, &l21, &u12);
-                    stats.cpu_fallbacks += 1;
-                }
-            }
-
-            k += nb;
         }
 
-        unpack_row_major_to_view(&work, n, n, front.reborrow());
+        let mut work = pack_view_row_major(front.as_view());
+        let cpu_fallbacks = cpu_lu_blocked_from(&mut work, n, panel_w, 0, piv)?;
+        stats.cpu_fallbacks = cpu_fallbacks;
+        unpack_row_major_to_view(&work, n, n, front);
+
         Ok(stats)
     }
 
@@ -1319,17 +1450,542 @@ impl MetalFrontalOffload {
         self.potrf_lower_in_place(view)
     }
 
+    fn potrf_lower_uma(
+        &self,
+        n: usize,
+        mut front: MatrixViewMut<'_, f64>,
+    ) -> Result<UmaAttempt, SolveError> {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+        let Ok(n_u32) = u32::try_from(n) else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+        let Some(nn) = n.checked_mul(n) else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+
+        let panel_w = self.options.panel_width;
+        let min_front = self.options.min_front_dim;
+
+        let mut stats = MetalFrontalStats {
+            front_dim: n,
+            ..Default::default()
+        };
+
+        match self.options.precision {
+            MetalFrontalPrecision::Fp32 => {
+                if !gpu.supports_fp32_simdgroup(&gpu.pipes.syrk_f32) {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                }
+
+                let Ok(mut front_buf) = gpu.arena.lease::<f32>(nn) else {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                };
+
+                // Upload lower triangle ONCE into the UMA-resident buffer.
+                match upload_lower_f64_to_f32(front.as_view(), n, front_buf.as_mut_slice::<f32>(nn))
+                {
+                    Ok(()) => {}
+                    Err(UploadError::NonFinite) => {
+                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                    }
+                    Err(UploadError::Overflow) => return Ok(UmaAttempt::FallbackToCpu),
+                }
+
+                let mut l11 = vec![0.0_f64; panel_w * panel_w];
+                let mut k = 0usize;
+
+                while k < n && (n - k) >= min_front {
+                    let rem = n - k;
+                    let nb = panel_w.min(rem);
+                    let trail = rem - nb;
+
+                    // 1. Read ONLY the `nb × nb` lower diagonal block `A_11` from UMA into FP64.
+                    {
+                        let src = front_buf.as_slice::<f32>(nn);
+                        for r in 0..nb {
+                            let src_row = (k + r) * n + k;
+                            for c in 0..=r {
+                                l11[r * nb + c] = f64::from(src[src_row + c]);
+                            }
+                        }
+                    }
+
+                    cpu_potrf_lower_diag_block(&mut l11, nb, 0, nb, k)?;
+
+                    // 2. Write ONLY factored `L_11` (`nb × nb`) back into UMA.
+                    {
+                        let dst = front_buf.as_mut_slice::<f32>(nn);
+                        for r in 0..nb {
+                            let dst_row = (k + r) * n + k;
+                            for c in 0..=r {
+                                let v = l11[r * nb + c] as f32;
+                                if !v.is_finite() {
+                                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                                }
+                                dst[dst_row + c] = v;
+                            }
+                        }
+                    }
+
+                    // 3. Fuse `TRSM(A_21)` + `SYRK(A_22)` in-place on `front_buf` in ONE command buffer.
+                    if trail > 0 {
+                        let Ok(gpu_us) = dispatch_potrf_panel_f32_resident(
+                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        ) else {
+                            return Ok(UmaAttempt::FallbackToCpu);
+                        };
+                        stats.gpu_dispatches += 2;
+                        stats.used_gpu = true;
+                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gpu_us);
+                    }
+
+                    k += nb;
+                }
+
+                // 4. Download ONCE from UMA; finish any remaining `< min_front` tail on CPU in FP64.
+                let src = front_buf.as_slice::<f32>(nn);
+
+                if k < n {
+                    let rem = n - k;
+                    let mut tail = vec![0.0_f64; rem * rem];
+                    for r in 0..rem {
+                        let src_row = (k + r) * n + k;
+                        let dst_row = r * rem;
+                        for c in 0..=r {
+                            let v = f64::from(src[src_row + c]);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            tail[dst_row + c] = v;
+                        }
+                    }
+
+                    let cpu_fb = cpu_potrf_blocked_in_place(&mut tail, rem, panel_w, k)?;
+                    stats.cpu_fallbacks += cpu_fb;
+
+                    download_lower_f32_cols_to_view(src, n, k, front.reborrow())?;
+                    unpack_lower_submatrix_to_view(&tail, rem, k, front);
+                } else {
+                    download_lower_f32_cols_to_view(src, n, n, front)?;
+                }
+
+                Ok(UmaAttempt::Completed(stats))
+            }
+            MetalFrontalPrecision::DoubleSingle => {
+                let Ok(mut front_buf) = gpu.arena.lease::<[f32; 2]>(nn) else {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                };
+
+                // Upload lower triangle ONCE into the UMA-resident buffer.
+                match upload_lower_f64_to_ds(
+                    front.as_view(),
+                    n,
+                    front_buf.as_mut_slice::<[f32; 2]>(nn),
+                ) {
+                    Ok(()) => {}
+                    Err(UploadError::NonFinite) => {
+                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                    }
+                    Err(UploadError::Overflow) => return Ok(UmaAttempt::FallbackToCpu),
+                }
+
+                let mut l11 = vec![0.0_f64; panel_w * panel_w];
+                let mut k = 0usize;
+
+                while k < n && (n - k) >= min_front {
+                    let rem = n - k;
+                    let nb = panel_w.min(rem);
+                    let trail = rem - nb;
+
+                    // 1. Read ONLY the `nb × nb` lower diagonal block `A_11` from UMA into FP64.
+                    {
+                        let src = front_buf.as_slice::<[f32; 2]>(nn);
+                        for r in 0..nb {
+                            let src_row = (k + r) * n + k;
+                            for c in 0..=r {
+                                l11[r * nb + c] = ds_to_f64(src[src_row + c]);
+                            }
+                        }
+                    }
+
+                    cpu_potrf_lower_diag_block(&mut l11, nb, 0, nb, k)?;
+
+                    // 2. Write ONLY factored `L_11` (`nb × nb`) back into UMA.
+                    {
+                        let dst = front_buf.as_mut_slice::<[f32; 2]>(nn);
+                        for r in 0..nb {
+                            let dst_row = (k + r) * n + k;
+                            for c in 0..=r {
+                                let ds = f64_to_ds(l11[r * nb + c]);
+                                if !ds[0].is_finite() {
+                                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                                }
+                                dst[dst_row + c] = ds;
+                            }
+                        }
+                    }
+
+                    // 3. Fuse `TRSM(A_21)` + `SYRK(A_22)` in-place on `front_buf` in ONE command buffer.
+                    if trail > 0 {
+                        let Ok(gpu_us) = dispatch_potrf_panel_ds_resident(
+                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        ) else {
+                            return Ok(UmaAttempt::FallbackToCpu);
+                        };
+                        stats.gpu_dispatches += 2;
+                        stats.used_gpu = true;
+                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gpu_us);
+                    }
+
+                    k += nb;
+                }
+
+                // 4. Download ONCE from UMA; finish any remaining `< min_front` tail on CPU in FP64.
+                let src = front_buf.as_slice::<[f32; 2]>(nn);
+
+                if k < n {
+                    let rem = n - k;
+                    let mut tail = vec![0.0_f64; rem * rem];
+                    for r in 0..rem {
+                        let src_row = (k + r) * n + k;
+                        let dst_row = r * rem;
+                        for c in 0..=r {
+                            let v = ds_to_f64(src[src_row + c]);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            tail[dst_row + c] = v;
+                        }
+                    }
+
+                    let cpu_fb = cpu_potrf_blocked_in_place(&mut tail, rem, panel_w, k)?;
+                    stats.cpu_fallbacks += cpu_fb;
+
+                    download_lower_ds_cols_to_view(src, n, k, front.reborrow())?;
+                    unpack_lower_submatrix_to_view(&tail, rem, k, front);
+                } else {
+                    download_lower_ds_cols_to_view(src, n, n, front)?;
+                }
+
+                Ok(UmaAttempt::Completed(stats))
+            }
+        }
+    }
+
+    fn lu_uma(
+        &self,
+        n: usize,
+        mut front: MatrixViewMut<'_, f64>,
+        piv: &mut [usize],
+    ) -> Result<UmaAttempt, SolveError> {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+        let Ok(n_u32) = u32::try_from(n) else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+        let Some(nn) = n.checked_mul(n) else {
+            return Ok(UmaAttempt::FallbackToCpu);
+        };
+
+        let panel_w = self.options.panel_width;
+        let min_front = self.options.min_front_dim;
+
+        let mut stats = MetalFrontalStats {
+            front_dim: n,
+            ..Default::default()
+        };
+
+        match self.options.precision {
+            MetalFrontalPrecision::Fp32 => {
+                if !gpu.supports_fp32_simdgroup(&gpu.pipes.gemm_f32) {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                }
+
+                let Ok(mut front_buf) = gpu.arena.lease::<f32>(nn) else {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                };
+
+                // Upload full matrix ONCE into UMA-resident buffer.
+                match upload_full_f64_to_f32(front.as_view(), n, front_buf.as_mut_slice::<f32>(nn))
+                {
+                    Ok(()) => {}
+                    Err(UploadError::NonFinite) => {
+                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                    }
+                    Err(UploadError::Overflow) => return Ok(UmaAttempt::FallbackToCpu),
+                }
+
+                let mut panel = vec![0.0_f64; n * panel_w];
+                let mut u12 = vec![0.0_f64; panel_w * n];
+                let mut k = 0usize;
+
+                while k < n && (n - k) >= min_front {
+                    let rem = n - k;
+                    let nb = panel_w.min(rem);
+                    let trail = rem - nb;
+
+                    // 1. Read ONLY the `rem × nb` panel from UMA into FP64.
+                    {
+                        let src = front_buf.as_slice::<f32>(nn);
+                        for r in 0..rem {
+                            let src_row = (k + r) * n + k;
+                            let dst_row = r * nb;
+                            for c in 0..nb {
+                                panel[dst_row + c] = f64::from(src[src_row + c]);
+                            }
+                        }
+                    }
+
+                    // 2. Partial-pivoted panel LU in FP64 on CPU.
+                    cpu_lu_panel_in_place(&mut panel[..rem * nb], rem, nb, k, piv)?;
+
+                    // 3. Write factored `rem × nb` panel back to UMA and apply row swaps directly
+                    //    in UMA memory (cols `0..k` and `k+nb..n`) with zero f64 conversion.
+                    {
+                        let buf = front_buf.as_mut_slice::<f32>(nn);
+                        for r in 0..rem {
+                            let dst_row = (k + r) * n + k;
+                            let src_row = r * nb;
+                            for c in 0..nb {
+                                let v = panel[src_row + c] as f32;
+                                if !v.is_finite() {
+                                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                                }
+                                buf[dst_row + c] = v;
+                            }
+                        }
+
+                        apply_row_swaps_outside_panel(buf, n, k, nb, piv);
+                    }
+
+                    if trail > 0 {
+                        // 4. Read ONLY `A_12` (`nb × trail`), solve `L_11 U_12 = A_12` in FP64,
+                        //    and write `U_12` back to UMA.
+                        {
+                            let src = front_buf.as_slice::<f32>(nn);
+                            for r in 0..nb {
+                                let src_row = (k + r) * n + (k + nb);
+                                let dst_row = r * trail;
+                                for c in 0..trail {
+                                    u12[dst_row + c] = f64::from(src[src_row + c]);
+                                }
+                            }
+                        }
+
+                        cpu_lu_solve_u12(&panel[..rem * nb], nb, trail, &mut u12[..nb * trail]);
+
+                        {
+                            let dst = front_buf.as_mut_slice::<f32>(nn);
+                            for r in 0..nb {
+                                let dst_row = (k + r) * n + (k + nb);
+                                let src_row = r * trail;
+                                for c in 0..trail {
+                                    let v = u12[src_row + c] as f32;
+                                    if !v.is_finite() {
+                                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                                    }
+                                    dst[dst_row + c] = v;
+                                }
+                            }
+                        }
+
+                        // 5. Trailing Schur complement `A_22 <- A_22 - L_21 U_12` directly in-place in UMA.
+                        let Ok(gemm_us) = dispatch_lu_schur_f32_resident(
+                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        ) else {
+                            return Ok(UmaAttempt::FallbackToCpu);
+                        };
+                        stats.gpu_dispatches += 1;
+                        stats.used_gpu = true;
+                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gemm_us);
+                    }
+
+                    k += nb;
+                }
+
+                // 6. Download ONCE from UMA; finish any `< min_front` tail on CPU in FP64.
+                let src = front_buf.as_slice::<f32>(nn);
+                if k < n {
+                    if let Some(slice) = front.as_row_major_slice_mut() {
+                        for (dst, &s) in slice.iter_mut().zip(src.iter()) {
+                            let v = f64::from(s);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            *dst = v;
+                        }
+                        stats.cpu_fallbacks += cpu_lu_blocked_from(slice, n, panel_w, k, piv)?;
+                    } else {
+                        let mut work = vec![0.0_f64; nn];
+                        for (dst, &s) in work.iter_mut().zip(src.iter()) {
+                            let v = f64::from(s);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            *dst = v;
+                        }
+                        stats.cpu_fallbacks += cpu_lu_blocked_from(&mut work, n, panel_w, k, piv)?;
+                        unpack_row_major_to_view(&work, n, n, front);
+                    }
+                } else {
+                    download_full_f32_to_view(src, n, front)?;
+                }
+
+                Ok(UmaAttempt::Completed(stats))
+            }
+            MetalFrontalPrecision::DoubleSingle => {
+                let Ok(mut front_buf) = gpu.arena.lease::<[f32; 2]>(nn) else {
+                    return Ok(UmaAttempt::FallbackToCpu);
+                };
+
+                // Upload full matrix ONCE into UMA-resident buffer.
+                match upload_full_f64_to_ds(
+                    front.as_view(),
+                    n,
+                    front_buf.as_mut_slice::<[f32; 2]>(nn),
+                ) {
+                    Ok(()) => {}
+                    Err(UploadError::NonFinite) => {
+                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                    }
+                    Err(UploadError::Overflow) => return Ok(UmaAttempt::FallbackToCpu),
+                }
+
+                let mut panel = vec![0.0_f64; n * panel_w];
+                let mut u12 = vec![0.0_f64; panel_w * n];
+                let mut k = 0usize;
+
+                while k < n && (n - k) >= min_front {
+                    let rem = n - k;
+                    let nb = panel_w.min(rem);
+                    let trail = rem - nb;
+
+                    // 1. Read ONLY the `rem × nb` panel from UMA into FP64.
+                    {
+                        let src = front_buf.as_slice::<[f32; 2]>(nn);
+                        for r in 0..rem {
+                            let src_row = (k + r) * n + k;
+                            let dst_row = r * nb;
+                            for c in 0..nb {
+                                panel[dst_row + c] = ds_to_f64(src[src_row + c]);
+                            }
+                        }
+                    }
+
+                    // 2. Partial-pivoted panel LU in FP64 on CPU.
+                    cpu_lu_panel_in_place(&mut panel[..rem * nb], rem, nb, k, piv)?;
+
+                    // 3. Write factored `rem × nb` panel back to UMA and apply row swaps directly
+                    //    in UMA memory (cols `0..k` and `k+nb..n`) with zero f64 conversion.
+                    {
+                        let buf = front_buf.as_mut_slice::<[f32; 2]>(nn);
+                        for r in 0..rem {
+                            let dst_row = (k + r) * n + k;
+                            let src_row = r * nb;
+                            for c in 0..nb {
+                                let ds = f64_to_ds(panel[src_row + c]);
+                                if !ds[0].is_finite() {
+                                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                                }
+                                buf[dst_row + c] = ds;
+                            }
+                        }
+
+                        apply_row_swaps_outside_panel(buf, n, k, nb, piv);
+                    }
+
+                    if trail > 0 {
+                        // 4. Read ONLY `A_12` (`nb × trail`), solve `L_11 U_12 = A_12` in FP64,
+                        //    and write `U_12` back to UMA.
+                        {
+                            let src = front_buf.as_slice::<[f32; 2]>(nn);
+                            for r in 0..nb {
+                                let src_row = (k + r) * n + (k + nb);
+                                let dst_row = r * trail;
+                                for c in 0..trail {
+                                    u12[dst_row + c] = ds_to_f64(src[src_row + c]);
+                                }
+                            }
+                        }
+
+                        cpu_lu_solve_u12(&panel[..rem * nb], nb, trail, &mut u12[..nb * trail]);
+
+                        {
+                            let dst = front_buf.as_mut_slice::<[f32; 2]>(nn);
+                            for r in 0..nb {
+                                let dst_row = (k + r) * n + (k + nb);
+                                let src_row = r * trail;
+                                for c in 0..trail {
+                                    let ds = f64_to_ds(u12[src_row + c]);
+                                    if !ds[0].is_finite() {
+                                        return Err(SolveError::Numeric(NumericError::NonFinite));
+                                    }
+                                    dst[dst_row + c] = ds;
+                                }
+                            }
+                        }
+
+                        // 5. Trailing Schur complement `A_22 <- A_22 - L_21 U_12` directly in-place in UMA.
+                        let Ok(gemm_us) = dispatch_lu_schur_ds_resident(
+                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        ) else {
+                            return Ok(UmaAttempt::FallbackToCpu);
+                        };
+                        stats.gpu_dispatches += 1;
+                        stats.used_gpu = true;
+                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gemm_us);
+                    }
+
+                    k += nb;
+                }
+
+                // 6. Download ONCE from UMA; finish any `< min_front` tail on CPU in FP64.
+                let src = front_buf.as_slice::<[f32; 2]>(nn);
+                if k < n {
+                    if let Some(slice) = front.as_row_major_slice_mut() {
+                        for (dst, &s) in slice.iter_mut().zip(src.iter()) {
+                            let v = ds_to_f64(s);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            *dst = v;
+                        }
+                        stats.cpu_fallbacks += cpu_lu_blocked_from(slice, n, panel_w, k, piv)?;
+                    } else {
+                        let mut work = vec![0.0_f64; nn];
+                        for (dst, &s) in work.iter_mut().zip(src.iter()) {
+                            let v = ds_to_f64(s);
+                            if !v.is_finite() {
+                                return Err(SolveError::Numeric(NumericError::NonFinite));
+                            }
+                            *dst = v;
+                        }
+                        stats.cpu_fallbacks += cpu_lu_blocked_from(&mut work, n, panel_w, k, piv)?;
+                        unpack_row_major_to_view(&work, n, n, front);
+                    }
+                } else {
+                    download_full_ds_to_view(src, n, front)?;
+                }
+
+                Ok(UmaAttempt::Completed(stats))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_gemm_gpu(
+    fn dispatch_gemm_views_gpu(
         &self,
         m: usize,
         n: usize,
         k: usize,
         alpha: f64,
-        a_rm: &[f64],
-        b_rm: &[f64],
+        a: MatrixView<'_, f64>,
+        b: MatrixView<'_, f64>,
         beta: f64,
-        c_rm: &mut [f64],
+        mut c: MatrixViewMut<'_, f64>,
     ) -> Result<u64, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
@@ -1342,11 +1998,17 @@ impl MetalFrontalOffload {
             message: "frontal_gemm k exceeds u32".into(),
         })?;
 
-        let grid = MtlSize::new_2d(n.div_ceil(TILE_DIM), m.div_ceil(TILE_DIM));
-        let tg = MtlSize::new_2d(TILE_DIM, TILE_DIM);
+        let grid = MtlSize::new_2d(
+            n.div_ceil(GEMM_SYRK_TILE_DIM),
+            m.div_ceil(GEMM_SYRK_TILE_DIM),
+        );
 
         match self.options.precision {
             MetalFrontalPrecision::Fp32 => {
+                if !gpu.supports_fp32_simdgroup(&gpu.pipes.gemm_f32) {
+                    return Err(MetalError::Unavailable);
+                }
+
                 let alpha_f32 = alpha as f32;
                 let beta_f32 = beta as f32;
                 if !alpha_f32.is_finite() || !beta_f32.is_finite() {
@@ -1359,21 +2021,29 @@ impl MetalFrontalOffload {
                 let mut b_buf = gpu.arena.lease::<f32>(k * n)?;
                 let mut c_buf = gpu.arena.lease::<f32>(m * n)?;
 
-                pack_f64_to_f32(a_rm, a_buf.as_mut_slice::<f32>(m * k))?;
-                pack_f64_to_f32(b_rm, b_buf.as_mut_slice::<f32>(k * n))?;
+                pack_view_to_f32(a, a_buf.as_mut_slice::<f32>(m * k))?;
+                pack_view_to_f32(b, b_buf.as_mut_slice::<f32>(k * n))?;
                 if beta != 0.0 {
-                    pack_f64_to_f32(c_rm, c_buf.as_mut_slice::<f32>(m * n))?;
+                    pack_view_to_f32(c.as_view(), c_buf.as_mut_slice::<f32>(m * n))?;
                 }
 
                 let params = FrontalGemmF32Params {
                     m: m_u32,
                     n: n_u32,
                     k: k_u32,
-                    _pad0: 0,
+                    lda: k_u32,
+                    ldb: n_u32,
+                    ldc: n_u32,
+                    a_row_off: 0,
+                    a_col_off: 0,
+                    b_row_off: 0,
+                    b_col_off: 0,
+                    c_row_off: 0,
+                    c_col_off: 0,
                     alpha: alpha_f32,
                     beta: beta_f32,
+                    _pad0: 0,
                     _pad1: 0,
-                    _pad2: 0,
                 };
                 let buffers = [
                     MetalBufferBinding::new(0, &a_buf),
@@ -1388,19 +2058,16 @@ impl MetalFrontalOffload {
                     threadgroup_mem: &[],
                     dispatch_by_threadgroups: true,
                     grid,
-                    threadgroup: tg,
+                    threadgroup: MtlSize::new_1d(FP32_TG_THREADS),
                     memory_barrier: false,
                 };
 
                 // SAFETY: `a_buf` (`m*k`), `b_buf` (`k*n`), and `c_buf` (`m*n`) are private arena
-                // leases sized exactly for `(m, n, k)`, all shader accesses are bounds-guarded by
-                // `(m, n, k)`, and execution is synchronous before reading `c_buf`.
+                // leases sized for `(m, n, k)`, all shader reads/writes are bounds-guarded via
+                // `ulong` indices, and execution completes synchronously before reading `c_buf`.
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
-                for (dst, &src) in c_rm.iter_mut().zip(c_buf.as_slice::<f32>(m * n)) {
-                    *dst = f64::from(src);
-                }
-
+                unpack_f32_to_view(c_buf.as_slice::<f32>(m * n), m, n, c.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
             MetalFrontalPrecision::DoubleSingle => {
@@ -1416,17 +2083,25 @@ impl MetalFrontalOffload {
                 let mut b_buf = gpu.arena.lease::<[f32; 2]>(k * n)?;
                 let mut c_buf = gpu.arena.lease::<[f32; 2]>(m * n)?;
 
-                pack_f64_to_ds(a_rm, a_buf.as_mut_slice::<[f32; 2]>(m * k))?;
-                pack_f64_to_ds(b_rm, b_buf.as_mut_slice::<[f32; 2]>(k * n))?;
+                pack_view_to_ds(a, a_buf.as_mut_slice::<[f32; 2]>(m * k))?;
+                pack_view_to_ds(b, b_buf.as_mut_slice::<[f32; 2]>(k * n))?;
                 if beta != 0.0 {
-                    pack_f64_to_ds(c_rm, c_buf.as_mut_slice::<[f32; 2]>(m * n))?;
+                    pack_view_to_ds(c.as_view(), c_buf.as_mut_slice::<[f32; 2]>(m * n))?;
                 }
 
                 let params = FrontalGemmDsParams {
                     m: m_u32,
                     n: n_u32,
                     k: k_u32,
-                    _pad0: 0,
+                    lda: k_u32,
+                    ldb: n_u32,
+                    ldc: n_u32,
+                    a_row_off: 0,
+                    a_col_off: 0,
+                    b_row_off: 0,
+                    b_col_off: 0,
+                    c_row_off: 0,
+                    c_col_off: 0,
                     alpha: alpha_ds,
                     beta: beta_ds,
                 };
@@ -1443,7 +2118,7 @@ impl MetalFrontalOffload {
                     threadgroup_mem: &[],
                     dispatch_by_threadgroups: true,
                     grid,
-                    threadgroup: tg,
+                    threadgroup: MtlSize::new_2d(DS_TG_DIM, DS_TG_DIM),
                     memory_barrier: false,
                 };
 
@@ -1452,23 +2127,20 @@ impl MetalFrontalOffload {
                 // and execution completes before reading `c_buf`.
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
-                for (dst, &src) in c_rm.iter_mut().zip(c_buf.as_slice::<[f32; 2]>(m * n)) {
-                    *dst = ds_to_f64(src);
-                }
-
+                unpack_ds_to_view(c_buf.as_slice::<[f32; 2]>(m * n), m, n, c.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
         }
     }
 
-    fn dispatch_syrk_lower_gpu(
+    fn dispatch_syrk_lower_views_gpu(
         &self,
         m: usize,
         k: usize,
         alpha: f64,
-        a_rm: &[f64],
+        a: MatrixView<'_, f64>,
         beta: f64,
-        c_rm: &mut [f64],
+        mut c: MatrixViewMut<'_, f64>,
     ) -> Result<u64, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
@@ -1478,12 +2150,15 @@ impl MetalFrontalOffload {
             message: "frontal_syrk_lower k exceeds u32".into(),
         })?;
 
-        let tiles = m.div_ceil(TILE_DIM);
+        let tiles = m.div_ceil(GEMM_SYRK_TILE_DIM);
         let grid = MtlSize::new_2d(tiles, tiles);
-        let tg = MtlSize::new_2d(TILE_DIM, TILE_DIM);
 
         match self.options.precision {
             MetalFrontalPrecision::Fp32 => {
+                if !gpu.supports_fp32_simdgroup(&gpu.pipes.syrk_f32) {
+                    return Err(MetalError::Unavailable);
+                }
+
                 let alpha_f32 = alpha as f32;
                 let beta_f32 = beta as f32;
                 if !alpha_f32.is_finite() || !beta_f32.is_finite() {
@@ -1495,31 +2170,27 @@ impl MetalFrontalOffload {
                 let mut a_buf = gpu.arena.lease::<f32>(m * k)?;
                 let mut c_buf = gpu.arena.lease::<f32>(m * m)?;
 
-                pack_f64_to_f32(a_rm, a_buf.as_mut_slice::<f32>(m * k))?;
+                pack_view_to_f32(a, a_buf.as_mut_slice::<f32>(m * k))?;
                 if beta != 0.0 {
-                    let c_dst = c_buf.as_mut_slice::<f32>(m * m);
-                    for r in 0..m {
-                        for col in 0..=r {
-                            let v = c_rm[r * m + col] as f32;
-                            if !v.is_finite() {
-                                return Err(MetalError::InvalidArgument {
-                                    message: "matrix entry overflowed f32".into(),
-                                });
-                            }
-                            c_dst[r * m + col] = v;
-                        }
-                    }
+                    upload_lower_f64_to_f32(c.as_view(), m, c_buf.as_mut_slice::<f32>(m * m))
+                        .map_err(|_| MetalError::InvalidArgument {
+                            message: "matrix entry is non-finite or overflowed f32".into(),
+                        })?;
                 }
 
                 let params = FrontalSyrkF32Params {
                     m: m_u32,
                     k: k_u32,
-                    _pad0: 0,
-                    _pad1: 0,
+                    lda: k_u32,
+                    ldc: m_u32,
+                    a_row_off: 0,
+                    a_col_off: 0,
+                    c_row_off: 0,
+                    c_col_off: 0,
                     alpha: alpha_f32,
                     beta: beta_f32,
-                    _pad2: 0,
-                    _pad3: 0,
+                    _pad0: 0,
+                    _pad1: 0,
                 };
                 let buffers = [
                     MetalBufferBinding::new(0, &a_buf),
@@ -1533,22 +2204,16 @@ impl MetalFrontalOffload {
                     threadgroup_mem: &[],
                     dispatch_by_threadgroups: true,
                     grid,
-                    threadgroup: tg,
+                    threadgroup: MtlSize::new_1d(FP32_TG_THREADS),
                     memory_barrier: false,
                 };
 
                 // SAFETY: `a_buf` (`m*k`) and `c_buf` (`m*m`) are private leases matching kernel
                 // dimensions, upper tiles exit uniformly before touching memory, and lower writes
-                // are strictly bounds-guarded by `row < m && col < m && row >= col`.
+                // are strictly bounds-guarded by `g_row < m && g_col < m && g_row >= g_col`.
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
-                let c_src = c_buf.as_slice::<f32>(m * m);
-                for r in 0..m {
-                    for col in 0..=r {
-                        c_rm[r * m + col] = f64::from(c_src[r * m + col]);
-                    }
-                }
-
+                unpack_lower_f32_to_view(c_buf.as_slice::<f32>(m * m), m, c.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
             MetalFrontalPrecision::DoubleSingle => {
@@ -1563,27 +2228,23 @@ impl MetalFrontalOffload {
                 let mut a_buf = gpu.arena.lease::<[f32; 2]>(m * k)?;
                 let mut c_buf = gpu.arena.lease::<[f32; 2]>(m * m)?;
 
-                pack_f64_to_ds(a_rm, a_buf.as_mut_slice::<[f32; 2]>(m * k))?;
+                pack_view_to_ds(a, a_buf.as_mut_slice::<[f32; 2]>(m * k))?;
                 if beta != 0.0 {
-                    let c_dst = c_buf.as_mut_slice::<[f32; 2]>(m * m);
-                    for r in 0..m {
-                        for col in 0..=r {
-                            let ds = f64_to_ds(c_rm[r * m + col]);
-                            if !ds[0].is_finite() {
-                                return Err(MetalError::InvalidArgument {
-                                    message: "matrix entry overflowed ds_float2".into(),
-                                });
-                            }
-                            c_dst[r * m + col] = ds;
-                        }
-                    }
+                    upload_lower_f64_to_ds(c.as_view(), m, c_buf.as_mut_slice::<[f32; 2]>(m * m))
+                        .map_err(|_| MetalError::InvalidArgument {
+                        message: "matrix entry is non-finite or overflowed ds_float2".into(),
+                    })?;
                 }
 
                 let params = FrontalSyrkDsParams {
                     m: m_u32,
                     k: k_u32,
-                    _pad0: 0,
-                    _pad1: 0,
+                    lda: k_u32,
+                    ldc: m_u32,
+                    a_row_off: 0,
+                    a_col_off: 0,
+                    c_row_off: 0,
+                    c_col_off: 0,
                     alpha: alpha_ds,
                     beta: beta_ds,
                 };
@@ -1599,7 +2260,7 @@ impl MetalFrontalOffload {
                     threadgroup_mem: &[],
                     dispatch_by_threadgroups: true,
                     grid,
-                    threadgroup: tg,
+                    threadgroup: MtlSize::new_2d(DS_TG_DIM, DS_TG_DIM),
                     memory_barrier: false,
                 };
 
@@ -1608,24 +2269,18 @@ impl MetalFrontalOffload {
                 // bounds-guarded before synchronous completion.
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
-                let c_src = c_buf.as_slice::<[f32; 2]>(m * m);
-                for r in 0..m {
-                    for col in 0..=r {
-                        c_rm[r * m + col] = ds_to_f64(c_src[r * m + col]);
-                    }
-                }
-
+                unpack_lower_ds_to_view(c_buf.as_slice::<[f32; 2]>(m * m), m, c.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
         }
     }
 
-    fn dispatch_trsm_right_lower_trans_gpu(
+    fn dispatch_trsm_views_gpu(
         &self,
         m: usize,
         k: usize,
-        l_rm: &[f64],
-        b_rm: &mut [f64],
+        l: MatrixView<'_, f64>,
+        mut b: MatrixViewMut<'_, f64>,
     ) -> Result<u64, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
@@ -1635,13 +2290,17 @@ impl MetalFrontalOffload {
             message: "frontal_trsm k exceeds u32".into(),
         })?;
 
-        let grid = MtlSize::new_2d(1, m.div_ceil(TILE_DIM));
-        let tg = MtlSize::new_2d(TILE_DIM, TILE_DIM);
+        let grid = MtlSize::new_2d(1, m.div_ceil(TRSM_TILE_DIM));
+        let tg = MtlSize::new_2d(TRSM_TILE_DIM, TRSM_TILE_DIM);
         let params = FrontalTrsmParams {
             m: m_u32,
             k: k_u32,
-            _pad0: 0,
-            _pad1: 0,
+            ldl: k_u32,
+            ldb: k_u32,
+            l_row_off: 0,
+            l_col_off: 0,
+            b_row_off: 0,
+            b_col_off: 0,
         };
 
         match self.options.precision {
@@ -1649,8 +2308,12 @@ impl MetalFrontalOffload {
                 let mut l_buf = gpu.arena.lease::<f32>(k * k)?;
                 let mut b_buf = gpu.arena.lease::<f32>(m * k)?;
 
-                pack_f64_to_f32(l_rm, l_buf.as_mut_slice::<f32>(k * k))?;
-                pack_f64_to_f32(b_rm, b_buf.as_mut_slice::<f32>(m * k))?;
+                upload_lower_f64_to_f32(l, k, l_buf.as_mut_slice::<f32>(k * k)).map_err(|_| {
+                    MetalError::InvalidArgument {
+                        message: "L entry is non-finite or overflows f32".into(),
+                    }
+                })?;
+                pack_view_to_f32(b.as_view(), b_buf.as_mut_slice::<f32>(m * k))?;
 
                 let buffers = [
                     MetalBufferBinding::new(0, &l_buf),
@@ -1674,24 +2337,26 @@ impl MetalFrontalOffload {
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
                 let b_src = b_buf.as_slice::<f32>(m * k);
-                for (dst, &src) in b_rm.iter_mut().zip(b_src) {
-                    if !src.is_finite() {
-                        return Err(MetalError::ExecutionFailed {
-                            message: "frontal_trsm_right_lower_trans_f32 produced non-finite value"
-                                .into(),
-                        });
-                    }
-                    *dst = f64::from(src);
+                if b_src.iter().any(|v| !v.is_finite()) {
+                    return Err(MetalError::ExecutionFailed {
+                        message: "frontal_trsm_right_lower_trans_f32 produced non-finite value"
+                            .into(),
+                    });
                 }
 
+                unpack_f32_to_view(b_src, m, k, b.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
             MetalFrontalPrecision::DoubleSingle => {
                 let mut l_buf = gpu.arena.lease::<[f32; 2]>(k * k)?;
                 let mut b_buf = gpu.arena.lease::<[f32; 2]>(m * k)?;
 
-                pack_f64_to_ds(l_rm, l_buf.as_mut_slice::<[f32; 2]>(k * k))?;
-                pack_f64_to_ds(b_rm, b_buf.as_mut_slice::<[f32; 2]>(m * k))?;
+                upload_lower_f64_to_ds(l, k, l_buf.as_mut_slice::<[f32; 2]>(k * k)).map_err(
+                    |_| MetalError::InvalidArgument {
+                        message: "L entry is non-finite or overflows ds_float2".into(),
+                    },
+                )?;
+                pack_view_to_ds(b.as_view(), b_buf.as_mut_slice::<[f32; 2]>(m * k))?;
 
                 let buffers = [
                     MetalBufferBinding::new(0, &l_buf),
@@ -1715,47 +2380,745 @@ impl MetalFrontalOffload {
                 let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
 
                 let b_src = b_buf.as_slice::<[f32; 2]>(m * k);
-                for (dst, &src) in b_rm.iter_mut().zip(b_src) {
-                    let val = ds_to_f64(src);
-                    if !val.is_finite() {
-                        return Err(MetalError::ExecutionFailed {
-                            message: "frontal_trsm_right_lower_trans_ds produced non-finite value"
-                                .into(),
-                        });
-                    }
-                    *dst = val;
+                if b_src.iter().any(|&v| !ds_to_f64(v).is_finite()) {
+                    return Err(MetalError::ExecutionFailed {
+                        message: "frontal_trsm_right_lower_trans_ds produced non-finite value"
+                            .into(),
+                    });
                 }
 
+                unpack_ds_to_view(b_src, m, k, b.reborrow());
                 Ok(receipt.effective_elapsed_us())
             }
         }
     }
 }
 
-fn pack_f64_to_f32(src: &[f64], dst: &mut [f32]) -> Result<(), MetalError> {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        let v = s as f32;
-        if !v.is_finite() {
-            return Err(MetalError::InvalidArgument {
-                message: "matrix entry is non-finite or overflows f32".into(),
-            });
+fn dispatch_potrf_panel_f32_resident(
+    gpu: &FrontalGpuState,
+    front_buf: &SharedMetalBuffer,
+    n_u32: u32,
+    k_u32: u32,
+    nb_u32: u32,
+    trail: usize,
+) -> Result<u64, MetalError> {
+    let trail_u32 = trail as u32;
+    let next_u32 = k_u32 + nb_u32;
+
+    let trsm_params = FrontalTrsmParams {
+        m: trail_u32,
+        k: nb_u32,
+        ldl: n_u32,
+        ldb: n_u32,
+        l_row_off: k_u32,
+        l_col_off: k_u32,
+        b_row_off: next_u32,
+        b_col_off: k_u32,
+    };
+    let syrk_params = FrontalSyrkF32Params {
+        m: trail_u32,
+        k: nb_u32,
+        lda: n_u32,
+        ldc: n_u32,
+        a_row_off: next_u32,
+        a_col_off: k_u32,
+        c_row_off: next_u32,
+        c_col_off: next_u32,
+        alpha: -1.0_f32,
+        beta: 1.0_f32,
+        _pad0: 0,
+        _pad1: 0,
+    };
+
+    let buf_bindings = [
+        MetalBufferBinding::new(0, front_buf),
+        MetalBufferBinding::new(1, front_buf),
+    ];
+    let trsm_bytes = [MetalBytesBinding::from_pod(2, &trsm_params)];
+    let syrk_bytes = [MetalBytesBinding::from_pod(2, &syrk_params)];
+
+    let syrk_tiles = trail.div_ceil(GEMM_SYRK_TILE_DIM);
+    let specs = [
+        MetalDispatchSpec {
+            pipeline: &gpu.pipes.trsm_f32,
+            buffers: &buf_bindings,
+            bytes: &trsm_bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: true,
+            grid: MtlSize::new_2d(1, trail.div_ceil(TRSM_TILE_DIM)),
+            threadgroup: MtlSize::new_2d(TRSM_TILE_DIM, TRSM_TILE_DIM),
+            memory_barrier: false,
+        },
+        MetalDispatchSpec {
+            pipeline: &gpu.pipes.syrk_f32,
+            buffers: &buf_bindings,
+            bytes: &syrk_bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: true,
+            grid: MtlSize::new_2d(syrk_tiles, syrk_tiles),
+            threadgroup: MtlSize::new_1d(FP32_TG_THREADS),
+            memory_barrier: true,
+        },
+    ];
+
+    // SAFETY: `front_buf` holds `n * n` `f32` elements; pass 0 reads strictly lower `L_11` at
+    // `(k..k+nb, k..k+nb)` and updates disjoint `A_21` at `(k+nb..n, k..k+nb)`; pass 1 inserts
+    // `MTLBarrierScopeBuffers` before reading `L_21` and updating disjoint lower `A_22` at
+    // `(k+nb..n, k+nb..n)`; execution finishes synchronously before any CPU access.
+    let receipt = unsafe { gpu.ctx.execute_batch_timed(&specs) }?;
+    Ok(receipt.effective_elapsed_us())
+}
+
+fn dispatch_potrf_panel_ds_resident(
+    gpu: &FrontalGpuState,
+    front_buf: &SharedMetalBuffer,
+    n_u32: u32,
+    k_u32: u32,
+    nb_u32: u32,
+    trail: usize,
+) -> Result<u64, MetalError> {
+    let trail_u32 = trail as u32;
+    let next_u32 = k_u32 + nb_u32;
+
+    let trsm_params = FrontalTrsmParams {
+        m: trail_u32,
+        k: nb_u32,
+        ldl: n_u32,
+        ldb: n_u32,
+        l_row_off: k_u32,
+        l_col_off: k_u32,
+        b_row_off: next_u32,
+        b_col_off: k_u32,
+    };
+    let syrk_params = FrontalSyrkDsParams {
+        m: trail_u32,
+        k: nb_u32,
+        lda: n_u32,
+        ldc: n_u32,
+        a_row_off: next_u32,
+        a_col_off: k_u32,
+        c_row_off: next_u32,
+        c_col_off: next_u32,
+        alpha: f64_to_ds(-1.0),
+        beta: f64_to_ds(1.0),
+    };
+
+    let buf_bindings = [
+        MetalBufferBinding::new(0, front_buf),
+        MetalBufferBinding::new(1, front_buf),
+    ];
+    let trsm_bytes = [MetalBytesBinding::from_pod(2, &trsm_params)];
+    let syrk_bytes = [MetalBytesBinding::from_pod(2, &syrk_params)];
+
+    let syrk_tiles = trail.div_ceil(GEMM_SYRK_TILE_DIM);
+    let specs = [
+        MetalDispatchSpec {
+            pipeline: &gpu.pipes.trsm_ds,
+            buffers: &buf_bindings,
+            bytes: &trsm_bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: true,
+            grid: MtlSize::new_2d(1, trail.div_ceil(TRSM_TILE_DIM)),
+            threadgroup: MtlSize::new_2d(TRSM_TILE_DIM, TRSM_TILE_DIM),
+            memory_barrier: false,
+        },
+        MetalDispatchSpec {
+            pipeline: &gpu.pipes.syrk_ds,
+            buffers: &buf_bindings,
+            bytes: &syrk_bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: true,
+            grid: MtlSize::new_2d(syrk_tiles, syrk_tiles),
+            threadgroup: MtlSize::new_2d(DS_TG_DIM, DS_TG_DIM),
+            memory_barrier: true,
+        },
+    ];
+
+    // SAFETY: `front_buf` holds `n * n` `float2` double-single elements; pass 0 reads strictly
+    // lower `L_11` at `(k..k+nb, k..k+nb)` and updates disjoint `A_21` at `(k+nb..n, k..k+nb)`;
+    // pass 1 inserts `MTLBarrierScopeBuffers` before reading `L_21` and updating disjoint lower
+    // `A_22` at `(k+nb..n, k+nb..n)`; execution completes before any CPU access.
+    let receipt = unsafe { gpu.ctx.execute_batch_timed(&specs) }?;
+    Ok(receipt.effective_elapsed_us())
+}
+
+fn dispatch_lu_schur_f32_resident(
+    gpu: &FrontalGpuState,
+    front_buf: &SharedMetalBuffer,
+    n_u32: u32,
+    k_u32: u32,
+    nb_u32: u32,
+    trail: usize,
+) -> Result<u64, MetalError> {
+    let trail_u32 = trail as u32;
+    let next_u32 = k_u32 + nb_u32;
+
+    let params = FrontalGemmF32Params {
+        m: trail_u32,
+        n: trail_u32,
+        k: nb_u32,
+        lda: n_u32,
+        ldb: n_u32,
+        ldc: n_u32,
+        a_row_off: next_u32,
+        a_col_off: k_u32,
+        b_row_off: k_u32,
+        b_col_off: next_u32,
+        c_row_off: next_u32,
+        c_col_off: next_u32,
+        alpha: -1.0_f32,
+        beta: 1.0_f32,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let buffers = [
+        MetalBufferBinding::new(0, front_buf),
+        MetalBufferBinding::new(1, front_buf),
+        MetalBufferBinding::new(2, front_buf),
+    ];
+    let bytes = [MetalBytesBinding::from_pod(3, &params)];
+    let tiles = trail.div_ceil(GEMM_SYRK_TILE_DIM);
+    let spec = MetalDispatchSpec {
+        pipeline: &gpu.pipes.gemm_f32,
+        buffers: &buffers,
+        bytes: &bytes,
+        threadgroup_mem: &[],
+        dispatch_by_threadgroups: true,
+        grid: MtlSize::new_2d(tiles, tiles),
+        threadgroup: MtlSize::new_1d(FP32_TG_THREADS),
+        memory_barrier: false,
+    };
+
+    // SAFETY: `front_buf` holds `n * n` `f32` elements; `L_21` (`k+nb..n, k..k+nb`), `U_12`
+    // (`k..k+nb, k+nb..n`), and `A_22` (`k+nb..n, k+nb..n`) are strictly disjoint sub-windows of
+    // `front_buf`, all shader accesses are bounds-guarded, and execution is synchronous.
+    let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+    Ok(receipt.effective_elapsed_us())
+}
+
+fn dispatch_lu_schur_ds_resident(
+    gpu: &FrontalGpuState,
+    front_buf: &SharedMetalBuffer,
+    n_u32: u32,
+    k_u32: u32,
+    nb_u32: u32,
+    trail: usize,
+) -> Result<u64, MetalError> {
+    let trail_u32 = trail as u32;
+    let next_u32 = k_u32 + nb_u32;
+
+    let params = FrontalGemmDsParams {
+        m: trail_u32,
+        n: trail_u32,
+        k: nb_u32,
+        lda: n_u32,
+        ldb: n_u32,
+        ldc: n_u32,
+        a_row_off: next_u32,
+        a_col_off: k_u32,
+        b_row_off: k_u32,
+        b_col_off: next_u32,
+        c_row_off: next_u32,
+        c_col_off: next_u32,
+        alpha: f64_to_ds(-1.0),
+        beta: f64_to_ds(1.0),
+    };
+    let buffers = [
+        MetalBufferBinding::new(0, front_buf),
+        MetalBufferBinding::new(1, front_buf),
+        MetalBufferBinding::new(2, front_buf),
+    ];
+    let bytes = [MetalBytesBinding::from_pod(3, &params)];
+    let tiles = trail.div_ceil(GEMM_SYRK_TILE_DIM);
+    let spec = MetalDispatchSpec {
+        pipeline: &gpu.pipes.gemm_ds,
+        buffers: &buffers,
+        bytes: &bytes,
+        threadgroup_mem: &[],
+        dispatch_by_threadgroups: true,
+        grid: MtlSize::new_2d(tiles, tiles),
+        threadgroup: MtlSize::new_2d(DS_TG_DIM, DS_TG_DIM),
+        memory_barrier: false,
+    };
+
+    // SAFETY: `front_buf` holds `n * n` `float2` double-single elements; `L_21`, `U_12`, and
+    // `A_22` occupy strictly disjoint sub-windows of `front_buf`, all shader accesses are
+    // bounds-guarded, and execution finishes synchronously before CPU reads.
+    let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+    Ok(receipt.effective_elapsed_us())
+}
+
+enum UploadError {
+    NonFinite,
+    Overflow,
+}
+
+fn upload_lower_f64_to_f32(
+    view: MatrixView<'_, f64>,
+    n: usize,
+    dst: &mut [f32],
+) -> Result<(), UploadError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for r in 0..n {
+            let row = r * n;
+            for c in 0..=r {
+                let s = src[row + c];
+                if !s.is_finite() {
+                    return Err(UploadError::NonFinite);
+                }
+                let v = s as f32;
+                if !v.is_finite() {
+                    return Err(UploadError::Overflow);
+                }
+                dst[row + c] = v;
+            }
         }
-        *d = v;
+        return Ok(());
     }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..=r {
+            let s = *view.get(r, c).unwrap();
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let v = s as f32;
+            if !v.is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            dst[row + c] = v;
+        }
+    }
+
     Ok(())
 }
 
-fn pack_f64_to_ds(src: &[f64], dst: &mut [[f32; 2]]) -> Result<(), MetalError> {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        let ds = f64_to_ds(s);
-        if !ds[0].is_finite() {
-            return Err(MetalError::InvalidArgument {
-                message: "matrix entry is non-finite or overflows ds_float2".into(),
-            });
+fn upload_lower_f64_to_ds(
+    view: MatrixView<'_, f64>,
+    n: usize,
+    dst: &mut [[f32; 2]],
+) -> Result<(), UploadError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for r in 0..n {
+            let row = r * n;
+            for c in 0..=r {
+                let s = src[row + c];
+                if !s.is_finite() {
+                    return Err(UploadError::NonFinite);
+                }
+                let ds = f64_to_ds(s);
+                if !ds[0].is_finite() {
+                    return Err(UploadError::Overflow);
+                }
+                dst[row + c] = ds;
+            }
         }
-        *d = ds;
+        return Ok(());
     }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..=r {
+            let s = *view.get(r, c).unwrap();
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let ds = f64_to_ds(s);
+            if !ds[0].is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            dst[row + c] = ds;
+        }
+    }
+
     Ok(())
+}
+
+fn upload_full_f64_to_f32(
+    view: MatrixView<'_, f64>,
+    n: usize,
+    dst: &mut [f32],
+) -> Result<(), UploadError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let v = s as f32;
+            if !v.is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            *d = v;
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..n {
+            let s = *view.get(r, c).unwrap();
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let v = s as f32;
+            if !v.is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            dst[row + c] = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn upload_full_f64_to_ds(
+    view: MatrixView<'_, f64>,
+    n: usize,
+    dst: &mut [[f32; 2]],
+) -> Result<(), UploadError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let ds = f64_to_ds(s);
+            if !ds[0].is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            *d = ds;
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..n {
+            let s = *view.get(r, c).unwrap();
+            if !s.is_finite() {
+                return Err(UploadError::NonFinite);
+            }
+            let ds = f64_to_ds(s);
+            if !ds[0].is_finite() {
+                return Err(UploadError::Overflow);
+            }
+            dst[row + c] = ds;
+        }
+    }
+
+    Ok(())
+}
+
+fn download_lower_f32_cols_to_view(
+    src: &[f32],
+    n: usize,
+    col_limit: usize,
+    mut dst: MatrixViewMut<'_, f64>,
+) -> Result<(), SolveError> {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for r in 0..n {
+            let row = r * n;
+            let c_end = (r + 1).min(col_limit);
+            for c in 0..c_end {
+                let v = f64::from(src[row + c]);
+                if !v.is_finite() {
+                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                }
+                slice[row + c] = v;
+            }
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        let c_end = (r + 1).min(col_limit);
+        for c in 0..c_end {
+            let v = f64::from(src[row + c]);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *dst.get_mut(r, c).unwrap() = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn download_lower_ds_cols_to_view(
+    src: &[[f32; 2]],
+    n: usize,
+    col_limit: usize,
+    mut dst: MatrixViewMut<'_, f64>,
+) -> Result<(), SolveError> {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for r in 0..n {
+            let row = r * n;
+            let c_end = (r + 1).min(col_limit);
+            for c in 0..c_end {
+                let v = ds_to_f64(src[row + c]);
+                if !v.is_finite() {
+                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                }
+                slice[row + c] = v;
+            }
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        let c_end = (r + 1).min(col_limit);
+        for c in 0..c_end {
+            let v = ds_to_f64(src[row + c]);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *dst.get_mut(r, c).unwrap() = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn download_full_f32_to_view(
+    src: &[f32],
+    n: usize,
+    mut dst: MatrixViewMut<'_, f64>,
+) -> Result<(), SolveError> {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for (d, &s) in slice.iter_mut().zip(src.iter()) {
+            let v = f64::from(s);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *d = v;
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..n {
+            let v = f64::from(src[row + c]);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *dst.get_mut(r, c).unwrap() = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn download_full_ds_to_view(
+    src: &[[f32; 2]],
+    n: usize,
+    mut dst: MatrixViewMut<'_, f64>,
+) -> Result<(), SolveError> {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for (d, &s) in slice.iter_mut().zip(src.iter()) {
+            let v = ds_to_f64(s);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *d = v;
+        }
+        return Ok(());
+    }
+
+    for r in 0..n {
+        let row = r * n;
+        for c in 0..n {
+            let v = ds_to_f64(src[row + c]);
+            if !v.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            *dst.get_mut(r, c).unwrap() = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn pack_view_to_f32(view: MatrixView<'_, f64>, dst: &mut [f32]) -> Result<(), MetalError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            let v = s as f32;
+            if !v.is_finite() {
+                return Err(MetalError::InvalidArgument {
+                    message: "matrix entry is non-finite or overflows f32".into(),
+                });
+            }
+            *d = v;
+        }
+        return Ok(());
+    }
+
+    let (m, n) = view.shape();
+    for r in 0..m {
+        let row = r * n;
+        for c in 0..n {
+            let v = (*view.get(r, c).unwrap()) as f32;
+            if !v.is_finite() {
+                return Err(MetalError::InvalidArgument {
+                    message: "matrix entry is non-finite or overflows f32".into(),
+                });
+            }
+            dst[row + c] = v;
+        }
+    }
+
+    Ok(())
+}
+
+fn pack_view_to_ds(view: MatrixView<'_, f64>, dst: &mut [[f32; 2]]) -> Result<(), MetalError> {
+    if let Some(src) = view.as_row_major_slice() {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            let ds = f64_to_ds(s);
+            if !ds[0].is_finite() {
+                return Err(MetalError::InvalidArgument {
+                    message: "matrix entry is non-finite or overflows ds_float2".into(),
+                });
+            }
+            *d = ds;
+        }
+        return Ok(());
+    }
+
+    let (m, n) = view.shape();
+    for r in 0..m {
+        let row = r * n;
+        for c in 0..n {
+            let ds = f64_to_ds(*view.get(r, c).unwrap());
+            if !ds[0].is_finite() {
+                return Err(MetalError::InvalidArgument {
+                    message: "matrix entry is non-finite or overflows ds_float2".into(),
+                });
+            }
+            dst[row + c] = ds;
+        }
+    }
+
+    Ok(())
+}
+
+fn unpack_f32_to_view(src: &[f32], m: usize, n: usize, mut dst: MatrixViewMut<'_, f64>) {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for (d, &s) in slice.iter_mut().zip(src.iter()) {
+            *d = f64::from(s);
+        }
+        return;
+    }
+
+    for r in 0..m {
+        let row = r * n;
+        for c in 0..n {
+            *dst.get_mut(r, c).unwrap() = f64::from(src[row + c]);
+        }
+    }
+}
+
+fn unpack_ds_to_view(src: &[[f32; 2]], m: usize, n: usize, mut dst: MatrixViewMut<'_, f64>) {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for (d, &s) in slice.iter_mut().zip(src.iter()) {
+            *d = ds_to_f64(s);
+        }
+        return;
+    }
+
+    for r in 0..m {
+        let row = r * n;
+        for c in 0..n {
+            *dst.get_mut(r, c).unwrap() = ds_to_f64(src[row + c]);
+        }
+    }
+}
+
+fn unpack_lower_f32_to_view(src: &[f32], m: usize, mut dst: MatrixViewMut<'_, f64>) {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for r in 0..m {
+            let row = r * m;
+            for c in 0..=r {
+                slice[row + c] = f64::from(src[row + c]);
+            }
+        }
+        return;
+    }
+
+    for r in 0..m {
+        let row = r * m;
+        for c in 0..=r {
+            *dst.get_mut(r, c).unwrap() = f64::from(src[row + c]);
+        }
+    }
+}
+
+fn unpack_lower_ds_to_view(src: &[[f32; 2]], m: usize, mut dst: MatrixViewMut<'_, f64>) {
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for r in 0..m {
+            let row = r * m;
+            for c in 0..=r {
+                slice[row + c] = ds_to_f64(src[row + c]);
+            }
+        }
+        return;
+    }
+
+    for r in 0..m {
+        let row = r * m;
+        for c in 0..=r {
+            *dst.get_mut(r, c).unwrap() = ds_to_f64(src[row + c]);
+        }
+    }
+}
+
+fn unpack_lower_submatrix_to_view(
+    tail: &[f64],
+    rem: usize,
+    offset: usize,
+    mut dst: MatrixViewMut<'_, f64>,
+) {
+    let n = dst.nrows();
+    if let Some(slice) = dst.as_row_major_slice_mut() {
+        for r in 0..rem {
+            let dst_row = (offset + r) * n + offset;
+            let src_row = r * rem;
+            slice[dst_row..dst_row + r + 1].copy_from_slice(&tail[src_row..src_row + r + 1]);
+        }
+        return;
+    }
+
+    for r in 0..rem {
+        let src_row = r * rem;
+        for c in 0..=r {
+            *dst.get_mut(offset + r, offset + c).unwrap() = tail[src_row + c];
+        }
+    }
+}
+
+fn apply_row_swaps_outside_panel<T>(buf: &mut [T], n: usize, k: usize, nb: usize, piv: &[usize]) {
+    let right_col = k + nb;
+
+    for j in 0..nb {
+        let r0 = k + j;
+        let r1 = piv[r0];
+        if r1 == r0 {
+            continue;
+        }
+
+        debug_assert!(r1 > r0);
+        let (top, bot) = buf.split_at_mut(r1 * n);
+        let row0 = &mut top[r0 * n..(r0 + 1) * n];
+        let row1 = &mut bot[..n];
+
+        if k > 0 {
+            row0[..k].swap_with_slice(&mut row1[..k]);
+        }
+        if right_col < n {
+            row0[right_col..n].swap_with_slice(&mut row1[right_col..n]);
+        }
+    }
 }
 
 fn pack_view_row_major(view: MatrixView<'_, f64>) -> Vec<f64> {
@@ -1770,6 +3133,7 @@ fn pack_view_row_major(view: MatrixView<'_, f64>) -> Vec<f64> {
             out[r * n + c] = *view.get(r, c).unwrap();
         }
     }
+
     out
 }
 
@@ -1785,6 +3149,7 @@ fn pack_lower_row_major(view: MatrixView<'_, f64>) -> Vec<f64> {
             out[r * n + c] = *view.get(r, c).unwrap();
         }
     }
+
     out
 }
 
@@ -1817,11 +3182,63 @@ fn unpack_lower_row_major_to_view(src: &[f64], n: usize, mut dst: MatrixViewMut<
     }
 }
 
+fn cpu_potrf_blocked_in_place(
+    work: &mut [f64],
+    n: usize,
+    panel_w: usize,
+    global_pivot_offset: usize,
+) -> Result<usize, SolveError> {
+    let mut l11 = vec![0.0_f64; panel_w * panel_w];
+    let mut a21 = Vec::<f64>::new();
+    let mut cpu_fallbacks = 0usize;
+
+    let mut k = 0usize;
+    while k < n {
+        let rem = n - k;
+        let nb = panel_w.min(rem);
+        let trail = rem - nb;
+
+        cpu_potrf_lower_diag_block(work, n, k, nb, global_pivot_offset)?;
+
+        if trail > 0 {
+            for r in 0..nb {
+                for c in 0..=r {
+                    l11[r * nb + c] = work[(k + r) * n + (k + c)];
+                }
+                for c in (r + 1)..nb {
+                    l11[r * nb + c] = 0.0;
+                }
+            }
+
+            a21.resize(trail * nb, 0.0);
+            for r in 0..trail {
+                let src_row = (k + nb + r) * n + k;
+                a21[r * nb..(r + 1) * nb].copy_from_slice(&work[src_row..src_row + nb]);
+            }
+
+            cpu_trsm_right_lower_trans_rm(trail, nb, &l11[..nb * nb], &mut a21[..trail * nb])?;
+
+            for r in 0..trail {
+                let dst_row = (k + nb + r) * n + k;
+                work[dst_row..dst_row + nb].copy_from_slice(&a21[r * nb..(r + 1) * nb]);
+            }
+
+            cpu_syrk_lower_submatrix(work, n, k + nb, trail, nb, &a21);
+            cpu_fallbacks += 1;
+        }
+
+        k += nb;
+    }
+
+    Ok(cpu_fallbacks)
+}
+
 fn cpu_potrf_lower_diag_block(
     work: &mut [f64],
     ld: usize,
     offset: usize,
     nb: usize,
+    global_pivot_offset: usize,
 ) -> Result<(), SolveError> {
     for j in 0..nb {
         let g_j = offset + j;
@@ -1842,7 +3259,7 @@ fn cpu_potrf_lower_diag_block(
         }
         if diag <= 0.0 {
             return Err(SolveError::Numeric(NumericError::NotPositiveDefinite {
-                pivot: g_j,
+                pivot: global_pivot_offset + g_j,
             }));
         }
 
@@ -1866,6 +3283,240 @@ fn cpu_potrf_lower_diag_block(
     }
 
     Ok(())
+}
+
+fn cpu_lu_panel_in_place(
+    panel: &mut [f64],
+    rem: usize,
+    nb: usize,
+    k: usize,
+    piv: &mut [usize],
+) -> Result<(), SolveError> {
+    for j in 0..nb {
+        let mut piv_local = j;
+        let v0 = panel[j * nb + j];
+        if !v0.is_finite() {
+            return Err(SolveError::Numeric(NumericError::NonFinite));
+        }
+        let mut max_abs = v0.abs();
+
+        for r in (j + 1)..rem {
+            let vc = panel[r * nb + j];
+            if !vc.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            let cand = vc.abs();
+            if cand > max_abs {
+                max_abs = cand;
+                piv_local = r;
+            }
+        }
+
+        if max_abs == 0.0 {
+            return Err(SolveError::Numeric(NumericError::Singular { pivot: k + j }));
+        }
+
+        piv[k + j] = k + piv_local;
+
+        if piv_local != j {
+            let (top, bot) = panel.split_at_mut(piv_local * nb);
+            top[j * nb..(j + 1) * nb].swap_with_slice(&mut bot[..nb]);
+        }
+
+        let inv_diag = 1.0_f64 / panel[j * nb + j];
+        if !inv_diag.is_finite() {
+            return Err(SolveError::Numeric(NumericError::Singular { pivot: k + j }));
+        }
+
+        let (piv_part, rem_part) = panel.split_at_mut((j + 1) * nb);
+        let piv_tail = &piv_part[j * nb + j + 1..j * nb + nb];
+
+        for row in rem_part.chunks_exact_mut(nb) {
+            let l_rj = row[j] * inv_diag;
+            if !l_rj.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            row[j] = l_rj;
+
+            let neg_l = -l_rj;
+            for (dst, &u) in row[j + 1..nb].iter_mut().zip(piv_tail.iter()) {
+                *dst = neg_l.mul_add(u, *dst);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cpu_lu_solve_u12(panel: &[f64], nb: usize, trail: usize, u12: &mut [f64]) {
+    for i in 1..nb {
+        let (top, bot) = u12.split_at_mut(i * trail);
+        let dst = &mut bot[..trail];
+        let l_row = &panel[i * nb..i * nb + i];
+        let mut p = 0usize;
+
+        while p + 4 <= i {
+            let l0 = -l_row[p];
+            let l1 = -l_row[p + 1];
+            let l2 = -l_row[p + 2];
+            let l3 = -l_row[p + 3];
+            let s0 = &top[p * trail..(p + 1) * trail];
+            let s1 = &top[(p + 1) * trail..(p + 2) * trail];
+            let s2 = &top[(p + 2) * trail..(p + 3) * trail];
+            let s3 = &top[(p + 3) * trail..(p + 4) * trail];
+
+            for c in 0..trail {
+                let v = l0.mul_add(s0[c], dst[c]);
+                let v = l1.mul_add(s1[c], v);
+                let v = l2.mul_add(s2[c], v);
+                dst[c] = l3.mul_add(s3[c], v);
+            }
+            p += 4;
+        }
+
+        while p < i {
+            let l_ip = -l_row[p];
+            if l_ip != 0.0 {
+                let s = &top[p * trail..(p + 1) * trail];
+                for (d, &sv) in dst.iter_mut().zip(s.iter()) {
+                    *d = l_ip.mul_add(sv, *d);
+                }
+            }
+            p += 1;
+        }
+    }
+}
+
+fn cpu_lu_blocked_from(
+    work: &mut [f64],
+    n: usize,
+    panel_w: usize,
+    start_k: usize,
+    piv: &mut [usize],
+) -> Result<usize, SolveError> {
+    let mut l21 = Vec::<f64>::new();
+    let mut u12 = Vec::<f64>::new();
+    let mut cpu_fallbacks = 0usize;
+
+    let mut k = start_k;
+    while k < n {
+        let rem = n - k;
+        let nb = panel_w.min(rem);
+        let trail = rem - nb;
+
+        for j in 0..nb {
+            let col = k + j;
+            let mut piv_row = col;
+            let v0 = work[col * n + col];
+            if !v0.is_finite() {
+                return Err(SolveError::Numeric(NumericError::NonFinite));
+            }
+            let mut max_abs = v0.abs();
+
+            for r in (col + 1)..n {
+                let vc = work[r * n + col];
+                if !vc.is_finite() {
+                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                }
+                let cand = vc.abs();
+                if cand > max_abs {
+                    max_abs = cand;
+                    piv_row = r;
+                }
+            }
+
+            if max_abs == 0.0 {
+                return Err(SolveError::Numeric(NumericError::Singular { pivot: col }));
+            }
+
+            piv[col] = piv_row;
+
+            if piv_row != col {
+                let (top, bot) = work.split_at_mut(piv_row * n);
+                top[col * n..(col + 1) * n].swap_with_slice(&mut bot[..n]);
+            }
+
+            let inv_diag = 1.0_f64 / work[col * n + col];
+            if !inv_diag.is_finite() {
+                return Err(SolveError::Numeric(NumericError::Singular { pivot: col }));
+            }
+
+            let (piv_part, rem_part) = work.split_at_mut((col + 1) * n);
+            let piv_tail = &piv_part[col * n + col + 1..col * n + (k + nb)];
+
+            for row in rem_part.chunks_exact_mut(n) {
+                let l_rc = row[col] * inv_diag;
+                if !l_rc.is_finite() {
+                    return Err(SolveError::Numeric(NumericError::NonFinite));
+                }
+                row[col] = l_rc;
+
+                let neg_l = -l_rc;
+                for (dst, &u) in row[col + 1..k + nb].iter_mut().zip(piv_tail.iter()) {
+                    *dst = neg_l.mul_add(u, *dst);
+                }
+            }
+        }
+
+        if trail > 0 {
+            for i in 1..nb {
+                let (top, bot) = work.split_at_mut((k + i) * n);
+                let (l_part, u_part) = bot[..n].split_at_mut(k + nb);
+                let l_row = &l_part[k..k + i];
+                let dst = &mut u_part[..trail];
+                let mut p = 0usize;
+
+                while p + 4 <= i {
+                    let l0 = -l_row[p];
+                    let l1 = -l_row[p + 1];
+                    let l2 = -l_row[p + 2];
+                    let l3 = -l_row[p + 3];
+                    let s0 = &top[(k + p) * n + (k + nb)..(k + p) * n + n];
+                    let s1 = &top[(k + p + 1) * n + (k + nb)..(k + p + 1) * n + n];
+                    let s2 = &top[(k + p + 2) * n + (k + nb)..(k + p + 2) * n + n];
+                    let s3 = &top[(k + p + 3) * n + (k + nb)..(k + p + 3) * n + n];
+
+                    for c in 0..trail {
+                        let v = l0.mul_add(s0[c], dst[c]);
+                        let v = l1.mul_add(s1[c], v);
+                        let v = l2.mul_add(s2[c], v);
+                        dst[c] = l3.mul_add(s3[c], v);
+                    }
+                    p += 4;
+                }
+
+                while p < i {
+                    let l_ip = -l_row[p];
+                    if l_ip != 0.0 {
+                        let src = &top[(k + p) * n + (k + nb)..(k + p) * n + n];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = l_ip.mul_add(s, *d);
+                        }
+                    }
+                    p += 1;
+                }
+            }
+
+            l21.resize(trail * nb, 0.0);
+            for r in 0..trail {
+                let src = (k + nb + r) * n + k;
+                l21[r * nb..(r + 1) * nb].copy_from_slice(&work[src..src + nb]);
+            }
+
+            u12.resize(nb * trail, 0.0);
+            for r in 0..nb {
+                let src = (k + r) * n + (k + nb);
+                u12[r * trail..(r + 1) * trail].copy_from_slice(&work[src..src + trail]);
+            }
+
+            cpu_gemm_submatrix(work, n, k + nb, trail, nb, &l21, &u12);
+            cpu_fallbacks += 1;
+        }
+
+        k += nb;
+    }
+
+    Ok(cpu_fallbacks)
 }
 
 fn cpu_trsm_right_lower_trans_rm(
@@ -1973,13 +3624,41 @@ fn cpu_syrk_lower_submatrix(
     for r in 0..trail {
         let w_row = (offset + r) * ld + offset;
         let a_r = &l21[r * nb..(r + 1) * nb];
-        for col in 0..=r {
+        let mut col = 0usize;
+
+        while col + 4 <= r + 1 {
+            let a_c0 = &l21[col * nb..(col + 1) * nb];
+            let a_c1 = &l21[(col + 1) * nb..(col + 2) * nb];
+            let a_c2 = &l21[(col + 2) * nb..(col + 3) * nb];
+            let a_c3 = &l21[(col + 3) * nb..(col + 4) * nb];
+            let mut acc0 = 0.0_f64;
+            let mut acc1 = 0.0_f64;
+            let mut acc2 = 0.0_f64;
+            let mut acc3 = 0.0_f64;
+
+            for p in 0..nb {
+                let ar = a_r[p];
+                acc0 = ar.mul_add(a_c0[p], acc0);
+                acc1 = ar.mul_add(a_c1[p], acc1);
+                acc2 = ar.mul_add(a_c2[p], acc2);
+                acc3 = ar.mul_add(a_c3[p], acc3);
+            }
+
+            work[w_row + col] -= acc0;
+            work[w_row + col + 1] -= acc1;
+            work[w_row + col + 2] -= acc2;
+            work[w_row + col + 3] -= acc3;
+            col += 4;
+        }
+
+        while col <= r {
             let a_c = &l21[col * nb..(col + 1) * nb];
             let mut acc = 0.0_f64;
             for p in 0..nb {
                 acc = a_r[p].mul_add(a_c[p], acc);
             }
             work[w_row + col] -= acc;
+            col += 1;
         }
     }
 }
@@ -1996,15 +3675,36 @@ fn cpu_gemm_submatrix(
     for r in 0..trail {
         let c_row = &mut work[(offset + r) * ld + offset..(offset + r) * ld + offset + trail];
         let a_row = &l21[r * nb..(r + 1) * nb];
-        for p in 0..nb {
-            let a_rp = -a_row[p];
-            if a_rp == 0.0 {
-                continue;
-            }
-            let b_row = &u12[p * trail..(p + 1) * trail];
+        let mut p = 0usize;
+
+        while p + 4 <= nb {
+            let a0 = -a_row[p];
+            let a1 = -a_row[p + 1];
+            let a2 = -a_row[p + 2];
+            let a3 = -a_row[p + 3];
+            let b0 = &u12[p * trail..(p + 1) * trail];
+            let b1 = &u12[(p + 1) * trail..(p + 2) * trail];
+            let b2 = &u12[(p + 2) * trail..(p + 3) * trail];
+            let b3 = &u12[(p + 3) * trail..(p + 4) * trail];
+
             for col in 0..trail {
-                c_row[col] = a_rp.mul_add(b_row[col], c_row[col]);
+                let v = a0.mul_add(b0[col], c_row[col]);
+                let v = a1.mul_add(b1[col], v);
+                let v = a2.mul_add(b2[col], v);
+                c_row[col] = a3.mul_add(b3[col], v);
             }
+            p += 4;
+        }
+
+        while p < nb {
+            let a_rp = -a_row[p];
+            if a_rp != 0.0 {
+                let b_row = &u12[p * trail..(p + 1) * trail];
+                for (c, &b) in c_row.iter_mut().zip(b_row.iter()) {
+                    *c = a_rp.mul_add(b, *c);
+                }
+            }
+            p += 1;
         }
     }
 }

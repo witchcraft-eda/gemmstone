@@ -286,7 +286,7 @@ kernel void batched_sparse_lu_ds(
                     ok = 0u;
                     break;
                 }
-                float2 inv_piv = ds_div(float2(1.0f, 0.0f), piv);
+                float2 inv_piv = ds_rcp_fast(piv);
                 if (!ds_is_finite(inv_piv)) {
                     ok = 0u;
                     break;
@@ -1120,7 +1120,10 @@ kernel void batched_sparse_lu_coop_f32_ir(
             }
             metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint ir = 0u; ir < 3u; ++ir) {
+            const uint MAX_IR_ITERS = 8u;
+            float prev_berr = INFINITY;
+
+            for (uint ir = 0u; ir < MAX_IR_ITERS; ++ir) {
                 float local_max_berr = 0.0f;
                 bool ir_ok = true;
                 for (uint row = lid; row < N; row += 32u) {
@@ -1156,6 +1159,10 @@ kernel void batched_sparse_lu_coop_f32_ir(
                 if (max_berr <= p.target_berr_f32) {
                     break;
                 }
+                if (ir >= 1u && max_berr >= prev_berr * 0.95f) {
+                    break;
+                }
+                prev_berr = max_berr;
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
                 for (uint k = 0u; k < N; ++k) {
@@ -1206,9 +1213,6 @@ kernel void batched_sparse_lu_coop_f32_ir(
                 }
                 polished = 1u;
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-                if (ir == 0u && max_berr <= 1.0e-6f && p.target_berr_f32 >= 1.0e-12f) {
-                    break;
-                }
             }
             if (ok == 0u) {
                 break;
@@ -1426,7 +1430,10 @@ kernel void batched_sparse_lu_coop_c32_ir(
             }
             metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint ir = 0u; ir < 3u; ++ir) {
+            const uint MAX_IR_ITERS = 8u;
+            float prev_berr = INFINITY;
+
+            for (uint ir = 0u; ir < MAX_IR_ITERS; ++ir) {
                 float local_max_berr = 0.0f;
                 bool ir_ok = true;
                 for (uint row = lid; row < N; row += 32u) {
@@ -1467,6 +1474,10 @@ kernel void batched_sparse_lu_coop_c32_ir(
                 if (max_berr <= p.target_berr_f32) {
                     break;
                 }
+                if (ir >= 1u && max_berr >= prev_berr * 0.95f) {
+                    break;
+                }
+                prev_berr = max_berr;
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
                 for (uint k = 0u; k < N; ++k) {
@@ -1520,9 +1531,6 @@ kernel void batched_sparse_lu_coop_c32_ir(
                 }
                 polished = 1u;
                 metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-                if (ir == 0u && max_berr <= 1.0e-6f && p.target_berr_f32 >= 1.0e-12f) {
-                    break;
-                }
             }
             if (ok == 0u) {
                 break;

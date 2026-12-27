@@ -27,6 +27,289 @@ use gemmstone_core::{
 };
 use gemmstone_matrix::Mat;
 
+/// L1-friendly row strip length for blocked 4-way basis orthogonalization and linear combinations.
+const BASIS_TILE: usize = 1024;
+
+#[inline]
+fn is_safe_dot_pair<R: KernelReal>(norm_a: R, norm_b: R) -> bool {
+    let lo = R::MIN_POSITIVE.sqrt() * R::from_f64(1e4);
+    let hi = R::MAX.sqrt() * R::from_f64(1e-4);
+
+    norm_a.is_finite()
+        && norm_b.is_finite()
+        && norm_a >= lo
+        && norm_a <= hi
+        && norm_b >= lo
+        && norm_b <= hi
+}
+
+/// Compute `out[c] = <basis_c, v>` (conjugate-linear in `basis_c`, linear in `v`) for `c in 0..ncols`
+/// over a contiguous column-major basis slab using L1-tiled 4-column unrolled inner products so `v`
+/// is loaded from memory once per tile rather than `ncols` times.
+fn basis_dot_conj_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    v: &[T],
+    basis_norm_range: (T::Real, T::Real),
+    v_norm: T::Real,
+    out: &mut [T],
+) -> Result<(), SolveError> {
+    if ncols == 0 {
+        return Ok(());
+    }
+
+    if n == 0 || v_norm == T::Real::ZERO {
+        out[..ncols].fill(T::ZERO);
+
+        return Ok(());
+    }
+
+    if !is_safe_dot_pair(basis_norm_range.0, v_norm)
+        || !is_safe_dot_pair(basis_norm_range.1, v_norm)
+    {
+        for (c, slot) in out.iter_mut().enumerate().take(ncols) {
+            *slot = dot_conj(&basis[c * n..(c + 1) * n], v)?;
+        }
+
+        return Ok(());
+    }
+
+    out[..ncols].fill(T::ZERO);
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let v_tile = &v[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let b0 = &basis[c * n + r0..][..len];
+            let b1 = &basis[(c + 1) * n + r0..][..len];
+            let b2 = &basis[(c + 2) * n + r0..][..len];
+            let b3 = &basis[(c + 3) * n + r0..][..len];
+
+            let mut s0 = T::ZERO;
+            let mut s1 = T::ZERO;
+            let mut s2 = T::ZERO;
+            let mut s3 = T::ZERO;
+
+            for ((((&a0, &a1), &a2), &a3), &vr) in b0.iter().zip(b1).zip(b2).zip(b3).zip(v_tile) {
+                s0 = Arithmetic::mul_add(a0.conj(), vr, s0);
+                s1 = Arithmetic::mul_add(a1.conj(), vr, s1);
+                s2 = Arithmetic::mul_add(a2.conj(), vr, s2);
+                s3 = Arithmetic::mul_add(a3.conj(), vr, s3);
+            }
+
+            out[c] += s0;
+            out[c + 1] += s1;
+            out[c + 2] += s2;
+            out[c + 3] += s3;
+            c += 4;
+        }
+
+        while c < ncols {
+            let bc = &basis[c * n + r0..][..len];
+            let mut s = T::ZERO;
+
+            for (&a, &vr) in bc.iter().zip(v_tile) {
+                s = Arithmetic::mul_add(a.conj(), vr, s);
+            }
+
+            out[c] += s;
+            c += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Update `dst -= basis[:, 0..ncols] * coeffs[0..ncols]` using L1-tiled 4-column unrolled loops
+/// over a contiguous column-major basis slab.
+fn basis_axpy_sub_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T],
+    dst: &mut [T],
+) {
+    if n == 0 || ncols == 0 {
+        return;
+    }
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let d_tile = &mut dst[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let a0 = -coeffs[c];
+            let a1 = -coeffs[c + 1];
+            let a2 = -coeffs[c + 2];
+            let a3 = -coeffs[c + 3];
+
+            if a0 != T::ZERO || a1 != T::ZERO || a2 != T::ZERO || a3 != T::ZERO {
+                let b0 = &basis[c * n + r0..][..len];
+                let b1 = &basis[(c + 1) * n + r0..][..len];
+                let b2 = &basis[(c + 2) * n + r0..][..len];
+                let b3 = &basis[(c + 3) * n + r0..][..len];
+
+                for ((((d, &q0), &q1), &q2), &q3) in
+                    d_tile.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3)
+                {
+                    let mut val = *d;
+                    val = Arithmetic::mul_add(a0, q0, val);
+                    val = Arithmetic::mul_add(a1, q1, val);
+                    val = Arithmetic::mul_add(a2, q2, val);
+                    val = Arithmetic::mul_add(a3, q3, val);
+                    *d = val;
+                }
+            }
+
+            c += 4;
+        }
+
+        while c < ncols {
+            let a = -coeffs[c];
+
+            if a != T::ZERO {
+                let bc = &basis[c * n + r0..][..len];
+
+                for (d, &q) in d_tile.iter_mut().zip(bc) {
+                    *d = Arithmetic::mul_add(a, q, *d);
+                }
+            }
+
+            c += 1;
+        }
+    }
+}
+
+/// Update `dst += basis[:, 0..ncols] * coeffs[0..ncols]` using L1-tiled 4-column unrolled loops
+/// over a contiguous column-major basis slab.
+fn basis_axpy_add_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T],
+    dst: &mut [T],
+) {
+    if n == 0 || ncols == 0 {
+        return;
+    }
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let d_tile = &mut dst[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let a0 = coeffs[c];
+            let a1 = coeffs[c + 1];
+            let a2 = coeffs[c + 2];
+            let a3 = coeffs[c + 3];
+
+            if a0 != T::ZERO || a1 != T::ZERO || a2 != T::ZERO || a3 != T::ZERO {
+                let b0 = &basis[c * n + r0..][..len];
+                let b1 = &basis[(c + 1) * n + r0..][..len];
+                let b2 = &basis[(c + 2) * n + r0..][..len];
+                let b3 = &basis[(c + 3) * n + r0..][..len];
+
+                for ((((d, &q0), &q1), &q2), &q3) in
+                    d_tile.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3)
+                {
+                    let mut val = *d;
+                    val = Arithmetic::mul_add(a0, q0, val);
+                    val = Arithmetic::mul_add(a1, q1, val);
+                    val = Arithmetic::mul_add(a2, q2, val);
+                    val = Arithmetic::mul_add(a3, q3, val);
+                    *d = val;
+                }
+            }
+
+            c += 4;
+        }
+
+        while c < ncols {
+            let a = coeffs[c];
+
+            if a != T::ZERO {
+                let bc = &basis[c * n + r0..][..len];
+
+                for (d, &q) in d_tile.iter_mut().zip(bc) {
+                    *d = Arithmetic::mul_add(a, q, *d);
+                }
+            }
+
+            c += 1;
+        }
+    }
+}
+
+/// Update `dst += basis[:, 0..ncols] * coeffs[0..ncols]` with real coefficients using L1-tiled
+/// 4-column unrolled loops over a contiguous column-major basis slab.
+fn basis_axpy_add_real_tiled<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T::Real],
+    dst: &mut [T],
+) {
+    if n == 0 || ncols == 0 {
+        return;
+    }
+
+    for r0 in (0..n).step_by(BASIS_TILE) {
+        let r_end = (r0 + BASIS_TILE).min(n);
+        let len = r_end - r0;
+        let d_tile = &mut dst[r0..r_end];
+        let mut c = 0usize;
+
+        while c + 4 <= ncols {
+            let a0 = T::from_real(coeffs[c]);
+            let a1 = T::from_real(coeffs[c + 1]);
+            let a2 = T::from_real(coeffs[c + 2]);
+            let a3 = T::from_real(coeffs[c + 3]);
+
+            if a0 != T::ZERO || a1 != T::ZERO || a2 != T::ZERO || a3 != T::ZERO {
+                let b0 = &basis[c * n + r0..][..len];
+                let b1 = &basis[(c + 1) * n + r0..][..len];
+                let b2 = &basis[(c + 2) * n + r0..][..len];
+                let b3 = &basis[(c + 3) * n + r0..][..len];
+
+                for ((((d, &q0), &q1), &q2), &q3) in
+                    d_tile.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3)
+                {
+                    let mut val = *d;
+                    val = Arithmetic::mul_add(a0, q0, val);
+                    val = Arithmetic::mul_add(a1, q1, val);
+                    val = Arithmetic::mul_add(a2, q2, val);
+                    val = Arithmetic::mul_add(a3, q3, val);
+                    *d = val;
+                }
+            }
+
+            c += 4;
+        }
+
+        while c < ncols {
+            let a = T::from_real(coeffs[c]);
+
+            if a != T::ZERO {
+                let bc = &basis[c * n + r0..][..len];
+
+                for (d, &q) in d_tile.iter_mut().zip(bc) {
+                    *d = Arithmetic::mul_add(a, q, *d);
+                }
+            }
+
+            c += 1;
+        }
+    }
+}
+
 /// Spectral selection target for [`thick_restart_lanczos`] and [`implicitly_restarted_arnoldi`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,8 +518,8 @@ impl DetRng {
     }
 }
 
-/// Draw a deterministic unit vector orthogonal to `v_basis[0..cols * n]` via two-pass DGKS MGS.
-/// Returns `Ok(false)` if no nonzero orthogonal component exists (full space already spanned).
+/// Draw a deterministic unit vector orthogonal to `v_basis[0..cols * n]` via blocked two-pass
+/// DGKS reorthogonalization. Returns `Ok(false)` if no nonzero orthogonal component exists.
 fn generate_orthogonal_unit<T: KernelScalar>(
     v_basis: &[T],
     n: usize,
@@ -245,6 +528,7 @@ fn generate_orthogonal_unit<T: KernelScalar>(
     rng: &mut DetRng,
 ) -> Result<bool, SolveError> {
     let eps = T::Real::EPSILON;
+    let mut proj = vec![T::ZERO; cols];
 
     for _attempt in 0..4 {
         rng.fill_scalar(dst);
@@ -253,18 +537,31 @@ fn generate_orthogonal_unit<T: KernelScalar>(
             continue;
         }
 
+        let mut cur_norm = init_norm;
+
         for _pass in 0..2 {
-            for i in 0..cols {
-                let vi = &v_basis[i * n..(i + 1) * n];
-                let proj = dot_conj(vi, dst)?;
-                let neg_proj = -proj;
-                for r in 0..n {
-                    dst[r] = Arithmetic::mul_add(neg_proj, vi[r], dst[r]);
-                }
+            basis_dot_conj_tiled(
+                v_basis,
+                n,
+                cols,
+                dst,
+                (T::Real::ONE, T::Real::ONE),
+                cur_norm,
+                &mut proj,
+            )?;
+
+            if proj.iter().any(|val| !val.is_finite()) {
+                return Err(SolveError::NonFinite);
+            }
+
+            basis_axpy_sub_tiled(v_basis, n, cols, &proj, dst);
+            cur_norm = vec_norm2(dst);
+            if cur_norm == T::Real::ZERO {
+                break;
             }
         }
 
-        let rem = vec_norm2(dst);
+        let rem = cur_norm;
         if rem > eps * init_norm * T::Real::from_f64(16.0) {
             let inv = KernelScalar::div_fast(T::Real::ONE, rem);
             for slot in dst.iter_mut() {
@@ -588,8 +885,10 @@ where
     let mut v_basis = vec![T::ZERO; (m + 1) * n];
     let mut v_scratch = vec![T::ZERO; m * n];
     let mut w = vec![T::ZERO; n];
+    let mut proj_buf = vec![T::ZERO; m];
     let mut h_mat = vec![T::Real::ZERO; m * m];
     let mut op_buf = MemBuffer::new(op.apply_scratch_req(exec));
+    let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
     initialize_start_vector(v0, n, &mut v_basis[0..n], &mut rng)?;
 
@@ -625,32 +924,42 @@ where
                 return Err(SolveError::NonFinite);
             }
 
-            // Full two-pass DGKS reorthogonalization against all current basis vectors 0..=j.
+            // Blocked 4-way tiled DGKS reorthogonalization against all current basis vectors 0..=j.
             let mut alpha_j = T::Real::ZERO;
-            for pass in 0..2 {
-                for i in 0..=j {
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let proj = dot_conj(vi, &w)?;
-                    if !proj.is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                    if i == j {
-                        alpha_j += proj.real();
-                    }
-                    let neg_proj = -proj;
-                    for r in 0..n {
-                        w[r] = Arithmetic::mul_add(neg_proj, vi[r], w[r]);
-                    }
+            let mut cur_norm = w_norm;
+            let mut beta_next = T::Real::ZERO;
+
+            for _pass in 0..3 {
+                basis_dot_conj_tiled(
+                    &v_basis,
+                    n,
+                    j + 1,
+                    &w,
+                    (T::Real::ONE, T::Real::ONE),
+                    cur_norm,
+                    &mut proj_buf[..=j],
+                )?;
+
+                if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
+                    return Err(SolveError::NonFinite);
                 }
-                let _ = pass;
+
+                alpha_j += proj_buf[j].real();
+                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+
+                beta_next = vec_norm2(&w);
+                if !beta_next.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                if beta_next >= dgks_eta * cur_norm || beta_next <= eps * w_norm {
+                    break;
+                }
+
+                cur_norm = beta_next;
             }
 
             h_mat[j * m + j] = alpha_j;
-
-            let beta_next = vec_norm2(&w);
-            if !beta_next.is_finite() {
-                return Err(SolveError::NonFinite);
-            }
 
             let invariant = beta_next <= eps * w_norm.max(T::Real::ONE) * T::Real::from_f64(16.0);
 
@@ -726,13 +1035,13 @@ where
                 best_evals[out_j] = lambda;
 
                 let mut col_vec = vec![T::ZERO; n];
-                for i in 0..active_m {
-                    let coeff = T::from_real(ritz_vecs[idx * active_m + i]);
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    for r in 0..n {
-                        col_vec[r] = Arithmetic::mul_add(coeff, vi[r], col_vec[r]);
-                    }
-                }
+                basis_axpy_add_real_tiled(
+                    &v_basis,
+                    n,
+                    active_m,
+                    &ritz_vecs[idx * active_m..(idx + 1) * active_m],
+                    &mut col_vec,
+                );
 
                 let vn = vec_norm2(&col_vec);
                 if vn > T::Real::ZERO {
@@ -778,18 +1087,10 @@ where
         let extra = ((m - nev) / 2).max(1);
         let k = (nev + extra).min(m - 1);
 
-        for slot in v_scratch[..k * n].iter_mut() {
-            *slot = T::ZERO;
-        }
+        v_scratch[..k * n].fill(T::ZERO);
         for (new_j, &idx) in order.iter().take(k).enumerate() {
             let dst = &mut v_scratch[new_j * n..(new_j + 1) * n];
-            for i in 0..m {
-                let coeff = T::from_real(ritz_vecs[idx * m + i]);
-                let vi = &v_basis[i * n..(i + 1) * n];
-                for r in 0..n {
-                    dst[r] = Arithmetic::mul_add(coeff, vi[r], dst[r]);
-                }
-            }
+            basis_axpy_add_real_tiled(&v_basis, n, m, &ritz_vecs[idx * m..(idx + 1) * m], dst);
         }
 
         v_basis[..k * n].copy_from_slice(&v_scratch[..k * n]);
@@ -1933,9 +2234,342 @@ where
     }
 }
 
+struct KrylovSchurStep<T: KernelScalar> {
+    t22: Vec<T>,
+    u2: Vec<T>,
+    m_act: usize,
+    k_keep_act: usize,
+    eigs: Vec<Complex<T::Real>>,
+    z_ritz: Vec<Complex<T::Real>>,
+    order: Vec<usize>,
+    converged_count: usize,
+}
+
+#[inline]
+fn krylov_schur_scale<R: KernelReal>(eig: Complex<R>, h_norm: R, shift_invert: bool) -> R {
+    if shift_invert {
+        eig.abs().max(R::MIN_POSITIVE)
+    } else {
+        eig.abs().max(h_norm)
+    }
+}
+
+/// Analyze the active trailing submatrix `H[locked..active_m, locked..active_m]`, compute its
+/// ordered Schur form `(T_22, U_2)`, assemble the full `active_m × active_m` Schur form
+/// `[[T_11, H_12 U_2], [0, T_22]]`, and compute all projected eigenpairs and convergence status.
+#[allow(clippy::too_many_arguments)]
+fn krylov_schur_analyze_and_order<T: KernelScalar>(
+    h_mat: &[T],
+    m: usize,
+    active_m: usize,
+    locked: usize,
+    nev: usize,
+    beta_m: T::Real,
+    h_norm: T::Real,
+    which: EigenWhich,
+    shift_invert: bool,
+    tol: T::Real,
+) -> Result<KrylovSchurStep<T>, SolveError> {
+    let m_act = active_m - locked;
+    let mut t22 = vec![T::ZERO; m_act * m_act];
+
+    for c in 0..m_act {
+        for r in 0..m_act {
+            t22[c * m_act + r] = h_mat[(locked + c) * m + (locked + r)];
+        }
+    }
+
+    let extra = ((active_m.saturating_sub(nev)) / 2).max(1);
+    let k_total_want = if active_m > nev {
+        (nev + extra).min(active_m - 1)
+    } else {
+        active_m
+    };
+    let k_want_act = if m_act > 1 && active_m > nev {
+        k_total_want
+            .saturating_sub(locked)
+            .max(1)
+            .min(m_act.saturating_sub(1))
+    } else {
+        m_act
+    };
+
+    let SmallOrderedSchur {
+        u: u2,
+        k_keep: k_keep_act,
+    } = small_schur_and_order(&mut t22, m_act, k_want_act, which)?;
+
+    // Assemble full Schur form `T_full = [[T_11, H_12 U_2], [0, T_22]]`, `U_full = blkdiag(I, U_2)`.
+    let mut t_full = vec![T::ZERO; active_m * active_m];
+    let mut u_full = vec![T::ZERO; active_m * active_m];
+
+    for c in 0..locked {
+        u_full[c * active_m + c] = T::ONE;
+
+        for r in 0..locked {
+            t_full[c * active_m + r] = h_mat[c * m + r];
+        }
+    }
+
+    for c2 in 0..m_act {
+        let fc = locked + c2;
+
+        for r in 0..locked {
+            let mut sum = T::ZERO;
+
+            for p in 0..m_act {
+                sum = Arithmetic::mul_add(h_mat[(locked + p) * m + r], u2[c2 * m_act + p], sum);
+            }
+
+            t_full[fc * active_m + r] = sum;
+        }
+
+        for r2 in 0..m_act {
+            t_full[fc * active_m + (locked + r2)] = t22[c2 * m_act + r2];
+            u_full[fc * active_m + (locked + r2)] = u2[c2 * m_act + r2];
+        }
+    }
+
+    let SmallSchurEigenpairs {
+        eigenvalues: eigs,
+        eigenvectors: z_ritz,
+    } = small_schur_right_eigenvectors(&t_full, &u_full, active_m);
+
+    let mut order: Vec<usize> = (0..active_m).collect();
+    order.sort_by(|&a, &b| compare_complex_which(eigs[a], eigs[b], which));
+
+    let mut converged_count = 0usize;
+
+    for &idx in order.iter().take(nev) {
+        let last_comp = z_ritz[idx * active_m + (active_m - 1)];
+        let est_res = beta_m * last_comp.abs();
+        let scale = krylov_schur_scale(eigs[idx], h_norm, shift_invert);
+
+        if est_res <= tol * scale {
+            converged_count += 1;
+        }
+    }
+
+    Ok(KrylovSchurStep {
+        t22,
+        u2,
+        m_act,
+        k_keep_act,
+        eigs,
+        z_ritz,
+        order,
+        converged_count,
+    })
+}
+
+/// Lock newly converged leading Schur blocks (preserving both `1 × 1` blocks and real `2 × 2`
+/// conjugate pairs intact), truncate the active Krylov–Schur basis `V[:, locked..m] * U_2`, and
+/// update `(v_basis, h_mat, locked)` for the next Arnoldi cycle without touching `0..locked`.
+///
+/// Returns `Ok(Some(next_start_step))` on success, or `Ok(None)` if `beta_m == 0` and no
+/// orthogonal continuation vector exists (full space spanned).
+#[allow(clippy::too_many_arguments)]
+fn krylov_schur_lock_and_truncate<T: KernelScalar>(
+    v_basis: &mut [T],
+    v_scratch: &mut [T],
+    h_mat: &mut [T],
+    step: &mut KrylovSchurStep<T>,
+    n: usize,
+    m: usize,
+    nev: usize,
+    locked: &mut usize,
+    beta_m: T::Real,
+    h_norm: T::Real,
+    shift_invert: bool,
+    generalized: bool,
+    tol: T::Real,
+    rng: &mut DetRng,
+) -> Result<Option<usize>, SolveError> {
+    let l_old = *locked;
+    let m_act = step.m_act;
+    let k_keep_act = step.k_keep_act;
+    let min_active = if T::IS_REAL { 3 } else { 2 };
+    let lock_cap = (nev + usize::from(T::IS_REAL)).min(m.saturating_sub(min_active));
+    // Stewart (2001) Krylov-Schur deflation requires the zeroed bulge entry `beta_m * u_{m,i}`
+    // to sit comfortably below the user tolerance — and tighter still on generalized /
+    // shift-invert pencils where `||B||` or `1/|mu|` amplifies operator residuals.
+    let lock_tol = if shift_invert || generalized {
+        (tol * T::Real::from_f64(1e-3)).max(T::Real::EPSILON * T::Real::from_f64(8.0))
+    } else {
+        (tol * T::Real::from_f64(1e-2)).max(T::Real::EPSILON * T::Real::from_f64(16.0))
+    };
+
+    // Identify wanted indices among `0..m` from `step.order[..nev]`.
+    let mut is_wanted = vec![false; m];
+
+    for &idx in step.order.iter().take(nev) {
+        if idx < m {
+            is_wanted[idx] = true;
+        }
+    }
+
+    // Move any converged wanted blocks within `0..k_keep_act` to the leading positions of `T_22`.
+    let raw_blocks = small_schur_blocks(&step.t22, m_act);
+    let mut active_blocks: Vec<(usize, usize, bool)> = Vec::with_capacity(raw_blocks.len());
+
+    for &(start, sz) in &raw_blocks {
+        if start + sz > k_keep_act {
+            break;
+        }
+
+        let mut wanted_block = false;
+        let mut all_conv = true;
+
+        for offset in 0..sz {
+            let full_idx = l_old + start + offset;
+
+            if is_wanted[full_idx] {
+                wanted_block = true;
+            }
+
+            let last_comp = step.z_ritz[full_idx * m + (m - 1)];
+            let est_res = beta_m * last_comp.abs();
+            let scale = krylov_schur_scale(step.eigs[full_idx], h_norm, shift_invert);
+
+            if est_res > lock_tol * scale {
+                all_conv = false;
+            }
+        }
+
+        active_blocks.push((start, sz, wanted_block && all_conv));
+    }
+
+    let mut target_block = 0usize;
+
+    for b in 0..active_blocks.len() {
+        if !active_blocks[b].2 {
+            continue;
+        }
+
+        let mut cur = b;
+
+        while cur > target_block {
+            let prev = cur - 1;
+            let j1 = active_blocks[prev].0;
+            let n1 = active_blocks[prev].1;
+            let n2 = active_blocks[cur].1;
+
+            if swap_small_schur_blocks(&mut step.t22, &mut step.u2, m_act, j1, n1, n2).is_err() {
+                break;
+            }
+
+            let prev_flag = active_blocks[prev].2;
+            let cur_flag = active_blocks[cur].2;
+            active_blocks[prev] = (j1, n2, cur_flag);
+            active_blocks[cur] = (j1 + n2, n1, prev_flag);
+            cur = prev;
+        }
+
+        if cur == target_block {
+            target_block += 1;
+        }
+    }
+
+    // Verify exact invariant-subspace Schur residual on the leading contiguous prefix of `T_22`
+    // before locking each block (never splitting a real 2x2 conjugate pair).
+    let mut newly_locked = 0usize;
+    let t22_eigs = small_schur_eigenvalues(&step.t22, m_act);
+
+    for &(pos, sz, conv_wanted) in &active_blocks {
+        if !conv_wanted || l_old + newly_locked + sz > lock_cap {
+            break;
+        }
+
+        let block_res = if sz == 1 {
+            beta_m * step.u2[pos * m_act + (m_act - 1)].abs()
+        } else {
+            beta_m
+                * step.u2[pos * m_act + (m_act - 1)]
+                    .abs()
+                    .hypot(step.u2[(pos + 1) * m_act + (m_act - 1)].abs())
+        };
+        let scale = krylov_schur_scale(t22_eigs[pos], h_norm, shift_invert);
+
+        if block_res <= lock_tol * scale {
+            newly_locked += sz;
+        } else {
+            break;
+        }
+    }
+
+    // Rotate ONLY the active basis columns `l_old..(l_old + k_keep_act)`; locked columns `0..l_old`
+    // remain completely untouched.
+    v_scratch[..k_keep_act * n].fill(T::ZERO);
+
+    for col in 0..k_keep_act {
+        let dst = &mut v_scratch[col * n..(col + 1) * n];
+        let u_col = &step.u2[col * m_act..(col + 1) * m_act];
+
+        basis_axpy_add_tiled(&v_basis[l_old * n..], n, m_act, u_col, dst);
+    }
+
+    let k_total = l_old + k_keep_act;
+    v_basis[l_old * n..k_total * n].copy_from_slice(&v_scratch[..k_keep_act * n]);
+
+    if beta_m == T::Real::ZERO {
+        let (prefix, rest) = v_basis.split_at_mut(k_total * n);
+        let ok = generate_orthogonal_unit(prefix, n, k_total, &mut rest[..n], rng)?;
+
+        if !ok {
+            return Ok(None);
+        }
+    } else {
+        let (left, right) = v_basis.split_at_mut(m * n);
+        left[k_total * n..(k_total + 1) * n].copy_from_slice(&right[..n]);
+    }
+
+    // Compute updated upper-right coupling block `H_12_new = H[0..l_old, l_old..m] * U_2[:, 0..k_keep_act]`.
+    let mut h12_new = vec![T::ZERO; l_old * k_keep_act];
+
+    for c2 in 0..k_keep_act {
+        for r in 0..l_old {
+            let mut sum = T::ZERO;
+
+            for p in 0..m_act {
+                sum = Arithmetic::mul_add(h_mat[(l_old + p) * m + r], step.u2[c2 * m_act + p], sum);
+            }
+
+            h12_new[c2 * l_old + r] = sum;
+        }
+    }
+
+    // Update `h_mat` preserving `T_11 = H[0..l_old, 0..l_old]` identically and zeroing the
+    // residual row under all locked columns `0..(l_old + newly_locked)`.
+    for c in 0..l_old {
+        h_mat[c * m + l_old..(c + 1) * m].fill(T::ZERO);
+    }
+
+    h_mat[l_old * m..m * m].fill(T::ZERO);
+
+    for c2 in 0..k_keep_act {
+        let col = l_old + c2;
+
+        for r in 0..l_old {
+            h_mat[col * m + r] = h12_new[c2 * l_old + r];
+        }
+
+        for r2 in 0..k_keep_act {
+            h_mat[col * m + (l_old + r2)] = step.t22[c2 * m_act + r2];
+        }
+
+        if c2 >= newly_locked {
+            h_mat[col * m + k_total] = step.u2[c2 * m_act + (m_act - 1)].scale(beta_m);
+        }
+    }
+
+    *locked = l_old + newly_locked;
+
+    Ok(Some(k_total))
+}
+
 /// Compute `options.nev` eigenpairs of a general real or complex non-symmetric matrix-free linear
-/// operator `op` using Krylov–Schur implicitly restarted Arnoldi with full two-pass DGKS
-/// reorthogonalization.
+/// operator `op` using Krylov–Schur implicitly restarted Arnoldi with Schur locking and blocked
+/// 4-way DGKS reorthogonalization.
 ///
 /// # Errors
 /// Returns [`SolveError`] if `op` is non-square or empty, `options` (`nev`, `ncv`, or `tol`) are
@@ -1960,18 +2594,25 @@ where
     let nev = options.nev;
     let m = options.validate_and_choose_ncv(n)?;
     let eps = T::Real::EPSILON;
+    let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
     let mut rng = DetRng::new(0x7c3e_29a1_8b45_d617);
     let mut v_basis = vec![T::ZERO; (m + 1) * n];
     let mut v_scratch = vec![T::ZERO; m * n];
     let mut w = vec![T::ZERO; n];
+    let mut proj_buf = vec![T::ZERO; m];
     let mut h_mat = vec![T::ZERO; m * m];
     let mut op_buf = MemBuffer::new(op.apply_scratch_req(exec));
 
     initialize_start_vector(v0, n, &mut v_basis[0..n], &mut rng)?;
 
+    let mut locked = 0usize;
     let mut start_step = 0usize;
     let mut restarts = 0usize;
+    let mut best_eigs = vec![Complex::<T::Real>::ZERO; nev];
+    let mut best_vecs = Mat::zeros(n, nev);
+    let mut best_res = vec![T::Real::MAX; nev];
+    let mut best_converged = 0usize;
 
     loop {
         exec.check_cancelled()?;
@@ -1997,27 +2638,42 @@ where
                 return Err(SolveError::NonFinite);
             }
 
-            for i in 0..=j {
-                h_mat[j * m + i] = T::ZERO;
-            }
-            for _pass in 0..2 {
-                for i in 0..=j {
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let hij = dot_conj(vi, &w)?;
-                    if !hij.is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                    h_mat[j * m + i] += hij;
-                    let neg_h = -hij;
-                    for r in 0..n {
-                        w[r] = Arithmetic::mul_add(neg_h, vi[r], w[r]);
-                    }
-                }
-            }
+            h_mat[j * m..j * m + j + 1].fill(T::ZERO);
 
-            let beta_next = vec_norm2(&w);
-            if !beta_next.is_finite() {
-                return Err(SolveError::NonFinite);
+            let mut cur_norm = w_norm;
+            let mut beta_next = T::Real::ZERO;
+
+            for _pass in 0..3 {
+                basis_dot_conj_tiled(
+                    &v_basis,
+                    n,
+                    j + 1,
+                    &w,
+                    (T::Real::ONE, T::Real::ONE),
+                    cur_norm,
+                    &mut proj_buf[..=j],
+                )?;
+
+                if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
+                    return Err(SolveError::NonFinite);
+                }
+
+                for i in 0..=j {
+                    h_mat[j * m + i] += proj_buf[i];
+                }
+
+                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+
+                beta_next = vec_norm2(&w);
+                if !beta_next.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                if beta_next >= dgks_eta * cur_norm || beta_next <= eps * w_norm {
+                    break;
+                }
+
+                cur_norm = beta_next;
             }
 
             let invariant = beta_next <= eps * w_norm.max(T::Real::ONE) * T::Real::from_f64(16.0);
@@ -2034,84 +2690,57 @@ where
                     }
                 } else {
                     h_mat[j * m + (j + 1)] = T::from_real(beta_next);
-                    let inv = KernelScalar::div_fast(T::Real::ONE, beta_next);
-                    let dst = &mut v_basis[(j + 1) * n..(j + 2) * n];
-                    for r in 0..n {
-                        dst[r] = w[r].scale(inv);
-                    }
+                    scale_div_slice_real(&w, beta_next, &mut v_basis[(j + 1) * n..(j + 2) * n]);
                 }
             } else if invariant {
                 beta_m = T::Real::ZERO;
             } else {
                 beta_m = beta_next;
-                let inv = KernelScalar::div_fast(T::Real::ONE, beta_next);
-                let dst = &mut v_basis[m * n..(m + 1) * n];
-                for r in 0..n {
-                    dst[r] = w[r].scale(inv);
-                }
+                scale_div_slice_real(&w, beta_next, &mut v_basis[m * n..(m + 1) * n]);
             }
         }
 
-        // Extract active submatrix H_sub (active_m x active_m) and compute ordered Schur form.
-        let mut h_sub = vec![T::ZERO; active_m * active_m];
         let mut h_norm_sq = T::Real::ZERO;
         for c in 0..active_m {
             for r in 0..active_m {
-                let val = h_mat[c * m + r];
-                h_sub[c * active_m + r] = val;
-                h_norm_sq += val.abs_sq();
+                h_norm_sq += h_mat[c * m + r].abs_sq();
             }
         }
         let h_norm = h_norm_sq.sqrt().max(T::Real::ONE);
 
-        let extra = ((active_m.saturating_sub(nev)) / 2).max(1);
-        let k_want = if active_m > nev {
-            (nev + extra).min(active_m - 1)
-        } else {
-            active_m
-        };
+        let mut step = krylov_schur_analyze_and_order(
+            &h_mat,
+            m,
+            active_m,
+            locked,
+            nev,
+            beta_m,
+            h_norm,
+            options.which,
+            false,
+            options.tol,
+        )?;
 
-        let SmallOrderedSchur { u: u_schur, k_keep } =
-            small_schur_and_order(&mut h_sub, active_m, k_want, options.which)?;
-
-        let SmallSchurEigenpairs {
-            eigenvalues: eigs,
-            eigenvectors: z_ritz,
-        } = small_schur_right_eigenvectors(&h_sub, &u_schur, active_m);
-
-        let mut order: Vec<usize> = (0..active_m).collect();
-        order.sort_by(|&a, &b| compare_complex_which(eigs[a], eigs[b], options.which));
-
-        let mut converged_count = 0usize;
-        for &idx in order.iter().take(nev) {
-            let last_comp = z_ritz[idx * active_m + (active_m - 1)];
-            let est_res = beta_m * last_comp.abs();
-            let scale = eigs[idx].abs().max(h_norm);
-            if est_res <= options.tol * scale {
-                converged_count += 1;
-            }
-        }
-
-        let done = converged_count == nev
-            || active_m < m
+        let must_stop = active_m < m
             || m == n
             || restarts >= options.max_restarts
-            || k_keep == 0
-            || k_keep >= active_m;
+            || step.k_keep_act == 0
+            || step.k_keep_act >= step.m_act;
 
-        if done {
-            let mut out_eigs = Vec::with_capacity(nev);
-            let mut out_vecs = Mat::zeros(n, nev);
-            let mut out_res = Vec::with_capacity(nev);
+        if step.converged_count == nev || must_stop {
+            let out_count = nev.min(active_m);
+            let mut out_eigs = Vec::with_capacity(out_count);
+            let mut out_vecs = Mat::zeros(n, out_count);
+            let mut out_res = Vec::with_capacity(out_count);
             let mut true_converged = 0usize;
 
-            for (out_j, &idx) in order.iter().take(nev).enumerate() {
-                let lambda = eigs[idx];
+            for (out_j, &idx) in step.order.iter().take(out_count).enumerate() {
+                let lambda = step.eigs[idx];
                 out_eigs.push(lambda);
 
                 let mut vec_c = vec![Complex::<T::Real>::ZERO; n];
                 for i in 0..active_m {
-                    let coeff = z_ritz[idx * active_m + i];
+                    let coeff = step.z_ritz[idx * active_m + i];
                     let vi = &v_basis[i * n..(i + 1) * n];
                     for r in 0..n {
                         vec_c[r] = Arithmetic::mul_add(coeff, to_complex(vi[r]), vec_c[r]);
@@ -2137,56 +2766,54 @@ where
                 }
             }
 
-            return Ok(UnsymmetricEigenResult {
-                eigenvalues: out_eigs,
-                eigenvectors: out_vecs,
-                residuals: out_res,
-                converged: true_converged,
-                restarts,
-            });
-        }
+            best_eigs = out_eigs;
+            best_vecs = out_vecs;
+            best_res = out_res;
+            best_converged = true_converged;
 
-        // Krylov–Schur truncation to `k_keep` columns: V_new[:, 0..k] = V_m * U[:, 0..k].
-        for slot in v_scratch[..k_keep * n].iter_mut() {
-            *slot = T::ZERO;
-        }
-        for col in 0..k_keep {
-            let dst = &mut v_scratch[col * n..(col + 1) * n];
-            for i in 0..m {
-                let coeff = u_schur[col * m + i];
-                let vi = &v_basis[i * n..(i + 1) * n];
-                for r in 0..n {
-                    dst[r] = Arithmetic::mul_add(coeff, vi[r], dst[r]);
-                }
+            if true_converged == nev || must_stop {
+                return Ok(UnsymmetricEigenResult {
+                    eigenvalues: best_eigs,
+                    eigenvectors: best_vecs,
+                    residuals: best_res,
+                    converged: best_converged,
+                    restarts,
+                });
             }
         }
 
-        v_basis[..k_keep * n].copy_from_slice(&v_scratch[..k_keep * n]);
+        let Some(next_start) = krylov_schur_lock_and_truncate(
+            &mut v_basis,
+            &mut v_scratch,
+            &mut h_mat,
+            &mut step,
+            n,
+            m,
+            nev,
+            &mut locked,
+            beta_m,
+            h_norm,
+            false,
+            false,
+            options.tol,
+            &mut rng,
+        )?
+        else {
+            restarts += 1;
+            break;
+        };
 
-        if beta_m == T::Real::ZERO {
-            let (prefix, rest) = v_basis.split_at_mut(k_keep * n);
-            let ok = generate_orthogonal_unit(prefix, n, k_keep, &mut rest[..n], &mut rng)?;
-            if !ok {
-                restarts += 1;
-                continue;
-            }
-        } else {
-            let (left, right) = v_basis.split_at_mut(m * n);
-            left[k_keep * n..(k_keep + 1) * n].copy_from_slice(&right[..n]);
-        }
-
-        // H_new[0..k, 0..k] = T[0..k, 0..k], H_new[k, 0..k] = beta_m * U[m - 1, 0..k].
-        h_mat.fill(T::ZERO);
-        for c in 0..k_keep {
-            for r in 0..k_keep {
-                h_mat[c * m + r] = h_sub[c * m + r];
-            }
-            h_mat[c * m + k_keep] = u_schur[c * m + (m - 1)].scale(beta_m);
-        }
-
-        start_step = k_keep;
+        start_step = next_start;
         restarts += 1;
     }
+
+    Ok(UnsymmetricEigenResult {
+        eigenvalues: best_eigs,
+        eigenvectors: best_vecs,
+        residuals: best_res,
+        converged: best_converged,
+        restarts,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2317,13 +2944,15 @@ where
     Ok(v_euc * scaled_sum.sqrt())
 }
 
-/// Draw a deterministic $M$-unit vector $M$-orthogonal to `v_basis[0..cols * n]` via two-pass
-/// DGKS $M$-reorthogonalization, storing `v` in `dst` and `M v` in `mdst`.
+/// Draw a deterministic $M$-unit vector $M$-orthogonal to `v_basis[0..cols * n]` via blocked
+/// two-pass DGKS $M$-reorthogonalization, storing `v` in `dst` and `M v` in `mdst`.
 #[allow(clippy::too_many_arguments)]
 fn generate_orthogonal_unit_m<T, M>(
     m_op: &M,
     v_basis: &[T],
     mv_basis: &[T],
+    mv_norm_lo: T::Real,
+    mv_norm_hi: T::Real,
     n: usize,
     cols: usize,
     dst: &mut [T],
@@ -2339,6 +2968,7 @@ where
     M: LinOp<T> + ?Sized,
 {
     let eps = T::Real::EPSILON;
+    let mut proj = vec![T::ZERO; cols];
 
     for _attempt in 0..4 {
         rng.fill_scalar(dst);
@@ -2348,19 +2978,29 @@ where
         }
 
         for _pass in 0..2 {
-            for i in 0..cols {
-                let vi = &v_basis[i * n..(i + 1) * n];
-                let qi = &mv_basis[i * n..(i + 1) * n];
-                let proj = dot_conj(qi, dst)?;
-                if !proj.is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-
-                let neg_proj = -proj;
-                for r in 0..n {
-                    dst[r] = Arithmetic::mul_add(neg_proj, vi[r], dst[r]);
-                }
+            let dst_euc = vec_norm2(dst);
+            if !dst_euc.is_finite() {
+                return Err(SolveError::NonFinite);
             }
+            if dst_euc == T::Real::ZERO {
+                break;
+            }
+
+            basis_dot_conj_tiled(
+                mv_basis,
+                n,
+                cols,
+                dst,
+                (mv_norm_lo, mv_norm_hi),
+                dst_euc,
+                &mut proj,
+            )?;
+
+            if proj.iter().any(|val| !val.is_finite()) {
+                return Err(SolveError::NonFinite);
+            }
+
+            basis_axpy_sub_tiled(v_basis, n, cols, &proj, dst);
         }
 
         let rem_euc = vec_norm2(dst);
@@ -2464,6 +3104,7 @@ where
     let mut w = vec![T::ZERO; n];
     let mut mw = vec![T::ZERO; n];
     let mut tmp = vec![T::ZERO; n];
+    let mut proj_buf = vec![T::ZERO; m];
     let mut h_mat = vec![T::Real::ZERO; m * m];
     let op_req = a_op
         .apply_scratch_req(exec)
@@ -2505,6 +3146,9 @@ where
             }
         }
     }
+
+    let mut mv_norm_lo = vec_norm2(&mv_basis[0..n]);
+    let mut mv_norm_hi = mv_norm_lo;
 
     let mut start_step = 0usize;
     let mut restarts = 0usize;
@@ -2556,30 +3200,41 @@ where
                 return Err(SolveError::NonFinite);
             }
 
-            // Two-pass DGKS M-reorthogonalization against v_0..=v_j using q_i = M v_i.
+            // Two-pass blocked 4-way DGKS M-reorthogonalization against v_0..=v_j using q_i = M v_i.
             let mut alpha_j = T::Real::ZERO;
             let mut proj_sq = T::Real::ZERO;
 
             for pass in 0..2 {
-                for i in 0..=j {
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let qi = &mv_basis[i * n..(i + 1) * n];
-                    let proj = dot_conj(qi, &w)?;
-                    if !proj.is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                    if pass == 0 {
-                        proj_sq += proj.abs_sq();
-                    }
-                    if i == j {
-                        alpha_j += proj.real();
-                    }
+                let w_euc_cur = vec_norm2(&w);
+                if !w_euc_cur.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+                if w_euc_cur == T::Real::ZERO {
+                    break;
+                }
 
-                    let neg_proj = -proj;
-                    for r in 0..n {
-                        w[r] = Arithmetic::mul_add(neg_proj, vi[r], w[r]);
+                basis_dot_conj_tiled(
+                    &mv_basis,
+                    n,
+                    j + 1,
+                    &w,
+                    (mv_norm_lo, mv_norm_hi),
+                    w_euc_cur,
+                    &mut proj_buf[..=j],
+                )?;
+
+                if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
+                    return Err(SolveError::NonFinite);
+                }
+
+                if pass == 0 {
+                    for &p in proj_buf.iter().take(j + 1) {
+                        proj_sq += p.abs_sq();
                     }
                 }
+
+                alpha_j += proj_buf[j].real();
+                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
             }
 
             h_mat[j * m + j] = alpha_j;
@@ -2617,6 +3272,8 @@ where
                         m_op,
                         v_prefix,
                         mv_prefix,
+                        mv_norm_lo,
+                        mv_norm_hi,
                         n,
                         j + 1,
                         &mut v_rest[..n],
@@ -2632,12 +3289,18 @@ where
                         beta_m = T::Real::ZERO;
                         break;
                     }
+                    let qn = vec_norm2(&mv_basis[(j + 1) * n..(j + 2) * n]);
+                    mv_norm_lo = mv_norm_lo.min(qn);
+                    mv_norm_hi = mv_norm_hi.max(qn);
                 } else {
                     h_mat[(j + 1) * m + j] = beta_next;
                     h_mat[j * m + (j + 1)] = beta_next;
 
                     scale_div_slice_real(&w, beta_next, &mut v_basis[(j + 1) * n..(j + 2) * n]);
                     scale_div_slice_real(&mw, beta_next, &mut mv_basis[(j + 1) * n..(j + 2) * n]);
+                    let qn = vec_norm2(&mv_basis[(j + 1) * n..(j + 2) * n]);
+                    mv_norm_lo = mv_norm_lo.min(qn);
+                    mv_norm_hi = mv_norm_hi.max(qn);
                 }
             } else if invariant {
                 beta_m = T::Real::ZERO;
@@ -2689,13 +3352,13 @@ where
 
             for (out_j, &idx) in order.iter().take(out_count).enumerate() {
                 let mut col_vec = vec![T::ZERO; n];
-                for i in 0..active_m {
-                    let coeff = T::from_real(ritz_vecs[idx * active_m + i]);
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    for r in 0..n {
-                        col_vec[r] = Arithmetic::mul_add(coeff, vi[r], col_vec[r]);
-                    }
-                }
+                basis_axpy_add_real_tiled(
+                    &v_basis,
+                    n,
+                    active_m,
+                    &ritz_vecs[idx * active_m..(idx + 1) * active_m],
+                    &mut col_vec,
+                );
 
                 let vn_m = m_norm_checked(
                     m_op,
@@ -2817,19 +3480,23 @@ where
         for (new_j, &idx) in order.iter().take(k).enumerate() {
             let v_dst = &mut v_scratch[new_j * n..(new_j + 1) * n];
             let mv_dst = &mut mv_scratch[new_j * n..(new_j + 1) * n];
-            for i in 0..m {
-                let coeff = T::from_real(ritz_vecs[idx * m + i]);
-                let vi = &v_basis[i * n..(i + 1) * n];
-                let qi = &mv_basis[i * n..(i + 1) * n];
-                for r in 0..n {
-                    v_dst[r] = Arithmetic::mul_add(coeff, vi[r], v_dst[r]);
-                    mv_dst[r] = Arithmetic::mul_add(coeff, qi[r], mv_dst[r]);
-                }
-            }
+            let coeffs = &ritz_vecs[idx * m..(idx + 1) * m];
+
+            basis_axpy_add_real_tiled(&v_basis, n, m, coeffs, v_dst);
+            basis_axpy_add_real_tiled(&mv_basis, n, m, coeffs, mv_dst);
         }
 
         v_basis[..k * n].copy_from_slice(&v_scratch[..k * n]);
         mv_basis[..k * n].copy_from_slice(&mv_scratch[..k * n]);
+
+        mv_norm_lo = T::Real::INFINITY;
+        mv_norm_hi = T::Real::ZERO;
+
+        for c in 0..k {
+            let qn = vec_norm2(&mv_basis[c * n..(c + 1) * n]);
+            mv_norm_lo = mv_norm_lo.min(qn);
+            mv_norm_hi = mv_norm_hi.max(qn);
+        }
 
         if beta_m == T::Real::ZERO {
             let (v_prefix, v_rest) = v_basis.split_at_mut(k * n);
@@ -2838,6 +3505,8 @@ where
                 m_op,
                 v_prefix,
                 mv_prefix,
+                mv_norm_lo,
+                mv_norm_hi,
                 n,
                 k,
                 &mut v_rest[..n],
@@ -2852,12 +3521,19 @@ where
                 restarts += 1;
                 break;
             }
+            let qn = vec_norm2(&mv_basis[k * n..(k + 1) * n]);
+            mv_norm_lo = mv_norm_lo.min(qn);
+            mv_norm_hi = mv_norm_hi.max(qn);
         } else {
             let (v_left, v_right) = v_basis.split_at_mut(m * n);
             v_left[k * n..(k + 1) * n].copy_from_slice(&v_right[..n]);
 
             let (mv_left, mv_right) = mv_basis.split_at_mut(m * n);
             mv_left[k * n..(k + 1) * n].copy_from_slice(&mv_right[..n]);
+
+            let qn = vec_norm2(&mv_basis[k * n..(k + 1) * n]);
+            mv_norm_lo = mv_norm_lo.min(qn);
+            mv_norm_hi = mv_norm_hi.max(qn);
         }
 
         h_mat.fill(T::Real::ZERO);
@@ -3048,15 +3724,18 @@ where
     let mut v_scratch = vec![T::ZERO; m * n];
     let mut w = vec![T::ZERO; n];
     let mut tmp = vec![T::ZERO; n];
+    let mut proj_buf = vec![T::ZERO; m];
     let mut h_mat = vec![T::ZERO; m * m];
     let op_req = a_op
         .apply_scratch_req(exec)
         .or(b_op.apply_scratch_req(exec))
         .or(solve_op.apply_scratch_req(exec));
     let mut op_buf = MemBuffer::new(op_req);
+    let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
 
     initialize_start_vector(v0, n, &mut v_basis[0..n], &mut rng)?;
 
+    let mut locked = 0usize;
     let mut start_step = 0usize;
     let mut restarts = 0usize;
     let mut best_eigs = vec![Complex::<T::Real>::ZERO; nev];
@@ -3108,28 +3787,42 @@ where
                 return Err(SolveError::NonFinite);
             }
 
-            for i in 0..=j {
-                h_mat[j * m + i] = T::ZERO;
-            }
-            for _pass in 0..2 {
-                for i in 0..=j {
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let hij = dot_conj(vi, &w)?;
-                    if !hij.is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-                    h_mat[j * m + i] += hij;
+            h_mat[j * m..j * m + j + 1].fill(T::ZERO);
 
-                    let neg_h = -hij;
-                    for r in 0..n {
-                        w[r] = Arithmetic::mul_add(neg_h, vi[r], w[r]);
-                    }
+            let mut cur_norm = w_norm;
+            let mut beta_next = T::Real::ZERO;
+
+            for _pass in 0..3 {
+                basis_dot_conj_tiled(
+                    &v_basis,
+                    n,
+                    j + 1,
+                    &w,
+                    (T::Real::ONE, T::Real::ONE),
+                    cur_norm,
+                    &mut proj_buf[..=j],
+                )?;
+
+                if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
+                    return Err(SolveError::NonFinite);
                 }
-            }
 
-            let beta_next = vec_norm2(&w);
-            if !beta_next.is_finite() {
-                return Err(SolveError::NonFinite);
+                for i in 0..=j {
+                    h_mat[j * m + i] += proj_buf[i];
+                }
+
+                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+
+                beta_next = vec_norm2(&w);
+                if !beta_next.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                if beta_next >= dgks_eta * cur_norm || beta_next <= eps * w_norm {
+                    break;
+                }
+
+                cur_norm = beta_next;
             }
 
             let invariant = beta_next <= eps * w_norm.max(T::Real::ONE) * T::Real::from_f64(16.0);
@@ -3156,64 +3849,42 @@ where
             }
         }
 
-        let mut h_sub = vec![T::ZERO; active_m * active_m];
         let mut h_norm_sq = T::Real::ZERO;
         for c in 0..active_m {
             for r in 0..active_m {
-                let val = h_mat[c * m + r];
-                h_sub[c * active_m + r] = val;
-                h_norm_sq += val.abs_sq();
+                h_norm_sq += h_mat[c * m + r].abs_sq();
             }
         }
         let h_norm = h_norm_sq.sqrt().max(T::Real::ONE);
 
-        let extra = ((active_m.saturating_sub(nev)) / 2).max(1);
-        let k_want = if active_m > nev {
-            (nev + extra).min(active_m - 1)
-        } else {
-            active_m
-        };
-
-        let SmallOrderedSchur { u: u_schur, k_keep } =
-            small_schur_and_order(&mut h_sub, active_m, k_want, krylov_which)?;
-
-        let SmallSchurEigenpairs {
-            eigenvalues: eigs,
-            eigenvectors: z_ritz,
-        } = small_schur_right_eigenvectors(&h_sub, &u_schur, active_m);
-
-        let mut order: Vec<usize> = (0..active_m).collect();
-        order.sort_by(|&a, &b| compare_complex_which(eigs[a], eigs[b], krylov_which));
-
-        let mut converged_count = 0usize;
-        for &idx in order.iter().take(nev) {
-            let last_comp = z_ritz[idx * active_m + (active_m - 1)];
-            let est_res = beta_m * last_comp.abs();
-            let scale = if shift.is_some() {
-                eigs[idx].abs().max(T::Real::MIN_POSITIVE)
-            } else {
-                eigs[idx].abs().max(h_norm)
-            };
-            if est_res <= options.tol * scale {
-                converged_count += 1;
-            }
-        }
+        let mut step = krylov_schur_analyze_and_order(
+            &h_mat,
+            m,
+            active_m,
+            locked,
+            nev,
+            beta_m,
+            h_norm,
+            krylov_which,
+            shift.is_some(),
+            options.tol,
+        )?;
 
         let must_stop = active_m < m
             || m == n
             || restarts >= options.max_restarts
-            || k_keep == 0
-            || k_keep >= active_m;
+            || step.k_keep_act == 0
+            || step.k_keep_act >= step.m_act;
 
-        if converged_count == nev || must_stop {
+        if step.converged_count == nev || must_stop {
             let out_count = nev.min(active_m);
             let mut out_eigs = Vec::with_capacity(out_count);
             let mut out_vecs = Mat::zeros(n, out_count);
             let mut out_res = Vec::with_capacity(out_count);
             let mut true_converged = 0usize;
 
-            for (out_j, &idx) in order.iter().take(out_count).enumerate() {
-                let mu = eigs[idx];
+            for (out_j, &idx) in step.order.iter().take(out_count).enumerate() {
+                let mu = step.eigs[idx];
                 let lambda = if let Some(sigma) = shift {
                     if mu.abs() > T::Real::ZERO {
                         to_complex(sigma) + KernelScalar::div_fast(Complex::ONE, mu)
@@ -3227,7 +3898,7 @@ where
 
                 let mut vec_c = vec![Complex::<T::Real>::ZERO; n];
                 for i in 0..active_m {
-                    let coeff = z_ritz[idx * active_m + i];
+                    let coeff = step.z_ritz[idx * active_m + i];
                     let vi = &v_basis[i * n..(i + 1) * n];
                     for r in 0..n {
                         vec_c[r] = Arithmetic::mul_add(coeff, to_complex(vi[r]), vec_c[r]);
@@ -3301,42 +3972,28 @@ where
             }
         }
 
-        // Krylov–Schur truncation to `k_keep` columns: V_new[:, 0..k] = V_m * U[:, 0..k].
-        v_scratch[..k_keep * n].fill(T::ZERO);
-        for col in 0..k_keep {
-            let dst = &mut v_scratch[col * n..(col + 1) * n];
-            for i in 0..m {
-                let coeff = u_schur[col * m + i];
-                let vi = &v_basis[i * n..(i + 1) * n];
-                for r in 0..n {
-                    dst[r] = Arithmetic::mul_add(coeff, vi[r], dst[r]);
-                }
-            }
-        }
+        let Some(next_start) = krylov_schur_lock_and_truncate(
+            &mut v_basis,
+            &mut v_scratch,
+            &mut h_mat,
+            &mut step,
+            n,
+            m,
+            nev,
+            &mut locked,
+            beta_m,
+            h_norm,
+            shift.is_some(),
+            true,
+            options.tol,
+            &mut rng,
+        )?
+        else {
+            restarts += 1;
+            break;
+        };
 
-        v_basis[..k_keep * n].copy_from_slice(&v_scratch[..k_keep * n]);
-
-        if beta_m == T::Real::ZERO {
-            let (prefix, rest) = v_basis.split_at_mut(k_keep * n);
-            let ok = generate_orthogonal_unit(prefix, n, k_keep, &mut rest[..n], &mut rng)?;
-            if !ok {
-                restarts += 1;
-                break;
-            }
-        } else {
-            let (left, right) = v_basis.split_at_mut(m * n);
-            left[k_keep * n..(k_keep + 1) * n].copy_from_slice(&right[..n]);
-        }
-
-        h_mat.fill(T::ZERO);
-        for c in 0..k_keep {
-            for r in 0..k_keep {
-                h_mat[c * m + r] = h_sub[c * m + r];
-            }
-            h_mat[c * m + k_keep] = u_schur[c * m + (m - 1)].scale(beta_m);
-        }
-
-        start_step = k_keep;
+        start_step = next_start;
         restarts += 1;
     }
 
@@ -3347,4 +4004,236 @@ where
         converged: best_converged,
         restarts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gemmstone_matrix::Mat;
+
+    #[test]
+    fn krylov_schur_locking_preserves_exact_invariants_for_1x1_and_2x2_blocks() {
+        let n = 40usize;
+        let nev = 4usize;
+        let m = 10usize;
+        let tol = 1e-10_f64;
+
+        // Well-separated 2x2 conjugate pair (18 +/- 6i) + separated real mode (11.0) + tightly
+        // clustered remaining real modes so 18 +/- 6i and 11.0 converge and lock early while
+        // the 4th eigenvalue requires multiple subsequent Krylov-Schur cycles!
+        let a = Mat::from_fn(n, n, |i, j| {
+            if i == 0 && j == 0 {
+                18.0_f64
+            } else if i == 0 && j == 1 {
+                6.0
+            } else if i == 1 && j == 0 {
+                -6.0
+            } else if i == 1 && j == 1 {
+                18.0
+            } else if i == 2 && j == 2 {
+                11.0
+            } else if i == j {
+                3.0 - 0.04 * ((i - 3) as f64)
+            } else if j == i + 1 && i >= 3 {
+                0.25
+            } else if i == j + 1 && j >= 3 {
+                -0.12
+            } else if i < 3 && j >= 3 && (i + j) % 5 == 0 {
+                0.15
+            } else {
+                0.0
+            }
+        });
+
+        let mut rng = DetRng::new(0x10c4_2222_abcd_0001);
+        let mut v_basis = vec![0.0_f64; (m + 1) * n];
+        let mut v_scratch = vec![0.0_f64; m * n];
+        let mut w = vec![0.0_f64; n];
+        let mut proj_buf = vec![0.0_f64; m];
+        let mut h_mat = vec![0.0_f64; m * m];
+        let mut op_buf = MemBuffer::new(a.apply_scratch_req(Executor::Seq));
+        let dgks_eta = core::f64::consts::FRAC_1_SQRT_2;
+
+        initialize_start_vector(None, n, &mut v_basis[0..n], &mut rng).unwrap();
+
+        let mut locked = 0usize;
+        let mut start_step = 0usize;
+        let mut observed_locked_2x2 = false;
+        let mut observed_locked_preserved = false;
+
+        for _cycle in 0..80 {
+            let mut beta_m = 0.0_f64;
+
+            for j in start_step..m {
+                a.view()
+                    .apply(
+                        VectorView::from_slice(&v_basis[j * n..(j + 1) * n]),
+                        VectorViewMut::from_slice(&mut w),
+                        Accum::Replace,
+                        1.0,
+                        Executor::Seq,
+                        MemStack::new(&mut op_buf),
+                    )
+                    .unwrap();
+
+                let w_norm = vec_norm2(&w);
+                h_mat[j * m..j * m + j + 1].fill(0.0);
+
+                let mut cur_norm = w_norm;
+                let mut beta_next = 0.0_f64;
+
+                for _pass in 0..3 {
+                    basis_dot_conj_tiled(
+                        &v_basis,
+                        n,
+                        j + 1,
+                        &w,
+                        (1.0, 1.0),
+                        cur_norm,
+                        &mut proj_buf[..=j],
+                    )
+                    .unwrap();
+
+                    for i in 0..=j {
+                        h_mat[j * m + i] += proj_buf[i];
+                    }
+
+                    basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+                    beta_next = vec_norm2(&w);
+
+                    if beta_next >= dgks_eta * cur_norm || beta_next <= f64::EPSILON * w_norm {
+                        break;
+                    }
+
+                    cur_norm = beta_next;
+                }
+
+                if j + 1 < m {
+                    h_mat[j * m + (j + 1)] = beta_next;
+                    scale_div_slice_real(&w, beta_next, &mut v_basis[(j + 1) * n..(j + 2) * n]);
+                } else {
+                    beta_m = beta_next;
+                    scale_div_slice_real(&w, beta_next, &mut v_basis[m * n..(m + 1) * n]);
+                }
+            }
+
+            let h_norm = h_mat.iter().map(|x| x * x).sum::<f64>().sqrt().max(1.0);
+            let mut step = krylov_schur_analyze_and_order(
+                &h_mat,
+                m,
+                m,
+                locked,
+                nev,
+                beta_m,
+                h_norm,
+                EigenWhich::LargestReal,
+                false,
+                tol,
+            )
+            .unwrap();
+
+            if step.converged_count == nev {
+                break;
+            }
+
+            let prev_locked = locked;
+            let locked_v_snapshot = v_basis[..prev_locked * n].to_vec();
+            let h_ref = &h_mat;
+            let locked_t11_snapshot: Vec<f64> = (0..prev_locked)
+                .flat_map(|c| (0..prev_locked).map(move |r| h_ref[c * m + r]))
+                .collect();
+
+            let k_total = krylov_schur_lock_and_truncate(
+                &mut v_basis,
+                &mut v_scratch,
+                &mut h_mat,
+                &mut step,
+                n,
+                m,
+                nev,
+                &mut locked,
+                beta_m,
+                h_norm,
+                false,
+                false,
+                tol,
+                &mut rng,
+            )
+            .unwrap()
+            .unwrap();
+
+            if locked >= 2 {
+                observed_locked_2x2 = true;
+            }
+
+            // 1. Previously locked basis columns and T_11 are bit-for-bit untouched.
+            if prev_locked > 0 {
+                assert_eq!(&v_basis[..prev_locked * n], locked_v_snapshot.as_slice());
+
+                let h_after = &h_mat;
+                let t11_after: Vec<f64> = (0..prev_locked)
+                    .flat_map(|c| (0..prev_locked).map(move |r| h_after[c * m + r]))
+                    .collect();
+                assert_eq!(t11_after, locked_t11_snapshot);
+                observed_locked_preserved = true;
+            }
+
+            // 2. Sub-block H[locked..m, 0..locked] and residual row H[k_total, 0..locked] are 0.
+            for c in 0..locked {
+                for r in locked..m {
+                    assert_eq!(
+                        h_mat[c * m + r],
+                        0.0,
+                        "nonzero below locked col {c} row {r}"
+                    );
+                }
+            }
+
+            // 3. Exact Krylov-Schur relation ||A V_k - V_{k+1} H_bar||_F <= tol * ||H||.
+            let mut ks_err_sq = 0.0_f64;
+
+            for c in 0..k_total {
+                a.view()
+                    .apply(
+                        VectorView::from_slice(&v_basis[c * n..(c + 1) * n]),
+                        VectorViewMut::from_slice(&mut w),
+                        Accum::Replace,
+                        1.0,
+                        Executor::Seq,
+                        MemStack::new(&mut op_buf),
+                    )
+                    .unwrap();
+
+                for r in 0..=k_total {
+                    let hrc = h_mat[c * m + r];
+                    let vr = &v_basis[r * n..(r + 1) * n];
+
+                    for row in 0..n {
+                        w[row] -= hrc * vr[row];
+                    }
+                }
+
+                for &val in &w {
+                    ks_err_sq += val * val;
+                }
+            }
+
+            let ks_err = ks_err_sq.sqrt();
+            assert!(
+                ks_err < 1e-8 * h_norm,
+                "Krylov-Schur relation error too large after locking (locked={locked}): {ks_err:.3e}"
+            );
+
+            start_step = k_total;
+        }
+
+        assert!(
+            observed_locked_2x2,
+            "expected Krylov-Schur locking to lock converged 2x2/1x1 Schur blocks"
+        );
+        assert!(
+            observed_locked_preserved,
+            "expected locked columns to remain bit-for-bit untouched across subsequent cycles"
+        );
+    }
 }

@@ -1039,3 +1039,447 @@ fn gm16_options_validation_csr_pattern_and_ordering_variants() {
         })
     ));
 }
+
+/// Build a stiff `48 × 48` MNA circuit (`cond ~ 1e4`) where a single FP32 mixed-precision IR
+/// iteration leaves backward error around `~1e-10..1e-9` and a second/third GPU IR step drives
+/// every lane straight below `1e-12` without falling back to host CPU polish.
+fn build_stiff_real_circuit(lane: usize) -> CompressedMat<f64, u32> {
+    let n = 48usize;
+    let pert = 1.0 + 0.002 * ((lane % 64) as f64);
+    let mut coo = Coo::<f64, u32>::new(n, n);
+
+    for i in 0..n {
+        // Stiff ladder with alternating conductance ratios creating kappa ~ 1e4..5e4.
+        let stiff = if i % 4 == 0 { 1.0e4 } else { 1.0 };
+        let mut diag = stiff * (2.0004 * pert);
+
+        if i + 1 < n {
+            let g = if i % 4 == 0 { 1.0e4 } else { 1.0 } * pert;
+            coo.push(i, i + 1, -g);
+            coo.push(i + 1, i, -(g * 0.999));
+            diag += g * 0.001;
+        }
+        if i + 4 < n {
+            let fb = 0.25 * pert;
+            coo.push(i, i + 4, -fb);
+            coo.push(i + 4, i, 0.2 * fb);
+            diag += fb;
+        }
+
+        coo.push(i, i, diag);
+    }
+
+    coo.compile_csc().expect("compile stiff real CSC").0
+}
+
+fn build_stiff_complex_circuit(lane: usize) -> CompressedMat<Complex<f64>, u32> {
+    let n = 48usize;
+    let pert = 1.0 + 0.002 * ((lane % 64) as f64);
+    let mut coo = Coo::<Complex<f64>, u32>::new(n, n);
+
+    for i in 0..n {
+        let stiff = if i % 4 == 0 { 1.0e4 } else { 1.0 };
+        let mut diag = Complex::new(stiff * (2.0005 * pert), stiff * 0.15);
+
+        if i + 1 < n {
+            let g = if i % 4 == 0 { 1.0e4 } else { 1.0 } * pert;
+            coo.push(i, i + 1, Complex::new(-g, -0.05 * g));
+            coo.push(i + 1, i, Complex::new(-(g * 0.999), -0.04 * g));
+            diag += Complex::new(g * 0.001, 0.0);
+        }
+        if i + 4 < n {
+            let fb = Complex::new(0.25 * pert, -0.08 * pert);
+            coo.push(i, i + 4, -fb);
+            coo.push(i + 4, i, fb * Complex::new(0.2, 0.1));
+            diag += Complex::new(0.25 * pert, 0.0);
+        }
+
+        coo.push(i, i, diag);
+    }
+
+    coo.compile_csc().expect("compile stiff complex CSC").0
+}
+
+#[test]
+fn gm16_stiff_circuits_converge_below_1e12_on_gpu_mixed_precision_ir() {
+    let batch_size = 128usize;
+
+    // Real stiff circuit (`Fp32` + GPU mixed-precision DS IR).
+    let nom_r = build_stiff_real_circuit(0);
+    let n = nom_r.nrows();
+    let nnz = nom_r.nnz();
+    let mut vals_r = Vec::with_capacity(batch_size * nnz);
+    for lane in 0..batch_size {
+        vals_r.extend_from_slice(build_stiff_real_circuit(lane).values());
+    }
+    let rhs_r = make_real_rhs(batch_size, 1, n, 313);
+    let mut x_r = vec![0.0_f64; batch_size * n];
+
+    let mut solver_r = MetalBatchedSparseLu::prepare_real(
+        nom_r.as_view(),
+        BatchedSparseLuOptions::default_real()
+            .with_precision(BatchedSparsePrecision::Fp32)
+            .with_polish_fp64(true)
+            .with_target_berr(1e-12)
+            .with_chunk_size(64)
+            .with_max_batch_size(batch_size),
+    )
+    .expect("prepare stiff real");
+
+    let rep_r = solver_r
+        .factor_and_solve_contiguous_f64(batch_size, 1, &vals_r, &rhs_r, &mut x_r)
+        .expect("solve stiff real");
+
+    assert_eq!(rep_r.converged_lanes, batch_size);
+    assert!(rep_r.singular_lanes.is_empty());
+    assert!(
+        rep_r.max_backward_error < 1e-12,
+        "stiff real max_berr={:e}",
+        rep_r.max_backward_error
+    );
+    if MetalContext::is_available() {
+        assert!(rep_r.used_gpu);
+        assert_eq!(
+            rep_r.fallback_lanes, 0,
+            "stiff real lanes should converge on GPU IR without CPU fallback: {rep_r:?}"
+        );
+        assert_eq!(rep_r.polished_lanes, batch_size);
+    }
+
+    // Complex stiff circuit (`Complex32` + GPU mixed-precision DSC IR).
+    let nom_c = build_stiff_complex_circuit(0);
+    let cn = nom_c.nrows();
+    let cnnz = nom_c.nnz();
+    let mut vals_c = Vec::with_capacity(batch_size * cnnz);
+    for lane in 0..batch_size {
+        vals_c.extend_from_slice(build_stiff_complex_circuit(lane).values());
+    }
+    let rhs_c = make_complex_rhs(batch_size, 1, cn, 419);
+    let mut x_c = vec![Complex::ZERO; batch_size * cn];
+
+    let mut solver_c = MetalBatchedSparseLu::prepare_complex(
+        nom_c.as_view(),
+        BatchedSparseLuOptions::default_complex()
+            .with_precision(BatchedSparsePrecision::Complex32)
+            .with_polish_fp64(true)
+            .with_target_berr(1e-12)
+            .with_chunk_size(64)
+            .with_max_batch_size(batch_size),
+    )
+    .expect("prepare stiff complex");
+
+    let rep_c = solver_c
+        .factor_and_solve_contiguous_complex64(batch_size, 1, &vals_c, &rhs_c, &mut x_c)
+        .expect("solve stiff complex");
+
+    assert_eq!(rep_c.converged_lanes, batch_size);
+    assert!(rep_c.singular_lanes.is_empty());
+    assert!(
+        rep_c.max_backward_error < 1e-12,
+        "stiff complex max_berr={:e}",
+        rep_c.max_backward_error
+    );
+    if MetalContext::is_available() {
+        assert!(rep_c.used_gpu);
+        assert_eq!(
+            rep_c.fallback_lanes, 0,
+            "stiff complex lanes should converge on GPU IR without CPU fallback: {rep_c:?}"
+        );
+        assert_eq!(rep_c.polished_lanes, batch_size);
+    }
+}
+
+#[derive(Debug)]
+struct ScopedParallelBackend {
+    lanes: usize,
+    sub_half: Option<Box<ScopedParallelBackend>>,
+}
+
+impl ScopedParallelBackend {
+    fn new(lanes: usize) -> Self {
+        let sub_half = if lanes > 1 {
+            Some(Box::new(Self::new(lanes / 2)))
+        } else {
+            None
+        };
+        Self { lanes, sub_half }
+    }
+}
+
+impl gemmstone_core::ParallelBackend for ScopedParallelBackend {
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    fn fission_part(
+        &self,
+        _index: usize,
+        _total_parts: usize,
+    ) -> Option<&dyn gemmstone_core::ParallelBackend> {
+        self.sub_half
+            .as_deref()
+            .map(|b| b as &dyn gemmstone_core::ParallelBackend)
+    }
+
+    fn fission_scratch_req(&self, per_lane: StackReq) -> StackReq {
+        per_lane
+    }
+
+    fn fission_for_each(
+        &self,
+        n: usize,
+        stack: &mut gemmstone_core::MemStack,
+        work: &(dyn Fn(usize, Executor<'_>, &mut gemmstone_core::MemStack) + Sync),
+    ) {
+        for idx in 0..n {
+            work(idx, Executor::Seq, stack);
+        }
+    }
+
+    fn join_raw(
+        &self,
+        _stack: &mut gemmstone_core::MemStack,
+        left: &mut (dyn FnMut(Executor<'_>, &mut gemmstone_core::MemStack) + Send),
+        right: &mut (dyn FnMut(Executor<'_>, &mut gemmstone_core::MemStack) + Send),
+    ) {
+        let sub_exec = self
+            .sub_half
+            .as_deref()
+            .map_or(Executor::Seq, |b| Executor::Backend(b));
+
+        std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                right(sub_exec, gemmstone_core::MemStack::new(&mut []));
+            });
+            left(sub_exec, gemmstone_core::MemStack::new(&mut []));
+            handle.join().expect("parallel join worker");
+        });
+    }
+}
+
+/// Build a 2D `20 × 20 = 400`-node sparse grid whose `DoubleSingle` factor slots exceed the
+/// `28 KiB` cooperative-SRAM threshold, exercising the 32-lane AoSoA SoA packing/unpacking path.
+fn build_large_soa_real_circuit(lane: usize) -> CompressedMat<f64, u32> {
+    let side = 20usize;
+    let n = side * side;
+    let pert = 0.001 * ((lane % 64) as f64);
+    let mut coo = Coo::<f64, u32>::new(n, n);
+
+    for r in 0..side {
+        for c in 0..side {
+            let u = r * side + c;
+            let mut diag = 5.0 + pert + 0.01 * ((u % 11) as f64);
+
+            if c + 1 < side {
+                let v = r * side + (c + 1);
+                coo.push(u, v, -1.0);
+                coo.push(v, u, -0.95);
+                diag += 1.0;
+            }
+            if r + 1 < side {
+                let v = (r + 1) * side + c;
+                coo.push(u, v, -1.0);
+                coo.push(v, u, -1.05);
+                diag += 1.0;
+            }
+            coo.push(u, u, diag);
+        }
+    }
+
+    coo.compile_csc().expect("compile 400-node real CSC").0
+}
+
+#[test]
+fn gm16_parallel_executor_pack_unpack_matches_seq_bit_for_bit() {
+    let backend = ScopedParallelBackend::new(4);
+    let par_exec = Executor::Backend(&backend);
+    let batch_size = 160usize;
+
+    // 1. Cooperative SRAM path (real `DoubleSingle` + `Fp32`, streaming + VRAM + per-circuit).
+    let nom_r = build_real_mna_circuit(0, false);
+    let n = nom_r.nrows();
+    let nnz = nom_r.nnz();
+    let mut vals_r = Vec::with_capacity(batch_size * nnz);
+    for lane in 0..batch_size {
+        vals_r.extend_from_slice(build_real_mna_circuit(lane, false).values());
+    }
+    let rhs_r = make_real_rhs(batch_size, 1, n, 501);
+
+    for precision in [
+        BatchedSparsePrecision::DoubleSingle,
+        BatchedSparsePrecision::Fp32,
+    ] {
+        let mut solver = MetalBatchedSparseLu::prepare_real(
+            nom_r.as_view(),
+            BatchedSparseLuOptions::default_real()
+                .with_precision(precision)
+                .with_chunk_size(128)
+                .with_max_batch_size(batch_size),
+        )
+        .expect("prepare real parallel pack test");
+
+        let mut x_seq = vec![0.0_f64; batch_size * n];
+        let mut x_par = vec![0.0_f64; batch_size * n];
+
+        let r_seq = solver
+            .factor_and_solve_contiguous_f64_with_executor(
+                batch_size,
+                1,
+                &vals_r,
+                &rhs_r,
+                &mut x_seq,
+                Executor::Seq,
+            )
+            .expect("seq stream");
+        let r_par = solver
+            .factor_and_solve_contiguous_f64_with_executor(
+                batch_size, 1, &vals_r, &rhs_r, &mut x_par, par_exec,
+            )
+            .expect("par stream");
+
+        assert_eq!(r_seq.converged_lanes, batch_size);
+        assert_eq!(r_par.converged_lanes, batch_size);
+        assert_eq!(
+            x_seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            x_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "parallel stream pack/unpack diverged from Seq for {precision:?}"
+        );
+
+        // VRAM factor + solve bit-for-bit parity.
+        let mut v_seq = vec![0.0_f64; batch_size * n];
+        let mut v_par = vec![0.0_f64; batch_size * n];
+
+        solver
+            .factor_vram_f64_with_executor(batch_size, &vals_r, Executor::Seq)
+            .expect("seq factor_vram");
+        solver
+            .solve_vram_f64_with_executor(1, &rhs_r, &mut v_seq, Executor::Seq)
+            .expect("seq solve_vram");
+
+        solver
+            .factor_vram_f64_with_executor(batch_size, &vals_r, par_exec)
+            .expect("par factor_vram");
+        solver
+            .solve_vram_f64_with_executor(1, &rhs_r, &mut v_par, par_exec)
+            .expect("par solve_vram");
+
+        assert_eq!(
+            v_seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            v_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "parallel VRAM pack/unpack diverged from Seq for {precision:?}"
+        );
+    }
+
+    // 2. Complex cooperative SRAM path (`DoubleSingleComplex` + `Complex32`).
+    let nom_c = build_complex_rf_circuit(0, false);
+    let cn = nom_c.nrows();
+    let cnnz = nom_c.nnz();
+    let mut vals_c = Vec::with_capacity(batch_size * cnnz);
+    for lane in 0..batch_size {
+        vals_c.extend_from_slice(build_complex_rf_circuit(lane, false).values());
+    }
+    let rhs_c = make_complex_rhs(batch_size, 1, cn, 607);
+
+    for precision in [
+        BatchedSparsePrecision::DoubleSingleComplex,
+        BatchedSparsePrecision::Complex32,
+    ] {
+        let mut solver = MetalBatchedSparseLu::prepare_complex(
+            nom_c.as_view(),
+            BatchedSparseLuOptions::default_complex()
+                .with_precision(precision)
+                .with_chunk_size(128)
+                .with_max_batch_size(batch_size),
+        )
+        .expect("prepare complex parallel pack test");
+
+        let mut x_seq = vec![Complex::ZERO; batch_size * cn];
+        let mut x_par = vec![Complex::ZERO; batch_size * cn];
+
+        solver
+            .factor_and_solve_contiguous_complex64_with_executor(
+                batch_size,
+                1,
+                &vals_c,
+                &rhs_c,
+                &mut x_seq,
+                Executor::Seq,
+            )
+            .expect("seq complex");
+        solver
+            .factor_and_solve_contiguous_complex64_with_executor(
+                batch_size, 1, &vals_c, &rhs_c, &mut x_par, par_exec,
+            )
+            .expect("par complex");
+
+        assert_eq!(
+            x_seq
+                .iter()
+                .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                .collect::<Vec<_>>(),
+            x_par
+                .iter()
+                .map(|z| (z.re.to_bits(), z.im.to_bits()))
+                .collect::<Vec<_>>(),
+            "parallel complex pack/unpack diverged from Seq for {precision:?}"
+        );
+    }
+
+    // 3. 32-lane AoSoA SoA path (`400`-node grid overflows 28 KiB SRAM in `DoubleSingle`).
+    let nom_soa = build_large_soa_real_circuit(0);
+    let sn = nom_soa.nrows();
+    let snnz = nom_soa.nnz();
+    let soa_batch = 96usize;
+    let mut vals_soa = Vec::with_capacity(soa_batch * snnz);
+    for lane in 0..soa_batch {
+        vals_soa.extend_from_slice(build_large_soa_real_circuit(lane).values());
+    }
+    let rhs_soa = make_real_rhs(soa_batch, 1, sn, 709);
+
+    let mut solver_soa = MetalBatchedSparseLu::prepare_real(
+        nom_soa.as_view(),
+        BatchedSparseLuOptions::default_real()
+            .with_precision(BatchedSparsePrecision::DoubleSingle)
+            .with_chunk_size(96)
+            .with_max_batch_size(soa_batch),
+    )
+    .expect("prepare AoSoA parallel test");
+    assert!(
+        solver_soa.num_factor_slots() * 8 > 28 * 1024,
+        "expected AoSoA device-memory schedule, got {} slots",
+        solver_soa.num_factor_slots()
+    );
+
+    let mut xs_seq = vec![0.0_f64; soa_batch * sn];
+    let mut xs_par = vec![0.0_f64; soa_batch * sn];
+
+    let rep_seq = solver_soa
+        .factor_and_solve_contiguous_f64_with_executor(
+            soa_batch,
+            1,
+            &vals_soa,
+            &rhs_soa,
+            &mut xs_seq,
+            Executor::Seq,
+        )
+        .expect("seq AoSoA");
+    let rep_par = solver_soa
+        .factor_and_solve_contiguous_f64_with_executor(
+            soa_batch,
+            1,
+            &vals_soa,
+            &rhs_soa,
+            &mut xs_par,
+            par_exec,
+        )
+        .expect("par AoSoA");
+
+    assert_eq!(rep_seq.converged_lanes, soa_batch);
+    assert_eq!(rep_par.converged_lanes, soa_batch);
+    assert!(rep_par.max_backward_error < 1e-12);
+    assert_eq!(
+        xs_seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        xs_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "parallel AoSoA pack/unpack diverged from Seq"
+    );
+}

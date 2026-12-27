@@ -846,6 +846,48 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
             return Ok(());
         }
 
+        // On first factorization (`self.bk` is `None`), scan permuted diagonals in O(n) with zero
+        // heap allocations: if any column `k` of `P A Pᵀ` has a structurally absent or near-zero
+        // diagonal (`|Re(b_kk)| <= tiny_pivot_tol * max_diag_abs`) while carrying off-diagonal
+        // couplings (the exact signature of saddle-point KKT `[[H, Jᴴ], [J, 0]]` or zero-diagonal
+        // indefinite systems), bypass the static supernodal/simplicial pass and route directly to
+        // sparse Bunch–Kaufman (which also validates diagonal Hermiticity and exact singularity).
+        let zero_diag_tol = tiny_pivot_tol * max_diag_abs;
+        let mut has_zero_diag_kkt = false;
+
+        for k in 0..n {
+            if k.is_multiple_of(256) {
+                exec.check_cancelled()?;
+            }
+
+            let b_slice = &symbolic.b_entries[symbolic.b_col_ptrs[k]..symbolic.b_col_ptrs[k + 1]];
+            let (diag_val, upper_offdiag_count) = match b_slice.last() {
+                Some(entry) if entry.row.to_usize() == k => {
+                    (gather_entry_value(vals, entry), b_slice.len() - 1)
+                }
+                _ => (T::ZERO, b_slice.len()),
+            };
+
+            let has_lower_coupling = symbolic.l_col_ptrs[k + 1] > symbolic.l_col_ptrs[k];
+            let has_offdiag_coupling = upper_offdiag_count > 0 || has_lower_coupling;
+
+            if has_offdiag_coupling && diag_val.real().abs() <= zero_diag_tol {
+                has_zero_diag_kkt = true;
+                break;
+            }
+        }
+
+        if has_zero_diag_kkt {
+            self.state.valid = false;
+            self.bk = None;
+
+            let bk = factor_sparse_bunch_kaufman(vals, symbolic, eps_imag_scale, exec)?;
+            self.bk = Some(bk);
+            self.state.valid = true;
+
+            return Ok(());
+        }
+
         if let Some(sn) = symbolic.supernodal_data() {
             let (mut local_a_scale, stack) =
                 stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);

@@ -33,7 +33,7 @@ use core::marker::PhantomData;
 use gemmstone_core::reduction::norm2 as view_norm2;
 use gemmstone_core::{
     Accum, Accuracy, Arithmetic, Conj, ConjTrans, Diag, Elementary, Executor, Float, KernelScalar,
-    LANE_ALIGN, LinOp, MatrixView, MatrixViewMut, MemBuffer, MemStack, OpSide, Preconditioner,
+    LANE_ALIGN, LinOp, MatrixView, MatrixViewMut, MemBuffer, MemStack, One, OpSide, Preconditioner,
     Scratch, ShapeError, Side, SolveError, StackReq, VectorView, VectorViewMut, Zero,
 };
 use gemmstone_dense::{Cholesky, Qr, Svd, SvdJob};
@@ -500,95 +500,9 @@ impl<T: KernelScalar> NystromPcg<T> {
         options: NystromPcgOptions,
         exec: Executor<'_>,
     ) -> Result<Self, SolveError> {
-        let n = op.nrows();
+        let mut sketch = IncrementalSketchState::new(op.nrows(), options.seed)?;
 
-        if n == 0 || options.sketch_rank == 0 {
-            return Ok(Self {
-                approx: NystromFactor {
-                    eigenvectors: Mat::try_zeros(n, 0)?,
-                    eigenvalues: Vec::new(),
-                },
-                mu,
-                tail_lambda: T::Real::ZERO,
-                scales: Vec::new(),
-                options,
-                sketch_rank_used: 0,
-            });
-        }
-
-        let max_rank = if options.adaptive_rank_doubling {
-            options.max_sketch_rank.min(n)
-        } else {
-            options.sketch_rank.min(n)
-        };
-
-        let mut rank = options.sketch_rank.min(n);
-        let mu_f64 = mu.to_f64();
-        let inv_sqrt_n = T::Real::from_f64(1.0 / Elementary::sqrt(n as f64));
-        let mut rng = DeterministicRng::new(options.seed);
-
-        let mut omega = Mat::<T>::try_zeros(n, 0)?;
-        let mut y = Mat::<T>::try_zeros(n, 0)?;
-
-        loop {
-            exec.check_cancelled()?;
-
-            let target_cols = rank.saturating_add(options.oversampling).min(n);
-
-            if target_cols > omega.ncols() {
-                let delta = target_cols - omega.ncols();
-                let omega_delta = draw_scaled_gaussian::<T>(&mut rng, n, delta, inv_sqrt_n)?;
-                let y_delta = apply_sketch_block(op, omega_delta.view(), exec)?;
-
-                omega = append_columns(omega, omega_delta)?;
-                y = append_columns(y, y_delta)?;
-            }
-
-            // Orthonormalize `omega` and apply the matching right transform to `y` so
-            // `Y = K * Omega` holds identically without re-applying `K` to earlier columns.
-            orthonormalize_sketch_pair(&mut omega, &mut y, op, exec)?;
-
-            let approx =
-                finish_stabilized_nystrom(omega.view(), y.view(), rank, options.shift, exec)?;
-
-            let retained = approx.rank();
-            let tail_lambda = if retained > 0 && retained == rank {
-                approx.eigenvalues()[retained - 1]
-            } else {
-                T::Real::ZERO
-            };
-
-            let tail_ratio = if retained < n {
-                tail_lambda.to_f64() / mu_f64
-            } else {
-                0.0
-            };
-
-            if options.adaptive_rank_doubling
-                && rank < max_rank
-                && retained == rank
-                && retained < n
-                && tail_ratio > options.max_tail_ratio
-            {
-                let next_rank = rank.saturating_mul(2).min(max_rank);
-
-                if next_rank > rank {
-                    rank = next_rank;
-                    continue;
-                }
-            }
-
-            let scales = build_ftu_scales::<T>(approx.eigenvalues(), tail_lambda, mu)?;
-
-            return Ok(Self {
-                approx,
-                mu,
-                tail_lambda,
-                scales,
-                options,
-                sketch_rank_used: rank,
-            });
-        }
+        sketch.fit_from_rank(op, mu, options.sketch_rank, options, exec)
     }
 
     /// Problem dimension `n`.
@@ -1038,16 +952,20 @@ impl<T: KernelScalar> Preconditioner<T> for NystromPcg<T> {
             return Ok(());
         }
 
-        // Direct Frangella–Tropp–Udell orthogonal-splitting form:
-        //   P⁻¹ r = (r - U c) + U diag((λ̂_ℓ + μ) / (λ̂_i + μ)) c,   c = Uᴴ r,
-        // with Kahan–Parlett re-orthogonalization whenever ||r - U c|| < 0.5 ||r|| so extreme
-        // λ_1 / μ ratios preserve full precision and Hermitian positive definiteness.
+        // Direct Frangella–Tropp–Udell preconditioner application:
+        //   P⁻¹ r = r + U (S - I) c,   c = Uᴴ r,   S = diag((λ̂_ℓ + μ) / (λ̂_i + μ)).
+        //
+        // Because U has orthonormal columns, ||r - U c||₂² = ||r||₂² - ||c||₂².
+        // When ||c||₂² <= 0.75 ||r||₂² (||r - U c||₂ >= 0.5 ||r||₂, common case), no cancellation
+        // occurs and a single fused GEMV `z = r + U ((S - I) c)` cuts apply cost from 3 to 2 GEMVs.
+        // When ||c||₂² > 0.75 ||r||₂² (near-collinear with span(U)), we run Kahan–Parlett
+        // two-step orthogonal splitting so extreme λ_1 / μ ratios preserve HPD precision.
         let mut fixed = Scratch::Fixed(scratch);
         let stack = fixed.try_as_stack(self.apply_scratch_req(exec))?;
         let (mut coeffs, stack) = stack.make_aligned_with::<T>(rank, LANE_ALIGN, |_| T::ZERO);
-        let (mut corr, sub_stack) = stack.make_aligned_with::<T>(rank, LANE_ALIGN, |_| T::ZERO);
         let u = self.approx.eigenvectors();
         let r_norm_sq = view_norm2_sq_f64(r);
+        let one = T::Real::ONE;
 
         match trans {
             ConjTrans::NoTrans | ConjTrans::ConjTrans => {
@@ -1056,18 +974,26 @@ impl<T: KernelScalar> Preconditioner<T> for NystromPcg<T> {
                     r,
                     VectorViewMut::from_slice(&mut coeffs),
                     exec,
-                    sub_stack,
-                )?;
-                parallel_gemv_u_notrans_update(
-                    u,
-                    VectorView::from_slice(&coeffs),
-                    z.reborrow(),
-                    -T::ONE,
-                    exec,
-                    sub_stack,
+                    stack,
                 )?;
 
-                if view_norm2_sq_f64(z.as_view()) < 0.25 * r_norm_sq {
+                let c_norm_sq = slice_norm2_sq_f64(&coeffs);
+                let need_reorth = !r_norm_sq.is_finite()
+                    || !c_norm_sq.is_finite()
+                    || c_norm_sq > 0.75 * r_norm_sq;
+
+                if need_reorth {
+                    let (mut corr, sub_stack) =
+                        stack.make_aligned_with::<T>(rank, LANE_ALIGN, |_| T::ZERO);
+
+                    parallel_gemv_u_notrans_update(
+                        u,
+                        VectorView::from_slice(&coeffs),
+                        z.reborrow(),
+                        -T::ONE,
+                        exec,
+                        sub_stack,
+                    )?;
                     parallel_gemv_u_conj_trans(
                         u,
                         z.as_view(),
@@ -1084,23 +1010,32 @@ impl<T: KernelScalar> Preconditioner<T> for NystromPcg<T> {
                         sub_stack,
                     )?;
 
-                    for (c, &dc) in coeffs.iter_mut().zip(corr.iter()) {
-                        *c += dc;
+                    for ((c, &dc), &s) in coeffs.iter_mut().zip(corr.iter()).zip(&self.scales) {
+                        *c = (*c + dc).scale(s);
                     }
-                }
 
-                for (slot, &s) in coeffs.iter_mut().zip(&self.scales) {
-                    *slot = slot.scale(s);
-                }
+                    parallel_gemv_u_notrans_update(
+                        u,
+                        VectorView::from_slice(&coeffs),
+                        z,
+                        T::ONE,
+                        exec,
+                        sub_stack,
+                    )?;
+                } else {
+                    for (slot, &s) in coeffs.iter_mut().zip(&self.scales) {
+                        *slot = slot.scale(s - one);
+                    }
 
-                parallel_gemv_u_notrans_update(
-                    u,
-                    VectorView::from_slice(&coeffs),
-                    z,
-                    T::ONE,
-                    exec,
-                    sub_stack,
-                )?;
+                    parallel_gemv_u_notrans_update(
+                        u,
+                        VectorView::from_slice(&coeffs),
+                        z,
+                        T::ONE,
+                        exec,
+                        stack,
+                    )?;
+                }
             }
             ConjTrans::Trans => {
                 gemv(
@@ -1111,9 +1046,21 @@ impl<T: KernelScalar> Preconditioner<T> for NystromPcg<T> {
                     Accum::Replace,
                     T::ONE,
                 )?;
-                gemv_conj_notrans_add(u, VectorView::from_slice(&coeffs), z.reborrow(), -T::ONE)?;
 
-                if view_norm2_sq_f64(z.as_view()) < 0.25 * r_norm_sq {
+                let c_norm_sq = slice_norm2_sq_f64(&coeffs);
+                let need_reorth = !r_norm_sq.is_finite()
+                    || !c_norm_sq.is_finite()
+                    || c_norm_sq > 0.75 * r_norm_sq;
+
+                if need_reorth {
+                    let (mut corr, _) = stack.make_aligned_with::<T>(rank, LANE_ALIGN, |_| T::ZERO);
+
+                    gemv_conj_notrans_add(
+                        u,
+                        VectorView::from_slice(&coeffs),
+                        z.reborrow(),
+                        -T::ONE,
+                    )?;
                     gemv(
                         u,
                         ConjTrans::Trans,
@@ -1124,16 +1071,18 @@ impl<T: KernelScalar> Preconditioner<T> for NystromPcg<T> {
                     )?;
                     gemv_conj_notrans_add(u, VectorView::from_slice(&corr), z.reborrow(), -T::ONE)?;
 
-                    for (c, &dc) in coeffs.iter_mut().zip(corr.iter()) {
-                        *c += dc;
+                    for ((c, &dc), &s) in coeffs.iter_mut().zip(corr.iter()).zip(&self.scales) {
+                        *c = (*c + dc).scale(s);
                     }
-                }
 
-                for (slot, &s) in coeffs.iter_mut().zip(&self.scales) {
-                    *slot = slot.scale(s);
-                }
+                    gemv_conj_notrans_add(u, VectorView::from_slice(&coeffs), z, T::ONE)?;
+                } else {
+                    for (slot, &s) in coeffs.iter_mut().zip(&self.scales) {
+                        *slot = slot.scale(s - one);
+                    }
 
-                gemv_conj_notrans_add(u, VectorView::from_slice(&coeffs), z, T::ONE)?;
+                    gemv_conj_notrans_add(u, VectorView::from_slice(&coeffs), z, T::ONE)?;
+                }
             }
         }
 
@@ -1172,7 +1121,13 @@ pub fn nystrom_pcg_solve<T: KernelScalar>(
         });
     }
 
-    let mut solver = NystromPcg::fit(k, mu, options, exec)?;
+    options.validate()?;
+    validate_mu(mu)?;
+    check_matrix_finite_fast(k, exec)?;
+
+    let sketch_op = DenseSketchOp { k };
+    let mut sketch = IncrementalSketchState::new(n, options.seed)?;
+    let mut solver = sketch.fit_from_rank(&sketch_op, mu, options.sketch_rank, options, exec)?;
     let mut x = Col::try_zeros(n)?;
     let mut report = solver.solve_dense(k, rhs, x.view_mut(), exec)?;
     let mut total_iters = report.iterations;
@@ -1190,7 +1145,7 @@ pub fn nystrom_pcg_solve<T: KernelScalar>(
         }
 
         let stage_opts = options.with_sketch_rank(next_rank);
-        solver = NystromPcg::fit(k, mu, stage_opts, exec)?;
+        solver = sketch.fit_from_rank(&sketch_op, mu, next_rank, stage_opts, exec)?;
         report = solver.solve_dense(k, rhs, x.view_mut(), exec)?;
         total_iters = total_iters.saturating_add(report.iterations);
     }
@@ -1231,7 +1186,11 @@ pub fn nystrom_pcg_solve_op<T: KernelScalar, O: LinOp<T> + ?Sized>(
         });
     }
 
-    let mut solver = NystromPcg::fit_op(op, mu, options, exec)?;
+    options.validate()?;
+    validate_mu(mu)?;
+
+    let mut sketch = IncrementalSketchState::new(n, options.seed)?;
+    let mut solver = sketch.fit_from_rank(op, mu, options.sketch_rank, options, exec)?;
     let mut x = Col::try_zeros(n)?;
     let mut report = solver.solve_op(op, rhs, x.view_mut(), exec)?;
     let mut total_iters = report.iterations;
@@ -1249,7 +1208,7 @@ pub fn nystrom_pcg_solve_op<T: KernelScalar, O: LinOp<T> + ?Sized>(
         }
 
         let stage_opts = options.with_sketch_rank(next_rank);
-        solver = NystromPcg::fit_op(op, mu, stage_opts, exec)?;
+        solver = sketch.fit_from_rank(op, mu, next_rank, stage_opts, exec)?;
         report = solver.solve_op(op, rhs, x.view_mut(), exec)?;
         total_iters = total_iters.saturating_add(report.iterations);
     }
@@ -1712,6 +1671,136 @@ where
 // Fast incremental CholeskyQR2 stabilized Nyström helpers
 // ============================================================================
 
+/// Incremental randomized sketch state `(Ω, Y = K Ω)` preserved across both internal tail-ratio
+/// doubling and outer CG rank-doubling retries so previously sketched columns are never recomputed.
+struct IncrementalSketchState<T: KernelScalar> {
+    n: usize,
+    inv_sqrt_n: T::Real,
+    rng: DeterministicRng,
+    omega: Mat<T>,
+    y: Mat<T>,
+}
+
+impl<T: KernelScalar> IncrementalSketchState<T> {
+    fn new(n: usize, seed: u64) -> Result<Self, SolveError> {
+        let inv_sqrt_n = if n > 0 {
+            T::Real::from_f64(1.0 / Elementary::sqrt(n as f64))
+        } else {
+            T::Real::ZERO
+        };
+
+        Ok(Self {
+            n,
+            inv_sqrt_n,
+            rng: DeterministicRng::new(seed),
+            omega: Mat::try_zeros(n, 0)?,
+            y: Mat::try_zeros(n, 0)?,
+        })
+    }
+
+    fn fit_from_rank<O: LinOp<T> + ?Sized>(
+        &mut self,
+        op: &O,
+        mu: T::Real,
+        start_rank: usize,
+        options: NystromPcgOptions,
+        exec: Executor<'_>,
+    ) -> Result<NystromPcg<T>, SolveError> {
+        let n = self.n;
+
+        if n == 0 || start_rank == 0 {
+            return Ok(NystromPcg {
+                approx: NystromFactor {
+                    eigenvectors: Mat::try_zeros(n, 0)?,
+                    eigenvalues: Vec::new(),
+                },
+                mu,
+                tail_lambda: T::Real::ZERO,
+                scales: Vec::new(),
+                options,
+                sketch_rank_used: 0,
+            });
+        }
+
+        let max_rank = if options.adaptive_rank_doubling {
+            options.max_sketch_rank.min(n)
+        } else {
+            start_rank.min(n)
+        };
+
+        let mut rank = start_rank.min(n);
+        let mu_f64 = mu.to_f64();
+
+        loop {
+            exec.check_cancelled()?;
+
+            let target_cols = rank.saturating_add(options.oversampling).min(n);
+
+            if target_cols > self.omega.ncols() {
+                let delta = target_cols - self.omega.ncols();
+                let omega_delta =
+                    draw_scaled_gaussian::<T>(&mut self.rng, n, delta, self.inv_sqrt_n)?;
+                let y_delta = apply_sketch_block(op, omega_delta.view(), exec)?;
+
+                let prev_omega = core::mem::replace(&mut self.omega, Mat::zeros(0, 0));
+                let prev_y = core::mem::replace(&mut self.y, Mat::zeros(0, 0));
+                self.omega = append_columns(prev_omega, omega_delta)?;
+                self.y = append_columns(prev_y, y_delta)?;
+
+                // Orthonormalize `omega` and apply the matching right transform to `y` so
+                // `Y = K * Omega` holds identically without re-applying `K` to earlier columns.
+                orthonormalize_sketch_pair(&mut self.omega, &mut self.y, op, exec)?;
+            }
+
+            let approx = finish_stabilized_nystrom(
+                self.omega.view(),
+                self.y.view(),
+                rank,
+                options.shift,
+                exec,
+            )?;
+
+            let retained = approx.rank();
+            let tail_lambda = if retained > 0 && retained == rank {
+                approx.eigenvalues()[retained - 1]
+            } else {
+                T::Real::ZERO
+            };
+
+            let tail_ratio = if retained < n {
+                tail_lambda.to_f64() / mu_f64
+            } else {
+                0.0
+            };
+
+            if options.adaptive_rank_doubling
+                && rank < max_rank
+                && retained == rank
+                && retained < n
+                && tail_ratio > options.max_tail_ratio
+            {
+                let next_rank = rank.saturating_mul(2).min(max_rank);
+
+                if next_rank > rank {
+                    rank = next_rank;
+                    continue;
+                }
+            }
+
+            let scales = build_ftu_scales::<T>(approx.eigenvalues(), tail_lambda, mu)?;
+
+            return Ok(NystromPcg {
+                approx,
+                mu,
+                tail_lambda,
+                scales,
+                options,
+                sketch_rank_used: rank,
+            });
+        }
+    }
+}
+
 fn draw_scaled_gaussian<T: KernelScalar>(
     rng: &mut DeterministicRng,
     nrows: usize,
@@ -1870,6 +1959,11 @@ fn orthonormalize_sketch_pair<T: KernelScalar, O: LinOp<T> + ?Sized>(
                 // Single pass on a well-conditioned Gaussian sketch already achieves
                 // `||Q^H Q - I|| <= O(eps * cond^2) <= 16 * eps`.
                 return Ok(());
+            }
+
+            if pass == 1 && ratio < 0.5 {
+                well_conditioned = false;
+                break;
             }
         }
 
@@ -2585,19 +2679,51 @@ fn is_all_zero_vec<T: KernelScalar>(v: VectorView<'_, T>) -> bool {
 }
 
 #[inline]
+fn scalar_abs_sq_f64<T: KernelScalar>(x: T) -> f64 {
+    let re = x.real().to_f64();
+
+    if T::IS_REAL {
+        re * re
+    } else {
+        let im = x.imag().to_f64();
+        re * re + im * im
+    }
+}
+
+#[inline]
+fn slice_norm2_sq_f64<T: KernelScalar>(slice: &[T]) -> f64 {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+
+    for chunk in chunks {
+        s0 += scalar_abs_sq_f64(chunk[0]);
+        s1 += scalar_abs_sq_f64(chunk[1]);
+        s2 += scalar_abs_sq_f64(chunk[2]);
+        s3 += scalar_abs_sq_f64(chunk[3]);
+    }
+
+    let mut sum = (s0 + s1) + (s2 + s3);
+
+    for &x in rem {
+        sum += scalar_abs_sq_f64(x);
+    }
+
+    sum
+}
+
+#[inline]
 fn view_norm2_sq_f64<T: KernelScalar>(v: VectorView<'_, T>) -> f64 {
+    if let Some(slice) = v.as_slice() {
+        return slice_norm2_sq_f64(slice);
+    }
+
     let mut sum = 0.0_f64;
 
-    if let Some(slice) = v.as_slice() {
-        for &x in slice {
-            let a = x.abs().to_f64();
-            sum += a * a;
-        }
-    } else {
-        for &x in v.iter() {
-            let a = x.abs().to_f64();
-            sum += a * a;
-        }
+    for &x in v.iter() {
+        sum += scalar_abs_sq_f64(x);
     }
 
     sum

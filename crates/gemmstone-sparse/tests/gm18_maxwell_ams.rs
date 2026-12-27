@@ -1336,3 +1336,137 @@ fn ams_invalid_inputs_and_error_paths() {
         Err(SolveError::DimensionMismatch { .. })
     ));
 }
+
+#[test]
+fn ams_rotated_unstructured_axis_overlap_is_unconditionally_spd_and_converges() {
+    // Rotate all 3D mesh node coordinates by an arbitrary SO(3) rotation so every single edge
+    // has nonzero tangent components in all 3 axes (max_axis_overlap == 3, mirroring unstructured
+    // tetrahedral meshes where Π_x, Π_y, Π_z all overlap on every edge).
+    let (s1, c1) = 0.61_f64.sin_cos();
+    let (s2, c2) = 0.73_f64.sin_cos();
+    let (s3, c3) = 0.52_f64.sin_cos();
+    let rot = [
+        [c1 * c2, c1 * s2 * s3 - s1 * c3, c1 * s2 * c3 + s1 * s3],
+        [s1 * c2, s1 * s2 * s3 + c1 * c3, s1 * s2 * c3 - c1 * s3],
+        [-s2, c2 * s3, c2 * c3],
+    ];
+    let rotate = |p: [f64; 3]| -> [f64; 3] {
+        [
+            rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2],
+            rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2],
+            rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2],
+        ]
+    };
+
+    let sys = build_maxwell_hex_3d::<usize>(6, 1e-4, false);
+    let n = sys.a_mat.nrows();
+    let rotated_coords: Vec<[f64; 3]> = sys.node_coords.iter().copied().map(rotate).collect();
+    let (_, rhs) = manufactured_maxwell_rhs(&sys, 313);
+
+    let pool = ThreadPool::new(4);
+    let exec_par = pool.executor();
+
+    for cycle in [AmsCycle::SymmetricMultiplicative, AmsCycle::Additive] {
+        for direct_limit in [256usize, 32] {
+            let opts = AmsOptions::default()
+                .with_cycle(cycle)
+                .with_direct_coarse_limit(direct_limit);
+            let ams = AmsPreconditioner::build(
+                sys.a_mat.as_view(),
+                sys.grad.as_view(),
+                &rotated_coords,
+                opts,
+            )
+            .unwrap();
+
+            // 1. Strict SPD symmetry across random test vectors.
+            let mut buf = MemBuffer::new(ams.scratch_req(Executor::Seq));
+            let norm_b = estimate_precond_norm(&ams, &mut buf).max(1e-30);
+            let mut bx = vec![0.0; n];
+            let mut by = vec![0.0; n];
+
+            for trial in 0..4 {
+                let x = deterministic_vec(n, 40 + 2 * trial);
+                let y = deterministic_vec(n, 41 + 2 * trial);
+
+                ams.apply(
+                    VectorView::from_slice(&x),
+                    VectorViewMut::from_slice(&mut bx),
+                    Executor::Seq,
+                    MemStack::new(&mut buf),
+                )
+                .unwrap();
+                ams.apply(
+                    VectorView::from_slice(&y),
+                    VectorViewMut::from_slice(&mut by),
+                    Executor::Seq,
+                    MemStack::new(&mut buf),
+                )
+                .unwrap();
+
+                let xt_by = dot(&x, &by);
+                let yt_bx = dot(&y, &bx);
+                let xt_bx = dot(&x, &bx);
+                let yt_by = dot(&y, &by);
+                let scale = (l2_norm(&x) * l2_norm(&y) * norm_b).max(1e-30);
+                let sym_err = (xt_by - yt_bx).abs() / scale;
+
+                assert!(
+                    sym_err < 5e-13,
+                    "rotated-axis symmetry error {sym_err:.3e} (cycle={cycle:?}, limit={direct_limit})"
+                );
+                assert!(
+                    xt_bx > 0.0 && yt_by > 0.0,
+                    "expected SPD on 3-axis overlapping rotated mesh: xt_bx={xt_bx}, yt_by={yt_by}"
+                );
+            }
+
+            // 2. Parallel multi-lane apply matches sequential apply.
+            let mut z_seq = vec![0.0; n];
+            let mut z_par = vec![0.0; n];
+            let mut buf_par = MemBuffer::new(ams.scratch_req(exec_par));
+
+            ams.apply(
+                VectorView::from_slice(&rhs),
+                VectorViewMut::from_slice(&mut z_seq),
+                Executor::Seq,
+                MemStack::new(&mut buf),
+            )
+            .unwrap();
+            ams.apply(
+                VectorView::from_slice(&rhs),
+                VectorViewMut::from_slice(&mut z_par),
+                exec_par,
+                MemStack::new(&mut buf_par),
+            )
+            .unwrap();
+
+            let par_diff = z_seq
+                .iter()
+                .zip(&z_par)
+                .map(|(&a, &b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                par_diff <= 1e-13 * l2_norm(&z_seq).max(1.0),
+                "rotated-axis parallel parity diff={par_diff:.3e} (cycle={cycle:?})"
+            );
+
+            // 3. CG converges cleanly on the rotated 3-axis-overlapping system.
+            let (x_cg, out_cg) = solve_cg(&sys.a_mat, &ams, &rhs, 1e-10, 100, Executor::Seq);
+            out_cg.ensure_converged().unwrap();
+            let res = rel_residual(sys.a_mat.as_view(), &x_cg, &rhs);
+            assert!(
+                res <= 1e-9,
+                "rotated-axis CG residual {res:.3e} (cycle={cycle:?}, limit={direct_limit})"
+            );
+            if cycle == AmsCycle::SymmetricMultiplicative {
+                assert!(
+                    out_cg.iterations() <= 25,
+                    "rotated-axis SymmetricMultiplicative CG took {} iters (> 25)",
+                    out_cg.iterations()
+                );
+            }
+        }
+    }
+}

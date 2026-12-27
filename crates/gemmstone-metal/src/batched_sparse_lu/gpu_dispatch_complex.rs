@@ -4,7 +4,7 @@
 
 #[cfg(doc)]
 use cauldrun_metal::MetalFlight;
-use gemmstone_core::{Complex, SolveError};
+use gemmstone_core::{Complex, Executor, SolveError};
 
 use crate::batched_harness::{MODE_FACTOR_AND_SOLVE, MODE_FACTOR_ONLY, MODE_SOLVE_ONLY};
 
@@ -31,6 +31,31 @@ impl MetalBatchedSparseLu {
         rhs_per_circuit: &[&[Complex<f64>]],
         x_out: &mut [Vec<Complex<f64>>],
     ) -> Result<BatchedSparseLuReport, SolveError> {
+        self.factor_and_solve_batch_complex64_with_executor(
+            values_per_circuit,
+            rhs_per_circuit,
+            x_out,
+            Executor::Seq,
+        )
+    }
+
+    /// Executor-aware counterpart of [`Self::factor_and_solve_batch_complex64`] that parallelizes
+    /// host SoA packing and unpacking across `exec` lanes when `exec.lanes() > 1` and the active
+    /// lane count is at least `64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if `exec` is cancelled, [`SolveError::InvalidOption`] if
+    /// this engine was prepared for real systems, or [`SolveError::DimensionMismatch`] if any
+    /// slice count or length is incompatible with the prepared sparsity pattern.
+    pub fn factor_and_solve_batch_complex64_with_executor(
+        &mut self,
+        values_per_circuit: &[&[Complex<f64>]],
+        rhs_per_circuit: &[&[Complex<f64>]],
+        x_out: &mut [Vec<Complex<f64>>],
+        exec: Executor<'_>,
+    ) -> Result<BatchedSparseLuReport, SolveError> {
+        exec.check_cancelled()?;
         self.ensure_domain(true)?;
 
         let batch_size = values_per_circuit.len();
@@ -96,7 +121,7 @@ impl MetalBatchedSparseLu {
         };
         let mut output = PerCircuitOutput { out: x_out };
 
-        self.execute_factor_and_solve_complex(batch_size, nrhs, &input, &mut output)
+        self.execute_factor_and_solve_complex(batch_size, nrhs, &input, &mut output, exec)
     }
 
     /// Zero-allocation contiguous-slice complex `Complex<f64>` RF/AC batched sparse LU
@@ -119,6 +144,36 @@ impl MetalBatchedSparseLu {
         rhs_batch: &[Complex<f64>],
         x_out: &mut [Complex<f64>],
     ) -> Result<BatchedSparseLuReport, SolveError> {
+        self.factor_and_solve_contiguous_complex64_with_executor(
+            batch_size,
+            nrhs,
+            values_batch,
+            rhs_batch,
+            x_out,
+            Executor::Seq,
+        )
+    }
+
+    /// Executor-aware counterpart of [`Self::factor_and_solve_contiguous_complex64`] that
+    /// parallelizes host SoA packing and unpacking across `exec` lanes when `exec.lanes() > 1` and
+    /// the active lane count is at least `64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if `exec` is cancelled, [`SolveError::InvalidOption`] if
+    /// this engine was prepared for real systems, [`SolveError::OutOfRange`] on dimension
+    /// overflow, or [`SolveError::DimensionMismatch`] if any slice length differs from the
+    /// required contiguous size.
+    pub fn factor_and_solve_contiguous_complex64_with_executor(
+        &mut self,
+        batch_size: usize,
+        nrhs: usize,
+        values_batch: &[Complex<f64>],
+        rhs_batch: &[Complex<f64>],
+        x_out: &mut [Complex<f64>],
+        exec: Executor<'_>,
+    ) -> Result<BatchedSparseLuReport, SolveError> {
+        exec.check_cancelled()?;
         self.ensure_domain(true)?;
         self.validate_contiguous_args(
             batch_size,
@@ -143,7 +198,7 @@ impl MetalBatchedSparseLu {
             out: x_out,
         };
 
-        self.execute_factor_and_solve_complex(batch_size, nrhs, &input, &mut output)
+        self.execute_factor_and_solve_complex(batch_size, nrhs, &input, &mut output, exec)
     }
 
     /// Factor `batch_size` complex `Complex<f64>` RF/AC sparse circuits ONCE into persistent VRAM
@@ -159,6 +214,24 @@ impl MetalBatchedSparseLu {
         batch_size: usize,
         values_batch: &[Complex<f64>],
     ) -> Result<BatchedSparseLuReport, SolveError> {
+        self.factor_vram_complex64_with_executor(batch_size, values_batch, Executor::Seq)
+    }
+
+    /// Executor-aware counterpart of [`Self::factor_vram_complex64`] that parallelizes host SoA
+    /// value packing across `exec` lanes when `exec.lanes() > 1` and `batch_size >= 64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if `exec` is cancelled, [`SolveError::InvalidOption`] if
+    /// prepared for real systems, [`SolveError::OutOfRange`] on dimension overflow, or
+    /// [`SolveError::DimensionMismatch`] if `values_batch.len() != batch_size * self.nnz_pattern()`.
+    pub fn factor_vram_complex64_with_executor(
+        &mut self,
+        batch_size: usize,
+        values_batch: &[Complex<f64>],
+        exec: Executor<'_>,
+    ) -> Result<BatchedSparseLuReport, SolveError> {
+        exec.check_cancelled()?;
         self.ensure_domain(true)?;
 
         let expected_vals = batch_size
@@ -220,6 +293,7 @@ impl MetalBatchedSparseLu {
                 batch_size,
                 nnz,
                 &mut gpu.vram.vals_in,
+                exec,
             );
 
             let params = BatchedSparseLuParams {
@@ -361,6 +435,28 @@ impl MetalBatchedSparseLu {
         rhs_batch: &[Complex<f64>],
         x_out: &mut [Complex<f64>],
     ) -> Result<BatchedSparseLuReport, SolveError> {
+        self.solve_vram_complex64_with_executor(nrhs, rhs_batch, x_out, Executor::Seq)
+    }
+
+    /// Executor-aware counterpart of [`Self::solve_vram_complex64`] that parallelizes host SoA
+    /// RHS packing and solution unpacking across `exec` lanes when `exec.lanes() > 1` and the
+    /// chunk size is at least `64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if `exec` is cancelled, [`SolveError::InvalidOption`] if
+    /// prepared for real systems, [`SolveError::InvalidFactorization`] if
+    /// [`Self::factor_vram_complex64`] has not been called, [`SolveError::OutOfRange`] on
+    /// dimension overflow, or [`SolveError::DimensionMismatch`] if `rhs_batch` or `x_out` length
+    /// differs from `factored_vram_batch_size * nrhs * dim`.
+    pub fn solve_vram_complex64_with_executor(
+        &mut self,
+        nrhs: usize,
+        rhs_batch: &[Complex<f64>],
+        x_out: &mut [Complex<f64>],
+        exec: Executor<'_>,
+    ) -> Result<BatchedSparseLuReport, SolveError> {
+        exec.check_cancelled()?;
         self.ensure_domain(true)?;
 
         let batch_size = self.host.vram_factored_batch;
@@ -475,6 +571,7 @@ impl MetalBatchedSparseLu {
                         len,
                         n * nrhs,
                         &mut slot.rhs_io,
+                        exec,
                     );
                     slot.status
                         .as_mut_slice::<u32>(len)
@@ -499,6 +596,7 @@ impl MetalBatchedSparseLu {
                     vram_slots,
                     &slot.rhs_io,
                     &mut singular_lanes,
+                    exec,
                 );
                 converged_lanes += stats.converged;
                 polished_lanes += stats.polished;
@@ -697,6 +795,7 @@ impl MetalBatchedSparseLu {
         nrhs: usize,
         input: &I,
         output: &mut O,
+        exec: Executor<'_>,
     ) -> Result<BatchedSparseLuReport, SolveError>
     where
         I: BatchSliceInput<Complex<f64>>,
@@ -795,6 +894,7 @@ impl MetalBatchedSparseLu {
                     nnz,
                     n * nrhs,
                     slot,
+                    exec,
                 );
             };
 
@@ -811,6 +911,7 @@ impl MetalBatchedSparseLu {
                         out,
                         slot,
                         &mut singular_lanes,
+                        exec,
                     );
                     converged_lanes += stats.converged;
                     polished_lanes += stats.polished;

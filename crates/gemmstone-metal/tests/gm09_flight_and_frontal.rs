@@ -685,6 +685,279 @@ fn metal_frontal_gemm_syrk_trsm_non_multiple_dimensions_bounds_safe_and_accurate
     assert!(small_stats.cpu_fallbacks >= 1);
 }
 
+#[test]
+fn metal_frontal_fp32_and_ds_tiny_and_non_multiple_edge_bounds_safe() {
+    // Exercise non-multiple tile sizes both smaller than one 32x32 tile (`37x41x29`, `13x17x7`)
+    // and larger (`513x525x67`) in BOTH Fp32 (`simdgroup_float8x8`) and DoubleSingle (`4x4`),
+    // including `beta = 0.0` with NaN sentinels in `C` and upper-triangle sentinels in SYRK.
+    for (precision, tol) in [
+        (MetalFrontalPrecision::DoubleSingle, 1e-12_f64),
+        (MetalFrontalPrecision::Fp32, 1e-5_f64),
+    ] {
+        let mut offload = MetalFrontalOffload::new(
+            MetalFrontalOptions::default()
+                .with_min_front_dim(1)
+                .with_precision(precision),
+        )
+        .expect("create offload");
+
+        for &(m, n, k, beta) in &[
+            (13usize, 17usize, 7usize, 0.0_f64),
+            (37, 41, 29, 0.65),
+            (513, 525, 67, -0.4),
+        ] {
+            let mut a = vec![0.0_f64; m * k];
+            let mut b = vec![0.0_f64; k * n];
+            let mut c_init = vec![0.0_f64; m * n];
+            for (i, v) in a.iter_mut().enumerate() {
+                *v = ((i as f64) * 0.041).sin() * 0.6 + 0.15;
+            }
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = ((i as f64) * 0.059).cos() * 0.5 - 0.1;
+            }
+            for (i, v) in c_init.iter_mut().enumerate() {
+                *v = if beta == 0.0 {
+                    f64::NAN
+                } else {
+                    ((i as f64) * 0.023).sin() * 0.25
+                };
+            }
+
+            let alpha = -1.15_f64;
+            let mut c_gpu = c_init.clone();
+            let stats = offload
+                .frontal_gemm(
+                    alpha,
+                    MatrixView::from_row_major(&a, m, k).unwrap(),
+                    MatrixView::from_row_major(&b, k, n).unwrap(),
+                    beta,
+                    MatrixViewMut::from_row_major(&mut c_gpu, m, n).unwrap(),
+                )
+                .expect("edge frontal_gemm");
+            assert_eq!(stats.used_gpu, MetalContext::is_available());
+
+            let mut max_err = 0.0_f64;
+            let mut max_ref = 1.0_f64;
+            for r in 0..m {
+                for col in 0..n {
+                    let mut acc = ProductAccumulator::<f64>::new();
+                    for p in 0..k {
+                        acc.add_product(a[r * k + p], b[p * n + col]);
+                    }
+                    let expected = if beta == 0.0 {
+                        alpha * acc.rounded()
+                    } else {
+                        alpha * acc.rounded() + beta * c_init[r * n + col]
+                    };
+                    let got = c_gpu[r * n + col];
+                    assert!(
+                        got.is_finite(),
+                        "non-finite gemm output at ({r},{col}) for {precision:?} ({m}x{n}x{k})"
+                    );
+                    max_ref = max_ref.max(expected.abs());
+                    max_err = max_err.max((got - expected).abs());
+                }
+            }
+            assert!(
+                max_err / max_ref < tol,
+                "edge gemm ({m}x{n}x{k}) {precision:?} rel_err={:e}",
+                max_err / max_ref
+            );
+
+            // Lower-triangle SYRK on `(m, k)` with upper sentinel verification.
+            let mut c_syrk_init = vec![0.0_f64; m * m];
+            for r in 0..m {
+                for col in 0..m {
+                    c_syrk_init[r * m + col] = if r >= col {
+                        if beta == 0.0 {
+                            f64::NAN
+                        } else {
+                            ((r * 11 + col * 7) as f64 * 0.031).cos()
+                        }
+                    } else {
+                        777.5
+                    };
+                }
+            }
+            let mut c_syrk = c_syrk_init.clone();
+            let syrk_stats = offload
+                .frontal_syrk_lower(
+                    alpha,
+                    MatrixView::from_row_major(&a, m, k).unwrap(),
+                    beta,
+                    MatrixViewMut::from_row_major(&mut c_syrk, m, m).unwrap(),
+                )
+                .expect("edge frontal_syrk_lower");
+            assert_eq!(syrk_stats.used_gpu, MetalContext::is_available());
+
+            let mut max_syrk_err = 0.0_f64;
+            let mut max_syrk_ref = 1.0_f64;
+            for r in 0..m {
+                for col in 0..m {
+                    if col > r {
+                        assert_eq!(
+                            c_syrk[r * m + col],
+                            777.5,
+                            "SYRK upper triangle corrupted at ({r},{col}) {precision:?}"
+                        );
+                        continue;
+                    }
+                    let mut acc = ProductAccumulator::<f64>::new();
+                    for p in 0..k {
+                        acc.add_product(a[r * k + p], a[col * k + p]);
+                    }
+                    let expected = if beta == 0.0 {
+                        alpha * acc.rounded()
+                    } else {
+                        alpha * acc.rounded() + beta * c_syrk_init[r * m + col]
+                    };
+                    let got = c_syrk[r * m + col];
+                    assert!(
+                        got.is_finite(),
+                        "non-finite syrk output at ({r},{col}) for {precision:?}"
+                    );
+                    max_syrk_ref = max_syrk_ref.max(expected.abs());
+                    max_syrk_err = max_syrk_err.max((got - expected).abs());
+                }
+            }
+            assert!(
+                max_syrk_err / max_syrk_ref < tol,
+                "edge syrk ({m}x{k}) {precision:?} rel_err={:e}",
+                max_syrk_err / max_syrk_ref
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_frontal_uma_potrf_and_lu_512_and_1024_accuracy_and_timing() {
+    use std::time::Instant;
+
+    let sizes: &[usize] = if cfg!(debug_assertions) {
+        &[512, 525]
+    } else {
+        &[512, 1024]
+    };
+
+    for &n in sizes {
+        let spd_orig = build_spd_front(n);
+        let spd_frob = spd_orig.iter().map(|&v| v * v).sum::<f64>().sqrt();
+
+        let gen_orig = build_general_front(n);
+        let gen_frob = gen_orig.iter().map(|&v| v * v).sum::<f64>().sqrt();
+
+        for (precision, potrf_tol, lu_tol) in [
+            (MetalFrontalPrecision::DoubleSingle, 1e-11_f64, 1e-11_f64),
+            (MetalFrontalPrecision::Fp32, 1e-4_f64, 1e-4_f64),
+        ] {
+            let mut offload =
+                MetalFrontalOffload::new(MetalFrontalOptions::default().with_precision(precision))
+                    .expect("create offload");
+
+            // Warmup once in release to stabilize GPU clocks and arena buffer pooling.
+            if !cfg!(debug_assertions) {
+                let mut warm = spd_orig.clone();
+                let _ = offload
+                    .potrf_lower_in_place(MatrixViewMut::from_row_major(&mut warm, n, n).unwrap())
+                    .expect("warmup potrf");
+            }
+
+            let mut front_spd = spd_orig.clone();
+            let t0 = Instant::now();
+            let potrf_stats = offload
+                .potrf_lower_in_place(MatrixViewMut::from_row_major(&mut front_spd, n, n).unwrap())
+                .expect("potrf_lower_in_place");
+            let potrf_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            assert_eq!(potrf_stats.used_gpu, MetalContext::is_available());
+
+            // Verify `||L L^T - A||_F / ||A||_F < potrf_tol`.
+            let mut diff_sq = 0.0_f64;
+            for i in 0..n {
+                for j in 0..=i {
+                    let mut sum = 0.0_f64;
+                    for p in 0..=j {
+                        sum = front_spd[i * n + p].mul_add(front_spd[j * n + p], sum);
+                    }
+                    let d = sum - spd_orig[i * n + j];
+                    diff_sq += if i == j { d * d } else { 2.0 * d * d };
+                }
+            }
+            let potrf_rel = diff_sq.sqrt() / spd_frob;
+            assert!(
+                potrf_rel < potrf_tol,
+                "UMA potrf N={n} {precision:?} rel_frob={potrf_rel:e} >= {potrf_tol:e}"
+            );
+
+            // General partial-pivoted LU `P A = L U`.
+            if !cfg!(debug_assertions) {
+                let mut warm = gen_orig.clone();
+                let mut wpiv = vec![0usize; n];
+                let _ = offload
+                    .lu_in_place(
+                        MatrixViewMut::from_row_major(&mut warm, n, n).unwrap(),
+                        &mut wpiv,
+                    )
+                    .expect("warmup lu");
+            }
+
+            let mut front_lu = gen_orig.clone();
+            let mut piv = vec![0usize; n];
+            let t1 = Instant::now();
+            let lu_stats = offload
+                .lu_in_place(
+                    MatrixViewMut::from_row_major(&mut front_lu, n, n).unwrap(),
+                    &mut piv,
+                )
+                .expect("lu_in_place");
+            let lu_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            assert_eq!(lu_stats.used_gpu, MetalContext::is_available());
+
+            let mut pa = gen_orig.clone();
+            for (k, &pr) in piv.iter().enumerate() {
+                if pr != k {
+                    let (top, bot) = pa.split_at_mut(pr * n);
+                    top[k * n..(k + 1) * n].swap_with_slice(&mut bot[..n]);
+                }
+            }
+
+            let mut lu_diff_sq = 0.0_f64;
+            for i in 0..n {
+                for j in 0..n {
+                    let k_lim = i.min(j);
+                    let mut sum = 0.0_f64;
+                    for p in 0..k_lim {
+                        sum = front_lu[i * n + p].mul_add(front_lu[p * n + j], sum);
+                    }
+                    if i <= j {
+                        sum += front_lu[i * n + j];
+                    } else {
+                        sum = front_lu[i * n + j].mul_add(front_lu[j * n + j], sum);
+                    }
+                    let d = pa[i * n + j] - sum;
+                    lu_diff_sq += d * d;
+                }
+            }
+            let lu_rel = lu_diff_sq.sqrt() / gen_frob;
+            assert!(
+                lu_rel < lu_tol,
+                "UMA lu N={n} {precision:?} rel_frob={lu_rel:e} >= {lu_tol:e}"
+            );
+
+            println!(
+                "[MetalFrontalOffload UMA N={n} {precision:?}] \
+                 potrf: {potrf_ms:.3} ms (gpu_us={} dispatches={} rel={potrf_rel:.2e}) | \
+                 lu: {lu_ms:.3} ms (gpu_us={} dispatches={} rel={lu_rel:.2e})",
+                potrf_stats.total_gpu_us,
+                potrf_stats.gpu_dispatches,
+                lu_stats.total_gpu_us,
+                lu_stats.gpu_dispatches,
+            );
+        }
+    }
+}
+
 #[cfg(feature = "sparse")]
 mod sparse_gm09_tests {
     use cauldrun_metal::MetalContext;
