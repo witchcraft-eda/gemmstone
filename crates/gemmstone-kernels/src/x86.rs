@@ -69,11 +69,11 @@ pub(crate) const AVX512_C32_MR: usize = 12;
 pub(crate) const AVX512_C32_NR: usize = 16;
 
 /// Packed microtile row height for `x86_64` `AVX-512 BF16` (`vdpbf16ps`, `12` rows × `32` columns = 24 ZMM `f32` accumulators).
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const AVX512_BF16_MR: usize = 12;
 
 /// Packed microtile column width for `x86_64` `AVX-512 BF16` (`2 × __m512` `f32` accumulators).
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) const AVX512_BF16_NR: usize = 32;
 
 /// Runtime check for `x86_64` `AVX2` + `FMA` support, cached in a lock-free `AtomicU8`
