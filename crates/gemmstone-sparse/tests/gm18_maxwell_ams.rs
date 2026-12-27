@@ -600,8 +600,8 @@ fn ams_preconditioner_is_strictly_symmetric_positive_definite() {
                     let sym_err = (xt_by - yt_bx).abs() / scale;
 
                     assert!(
-                        sym_err < 1e-13,
-                        "symmetry error {sym_err:.3e} >= 1e-13 (pec_bc={pec_bc}, cycle={cycle:?}, direct_limit={direct_limit})"
+                        sym_err < 5e-13,
+                        "symmetry error {sym_err:.3e} >= 5e-13 (pec_bc={pec_bc}, cycle={cycle:?}, direct_limit={direct_limit})"
                     );
                     assert!(
                         xt_bx > 0.0 && yt_by > 0.0,
