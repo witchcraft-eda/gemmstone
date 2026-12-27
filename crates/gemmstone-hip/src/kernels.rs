@@ -184,15 +184,33 @@ struct RestrictChunk {
 };
 
 __device__ __forceinline__ float wave32_reduce_sum(float v) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx11__)
+    // RDNA 3/4 zero-LDS wave32 reduction: 4 fused `v_add_f32_dpp` instructions within each
+    // 16-lane row + 1 `v_permlanex16_b32` cross-half exchange (zero `ds_bpermute` LDS traffic).
+    // `asm volatile` acts as a hard convergence barrier so LLVM cannot sink the `row_shl:8`
+    // addition or `v_permlanex16_b32` into a subsequent `if (lane == 0u)` EXEC mask.
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x0b1, 0xf, 0xf, true));
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x04e, 0xf, 0xf, true));
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x104, 0xf, 0xf, true));
+    v += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x108, 0xf, 0xf, true));
+    unsigned int u = __float_as_uint(v);
+    unsigned int hi = 0u;
+    asm volatile("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(hi) : "v"(u));
+    v += __uint_as_float(hi);
+    return v;
+#else
     v += __shfl_down(v, 16, 32);
     v += __shfl_down(v, 8, 32);
     v += __shfl_down(v, 4, 32);
     v += __shfl_down(v, 2, 32);
     v += __shfl_down(v, 1, 32);
     return v;
+#endif
 }
 
-extern "C" __global__ void csr_spmv_f32(
+extern "C" __global__ __launch_bounds__(256) void csr_spmv_f32(
     const unsigned int* row_ptr,
     const unsigned int* col_idx,
     const float* values,
@@ -217,8 +235,8 @@ extern "C" __global__ void csr_spmv_f32(
 
 // CSR-Adaptive wave32 SpMV (1 wave32 = 32 threads per row-block):
 // - Multi-row block (r1 - r0 > 1): CSR-Stream cooperative coalesced load into 256-float LDS tile.
-// - Single-row block (r1 - r0 == 1): CSR-Vector 32-lane coalesced sweep + __shfl_down reduction.
-extern "C" __global__ void csr_spmv_adaptive_f32(
+// - Single-row block (r1 - r0 == 1): CSR-Vector 32-lane coalesced sweep + zero-LDS DPP/permlanex16.
+extern "C" __global__ __launch_bounds__(32) void csr_spmv_adaptive_f32(
     const unsigned int* row_ptr,
     const unsigned int* col_idx,
     const float* values,
@@ -275,7 +293,7 @@ extern "C" __global__ void csr_spmv_adaptive_f32(
     }
 }
 
-extern "C" __global__ void csr_residual_adaptive_f32(
+extern "C" __global__ __launch_bounds__(32) void csr_residual_adaptive_f32(
     const unsigned int* row_ptr,
     const unsigned int* col_idx,
     const float* values,
@@ -325,7 +343,7 @@ extern "C" __global__ void csr_residual_adaptive_f32(
     }
 }
 
-extern "C" __global__ void jacobi_chebyshev_smooth_adaptive_f32(
+extern "C" __global__ __launch_bounds__(32) void jacobi_chebyshev_smooth_adaptive_f32(
     const unsigned int* row_ptr,
     const unsigned int* col_idx,
     const float* values,
@@ -378,7 +396,7 @@ extern "C" __global__ void jacobi_chebyshev_smooth_adaptive_f32(
     }
 }
 
-extern "C" __global__ void vec_axpby_f32(
+extern "C" __global__ __launch_bounds__(256) void vec_axpby_f32(
     const float* x,
     float* y,
     AxpbyParams p)
@@ -392,7 +410,7 @@ extern "C" __global__ void vec_axpby_f32(
     }
 }
 
-extern "C" __global__ void dot_reduce_f32(
+extern "C" __global__ __launch_bounds__(256) void dot_reduce_f32(
     const float* a,
     const float* b,
     float* partials,
@@ -402,7 +420,30 @@ extern "C" __global__ void dot_reduce_f32(
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int lid = threadIdx.x;
     unsigned int tgs = blockDim.x;
-    smem[lid] = (gid < n) ? (a[gid] * b[gid]) : 0.0f;
+    float v = (gid < n) ? (a[gid] * b[gid]) : 0.0f;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx11__)
+    if ((tgs & 31u) == 0u) {
+        v = wave32_reduce_sum(v);
+        unsigned int wid = lid >> 5;
+        unsigned int lane = lid & 31u;
+        unsigned int num_waves = tgs >> 5;
+        if (lane == 0u) {
+            smem[wid] = v;
+        }
+        __syncthreads();
+        if (lid == 0u) {
+            float total = 0.0f;
+            for (unsigned int w = 0u; w < num_waves; ++w) {
+                total += smem[w];
+            }
+            partials[blockIdx.x] = total;
+        }
+        return;
+    }
+#endif
+    smem[lid] = v;
     __syncthreads();
     unsigned int active = tgs;
     while (active > 1u) {
@@ -419,7 +460,7 @@ extern "C" __global__ void dot_reduce_f32(
     }
 }
 
-extern "C" __global__ void amg_first_smooth_f32(
+extern "C" __global__ __launch_bounds__(256) void amg_first_smooth_f32(
     const float* inv_diag,
     const float* b,
     float* x_out,
@@ -430,7 +471,7 @@ extern "C" __global__ void amg_first_smooth_f32(
     x_out[gid] = p.omega * inv_diag[gid] * b[gid];
 }
 
-extern "C" __global__ void amg_restrict_f32(
+extern "C" __global__ __launch_bounds__(256) void amg_restrict_f32(
     const unsigned int* agg_ptr,
     const unsigned int* agg_members,
     const float* r_fine,
@@ -448,7 +489,7 @@ extern "C" __global__ void amg_restrict_f32(
     r_coarse[gid] = sum;
 }
 
-extern "C" __global__ void amg_restrict_adaptive_f32(
+extern "C" __global__ __launch_bounds__(32) void amg_restrict_adaptive_f32(
     const unsigned int* agg_ptr,
     const unsigned int* agg_members,
     const unsigned int* agg_blocks,
@@ -496,7 +537,7 @@ extern "C" __global__ void amg_restrict_adaptive_f32(
 }
 
 // Deterministic stage-1 chunk reducer for very large aggregates (64 threads = 2 wave32s per chunk).
-extern "C" __global__ void amg_restrict_chunks_f32(
+extern "C" __global__ __launch_bounds__(64) void amg_restrict_chunks_f32(
     const unsigned int* agg_members,
     const float* r_fine,
     const RestrictChunk* chunks,
@@ -525,7 +566,7 @@ extern "C" __global__ void amg_restrict_chunks_f32(
 }
 
 // Deterministic stage-2 chunk finalizer (1 wave32 per coarse node).
-extern "C" __global__ void amg_restrict_finalize_f32(
+extern "C" __global__ __launch_bounds__(32) void amg_restrict_finalize_f32(
     const unsigned int* coarse_chunk_ptr,
     const float* partials,
     float* r_coarse,
@@ -546,7 +587,7 @@ extern "C" __global__ void amg_restrict_finalize_f32(
     }
 }
 
-extern "C" __global__ void amg_prolong_add_f32(
+extern "C" __global__ __launch_bounds__(256) void amg_prolong_add_f32(
     const unsigned int* agg_of,
     const float* x_coarse,
     float* x_fine,
@@ -666,7 +707,7 @@ impl HipCoreKernels {
             ];
             let mut it = ctx
                 .compile_module_kernels(
-                    "gemmstone_hip_core_v2",
+                    "gemmstone_hip_core_v4",
                     CORE_KERNELS_HIP,
                     &names,
                     &HipCompileOptions::fast_math(),

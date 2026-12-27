@@ -286,7 +286,7 @@ impl UploadedHipSparseSchedule {
         status_dev: &HipBuffer,
         params: BatchedSparseLuParams,
     ) -> Result<(), HipError> {
-        let (pipe, blk, dyn_lds_bytes) = self.pipes.select_with_lds(
+        let (pipe, grid_x, blk, dyn_lds_bytes) = self.pipes.select_with_lds(
             precision,
             params.num_slots as usize,
             params.n as usize,
@@ -294,7 +294,7 @@ impl UploadedHipSparseSchedule {
             params.mode,
             params.nrhs as usize,
         );
-        let grid = Dim3::grid_1d_for(params.batch_size, blk);
+        let grid = Dim3::new_1d(grid_x.max(1));
 
         let mut args = HipKernelArgs::with_capacity(16);
         args.push_buffer(&self.slot_meta)

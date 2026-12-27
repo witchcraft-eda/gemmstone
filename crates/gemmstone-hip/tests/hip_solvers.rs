@@ -17,9 +17,11 @@ fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 use gemmstone_dense::componentwise_backward_error;
 use gemmstone_hip::{
-    HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedTapedLu, HipContext, HipCoreKernels,
-    HipCsrMatrix, HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr,
-    HipWmmaGmresIrOptions, HipWmmaPrecision, build_csr_adaptive_blocks, hip_disabled_by_env,
+    HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedSparseLu, HipBatchedSparseLuOptions,
+    HipBatchedSparsePrecision, HipBatchedTapedLu, HipContext, HipCoreKernels, HipCsrMatrix,
+    HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions,
+    HipWmmaPrecision, WmmaPrecision, build_csr_adaptive_blocks, f32_to_fp8_e4m3, fp8_e4m3_to_f32,
+    hip_disabled_by_env,
 };
 use gemmstone_matrix::Mat;
 use gemmstone_sparse::{
@@ -1235,6 +1237,243 @@ fn gm19_batched_taped_lu_inv_piv_lds_small_and_vram_large_with_singular_lane() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn hip_rdna4_fp8_e4m3_codec_wmma_and_4precision_gmres_ir() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+
+    // 1. Exhaustive pure-Rust OCP FP8 E4M3FN 256-value roundtrip + edge-case checks.
+    for bits in 0u8..=u8::MAX {
+        let f = fp8_e4m3_to_f32(bits);
+        if (bits & 0x7F) == 0x7F {
+            assert!(f.is_nan(), "expected NaN for E4M3FN 0x{bits:02x}");
+            assert_eq!(f32_to_fp8_e4m3(f), bits);
+        } else {
+            assert_eq!(
+                f32_to_fp8_e4m3(f),
+                bits,
+                "E4M3FN roundtrip mismatch for 0x{bits:02x} (f={f:e})"
+            );
+        }
+    }
+    assert_eq!(f32_to_fp8_e4m3(0.0), 0x00);
+    assert_eq!(f32_to_fp8_e4m3(-0.0), 0x80);
+    assert_eq!(f32_to_fp8_e4m3(1.0), 0x38);
+    assert_eq!(f32_to_fp8_e4m3(-1.0), 0xB8);
+    assert_eq!(f32_to_fp8_e4m3(448.0), 0x7E);
+    assert_eq!(f32_to_fp8_e4m3(1000.0), 0x7E); // saturates finite overflow to +448.0
+    assert_eq!(f32_to_fp8_e4m3(-1000.0), 0xFE); // saturates finite overflow to -448.0
+    assert_eq!(f32_to_fp8_e4m3(2.0_f32.powi(-9)), 0x01);
+    assert_eq!(f32_to_fp8_e4m3(2.0_f32.powi(-10)), 0x00); // subnormal tie-to-even -> 0
+    assert_eq!(f32_to_fp8_e4m3(f32::INFINITY), 0x7F);
+    assert_eq!(f32_to_fp8_e4m3(f32::NEG_INFINITY), 0xFF);
+
+    // 2. Live RDNA 4 FP8 WMMA GEMM (`f32` inputs + packed `u8` inputs + GPU `pack_f32_to_fp8_buffer`).
+    if hip_active {
+        let ctx = HipContext::global().unwrap();
+        let fl = ctx.create_flight().unwrap();
+
+        // Verify GPU `pack_f32_to_fp8_buffer` matches pure-Rust `f32_to_fp8_e4m3` bit-for-bit!
+        let probe_vals: Vec<f32> = (0u8..=u8::MAX)
+            .map(fp8_e4m3_to_f32)
+            .chain([1000.0_f32, -1000.0, 432.0, 2.0_f32.powi(-10), f32::INFINITY])
+            .collect();
+        let dev_probe = ctx.upload_device(&probe_vals).unwrap();
+        let mut dev_u8 = ctx.alloc_device::<u8>(probe_vals.len()).unwrap();
+        HipWmmaGemm::pack_f32_to_fp8_buffer(&fl, &dev_probe, &mut dev_u8, probe_vals.len())
+            .expect("pack_f32_to_fp8_buffer");
+        let mut gpu_u8 = vec![0u8; probe_vals.len()];
+        dev_u8.copy_to_host(&mut gpu_u8).unwrap();
+        for (idx, (&v, &g)) in probe_vals.iter().zip(&gpu_u8).enumerate() {
+            let want = f32_to_fp8_e4m3(v);
+            if v.is_nan() {
+                assert_eq!(g & 0x7F, 0x7F, "NaN mismatch at {idx}");
+            } else {
+                assert_eq!(
+                    g, want,
+                    "GPU vs Rust E4M3FN mismatch at {idx} ({v:e}): gpu=0x{g:02x} rust=0x{want:02x}"
+                );
+            }
+        }
+
+        // Exact FP8-representable inputs on aligned (128x128x64) and odd (37x53x41, 135x199x77) shapes!
+        for &(m, n, k) in &[(37usize, 53usize, 41usize), (128, 128, 64), (135, 199, 77)] {
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..k * n)
+                .map(|i| (((i * 11 + 5) % 9) as f32 - 4.0) * 0.25)
+                .collect();
+            let c0: Vec<f32> = (0..m * n)
+                .map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.5)
+                .collect();
+            let alpha = -1.0_f32;
+            let beta = 1.0_f32;
+
+            let mut c_ref = c0.clone();
+            for r in 0..m {
+                for col in 0..n {
+                    let mut sum = 0.0_f32;
+                    for kk in 0..k {
+                        sum += a[r * k + kk] * b[kk * n + col];
+                    }
+                    c_ref[r * n + col] = alpha * sum + beta * c0[r * n + col];
+                }
+            }
+
+            // f32-input FP8 WMMA
+            let mut c_f32_in = c0.clone();
+            HipWmmaGemm::gemm_row_major(
+                m,
+                n,
+                k,
+                &a,
+                &b,
+                &mut c_f32_in,
+                alpha,
+                beta,
+                WmmaPrecision::Fp8E4m3,
+            )
+            .expect("fp8 f32-in wmma gemm");
+            let err_f32 = c_f32_in
+                .iter()
+                .zip(&c_ref)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                err_f32 < 1e-4,
+                "FP8 f32-in WMMA ({m}x{n}x{k}) max_err={err_f32:.3e}"
+            );
+
+            // Native packed u8 FP8 WMMA
+            let a_u8: Vec<u8> = a.iter().map(|&v| f32_to_fp8_e4m3(v)).collect();
+            let b_u8: Vec<u8> = b.iter().map(|&v| f32_to_fp8_e4m3(v)).collect();
+            let dev_a8 = ctx.upload_device(&a_u8).unwrap();
+            let dev_b8 = ctx.upload_device(&b_u8).unwrap();
+            let mut dev_c = ctx.upload_device(&c0).unwrap();
+            HipWmmaGemm::gemm_packed_u8_buffers(m, n, k, &dev_a8, &dev_b8, &mut dev_c, alpha, beta)
+                .expect("fp8 packed u8 wmma gemm");
+            let mut c_u8_in = vec![0.0_f32; m * n];
+            dev_c.copy_to_host(&mut c_u8_in).unwrap();
+            let err_u8 = c_u8_in
+                .iter()
+                .zip(&c_ref)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                err_u8 < 1e-4,
+                "FP8 packed u8 WMMA ({m}x{n}x{k}) max_err={err_u8:.3e}"
+            );
+        }
+    }
+
+    // 3. 4-precision FP8 -> FP16 -> FP32 -> FP64 GMRES-IR (both well-conditioned FP8 convergence
+    //    and ill-conditioned automatic escalation, plus CAULDRUN_DISABLE_HIP=1 CPU fallback!).
+    let mut seed = 0xFACE_B00C_1234_5678_u64;
+    let n = 128usize;
+    let target_tol = 64.0 * (n as f64) * f64::EPSILON;
+
+    for &(diag_boost, expect_fp8_direct) in &[(6.0_f64, true), (0.08_f64, false)] {
+        let mut a = Mat::<f64>::zeros(n, n);
+        for r in 0..n {
+            for c in 0..n {
+                a[(r, c)] = lcg_next(&mut seed) * 0.08;
+            }
+            let row_scale = 10.0_f64.powf(-2.0 + 4.0 * (r as f64) / (n as f64));
+            a[(r, r)] += diag_boost;
+            for c in 0..n {
+                a[(r, c)] *= row_scale;
+            }
+        }
+        let b: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+
+        let opts = HipWmmaGmresIrOptions {
+            wmma_precision: WmmaPrecision::Fp8E4m3,
+            block_size: 32,
+            ..Default::default()
+        };
+        let (x, rep) = HipWmmaGmresIr::solve(a.view(), &b, opts).expect("4-prec fp8 gmres-ir");
+        assert!(
+            rep.converged && rep.backward_error <= target_tol && rep.backward_error < 1e-12,
+            "4-prec FP8 GMRES-IR boost={diag_boost}: berr={:.3e} tol={target_tol:.3e} rep={rep:?}",
+            rep.backward_error
+        );
+        let verified = componentwise_backward_error(
+            a.view(),
+            gemmstone_core::VectorView::from_slice(&b),
+            gemmstone_core::VectorView::from_slice(&x),
+        )
+        .expect("verified backward error");
+        assert!(verified <= target_tol && verified < 1e-12);
+        if hip_active && expect_fp8_direct {
+            assert!(rep.used_hip_wmma);
+            assert_eq!(rep.wmma_precision, WmmaPrecision::Fp8E4m3);
+        }
+        if !hip_active {
+            assert!(!rep.used_hip_wmma);
+        }
+    }
+}
+
+#[test]
+fn hip_batched_sparse_lu_vopd2x_odd_tails_and_singular_lane_isolation() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    // 6x6 Poisson (N=36, Tier-2 -> exercises 2x-ILP VOPD `batched_sparse_lu_ds_vopd2x` for B >= 64!)
+    let nominal = build_2d_poisson_csr(6, 6);
+    let n = nominal.nrows();
+    let nnz = nominal.nnz();
+    let rp = nominal.pattern().ptrs();
+    let ci = nominal.pattern().indices();
+    let mut seed = 0x9988_7766_5544_3322_u64;
+
+    for &batch in &[63usize, 64, 65, 97, 130] {
+        let mut vals = vec![0.0_f64; batch * nnz];
+        let mut rhs = vec![0.0_f64; batch * n];
+        for lane in 0..batch {
+            for r in 0..n {
+                for pos in rp[r] as usize..rp[r + 1] as usize {
+                    let base = if r == ci[pos] as usize { 6.0 } else { -0.45 };
+                    vals[lane * nnz + pos] = base + 0.05 * lcg_next(&mut seed);
+                }
+                rhs[lane * n + r] = lcg_next(&mut seed);
+            }
+        }
+        // Inject one singular lane in `tid0` half (lane 5) and one in `tid1` half (lane 39 if B > 39),
+        // ensuring paired partner lanes (37 and 7) still solve cleanly to < 1e-12!
+        let mut expected_singular = vec![5usize];
+        if batch > 39 {
+            expected_singular.push(39);
+        }
+        for &sl in &expected_singular {
+            for pos in rp[0] as usize..rp[1] as usize {
+                vals[sl * nnz + pos] = 0.0;
+            }
+        }
+
+        let opts = HipBatchedSparseLuOptions::default_real()
+            .with_precision(HipBatchedSparsePrecision::DoubleSingle)
+            .with_polish_fp64(true)
+            .with_max_batch_size(batch)
+            .with_chunk_size(batch)
+            .with_use_hip_graph(true);
+        let mut solver =
+            HipBatchedSparseLu::prepare_from_sample_f64(nominal.as_view(), opts).unwrap();
+        let mut x = vec![0.0_f64; batch * n];
+        let rep = solver
+            .solve_batch_f64(&vals, &rhs, &mut x, batch, 1, gemmstone_core::Executor::Seq)
+            .unwrap();
+        assert_eq!(rep.used_gpu, hip_active);
+        assert_eq!(rep.singular_lanes, expected_singular.len());
+        assert_eq!(solver.last_singular_lanes(), expected_singular.as_slice());
+        assert!(
+            rep.max_berr < 1e-12,
+            "VOPD2x batch={batch}: max_berr={:.3e}",
+            rep.max_berr
+        );
     }
 }
 

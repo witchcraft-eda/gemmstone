@@ -263,6 +263,20 @@ pub fn sme2_bf16_fmopa_available() -> bool {
     crate::native::bf16_fmopa_available()
 }
 
+/// Return `true` when `x86_64` `AVX-512 BF16` (`vdpbf16ps`) hardware `BF16 -> FP32` GEMM is
+/// available on this host (runtime-detected via `avx512bf16 + avx512bw + avx512vl + avx512f`).
+#[inline]
+pub fn avx512_bf16_available() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        crate::x86::has_avx512_bf16()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        false
+    }
+}
+
 /// Compute a widening `FP16 × FP16 -> FP32` matrix product:
 /// `c = alpha * decode(a_bits) * decode(b_bits)` (`Accum::Replace`) or
 /// `c += alpha * decode(a_bits) * decode(b_bits)` (`Accum::Add`).
@@ -348,6 +362,16 @@ pub fn gemm_lowprec_to_f32(
     }
 
     let is_bf16 = format == LowPrecFormat::Bf16;
+
+    // Native `x86_64` Zen 4/5 `AVX-512 BF16` (`vdpbf16ps`) 24-ZMM hardware BF16 GEMM.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if is_bf16
+        && exec.kernel_preference() != KernelPreference::Scalar
+        && crate::x86::gemm_bf16_avx512(a_bits, b_bits, c.reborrow(), accum, alpha, exec)
+    {
+        return Ok(());
+    }
+
     let hw_available = if is_bf16 {
         sme2_bf16_fmopa_available()
     } else {
@@ -927,6 +951,141 @@ mod tests {
         )
         .unwrap();
         assert!(c_data.iter().all(|&v| v == 0.0));
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+    #[test]
+    fn avx512_bf16_gemm_parity_layouts_tails_and_multithread() {
+        if !avx512_bf16_available() {
+            return;
+        }
+        let pool = cauldrun_scheduler::ThreadPool::new(4);
+        let par_exec = pool.executor();
+
+        for &(m, k, n) in &[
+            (1usize, 1usize, 1usize),
+            (2, 3, 5),
+            (13, 19, 17),
+            (37, 65, 35),
+            (131, 131, 131),
+        ] {
+            let a_data: Vec<u16> = (0..m * k)
+                .map(|i| f32_to_bf16_bits((((i * 17 + 3) % 29) as f32 - 14.0) * 0.0625))
+                .collect();
+            let b_data: Vec<u16> = (0..k * n)
+                .map(|i| f32_to_bf16_bits((((i * 13 + 7) % 23) as f32 - 11.0) * 0.0625))
+                .collect();
+            let init_c: Vec<f32> = (0..m * n)
+                .map(|i| ((i * 11 + 5) % 19) as f32 * 0.125 - 1.0)
+                .collect();
+
+            // Row-major A, B, C reference vs AVX-512 BF16 (Seq + Parallel)
+            let a_rm = MatrixView::from_row_major(&a_data, m, k).unwrap();
+            let b_rm = MatrixView::from_row_major(&b_data, k, n).unwrap();
+            for &(accum, alpha) in &[(Accum::Replace, 1.0_f32), (Accum::Add, -1.5_f32)] {
+                let mut c_ref = init_c.clone();
+                gemm_lowprec_portable(
+                    LowPrecFormat::Bf16,
+                    a_rm,
+                    b_rm,
+                    MatrixViewMut::from_row_major(&mut c_ref, m, n).unwrap(),
+                    accum,
+                    alpha,
+                );
+
+                for exec in [Executor::Seq, par_exec] {
+                    let mut c_got = init_c.clone();
+                    gemm_bf16_to_f32(
+                        a_rm,
+                        b_rm,
+                        MatrixViewMut::from_row_major(&mut c_got, m, n).unwrap(),
+                        accum,
+                        alpha,
+                        exec,
+                    )
+                    .unwrap();
+                    for idx in 0..m * n {
+                        let err = (c_got[idx] - c_ref[idx]).abs();
+                        assert!(
+                            err <= 2e-4 * (1.0 + c_ref[idx].abs()),
+                            "avx512bf16 row-major mismatch ({m}x{k}x{n}, {accum:?}, alpha={alpha}) at {idx}: got={} ref={} err={err:e}",
+                            c_got[idx],
+                            c_ref[idx]
+                        );
+                    }
+                }
+
+                // Column-major A, B, C parity
+                let mut a_cm = vec![0u16; m * k];
+                let mut b_cm = vec![0u16; k * n];
+                let mut c_cm = vec![0.0_f32; m * n];
+                for r in 0..m {
+                    for p in 0..k {
+                        a_cm[p * m + r] = a_data[r * k + p];
+                    }
+                    for j in 0..n {
+                        c_cm[j * m + r] = init_c[r * n + j];
+                    }
+                }
+                for p in 0..k {
+                    for j in 0..n {
+                        b_cm[j * k + p] = b_data[p * n + j];
+                    }
+                }
+                gemm_bf16_to_f32(
+                    MatrixView::from_col_major(&a_cm, m, k).unwrap(),
+                    MatrixView::from_col_major(&b_cm, k, n).unwrap(),
+                    MatrixViewMut::from_col_major(&mut c_cm, m, n).unwrap(),
+                    accum,
+                    alpha,
+                    par_exec,
+                )
+                .unwrap();
+                for r in 0..m {
+                    for j in 0..n {
+                        let got = c_cm[j * m + r];
+                        let refv = c_ref[r * n + j];
+                        let err = (got - refv).abs();
+                        assert!(
+                            err <= 2e-4 * (1.0 + refv.abs()),
+                            "avx512bf16 col-major mismatch ({m}x{k}x{n}) at ({r},{j}): got={got} ref={refv}"
+                        );
+                    }
+                }
+
+                // General strided C (and reversed strides on A/B)
+                if m <= 37 && n <= 35 {
+                    let c_cs = 3usize;
+                    let c_rs = n * c_cs + 5;
+                    let mut c_str = vec![-999.0_f32; m * c_rs];
+                    for r in 0..m {
+                        for j in 0..n {
+                            c_str[r * c_rs + j * c_cs] = init_c[r * n + j];
+                        }
+                    }
+                    gemm_bf16_to_f32(
+                        a_rm.reverse_rows().reverse_rows(),
+                        b_rm.reverse_cols().reverse_cols(),
+                        MatrixViewMut::from_strided(&mut c_str, m, n, c_rs as isize, c_cs as isize)
+                            .unwrap(),
+                        accum,
+                        alpha,
+                        Executor::Seq,
+                    )
+                    .unwrap();
+                    for r in 0..m {
+                        for j in 0..n {
+                            let got = c_str[r * c_rs + j * c_cs];
+                            let refv = c_ref[r * n + j];
+                            assert!(
+                                (got - refv).abs() <= 2e-4 * (1.0 + refv.abs()),
+                                "avx512bf16 strided mismatch ({m}x{k}x{n}) at ({r},{j})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(all(

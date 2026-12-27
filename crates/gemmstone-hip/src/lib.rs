@@ -47,5 +47,5 @@ pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedT
 #[cfg(feature = "dense")]
 pub use wmma_gmres_ir::{
     HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport, HipWmmaGmresMode,
-    HipWmmaPrecision,
+    HipWmmaPrecision, WmmaPrecision, f32_to_fp8_e4m3, fp8_e4m3_to_f32,
 };

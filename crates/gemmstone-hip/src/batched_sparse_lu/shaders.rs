@@ -90,7 +90,7 @@ __device__ __forceinline__ unsigned int lds_swiz32(unsigned int row, unsigned in
 "#;
 
 const SPARSE_FAST_HIP: &str = r#"
-extern "C" __global__ void batched_sparse_lu_f32(
+extern "C" __global__ __launch_bounds__(128) void batched_sparse_lu_f32(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -239,7 +239,7 @@ extern "C" __global__ void batched_sparse_lu_f32(
     status_out[tid] = ok;
 }
 
-extern "C" __global__ void batched_sparse_lu_f64(
+extern "C" __global__ __launch_bounds__(64) void batched_sparse_lu_f64(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -425,7 +425,7 @@ __device__ __forceinline__ float2 sc32_inv(float2 b) {
     }
 }
 
-extern "C" __global__ void batched_sparse_lu_c32(
+extern "C" __global__ __launch_bounds__(128) void batched_sparse_lu_c32(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -615,7 +615,7 @@ __device__ __forceinline__ double2 sc64_inv(double2 b) {
     }
 }
 
-extern "C" __global__ void batched_sparse_lu_c64(
+extern "C" __global__ __launch_bounds__(64) void batched_sparse_lu_c64(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -1148,7 +1148,7 @@ __device__ __forceinline__ bool dsc_is_finite(ds_complex z) {
     return ds_is_finite(z.re) && ds_is_finite(z.im);
 }
 
-extern "C" __global__ void batched_sparse_lu_ds(
+extern "C" __global__ __launch_bounds__(64) void batched_sparse_lu_ds(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -1300,7 +1300,7 @@ extern "C" __global__ void batched_sparse_lu_ds(
     status_out[tid] = ok;
 }
 
-extern "C" __global__ void batched_sparse_lu_dsc(
+extern "C" __global__ __launch_bounds__(64) void batched_sparse_lu_dsc(
     const uint2* slot_meta,
     const unsigned int* slot_row_ptr,
     const unsigned int* diag_slots,
@@ -1865,11 +1865,269 @@ extern "C" __global__ __launch_bounds__(32) void batched_sparse_lu_lds_dsc(
 
     status_out[tid] = ok;
 }
+
+// Interleaved 2x-ILP exact IEEE-754 double-single FMA-subtract (`acc -= lv * uv`) for two
+// independent circuits, exposing dual-issue VOPD (`v_dual_mul_f32`, `v_dual_fmac_f32`,
+// `v_dual_add_f32`, `v_dual_sub_f32`) on RDNA 4 (`gfx12`) with zero contraction.
+__device__ __forceinline__ void ds_fnma_vopd2x(
+    float2& acc0, float2 lv0, float2 uv0,
+    float2& acc1, float2 lv1, float2 uv1)
+{
+    float p0 = __fmul_rn(lv0.x, uv0.x);
+    float p1 = __fmul_rn(lv1.x, uv1.x);
+    float e0 = __fmaf_rn(lv0.x, uv0.x, -p0);
+    float e1 = __fmaf_rn(lv1.x, uv1.x, -p1);
+    float q0 = __fmaf_rn(lv0.x, uv0.y, __fmaf_rn(lv0.y, uv0.x, e0));
+    float q1 = __fmaf_rn(lv1.x, uv1.y, __fmaf_rn(lv1.y, uv1.x, e1));
+    float2 m0 = isfinite(p0) ? ds_quick_two_sum(p0, q0) : ds_make(p0, 0.0f);
+    float2 m1 = isfinite(p1) ? ds_quick_two_sum(p1, q1) : ds_make(p1, 0.0f);
+
+    float bx0 = -m0.x, by0 = -m0.y;
+    float bx1 = -m1.x, by1 = -m1.y;
+    float s0x = __fadd_rn(acc0.x, bx0);
+    float s1x = __fadd_rn(acc1.x, bx1);
+    float bb0 = __fadd_rn(s0x, -acc0.x);
+    float bb1 = __fadd_rn(s1x, -acc1.x);
+    float s0y = __fadd_rn(__fadd_rn(acc0.x, -__fadd_rn(s0x, -bb0)), __fadd_rn(bx0, -bb0));
+    float s1y = __fadd_rn(__fadd_rn(acc1.x, -__fadd_rn(s1x, -bb1)), __fadd_rn(bx1, -bb1));
+
+    float t0x = __fadd_rn(acc0.y, by0);
+    float t1x = __fadd_rn(acc1.y, by1);
+    float bt0 = __fadd_rn(t0x, -acc0.y);
+    float bt1 = __fadd_rn(t1x, -acc1.y);
+    float t0y = __fadd_rn(__fadd_rn(acc0.y, -__fadd_rn(t0x, -bt0)), __fadd_rn(by0, -bt0));
+    float t1y = __fadd_rn(__fadd_rn(acc1.y, -__fadd_rn(t1x, -bt1)), __fadd_rn(by1, -bt1));
+
+    float c0 = __fadd_rn(s0y, t0x);
+    float c1 = __fadd_rn(s1y, t1x);
+    float2 v0 = ds_quick_two_sum(s0x, c0);
+    float2 v1 = ds_quick_two_sum(s1x, c1);
+    float w0 = __fadd_rn(t0y, v0.y);
+    float w1 = __fadd_rn(t1y, v1.y);
+    float2 r0 = ds_quick_two_sum(v0.x, w0);
+    float2 r1 = ds_quick_two_sum(v1.x, w1);
+    acc0 = isfinite(r0.x) ? r0 : ds_make(r0.x, 0.0f);
+    acc1 = isfinite(r1.x) ? r1 : ds_make(r1.x, 0.0f);
+}
+
+// 2x-ILP VOPD Tier-2 wave32 DS_FLOAT2 Doolittle LU + solve:
+// Each thread processes two 32-lane-coalesced circuits (`tid0`, `tid1 = tid0 + 32`),
+// amortizing scalar schedule traffic 2x and saturating RDNA 4 dual-issue VALU (`<= 48` VGPRs, 0 spills).
+extern "C" __global__ __launch_bounds__(64) void batched_sparse_lu_ds_vopd2x(
+    const uint2* slot_meta,
+    const unsigned int* slot_row_ptr,
+    const unsigned int* diag_slots,
+    const unsigned int* dot_ptr,
+    const uint2* dot_ops,
+    const unsigned int* fwd_ptr,
+    const uint2* fwd_ops,
+    const unsigned int* back_ptr,
+    const uint2* back_ops,
+    const uint2* perm_pair,
+    const float2* vals_in,
+    float2* slots,
+    float2* rhs_io,
+    float2* rhs_work,
+    unsigned int* status_out,
+    BatchedSparseLuParams p)
+{
+    unsigned int g_tid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int wave_id = g_tid >> 5;
+    unsigned int lane = g_tid & 31u;
+    unsigned int tid0 = (wave_id << 6) + lane;
+    if (tid0 >= p.batch_size) { return; }
+    unsigned int tid1_raw = tid0 + 32u;
+    bool has1 = (tid1_raw < p.batch_size);
+    unsigned int tid1 = has1 ? tid1_raw : tid0;
+
+    unsigned int ok0 = (p.mode == 2u) ? status_out[tid0] : 1u;
+    unsigned int ok1 = has1 ? ((p.mode == 2u) ? status_out[tid1] : 1u) : 0u;
+    if (p.mode == 2u && ok0 == 0u && ok1 == 0u) { return; }
+
+    unsigned long long S_slot = (unsigned long long)p.slot_stride;
+    unsigned long long S_work = (unsigned long long)p.work_stride;
+    unsigned long long sl0 = (unsigned long long)(p.lane_offset + tid0);
+    unsigned long long sl1 = (unsigned long long)(p.lane_offset + tid1);
+    unsigned int N = p.n;
+    float min_piv = p.min_pivot_f32;
+
+    if (p.mode != 2u) {
+        for (unsigned int r = 0u; r < N; ++r) {
+            unsigned int row_start = slot_row_ptr[r];
+            unsigned int diag_s = diag_slots[r];
+            unsigned int row_end = slot_row_ptr[r + 1u];
+
+            for (unsigned int s = row_start; s < diag_s; ++s) {
+                uint2 meta = slot_meta[s];
+                float2 acc0 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid0]
+                    : ds_make(0.0f, 0.0f);
+                float2 acc1 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid1]
+                    : ds_make(0.0f, 0.0f);
+                unsigned int ds_i = dot_ptr[s];
+                unsigned int de_i = dot_ptr[s + 1u];
+                for (unsigned int op = ds_i; op < de_i; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned long long loff = (unsigned long long)lu.x * S_slot;
+                    unsigned long long uoff = (unsigned long long)lu.y * S_slot;
+                    ds_fnma_vopd2x(
+                        acc0, slots[loff + sl0], slots[uoff + sl0],
+                        acc1, slots[loff + sl1], slots[uoff + sl1]);
+                }
+                unsigned long long doff = (unsigned long long)diag_slots[meta.y] * S_slot;
+                float2 l0 = ds_mul(acc0, slots[doff + sl0]);
+                float2 l1 = ds_mul(acc1, slots[doff + sl1]);
+                if (!ds_is_finite(l0)) { ok0 = 0u; }
+                if (!ds_is_finite(l1)) { ok1 = 0u; }
+                unsigned long long soff = (unsigned long long)s * S_slot;
+                if (ok0 != 0u) { slots[soff + sl0] = l0; }
+                if (ok1 != 0u) { slots[soff + sl1] = l1; }
+            }
+            if (ok0 == 0u && ok1 == 0u) { break; }
+
+            {
+                uint2 meta = slot_meta[diag_s];
+                float2 piv0 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid0]
+                    : ds_make(0.0f, 0.0f);
+                float2 piv1 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid1]
+                    : ds_make(0.0f, 0.0f);
+                unsigned int ds_i = dot_ptr[diag_s];
+                unsigned int de_i = dot_ptr[diag_s + 1u];
+                for (unsigned int op = ds_i; op < de_i; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned long long loff = (unsigned long long)lu.x * S_slot;
+                    unsigned long long uoff = (unsigned long long)lu.y * S_slot;
+                    ds_fnma_vopd2x(
+                        piv0, slots[loff + sl0], slots[uoff + sl0],
+                        piv1, slots[loff + sl1], slots[uoff + sl1]);
+                }
+                if (!ds_is_finite(piv0) || piv0.x == 0.0f || fabsf(piv0.x) < min_piv) {
+                    ok0 = 0u;
+                }
+                if (!ds_is_finite(piv1) || piv1.x == 0.0f || fabsf(piv1.x) < min_piv) {
+                    ok1 = 0u;
+                }
+                float2 inv0 = (ok0 != 0u) ? ds_div(ds_make(1.0f, 0.0f), piv0) : ds_make(0.0f, 0.0f);
+                float2 inv1 = (ok1 != 0u) ? ds_div(ds_make(1.0f, 0.0f), piv1) : ds_make(0.0f, 0.0f);
+                if (!ds_is_finite(inv0)) { ok0 = 0u; }
+                if (!ds_is_finite(inv1)) { ok1 = 0u; }
+                unsigned long long doff = (unsigned long long)diag_s * S_slot;
+                if (ok0 != 0u) { slots[doff + sl0] = inv0; }
+                if (ok1 != 0u) { slots[doff + sl1] = inv1; }
+            }
+            if (ok0 == 0u && ok1 == 0u) { break; }
+
+            for (unsigned int s = diag_s + 1u; s < row_end; ++s) {
+                uint2 meta = slot_meta[s];
+                float2 acc0 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid0]
+                    : ds_make(0.0f, 0.0f);
+                float2 acc1 = (meta.x != 0xFFFFFFFFu)
+                    ? vals_in[(unsigned long long)meta.x * S_work + tid1]
+                    : ds_make(0.0f, 0.0f);
+                unsigned int ds_i = dot_ptr[s];
+                unsigned int de_i = dot_ptr[s + 1u];
+                for (unsigned int op = ds_i; op < de_i; ++op) {
+                    uint2 lu = dot_ops[op];
+                    unsigned long long loff = (unsigned long long)lu.x * S_slot;
+                    unsigned long long uoff = (unsigned long long)lu.y * S_slot;
+                    ds_fnma_vopd2x(
+                        acc0, slots[loff + sl0], slots[uoff + sl0],
+                        acc1, slots[loff + sl1], slots[uoff + sl1]);
+                }
+                if (!ds_is_finite(acc0)) { ok0 = 0u; }
+                if (!ds_is_finite(acc1)) { ok1 = 0u; }
+                unsigned long long soff = (unsigned long long)s * S_slot;
+                if (ok0 != 0u) { slots[soff + sl0] = acc0; }
+                if (ok1 != 0u) { slots[soff + sl1] = acc1; }
+            }
+            if (ok0 == 0u && ok1 == 0u) { break; }
+        }
+    }
+
+    if ((ok0 != 0u || ok1 != 0u) && p.mode != 1u) {
+        for (unsigned int col = 0u; col < p.nrhs; ++col) {
+            unsigned long long io_base = (unsigned long long)(col * N);
+
+            for (unsigned int piv_r = 0u; piv_r < N; ++piv_r) {
+                unsigned int orig_r = perm_pair[piv_r].x;
+                unsigned long long i_off = (io_base + orig_r) * S_work;
+                unsigned long long w_off = (unsigned long long)piv_r * S_work;
+                float2 b0 = rhs_io[i_off + tid0];
+                float2 b1 = rhs_io[i_off + tid1];
+                if (!ds_is_finite(b0)) { ok0 = 0u; }
+                if (!ds_is_finite(b1)) { ok1 = 0u; }
+                if (ok0 != 0u) { rhs_work[w_off + tid0] = b0; }
+                if (ok1 != 0u) { rhs_work[w_off + tid1] = b1; }
+            }
+            if (ok0 == 0u && ok1 == 0u) { break; }
+
+            for (unsigned int r = 1u; r < N; ++r) {
+                unsigned int fs = fwd_ptr[r];
+                unsigned int fe = fwd_ptr[r + 1u];
+                if (fs == fe) { continue; }
+                unsigned long long r_off = (unsigned long long)r * S_work;
+                float2 sum0 = rhs_work[r_off + tid0];
+                float2 sum1 = rhs_work[r_off + tid1];
+                for (unsigned int op = fs; op < fe; ++op) {
+                    uint2 fo = fwd_ops[op];
+                    unsigned long long loff = (unsigned long long)fo.y * S_slot;
+                    unsigned long long soff = (unsigned long long)fo.x * S_work;
+                    ds_fnma_vopd2x(
+                        sum0, slots[loff + sl0], rhs_work[soff + tid0],
+                        sum1, slots[loff + sl1], rhs_work[soff + tid1]);
+                }
+                if (ok0 != 0u) { rhs_work[r_off + tid0] = sum0; }
+                if (ok1 != 0u) { rhs_work[r_off + tid1] = sum1; }
+            }
+
+            for (unsigned int step = 0u; step < N; ++step) {
+                unsigned int k = N - 1u - step;
+                unsigned long long k_off = (unsigned long long)k * S_work;
+                float2 sum0 = rhs_work[k_off + tid0];
+                float2 sum1 = rhs_work[k_off + tid1];
+                unsigned int bs = back_ptr[step];
+                unsigned int be = back_ptr[step + 1u];
+                for (unsigned int op = bs; op < be; ++op) {
+                    uint2 bo = back_ops[op];
+                    unsigned long long uoff = (unsigned long long)bo.y * S_slot;
+                    unsigned long long xoff = (unsigned long long)bo.x * S_work;
+                    ds_fnma_vopd2x(
+                        sum0, slots[uoff + sl0], rhs_work[xoff + tid0],
+                        sum1, slots[uoff + sl1], rhs_work[xoff + tid1]);
+                }
+                unsigned long long doff = (unsigned long long)diag_slots[k] * S_slot;
+                float2 x0 = ds_mul(sum0, slots[doff + sl0]);
+                float2 x1 = ds_mul(sum1, slots[doff + sl1]);
+                if (!ds_is_finite(x0)) { ok0 = 0u; }
+                if (!ds_is_finite(x1)) { ok1 = 0u; }
+                if (ok0 != 0u) { rhs_work[k_off + tid0] = x0; }
+                if (ok1 != 0u) { rhs_work[k_off + tid1] = x1; }
+            }
+            if (ok0 == 0u && ok1 == 0u) { break; }
+
+            for (unsigned int piv_c = 0u; piv_c < N; ++piv_c) {
+                unsigned int orig_c = perm_pair[piv_c].y;
+                unsigned long long i_off = (io_base + orig_c) * S_work;
+                unsigned long long w_off = (unsigned long long)piv_c * S_work;
+                if (ok0 != 0u) { rhs_io[i_off + tid0] = rhs_work[w_off + tid0]; }
+                if (ok1 != 0u) { rhs_io[i_off + tid1] = rhs_work[w_off + tid1]; }
+            }
+        }
+    }
+
+    status_out[tid0] = ok0;
+    if (has1) { status_out[tid1] = ok1; }
+}
 "#;
 
 pub(super) struct SparseLuPipelines {
     pub(super) real_f32: Arc<HipPipeline>,
     pub(super) real_ds: Arc<HipPipeline>,
+    pub(super) real_ds_vopd2x: Arc<HipPipeline>,
     pub(super) real_f64: Arc<HipPipeline>,
     pub(super) cplx_f32: Arc<HipPipeline>,
     pub(super) cplx_ds: Arc<HipPipeline>,
@@ -1889,7 +2147,7 @@ pub(super) fn sparse_lu_pipelines(
         let fast_src = format!("{SPARSE_COMMON_HIP}\n{SPARSE_FAST_HIP}");
         let mut fast_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_sparse_lu_fast_v2",
+                "gemmstone_hip_batched_sparse_lu_fast_v3",
                 &fast_src,
                 &[
                     "batched_sparse_lu_f32",
@@ -1904,17 +2162,21 @@ pub(super) fn sparse_lu_pipelines(
             .into_iter();
 
         let ds_src = format!("{DS_FLOAT2_HIP_HEADER}\n{SPARSE_COMMON_HIP}\n{SPARSE_DS_BODY_HIP}");
+        let ds_opts = HipCompileOptions::strict_ieee()
+            .with_flag("-mllvm")
+            .with_flag("-amdgpu-enable-vopd=true");
         let mut ds_it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_batched_sparse_lu_ds_v2",
+                "gemmstone_hip_batched_sparse_lu_ds_v3",
                 &ds_src,
                 &[
                     "batched_sparse_lu_ds",
                     "batched_sparse_lu_dsc",
                     "batched_sparse_lu_lds_ds",
                     "batched_sparse_lu_lds_dsc",
+                    "batched_sparse_lu_ds_vopd2x",
                 ],
-                &HipCompileOptions::strict_ieee(),
+                &ds_opts,
             )?
             .into_iter();
 
@@ -1929,6 +2191,7 @@ pub(super) fn sparse_lu_pipelines(
             cplx_ds: ds_it.next().expect("batched_sparse_lu_dsc"),
             lds_ds: ds_it.next().expect("batched_sparse_lu_lds_ds"),
             lds_dsc: ds_it.next().expect("batched_sparse_lu_lds_dsc"),
+            real_ds_vopd2x: ds_it.next().expect("batched_sparse_lu_ds_vopd2x"),
         })
     });
 
@@ -1950,8 +2213,9 @@ impl SparseLuPipelines {
     }
 
     /// Choose Tier-1 `64 KiB` XOR-swizzled Full-LDS `wave32` kernel when `(num_slots + n)` fits
-    /// in `64 KiB` LDS (and either factoring or solving multi-RHS), else fall back to Tier-2.
-    /// Returns `(pipeline, block_size, dynamic_lds_bytes)`.
+    /// in `64 KiB` LDS (and either factoring or solving multi-RHS), else Tier-2 (using 2x-ILP
+    /// VOPD `ds_float2` for `DoubleSingle` batches >= 64 lanes).
+    /// Returns `(pipeline, grid_blocks, block_size, dynamic_lds_bytes)`.
     #[inline]
     pub(super) fn select_with_lds(
         &self,
@@ -1961,7 +2225,7 @@ impl SparseLuPipelines {
         batch_size: usize,
         mode: u32,
         nrhs: usize,
-    ) -> (&Arc<HipPipeline>, u32, u32) {
+    ) -> (&Arc<HipPipeline>, u32, u32, u32) {
         let elem = precision.elem_bytes();
         let lds_bytes = num_slots
             .saturating_add(n)
@@ -1981,18 +2245,30 @@ impl SparseLuPipelines {
             };
 
             if let Some(pipe) = lds_pipe {
-                return (pipe, 32u32, lds_bytes as u32);
+                let grid = (batch_size as u32).div_ceil(32);
+                return (pipe, grid, 32u32, lds_bytes as u32);
             }
+        }
+
+        if precision == HipBatchedSparsePrecision::DoubleSingle
+            && batch_size >= 64
+            && self.real_ds_vopd2x.max_threads_per_block() >= 64
+        {
+            // Each wave32 (32 threads) processes 64 circuits (2 per thread), so 64-thread blocks
+            // process 128 circuits per workgroup with 100% coalesced wave32 loads/stores.
+            let grid = (batch_size as u32).div_ceil(128);
+            return (&self.real_ds_vopd2x, grid, 64u32, 0u32);
         }
 
         let pipe = self.select(precision);
         let blk = wave32_block_size(pipe, batch_size, precision);
-        (pipe, blk, 0u32)
+        let grid = (batch_size as u32).div_ceil(blk);
+        (pipe, grid, blk, 0u32)
     }
 }
 
 /// Select a `wave32`-friendly (`64` or `128`) block size for `pipe`, respecting register pressure
-/// on double-single kernels and hardware block limits.
+/// on double-single / FP64 kernels and hardware block limits.
 #[inline]
 pub(super) fn wave32_block_size(
     pipe: &HipPipeline,
@@ -2002,7 +2278,9 @@ pub(super) fn wave32_block_size(
     let max_blk = pipe.max_threads_per_block().max(1);
     let preferred = match precision {
         HipBatchedSparsePrecision::DoubleSingle
-        | HipBatchedSparsePrecision::DoubleSingleComplex => 64usize,
+        | HipBatchedSparsePrecision::DoubleSingleComplex
+        | HipBatchedSparsePrecision::Fp64
+        | HipBatchedSparsePrecision::Complex64 => 64usize,
         _ if batch_size <= 128 => 64usize,
         _ => 128usize,
     };

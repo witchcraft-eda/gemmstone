@@ -811,7 +811,7 @@ fn bench_amg_and_spd() {
 
 fn bench_wmma_and_gmres_ir() {
     println!("\n=== 5. RDNA 4 HipWmmaGemm & HipWmmaGmresIr vs Zen 5 CPU FP64 LU ===");
-    for &m in &[1024usize, 2048usize] {
+    for &m in &[1024usize, 2048usize, 4096usize] {
         let a: Vec<f32> = (0..m * m)
             .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.125)
             .collect();
@@ -820,31 +820,44 @@ fn bench_wmma_and_gmres_ir() {
             .collect();
         let mut c = vec![0.0_f32; m * m];
         let flops = 2.0 * (m as f64).powi(3);
-        for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
-            let _ = HipWmmaGemm::gemm_row_major(m, m, m, &a, &b, &mut c, 1.0, 0.0, prec).unwrap();
-            let mut gpu_samples = Vec::new();
-            let mut wall_samples = Vec::new();
-            for _ in 0..5 {
-                let t0 = Instant::now();
-                let gpu_ms = HipWmmaGemm::gemm_row_major(m, m, m, &a, &b, &mut c, 1.0, 0.0, prec)
-                    .unwrap()
-                    .unwrap_or(0.0) as f64;
-                wall_samples.push(t0.elapsed().as_secs_f64() * 1e3);
-                gpu_samples.push(gpu_ms);
+        for prec in [
+            HipWmmaPrecision::Fp16,
+            HipWmmaPrecision::Bf16,
+            HipWmmaPrecision::Fp8E4m3,
+        ] {
+            let (mut gpu_ms, mut wall_ms, mut tflops) = (0.0, 0.0, 0.0);
+            if m <= 2048 {
+                let _ =
+                    HipWmmaGemm::gemm_row_major(m, m, m, &a, &b, &mut c, 1.0, 0.0, prec).unwrap();
+                let mut gpu_samples = Vec::new();
+                let mut wall_samples = Vec::new();
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let gm = HipWmmaGemm::gemm_row_major(m, m, m, &a, &b, &mut c, 1.0, 0.0, prec)
+                        .unwrap()
+                        .unwrap_or(0.0) as f64;
+                    wall_samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                    gpu_samples.push(gm);
+                }
+                gpu_ms = median_f64(gpu_samples);
+                wall_ms = median_f64(wall_samples);
+                tflops = if gpu_ms > 0.0 {
+                    flops / (gpu_ms * 1e-3) / 1e12
+                } else {
+                    0.0
+                };
             }
-            let gpu_ms = median_f64(gpu_samples);
-            let wall_ms = median_f64(wall_samples);
-            let tflops = if gpu_ms > 0.0 {
-                flops / (gpu_ms * 1e-3) / 1e12
-            } else {
-                0.0
-            };
 
-            // Measure honest sustained device-resident WMMA TFLOP/s over 20 back-to-back launches!
+            // Measure honest sustained device-resident WMMA TFLOP/s over back-to-back launches!
             let mut dev_tflops_wall = 0.0;
             let mut dev_ms_wall = 0.0;
             let mut packed_tflops = 0.0;
             let mut packed_ms = 0.0;
+            let packed_tag = if prec == HipWmmaPrecision::Fp8E4m3 {
+                "packed8"
+            } else {
+                "packed16"
+            };
             if let Some(ctx) = HipContext::global() {
                 let dev_a = ctx.upload_device(&a).unwrap();
                 let dev_b = ctx.upload_device(&b).unwrap();
@@ -853,7 +866,7 @@ fn bench_wmma_and_gmres_ir() {
                 let _ =
                     HipWmmaGemm::gemm_buffers(m, m, m, &dev_a, &dev_b, &mut dev_c, 1.0, 0.0, prec)
                         .unwrap();
-                let reps = 20usize;
+                let reps = if m >= 4096 { 10usize } else { 20usize };
                 let t0 = Instant::now();
                 for _ in 0..reps {
                     // SAFETY: Buffers are alive until `fl.synchronize()` below.
@@ -868,21 +881,38 @@ fn bench_wmma_and_gmres_ir() {
                 dev_ms_wall = t0.elapsed().as_secs_f64() * 1e3 / (reps as f64);
                 dev_tflops_wall = flops / (dev_ms_wall * 1e-3) / 1e12;
 
-                // Native packed 16-bit (u16) WMMA TFLOP/s
-                let mut dev_a16 = ctx.alloc_device::<u16>(m * m).unwrap();
-                let mut dev_b16 = ctx.alloc_device::<u16>(m * m).unwrap();
-                HipWmmaGemm::pack_f32_buffer(&fl, &dev_a, &mut dev_a16, m * m, prec).unwrap();
-                HipWmmaGemm::pack_f32_buffer(&fl, &dev_b, &mut dev_b16, m * m, prec).unwrap();
-                // SAFETY: Buffers live through `fl.synchronize()`.
-                unsafe {
-                    HipWmmaGemm::enqueue_gemm_packed_buffers(
-                        &fl, m, m, m, &dev_a16, m, &dev_b16, m, &mut dev_c, m, 1.0, 0.0, prec,
-                    )
-                    .unwrap();
-                }
-                fl.synchronize().unwrap();
-                let t1 = Instant::now();
-                for _ in 0..reps {
+                if prec == HipWmmaPrecision::Fp8E4m3 {
+                    let mut dev_a8 = ctx.alloc_device::<u8>(m * m).unwrap();
+                    let mut dev_b8 = ctx.alloc_device::<u8>(m * m).unwrap();
+                    HipWmmaGemm::pack_f32_to_fp8_buffer(&fl, &dev_a, &mut dev_a8, m * m).unwrap();
+                    HipWmmaGemm::pack_f32_to_fp8_buffer(&fl, &dev_b, &mut dev_b8, m * m).unwrap();
+                    // SAFETY: Buffers live through `fl.synchronize()`.
+                    unsafe {
+                        HipWmmaGemm::enqueue_gemm_packed_u8_buffers(
+                            &fl, m, m, m, &dev_a8, m, &dev_b8, m, &mut dev_c, m, 1.0, 0.0,
+                        )
+                        .unwrap();
+                    }
+                    fl.synchronize().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..reps {
+                        // SAFETY: Buffers live through `fl.synchronize()`.
+                        unsafe {
+                            HipWmmaGemm::enqueue_gemm_packed_u8_buffers(
+                                &fl, m, m, m, &dev_a8, m, &dev_b8, m, &mut dev_c, m, 1.0, 0.0,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    fl.synchronize().unwrap();
+                    packed_ms = t1.elapsed().as_secs_f64() * 1e3 / (reps as f64);
+                    packed_tflops = flops / (packed_ms * 1e-3) / 1e12;
+                } else {
+                    // Native packed 16-bit (u16) WMMA TFLOP/s
+                    let mut dev_a16 = ctx.alloc_device::<u16>(m * m).unwrap();
+                    let mut dev_b16 = ctx.alloc_device::<u16>(m * m).unwrap();
+                    HipWmmaGemm::pack_f32_buffer(&fl, &dev_a, &mut dev_a16, m * m, prec).unwrap();
+                    HipWmmaGemm::pack_f32_buffer(&fl, &dev_b, &mut dev_b16, m * m, prec).unwrap();
                     // SAFETY: Buffers live through `fl.synchronize()`.
                     unsafe {
                         HipWmmaGemm::enqueue_gemm_packed_buffers(
@@ -890,13 +920,25 @@ fn bench_wmma_and_gmres_ir() {
                         )
                         .unwrap();
                     }
+                    fl.synchronize().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..reps {
+                        // SAFETY: Buffers live through `fl.synchronize()`.
+                        unsafe {
+                            HipWmmaGemm::enqueue_gemm_packed_buffers(
+                                &fl, m, m, m, &dev_a16, m, &dev_b16, m, &mut dev_c, m, 1.0, 0.0,
+                                prec,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    fl.synchronize().unwrap();
+                    packed_ms = t1.elapsed().as_secs_f64() * 1e3 / (reps as f64);
+                    packed_tflops = flops / (packed_ms * 1e-3) / 1e12;
                 }
-                fl.synchronize().unwrap();
-                packed_ms = t1.elapsed().as_secs_f64() * 1e3 / (reps as f64);
-                packed_tflops = flops / (packed_ms * 1e-3) / 1e12;
             }
             println!(
-                "WmmaGemm {prec:?} {m:4}x{m:4}x{m:4}: f32_in={dev_ms_wall:6.3} ms ({dev_tflops_wall:6.2} TF/s), packed16={packed_ms:6.3} ms ({packed_tflops:6.2} TF/s), host_wall={wall_ms:6.2} ms (evt={gpu_ms:6.3} ms / {tflops:6.2} TF)"
+                "WmmaGemm {prec:?} {m:4}x{m:4}x{m:4}: f32_in={dev_ms_wall:6.3} ms ({dev_tflops_wall:6.2} TF/s), {packed_tag}={packed_ms:6.3} ms ({packed_tflops:6.2} TF/s), host_wall={wall_ms:6.2} ms (evt={gpu_ms:6.3} ms / {tflops:6.2} TF)"
             );
         }
     }
@@ -954,7 +996,11 @@ fn bench_wmma_and_gmres_ir() {
         }
         let cpu_ms = median_f64(cpu_times);
 
-        for prec in [HipWmmaPrecision::Fp16, HipWmmaPrecision::Bf16] {
+        for prec in [
+            HipWmmaPrecision::Fp16,
+            HipWmmaPrecision::Bf16,
+            HipWmmaPrecision::Fp8E4m3,
+        ] {
             let opts = HipWmmaGmresIrOptions {
                 wmma_precision: prec,
                 block_size: 64,

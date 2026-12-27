@@ -59,18 +59,34 @@ const AVX512_C32_NC: usize = 1024;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+fn avx512_l3_nc(base_32m_nc: usize) -> usize {
+    let l3 = crate::x86::detect_l3_bytes();
+    if l3 >= 64 * 1024 * 1024 {
+        // 3D V-Cache Zen 4/5 (`96 MiB` L3) and large-L3 EPYC: double `NC` so `2048^2` B stays
+        // L3-resident in a single `jc` pass (cutting A repacking 2x at `2048^3`).
+        base_32m_nc * 2
+    } else if l3 >= 16 * 1024 * 1024 {
+        base_32m_nc
+    } else {
+        (base_32m_nc / 2).max(64)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
 fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usize)> {
-    // Tuned for Zen 5 (`48 KiB` 12-way L1d, `1 MiB` 16-way L2 per core, `32-96 MiB` shared L3):
+    // Tuned for Zen 5 (`48 KiB` 12-way L1d, `1 MiB` 16-way L2 per core, dynamic `32-96 MiB` L3):
     // - `KC x NR` B micro-panel is `36 KiB` (`75%` of `48 KiB` L1d, covering `K <= 288` in one pass).
     // - `MC x KC` A macro-panel is `648-756 KiB` (`63-74%` of `1 MiB` L2, covering `M <= 336/576` in one pass).
-    // - `KC x NC` B macro-panel is `2.25 MiB` (L3-resident across all 8 cores, cutting A repacks 4x-8x).
+    // - `KC x NC` B macro-panel scales dynamically with CPUID L3 (`4.5 MiB` on `96 MiB` 3D V-Cache
+    //   for single-pass `2048^2` L3 residency, `2.25 MiB` on `32 MiB` Zen 5 CCD).
     if TypeId::of::<S>() == TypeId::of::<f64>() {
         Some((
             crate::x86::AVX512_F64_MR,
             crate::x86::AVX512_F64_NR,
             AVX512_F64_MC,
             AVX512_F64_KC,
-            AVX512_F64_NC,
+            avx512_l3_nc(AVX512_F64_NC),
         ))
     } else if TypeId::of::<S>() == TypeId::of::<f32>() {
         Some((
@@ -78,7 +94,7 @@ fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usi
             crate::x86::AVX512_F32_NR,
             AVX512_F32_MC,
             AVX512_F32_KC,
-            AVX512_F32_NC,
+            avx512_l3_nc(AVX512_F32_NC),
         ))
     } else if TypeId::of::<S>() == TypeId::of::<Complex<f64>>() {
         Some((
@@ -86,7 +102,7 @@ fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usi
             crate::x86::AVX512_C64_NR,
             AVX512_C64_MC,
             AVX512_C64_KC,
-            AVX512_C64_NC,
+            avx512_l3_nc(AVX512_C64_NC),
         ))
     } else if TypeId::of::<S>() == TypeId::of::<Complex<f32>>() {
         Some((
@@ -94,7 +110,7 @@ fn avx512_blocking<S: KernelScalar>() -> Option<(usize, usize, usize, usize, usi
             crate::x86::AVX512_C32_NR,
             AVX512_C32_MC,
             AVX512_C32_KC,
-            AVX512_C32_NC,
+            avx512_l3_nc(AVX512_C32_NC),
         ))
     } else {
         None
@@ -301,7 +317,7 @@ fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
             alpha,
             AVX512_F64_MC,
             AVX512_F64_KC,
-            AVX512_F64_NC,
+            avx512_l3_nc(AVX512_F64_NC),
             stack,
         );
         return true;
@@ -319,7 +335,7 @@ fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
             alpha,
             AVX512_F32_MC,
             AVX512_F32_KC,
-            AVX512_F32_NC,
+            avx512_l3_nc(AVX512_F32_NC),
             stack,
         );
         return true;
@@ -337,7 +353,7 @@ fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
             alpha,
             AVX512_C64_MC,
             AVX512_C64_KC,
-            AVX512_C64_NC,
+            avx512_l3_nc(AVX512_C64_NC),
             stack,
         );
         return true;
@@ -355,7 +371,7 @@ fn dispatch_avx512_blis<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
             alpha,
             AVX512_C32_MC,
             AVX512_C32_KC,
-            AVX512_C32_NC,
+            avx512_l3_nc(AVX512_C32_NC),
             stack,
         );
         return true;

@@ -1,8 +1,9 @@
-//! RDNA 4 (`gfx12`) hardware `FP16`/`BF16` WMMA (`16x16x16`) LDS-double-buffered `128x128x32`
-//! register-blocked matrix multiplication ([`HipWmmaGemm`]) and GPU-resident 3-precision GMRES-IR
-//! ([`HipWmmaGmresIr`]: `FP16`/`BF16` WMMA blocked LU trailing Schur updates in VRAM paired with
-//! `FP32` panel pivots and Zen 5 `FP64` Ruiz equilibration & right-preconditioned GMRES-IR),
-//! certifying `O(n * eps_64)` componentwise backward error with transparent CPU `FP64` fallback.
+//! RDNA 4 (`gfx12`) hardware `FP16`/`BF16`/`FP8` (`E4M3FN`) WMMA (`16x16x16`) MALL-swizzled
+//! LDS-double-buffered register-blocked matrix multiplication ([`HipWmmaGemm`]) and GPU-resident
+//! 4-precision GMRES-IR ([`HipWmmaGmresIr`]: `FP8 -> FP16 -> FP32 -> FP64` cascade with WMMA
+//! blocked LU trailing Schur updates in VRAM paired with `FP32` panel pivots and Zen 5 `FP64`
+//! Ruiz equilibration & right-preconditioned GMRES-IR), certifying `O(n * eps_64)` componentwise
+//! backward error with transparent CPU `FP64` fallback.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::sync::{Arc, OnceLock};
@@ -32,6 +33,15 @@ const FP16_THETA_MAX: f64 = FP16_THETA * FP16_MAX;
 /// Lower threshold below which `FP16` inputs are scaled up to avoid binary16 subnormal underflow.
 const FP16_UNDERFLOW_THRESH: f64 = 1.0e-3;
 
+/// OCP `FP8` `E4M3FN` finite maximum (`448.0`).
+const FP8_MAX: f64 = 448.0;
+
+/// Higham–Pranesh–Zounon safe global scaling threshold `0.1 * FP8_MAX = 44.8` for `FP8` LU.
+const FP8_THETA_MAX: f64 = 0.1 * FP8_MAX;
+
+/// Lower threshold below which `FP8` inputs are scaled up to avoid `E4M3FN` subnormal underflow.
+const FP8_UNDERFLOW_THRESH: f64 = 0.25;
+
 /// Daniel–Gragg–Kaufman–Stewart (DGKS) reorthogonalization threshold `1 / sqrt(2)`.
 const DGKS_ETA: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
@@ -43,6 +53,88 @@ pub enum HipWmmaPrecision {
     Fp16,
     /// Brain floating-point 16 (`BF16`, 7-bit mantissa, 8-bit exponent matching `FP32` dynamic range).
     Bf16,
+    /// OCP 8-bit floating-point `E4M3FN` (`FP8`, 1 sign bit, 4 exponent bits with bias 7,
+    /// 3 mantissa bits, max finite `448.0`, canonical NaN `0x7F`/`0xFF`, no infinities).
+    Fp8E4m3,
+}
+
+/// Convenience alias for [`HipWmmaPrecision`].
+pub type WmmaPrecision = HipWmmaPrecision;
+
+/// Convert an `f32` value to its exact OCP `FP8` `E4M3FN` (`1`-`4`-`3`, bias `7`, max finite
+/// `448.0`, canonical NaN `0x7F`/`0xFF`, no infinities) bit pattern using round-to-nearest-even.
+///
+/// Finite values with `|x| >= 448.0` saturate to `±448.0` (`0x7E`/`0xFE`), subnormals round to
+/// nearest even at `2^-9` granularity, signed zero is preserved, and `NaN`/`±Inf` map to
+/// signed canonical `E4M3FN` NaN (`0x7F`/`0xFF`), matching RDNA 4 `v_cvt_pk_fp8_f32` semantics.
+#[must_use]
+#[inline]
+pub const fn f32_to_fp8_e4m3(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+
+    if abs_bits >= 0x7F80_0000 {
+        return sign | 0x7F;
+    }
+    if abs_bits >= 0x43E0_0000 {
+        return sign | 0x7E;
+    }
+
+    let exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let mant = abs_bits & 0x007F_FFFF;
+    let unbiased = exp - 127;
+
+    if unbiased >= -6 {
+        let e4 = (unbiased + 7) as u32;
+        let m3 = mant >> 20;
+        let rem = mant & 0x000F_FFFF;
+        let round_bias = 0x0007_FFFF + (m3 & 1);
+        let rounded = ((e4 << 3) | m3) + ((rem + round_bias) >> 20);
+        return sign | (rounded as u8);
+    }
+
+    if unbiased < -10 {
+        return sign;
+    }
+
+    let sig = 0x0080_0000 | mant;
+    let shift = (14 - unbiased) as u32;
+    let m_hi = sig >> shift;
+    let rem = sig & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    let carry = (rem > half || (rem == half && (m_hi & 1) != 0)) as u32;
+    sign | ((m_hi + carry) as u8)
+}
+
+/// Decode an OCP `FP8` `E4M3FN` byte to its exact IEEE-754 `f32` value.
+///
+/// Preserves signed zeros, subnormals (`±mant * 2^-9`), all finite normals up to `±448.0`,
+/// and decodes `0x7F`/`0xFF` to signed quiet `f32::NAN`.
+#[must_use]
+#[inline]
+pub const fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let sign = ((bits & 0x80) as u32) << 24;
+    let exp = ((bits >> 3) & 0x0F) as u32;
+    let mant = (bits & 0x07) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let lz = mant.leading_zeros() - 29;
+        let f32_exp = 120 - lz;
+        let f32_mant = ((mant << (lz + 1)) & 0x07) << 20;
+        return f32::from_bits(sign | (f32_exp << 23) | f32_mant);
+    }
+
+    if exp == 0x0F && mant == 0x07 {
+        return f32::from_bits(sign | 0x7FC0_0000);
+    }
+
+    let f32_exp = exp + 120;
+    let f32_mant = mant << 20;
+    f32::from_bits(sign | (f32_exp << 23) | f32_mant)
 }
 
 #[repr(C)]
@@ -140,26 +232,184 @@ __device__ __forceinline__ float bf16_to_f32(short h) {
     return __uint_as_float(bits);
 }
 
+// Pure zero-SDK bitwise OCP FP8 E4M3FN conversion (1-4-3, bias 7, max 448.0, NaN 0x7F/0xFF).
+__device__ __forceinline__ unsigned char f32_to_fp8_e4m3_rne(float x) {
+    unsigned int bits = __float_as_uint(x);
+    unsigned char sign = (unsigned char)((bits >> 24) & 0x80u);
+    unsigned int abs_bits = bits & 0x7fffffffu;
+    if (abs_bits >= 0x7f800000u) { return (unsigned char)(sign | 0x7fu); }
+    if (abs_bits >= 0x43e00000u) { return (unsigned char)(sign | 0x7eu); }
+    int exp = (int)((abs_bits >> 23) & 0xffu);
+    unsigned int mant = abs_bits & 0x007fffffu;
+    int unbiased = exp - 127;
+    if (unbiased >= -6) {
+        unsigned int e4 = (unsigned int)(unbiased + 7);
+        unsigned int m3 = mant >> 20;
+        unsigned int rem = mant & 0x000fffffu;
+        unsigned int round_bias = 0x0007ffffu + (m3 & 1u);
+        unsigned int rounded = ((e4 << 3) | m3) + ((rem + round_bias) >> 20);
+        return (unsigned char)(sign | (unsigned char)rounded);
+    }
+    if (unbiased < -10) { return sign; }
+    unsigned int sig = 0x00800000u | mant;
+    unsigned int shift = (unsigned int)(14 - unbiased);
+    unsigned int m_hi = sig >> shift;
+    unsigned int rem = sig & ((1u << shift) - 1u);
+    unsigned int half = 1u << (shift - 1u);
+    unsigned int carry = (rem > half || (rem == half && (m_hi & 1u) != 0u)) ? 1u : 0u;
+    return (unsigned char)(sign | (unsigned char)(m_hi + carry));
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(unsigned char bits) {
+    unsigned int sign = ((unsigned int)(bits & 0x80u)) << 24;
+    unsigned int exp = (unsigned int)((bits >> 3) & 0x0fu);
+    unsigned int mant = (unsigned int)(bits & 0x07u);
+    if (exp == 0u) {
+        if (mant == 0u) { return __uint_as_float(sign); }
+        unsigned int lz = (mant >= 4u) ? 0u : ((mant >= 2u) ? 1u : 2u);
+        unsigned int f32_exp = 120u - lz;
+        unsigned int f32_mant = ((mant << (lz + 1u)) & 0x07u) << 20;
+        return __uint_as_float(sign | (f32_exp << 23) | f32_mant);
+    }
+    if (exp == 0x0fu && mant == 0x07u) {
+        return __uint_as_float(sign | 0x7fc00000u);
+    }
+    unsigned int f32_exp = exp + 120u;
+    unsigned int f32_mant = mant << 20;
+    return __uint_as_float(sign | (f32_exp << 23) | f32_mant);
+}
+
+// 8-wide MALL/L2 column-swizzled workgroup rasterization for RDNA 4 64 MiB Infinity Cache reuse.
+__device__ __forceinline__ void wmma_swizzle_wg(
+    unsigned int grid_x,
+    unsigned int grid_y,
+    unsigned int& tile_m,
+    unsigned int& tile_n)
+{
+    const unsigned int GROUP_M = 8u;
+    unsigned int lin = blockIdx.y * grid_x + blockIdx.x;
+    unsigned int wgs_per_group = GROUP_M * grid_x;
+    unsigned int group_id = lin / wgs_per_group;
+    unsigned int first_m = group_id * GROUP_M;
+    unsigned int rem_m = grid_y - first_m;
+    unsigned int group_m = (rem_m < GROUP_M) ? rem_m : GROUP_M;
+    unsigned int in_group = lin - group_id * wgs_per_group;
+    tile_m = first_m + (in_group % group_m);
+    tile_n = in_group / group_m;
+}
+
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
 typedef _Float16 wmma_half4 __attribute__((ext_vector_type(4)));
 typedef _Float16 half8 __attribute__((ext_vector_type(8)));
 typedef short wmma_short4 __attribute__((ext_vector_type(4)));
 typedef short short8 __attribute__((ext_vector_type(8)));
+typedef int wmma_int2 __attribute__((ext_vector_type(2)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 
 // 128x128x32 workgroup tile (8 wave32s = 256 threads, 4x2 waves, 2x4 WMMA tiles/wave):
 // Zero-padding LDS stride = 32 halves (64 bytes = 16 banks) with XOR chunk swizzling:
 //   - Total double-buffered LDS = 2 * (128 + 128) * 32 * 2 = 32 KiB (exact half of gfx1201 64 KiB
 //     LDS -> 2 workgroups / CU = 16 wave32s / CU = 2x occupancy with __launch_bounds__(256, 2)!).
-//   - XORing the 8-half (16-byte = 4-bank) chunk index with `(row >> 1) & 3` gives 0 bank
-//     conflicts across all 32 LDS banks for every 8-lane phase of `ds_read_b128` & `ds_write_b128`.
+//   - XORing the 8-half (16-byte = 4-bank) chunk index with `((row >> 1) ^ (row >> 3)) & 3` gives
+//     0 bank conflicts across all 32 LDS banks for every `ds_read_b128` & `ds_write_b128`.
 #define WMMA_BM 128u
 #define WMMA_BN 128u
 #define WMMA_BK 32u
 #define WMMA_LDS_STRIDE 32u
 
+// FP8 E4M3FN 128x128x64 workgroup tile (4 wave32s = 128 threads, 2x2 waves, 4x4 WMMA tiles/wave):
+// Total double-buffered LDS = 2 * (128 + 128) * 64 * 1 = 32 KiB (2 WGs / CU, 0 spills!).
+#define WMMA_FP8_BK 64u
+#define WMMA_FP8_LDS_STRIDE 64u
+
 __device__ __forceinline__ unsigned int wmma_swiz(unsigned int row, unsigned int k_off) {
     return k_off ^ ((((row >> 1) ^ (row >> 3)) & 3u) << 3);
+}
+
+__device__ __forceinline__ unsigned int wmma_swiz_fp8(unsigned int row, unsigned int k_off) {
+    return k_off ^ ((((row >> 1) ^ (row >> 3)) & 3u) << 4);
+}
+
+// Hardware-accelerated saturating 4x `f32 -> OCP FP8 E4M3FN` packer using RDNA 4 `v_cvt_pk_fp8_f32`.
+__device__ __forceinline__ unsigned int f32x4_to_fp8_u32_gfx12(
+    float v0, float v1, float v2, float v3)
+{
+    float c0 = isfinite(v0) ? fminf(fmaxf(v0, -448.0f), 448.0f) : v0;
+    float c1 = isfinite(v1) ? fminf(fmaxf(v1, -448.0f), 448.0f) : v1;
+    float c2 = isfinite(v2) ? fminf(fmaxf(v2, -448.0f), 448.0f) : v2;
+    float c3 = isfinite(v3) ? fminf(fmaxf(v3, -448.0f), 448.0f) : v3;
+    unsigned int w = __builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(c2, c3, w, true);
+}
+
+__device__ __forceinline__ uint4 load_u8x16_safe(
+    const unsigned char* mat,
+    unsigned int row,
+    unsigned int col,
+    unsigned int max_row,
+    unsigned int max_col,
+    unsigned int ld,
+    bool aligned_row)
+{
+    if (row < max_row && aligned_row && (col + 16u <= max_col)) {
+        return *reinterpret_cast<const uint4*>(mat + (unsigned long long)row * ld + col);
+    }
+    unsigned char tmp[16];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 16u; ++i) {
+        tmp[i] = (row < max_row && (col + i) < max_col)
+            ? mat[(unsigned long long)row * ld + col + i]
+            : 0u;
+    }
+    return *reinterpret_cast<const uint4*>(tmp);
+}
+
+__device__ __forceinline__ unsigned int load_f32x4_as_fp8_safe(
+    const float* mat,
+    unsigned int row,
+    unsigned int col,
+    unsigned int max_row,
+    unsigned int max_col,
+    unsigned int ld,
+    bool aligned_row)
+{
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    if (row < max_row) {
+        const float* ptr = mat + (unsigned long long)row * ld + col;
+        if (aligned_row && (col + 4u <= max_col)) {
+            float4 fv = *reinterpret_cast<const float4*>(ptr);
+            v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
+        } else {
+            if (col < max_col)      { v0 = ptr[0]; }
+            if (col + 1u < max_col) { v1 = ptr[1]; }
+            if (col + 2u < max_col) { v2 = ptr[2]; }
+            if (col + 3u < max_col) { v3 = ptr[3]; }
+        }
+    }
+    return f32x4_to_fp8_u32_gfx12(v0, v1, v2, v3);
+}
+
+__device__ __forceinline__ void store_fp8_b_4x4(
+    unsigned char lds_b[WMMA_BN][WMMA_FP8_LDS_STRIDE],
+    unsigned int col_base,
+    unsigned int lk0,
+    unsigned int r0,
+    unsigned int r1,
+    unsigned int r2,
+    unsigned int r3)
+{
+    unsigned int t0 = __byte_perm(r0, r1, 0x5140u);
+    unsigned int t1 = __byte_perm(r2, r3, 0x5140u);
+    unsigned int t2 = __byte_perm(r0, r1, 0x7362u);
+    unsigned int t3 = __byte_perm(r2, r3, 0x7362u);
+    *reinterpret_cast<unsigned int*>(&lds_b[col_base + 0u][wmma_swiz_fp8(col_base + 0u, lk0)]) =
+        __byte_perm(t0, t1, 0x5410u);
+    *reinterpret_cast<unsigned int*>(&lds_b[col_base + 1u][wmma_swiz_fp8(col_base + 1u, lk0)]) =
+        __byte_perm(t0, t1, 0x7632u);
+    *reinterpret_cast<unsigned int*>(&lds_b[col_base + 2u][wmma_swiz_fp8(col_base + 2u, lk0)]) =
+        __byte_perm(t2, t3, 0x5410u);
+    *reinterpret_cast<unsigned int*>(&lds_b[col_base + 3u][wmma_swiz_fp8(col_base + 3u, lk0)]) =
+        __byte_perm(t2, t3, 0x7632u);
 }
 
 __device__ __forceinline__ void load_a_f32_to_f16(
@@ -442,30 +692,30 @@ __device__ __forceinline__ void store_b_u16_lds(
     unsigned int lk0 = (tid >> 4) << 1;
     unsigned int c_off = (tid & 15u) << 3;
     *reinterpret_cast<unsigned int*>(&lds_b[c_off][wmma_swiz(c_off, lk0)]) =
-        (rb0.x & 0xffffu) | ((rb1.x & 0xffffu) << 16);
+        __byte_perm(rb0.x, rb1.x, 0x5410u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 1u][wmma_swiz(c_off + 1u, lk0)]) =
-        (rb0.x >> 16) | (rb1.x & 0xffff0000u);
+        __byte_perm(rb0.x, rb1.x, 0x7632u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 2u][wmma_swiz(c_off + 2u, lk0)]) =
-        (rb0.y & 0xffffu) | ((rb1.y & 0xffffu) << 16);
+        __byte_perm(rb0.y, rb1.y, 0x5410u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 3u][wmma_swiz(c_off + 3u, lk0)]) =
-        (rb0.y >> 16) | (rb1.y & 0xffff0000u);
+        __byte_perm(rb0.y, rb1.y, 0x7632u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 4u][wmma_swiz(c_off + 4u, lk0)]) =
-        (rb0.z & 0xffffu) | ((rb1.z & 0xffffu) << 16);
+        __byte_perm(rb0.z, rb1.z, 0x5410u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 5u][wmma_swiz(c_off + 5u, lk0)]) =
-        (rb0.z >> 16) | (rb1.z & 0xffff0000u);
+        __byte_perm(rb0.z, rb1.z, 0x7632u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 6u][wmma_swiz(c_off + 6u, lk0)]) =
-        (rb0.w & 0xffffu) | ((rb1.w & 0xffffu) << 16);
+        __byte_perm(rb0.w, rb1.w, 0x5410u);
     *reinterpret_cast<unsigned int*>(&lds_b[c_off + 7u][wmma_swiz(c_off + 7u, lk0)]) =
-        (rb0.w >> 16) | (rb1.w & 0xffff0000u);
+        __byte_perm(rb0.w, rb1.w, 0x7632u);
 }
 #endif
 
-// High-throughput RDNA 4 (`gfx12`) XOR-swizzled 32 KiB double-buffered 128x128x32 FP16 WMMA GEMM:
-//   8 wave32s (256 threads, 4x2 wave grid), 2x4 WMMA tiles/wave, 2 WGs/CU (16 waves/CU)!
+// High-throughput RDNA 4 (`gfx12`) MALL-swizzled, XOR-swizzled 32 KiB double-buffered
+// 128x128x32 FP16 WMMA GEMM: 8 wave32s (256 threads, 4x2 waves, 2x4 WMMA/wave, 2 WGs/CU).
 extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_f32(
-    const float* a_mat,
-    const float* b_mat,
-    float* c_mat,
+    const float* __restrict__ a_mat,
+    const float* __restrict__ b_mat,
+    float* __restrict__ c_mat,
     WmmaGemmParams p)
 {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -481,11 +731,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_f32(
 
     unsigned int wave_m = wid >> 1; // 0..3 -> 32 rows/wave
     unsigned int wave_n = wid & 1u; // 0..1 -> 64 cols/wave
-    unsigned int block_col = blockIdx.x * WMMA_BN;
-    unsigned int block_row = blockIdx.y * WMMA_BM;
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
 
     bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 3u) == 0u);
     bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 3u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_BK - 1u)) == 0u);
 
     float8 acc[2][4];
     #pragma unroll
@@ -497,47 +752,102 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_f32(
     }
     if (p.k == 0u) { return; }
 
-    load_a_f32_to_f16(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
-    load_b_f32_to_f16(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
-    __syncthreads();
+    if (fast_tile) {
+        unsigned int a_r = tid >> 3;
+        unsigned int a_k = (tid & 7u) << 2;
+        unsigned int b_k = (tid >> 5) << 1;
+        unsigned int b_c = (tid & 31u) << 2;
 
-    unsigned int stage = 0u;
-    for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
-        unsigned int next_stage = stage ^ 1u;
-        unsigned int next_kk = kk + WMMA_BK;
-        if (next_kk < p.k) {
-            load_a_f32_to_f16(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
-            load_b_f32_to_f16(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
-        }
-
-        #pragma unroll
-        for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
-            unsigned int k_lds = ks + k_sub;
-            half8 frag_a[2];
+        auto load_ab_fast = [&](unsigned int st, unsigned int kk) {
             #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
-                unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
-            }
-            half8 frag_b[4];
-            #pragma unroll
-            for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                float4 fv = *reinterpret_cast<const float4*>(
+                    a_mat + (unsigned long long)(block_row + lr) * p.lda + kk + a_k);
+                wmma_half4 h4 = {(_Float16)fv.x, (_Float16)fv.y, (_Float16)fv.z, (_Float16)fv.w};
+                *reinterpret_cast<wmma_half4*>(&lds_a[st][lr][wmma_swiz(lr, a_k)]) = h4;
             }
             #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
+            for (unsigned int s = 0u; s < 2u; ++s) {
+                unsigned int lk0 = b_k + (s << 4);
+                float4 f0 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0) * p.ldb + block_col + b_c);
+                float4 f1 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 1u) * p.ldb + block_col + b_c);
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 0u][wmma_swiz(b_c + 0u, lk0)]) =
+                    pack_f16_pair((_Float16)f0.x, (_Float16)f1.x);
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 1u][wmma_swiz(b_c + 1u, lk0)]) =
+                    pack_f16_pair((_Float16)f0.y, (_Float16)f1.y);
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 2u][wmma_swiz(b_c + 2u, lk0)]) =
+                    pack_f16_pair((_Float16)f0.z, (_Float16)f1.z);
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 3u][wmma_swiz(b_c + 3u, lk0)]) =
+                    pack_f16_pair((_Float16)f0.w, (_Float16)f1.w);
+            }
+        };
+
+        load_ab_fast(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                load_ab_fast(next_stage, next_kk);
+            }
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                half8 fa0 = *reinterpret_cast<const half8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                half8 fa1 = *reinterpret_cast<const half8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
                 #pragma unroll
                 for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                        frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    half8 fb = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa1, fb, acc[1][wn]);
                 }
             }
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
         }
+    } else {
+        load_a_f32_to_f16(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
+        load_b_f32_to_f16(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
+        __syncthreads();
 
-        if (next_kk < p.k) {
-            __syncthreads();
-            stage = next_stage;
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                load_a_f32_to_f16(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
+                load_b_f32_to_f16(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
+            }
+
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                half8 fa0 = *reinterpret_cast<const half8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                half8 fa1 = *reinterpret_cast<const half8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
+                #pragma unroll
+                for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    half8 fb = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa1, fb, acc[1][wn]);
+                }
+            }
+
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
         }
     }
 
@@ -593,11 +903,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_f32(
 #endif
 }
 
-// High-throughput RDNA 4 (`gfx12`) LDS-double-buffered 128x128x32 BF16 WMMA GEMM (FP32 inputs).
+// High-throughput RDNA 4 (`gfx12`) MALL-swizzled LDS-double-buffered 128x128x32 BF16 WMMA GEMM.
 extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_f32(
-    const float* a_mat,
-    const float* b_mat,
-    float* c_mat,
+    const float* __restrict__ a_mat,
+    const float* __restrict__ b_mat,
+    float* __restrict__ c_mat,
     WmmaGemmParams p)
 {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -613,11 +923,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_f32(
 
     unsigned int wave_m = wid >> 1;
     unsigned int wave_n = wid & 1u;
-    unsigned int block_col = blockIdx.x * WMMA_BN;
-    unsigned int block_row = blockIdx.y * WMMA_BM;
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
 
     bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 3u) == 0u);
     bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 3u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_BK - 1u)) == 0u);
 
     float8 acc[2][4];
     #pragma unroll
@@ -629,47 +944,105 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_f32(
     }
     if (p.k == 0u) { return; }
 
-    load_a_f32_to_bf16(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
-    load_b_f32_to_bf16(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
-    __syncthreads();
+    if (fast_tile) {
+        unsigned int a_r = tid >> 3;
+        unsigned int a_k = (tid & 7u) << 2;
+        unsigned int b_k = (tid >> 5) << 1;
+        unsigned int b_c = (tid & 31u) << 2;
 
-    unsigned int stage = 0u;
-    for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
-        unsigned int next_stage = stage ^ 1u;
-        unsigned int next_kk = kk + WMMA_BK;
-        if (next_kk < p.k) {
-            load_a_f32_to_bf16(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
-            load_b_f32_to_bf16(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
-        }
-
-        #pragma unroll
-        for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
-            unsigned int k_lds = ks + k_sub;
-            short8 frag_a[2];
+        auto load_ab_fast = [&](unsigned int st, unsigned int kk) {
             #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
-                unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
-            }
-            short8 frag_b[4];
-            #pragma unroll
-            for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                float4 fv = *reinterpret_cast<const float4*>(
+                    a_mat + (unsigned long long)(block_row + lr) * p.lda + kk + a_k);
+                wmma_short4 s4 = {
+                    f32_to_bf16_rne(fv.x), f32_to_bf16_rne(fv.y),
+                    f32_to_bf16_rne(fv.z), f32_to_bf16_rne(fv.w)
+                };
+                *reinterpret_cast<wmma_short4*>(&lds_a[st][lr][wmma_swiz(lr, a_k)]) = s4;
             }
             #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
+            for (unsigned int s = 0u; s < 2u; ++s) {
+                unsigned int lk0 = b_k + (s << 4);
+                float4 f0 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0) * p.ldb + block_col + b_c);
+                float4 f1 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 1u) * p.ldb + block_col + b_c);
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 0u][wmma_swiz(b_c + 0u, lk0)]) =
+                    pack_s16_pair(f32_to_bf16_rne(f0.x), f32_to_bf16_rne(f1.x));
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 1u][wmma_swiz(b_c + 1u, lk0)]) =
+                    pack_s16_pair(f32_to_bf16_rne(f0.y), f32_to_bf16_rne(f1.y));
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 2u][wmma_swiz(b_c + 2u, lk0)]) =
+                    pack_s16_pair(f32_to_bf16_rne(f0.z), f32_to_bf16_rne(f1.z));
+                *reinterpret_cast<unsigned int*>(&lds_b[st][b_c + 3u][wmma_swiz(b_c + 3u, lk0)]) =
+                    pack_s16_pair(f32_to_bf16_rne(f0.w), f32_to_bf16_rne(f1.w));
+            }
+        };
+
+        load_ab_fast(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                load_ab_fast(next_stage, next_kk);
+            }
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                short8 fa0 = *reinterpret_cast<const short8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                short8 fa1 = *reinterpret_cast<const short8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
                 #pragma unroll
                 for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-                        frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    short8 fb = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa1, fb, acc[1][wn]);
                 }
             }
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
         }
+    } else {
+        load_a_f32_to_bf16(a_mat, lds_a[0], block_row, 0u, tid, p, aligned_a);
+        load_b_f32_to_bf16(b_mat, lds_b[0], block_col, 0u, tid, p, aligned_b);
+        __syncthreads();
 
-        if (next_kk < p.k) {
-            __syncthreads();
-            stage = next_stage;
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                load_a_f32_to_bf16(a_mat, lds_a[next_stage], block_row, next_kk, tid, p, aligned_a);
+                load_b_f32_to_bf16(b_mat, lds_b[next_stage], block_col, next_kk, tid, p, aligned_b);
+            }
+
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                short8 fa0 = *reinterpret_cast<const short8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                short8 fa1 = *reinterpret_cast<const short8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
+                #pragma unroll
+                for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    short8 fb = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa1, fb, acc[1][wn]);
+                }
+            }
+
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
         }
     }
 
@@ -725,11 +1098,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_f32(
 #endif
 }
 
-// Native packed 16-bit FP16 WMMA GEMM (`u16` IEEE binary16 inputs -> `f32` accumulate).
+// Native packed 16-bit FP16 WMMA GEMM (`u16` IEEE binary16 inputs -> `f32` accumulate)
+// with 8-wide MALL tile swizzling, `__byte_perm` B-transpose, and lean streamed `frag_b`.
 extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_u16_f32(
-    const unsigned short* a_mat,
-    const unsigned short* b_mat,
-    float* c_mat,
+    const unsigned short* __restrict__ a_mat,
+    const unsigned short* __restrict__ b_mat,
+    float* __restrict__ c_mat,
     WmmaGemmParams p)
 {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -745,11 +1119,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_u16_f32(
 
     unsigned int wave_m = wid >> 1;
     unsigned int wave_n = wid & 1u;
-    unsigned int block_col = blockIdx.x * WMMA_BN;
-    unsigned int block_row = blockIdx.y * WMMA_BM;
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
 
     bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 7u) == 0u);
     bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 7u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_BK - 1u)) == 0u);
 
     float8 acc[2][4];
     #pragma unroll
@@ -762,51 +1141,97 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_u16_f32(
     if (p.k == 0u) { return; }
 
     uint4 ra0, ra1, rb0, rb1;
-    prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
-    prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
-    store_a_u16_lds(lds_a[0], tid, ra0, ra1);
-    store_b_u16_lds(lds_b[0], tid, rb0, rb1);
-    __syncthreads();
+    if (fast_tile) {
+        unsigned int a_r = tid >> 2;
+        unsigned int a_k = (tid & 3u) << 3;
+        unsigned int b_k = (tid >> 4) << 1;
+        unsigned int b_c = (tid & 15u) << 3;
+        const unsigned short* a0_base = a_mat + (unsigned long long)(block_row + a_r) * p.lda + a_k;
+        const unsigned short* a1_base = a_mat + (unsigned long long)(block_row + a_r + 64u) * p.lda + a_k;
+        const unsigned short* b0_base = b_mat + (unsigned long long)b_k * p.ldb + block_col + b_c;
+        const unsigned short* b1_base = b_mat + (unsigned long long)(b_k + 1u) * p.ldb + block_col + b_c;
 
-    unsigned int stage = 0u;
-    for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
-        unsigned int next_stage = stage ^ 1u;
-        unsigned int next_kk = kk + WMMA_BK;
-        if (next_kk < p.k) {
-            prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
-            prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
-        }
+        ra0 = *reinterpret_cast<const uint4*>(a0_base);
+        ra1 = *reinterpret_cast<const uint4*>(a1_base);
+        rb0 = *reinterpret_cast<const uint4*>(b0_base);
+        rb1 = *reinterpret_cast<const uint4*>(b1_base);
+        store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+        store_b_u16_lds(lds_b[0], tid, rb0, rb1);
+        __syncthreads();
 
-        #pragma unroll
-        for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
-            unsigned int k_lds = ks + k_sub;
-            half8 frag_a[2];
-            #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
-                unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const half8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                ra0 = *reinterpret_cast<const uint4*>(a0_base + next_kk);
+                ra1 = *reinterpret_cast<const uint4*>(a1_base + next_kk);
+                unsigned long long b_step = (unsigned long long)next_kk * p.ldb;
+                rb0 = *reinterpret_cast<const uint4*>(b0_base + b_step);
+                rb1 = *reinterpret_cast<const uint4*>(b1_base + b_step);
             }
-            half8 frag_b[4];
+
             #pragma unroll
-            for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
-            }
-            #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                half8 fa0 = *reinterpret_cast<const half8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                half8 fa1 = *reinterpret_cast<const half8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
                 #pragma unroll
                 for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                        frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    half8 fb = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa1, fb, acc[1][wn]);
                 }
             }
-        }
 
-        if (next_kk < p.k) {
-            store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
-            store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
-            __syncthreads();
-            stage = next_stage;
+            if (next_kk < p.k) {
+                store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+                store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    } else {
+        prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
+        prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
+        store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+        store_b_u16_lds(lds_b[0], tid, rb0, rb1);
+        __syncthreads();
+
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
+                prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
+            }
+
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                half8 fa0 = *reinterpret_cast<const half8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                half8 fa1 = *reinterpret_cast<const half8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
+                #pragma unroll
+                for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    half8 fb = *reinterpret_cast<const half8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa1, fb, acc[1][wn]);
+                }
+            }
+
+            if (next_kk < p.k) {
+                store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+                store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
+                __syncthreads();
+                stage = next_stage;
+            }
         }
     }
 
@@ -864,11 +1289,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_f16_u16_f32(
 #endif
 }
 
-// Native packed 16-bit BF16 WMMA GEMM (`u16` BF16 inputs -> `f32` accumulate).
+// Native packed 16-bit BF16 WMMA GEMM (`u16` BF16 inputs -> `f32` accumulate)
+// with 8-wide MALL tile swizzling, `__byte_perm` B-transpose, and lean streamed `frag_b`.
 extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_u16_f32(
-    const unsigned short* a_mat,
-    const unsigned short* b_mat,
-    float* c_mat,
+    const unsigned short* __restrict__ a_mat,
+    const unsigned short* __restrict__ b_mat,
+    float* __restrict__ c_mat,
     WmmaGemmParams p)
 {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
@@ -884,11 +1310,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_u16_f32(
 
     unsigned int wave_m = wid >> 1;
     unsigned int wave_n = wid & 1u;
-    unsigned int block_col = blockIdx.x * WMMA_BN;
-    unsigned int block_row = blockIdx.y * WMMA_BM;
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
 
     bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 7u) == 0u);
     bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 7u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_BK - 1u)) == 0u);
 
     float8 acc[2][4];
     #pragma unroll
@@ -901,51 +1332,97 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_u16_f32(
     if (p.k == 0u) { return; }
 
     uint4 ra0, ra1, rb0, rb1;
-    prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
-    prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
-    store_a_u16_lds(lds_a[0], tid, ra0, ra1);
-    store_b_u16_lds(lds_b[0], tid, rb0, rb1);
-    __syncthreads();
+    if (fast_tile) {
+        unsigned int a_r = tid >> 2;
+        unsigned int a_k = (tid & 3u) << 3;
+        unsigned int b_k = (tid >> 4) << 1;
+        unsigned int b_c = (tid & 15u) << 3;
+        const unsigned short* a0_base = a_mat + (unsigned long long)(block_row + a_r) * p.lda + a_k;
+        const unsigned short* a1_base = a_mat + (unsigned long long)(block_row + a_r + 64u) * p.lda + a_k;
+        const unsigned short* b0_base = b_mat + (unsigned long long)b_k * p.ldb + block_col + b_c;
+        const unsigned short* b1_base = b_mat + (unsigned long long)(b_k + 1u) * p.ldb + block_col + b_c;
 
-    unsigned int stage = 0u;
-    for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
-        unsigned int next_stage = stage ^ 1u;
-        unsigned int next_kk = kk + WMMA_BK;
-        if (next_kk < p.k) {
-            prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
-            prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
-        }
+        ra0 = *reinterpret_cast<const uint4*>(a0_base);
+        ra1 = *reinterpret_cast<const uint4*>(a1_base);
+        rb0 = *reinterpret_cast<const uint4*>(b0_base);
+        rb1 = *reinterpret_cast<const uint4*>(b1_base);
+        store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+        store_b_u16_lds(lds_b[0], tid, rb0, rb1);
+        __syncthreads();
 
-        #pragma unroll
-        for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
-            unsigned int k_lds = ks + k_sub;
-            short8 frag_a[2];
-            #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
-                unsigned int ar = wave_m * 32u + wm * 16u + lane_mod;
-                frag_a[wm] = *reinterpret_cast<const short8*>(&lds_a[stage][ar][wmma_swiz(ar, k_lds)]);
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                ra0 = *reinterpret_cast<const uint4*>(a0_base + next_kk);
+                ra1 = *reinterpret_cast<const uint4*>(a1_base + next_kk);
+                unsigned long long b_step = (unsigned long long)next_kk * p.ldb;
+                rb0 = *reinterpret_cast<const uint4*>(b0_base + b_step);
+                rb1 = *reinterpret_cast<const uint4*>(b1_base + b_step);
             }
-            short8 frag_b[4];
+
             #pragma unroll
-            for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
-                frag_b[wn] = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
-            }
-            #pragma unroll
-            for (unsigned int wm = 0u; wm < 2u; ++wm) {
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                short8 fa0 = *reinterpret_cast<const short8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                short8 fa1 = *reinterpret_cast<const short8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
                 #pragma unroll
                 for (unsigned int wn = 0u; wn < 4u; ++wn) {
-                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-                        frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    short8 fb = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa1, fb, acc[1][wn]);
                 }
             }
-        }
 
-        if (next_kk < p.k) {
-            store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
-            store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
-            __syncthreads();
-            stage = next_stage;
+            if (next_kk < p.k) {
+                store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+                store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    } else {
+        prefetch_a_u16(a_mat, block_row, 0u, tid, p, aligned_a, ra0, ra1);
+        prefetch_b_u16(b_mat, block_col, 0u, tid, p, aligned_b, rb0, rb1);
+        store_a_u16_lds(lds_a[0], tid, ra0, ra1);
+        store_b_u16_lds(lds_b[0], tid, rb0, rb1);
+        __syncthreads();
+
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_BK;
+            if (next_kk < p.k) {
+                prefetch_a_u16(a_mat, block_row, next_kk, tid, p, aligned_a, ra0, ra1);
+                prefetch_b_u16(b_mat, block_col, next_kk, tid, p, aligned_b, rb0, rb1);
+            }
+
+            #pragma unroll
+            for (unsigned int ks = 0u; ks < WMMA_BK; ks += 16u) {
+                unsigned int k_lds = ks + k_sub;
+                unsigned int ar0 = wave_m * 32u + lane_mod;
+                unsigned int ar1 = ar0 + 16u;
+                short8 fa0 = *reinterpret_cast<const short8*>(&lds_a[stage][ar0][wmma_swiz(ar0, k_lds)]);
+                short8 fa1 = *reinterpret_cast<const short8*>(&lds_a[stage][ar1][wmma_swiz(ar1, k_lds)]);
+                #pragma unroll
+                for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                    unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                    short8 fb = *reinterpret_cast<const short8*>(&lds_b[stage][bc][wmma_swiz(bc, k_lds)]);
+                    acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa0, fb, acc[0][wn]);
+                    acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa1, fb, acc[1][wn]);
+                }
+            }
+
+            if (next_kk < p.k) {
+                store_a_u16_lds(lds_a[next_stage], tid, ra0, ra1);
+                store_b_u16_lds(lds_b[next_stage], tid, rb0, rb1);
+                __syncthreads();
+                stage = next_stage;
+            }
         }
     }
 
@@ -1001,8 +1478,406 @@ extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_bf16_u16_f32(
 #endif
 }
 
-// Fast GPU conversion kernel `f32 -> u16` (FP16 / BF16) for packing device matrices.
-extern "C" __global__ void pack_f32_to_f16_u16(
+// Native RDNA 4 (`gfx12`) OCP FP8 (E4M3FN) 128x128x64 WMMA GEMM (`u8` inputs -> `f32` acc):
+// 4 wave32s (128 threads, 2x2 waves, 4x4 WMMA tiles/wave), 32 KiB double-buffered XOR-swizzled
+// LDS (2 WGs/CU), 8-wide MALL tile swizzle, 128-bit coalesced A/B loads + `__byte_perm` transpose.
+extern "C" __global__ __launch_bounds__(128, 2) void wmma_gemm_fp8_u8_f32(
+    const unsigned char* __restrict__ a_mat,
+    const unsigned char* __restrict__ b_mat,
+    float* __restrict__ c_mat,
+    WmmaGemmParams p)
+{
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    __shared__ unsigned char lds_a[2][WMMA_BM][WMMA_FP8_LDS_STRIDE];
+    __shared__ unsigned char lds_b[2][WMMA_BN][WMMA_FP8_LDS_STRIDE];
+
+    unsigned int tid = threadIdx.x; // 0..127
+    unsigned int wid = tid >> 5;    // 0..3
+    unsigned int lane = tid & 31u;
+    unsigned int lane_mod = lane & 15u;
+    unsigned int half_wave = lane >> 4;
+    unsigned int k_sub = half_wave * 8u;
+
+    unsigned int wave_m = wid >> 1; // 0..1 -> 64 rows/wave
+    unsigned int wave_n = wid & 1u; // 0..1 -> 64 cols/wave
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
+
+    bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 15u) == 0u);
+    bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 15u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_FP8_BK - 1u)) == 0u);
+
+    unsigned int a_r = tid >> 2;        // 0..31 (4 iters cover BM=128)
+    unsigned int a_k = (tid & 3u) << 4; // 0, 16, 32, 48
+    unsigned int b_k = (tid >> 3) << 2; // 0, 4, ..., 60 (16 K-quads)
+    unsigned int b_c = (tid & 7u) << 4; // 0, 16, ..., 112 (8 N-16s)
+
+    float8 acc[4][4];
+    #pragma unroll
+    for (int wm = 0; wm < 4; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+    if (p.k == 0u) { return; }
+
+    auto wmma_fp8_tile = [&](unsigned int st) {
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < WMMA_FP8_BK; ks += 16u) {
+            unsigned int k_lds = ks + k_sub;
+            wmma_int2 fa[4];
+            #pragma unroll
+            for (unsigned int wm = 0u; wm < 4u; ++wm) {
+                unsigned int ar = wave_m * 64u + wm * 16u + lane_mod;
+                fa[wm] = *reinterpret_cast<const wmma_int2*>(&lds_a[st][ar][wmma_swiz_fp8(ar, k_lds)]);
+            }
+            #pragma unroll
+            for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                wmma_int2 fb = *reinterpret_cast<const wmma_int2*>(&lds_b[st][bc][wmma_swiz_fp8(bc, k_lds)]);
+                #pragma unroll
+                for (unsigned int wm = 0u; wm < 4u; ++wm) {
+                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+                        fa[wm], fb, acc[wm][wn]);
+                }
+            }
+        }
+    };
+
+    if (fast_tile) {
+        auto load_ab_fast = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                *reinterpret_cast<uint4*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) =
+                    *reinterpret_cast<const uint4*>(
+                        a_mat + (unsigned long long)(block_row + lr) * p.lda + kk + a_k);
+            }
+            uint4 b0 = *reinterpret_cast<const uint4*>(
+                b_mat + (unsigned long long)(kk + b_k + 0u) * p.ldb + block_col + b_c);
+            uint4 b1 = *reinterpret_cast<const uint4*>(
+                b_mat + (unsigned long long)(kk + b_k + 1u) * p.ldb + block_col + b_c);
+            uint4 b2 = *reinterpret_cast<const uint4*>(
+                b_mat + (unsigned long long)(kk + b_k + 2u) * p.ldb + block_col + b_c);
+            uint4 b3 = *reinterpret_cast<const uint4*>(
+                b_mat + (unsigned long long)(kk + b_k + 3u) * p.ldb + block_col + b_c);
+            store_fp8_b_4x4(lds_b[st], b_c + 0u,  b_k, b0.x, b1.x, b2.x, b3.x);
+            store_fp8_b_4x4(lds_b[st], b_c + 4u,  b_k, b0.y, b1.y, b2.y, b3.y);
+            store_fp8_b_4x4(lds_b[st], b_c + 8u,  b_k, b0.z, b1.z, b2.z, b3.z);
+            store_fp8_b_4x4(lds_b[st], b_c + 12u, b_k, b0.w, b1.w, b2.w, b3.w);
+        };
+
+        load_ab_fast(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab_fast(next_stage, next_kk);
+            }
+            wmma_fp8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    } else {
+        auto load_ab = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                *reinterpret_cast<uint4*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) =
+                    load_u8x16_safe(a_mat, block_row + lr, kk + a_k, p.m, p.k, p.lda, aligned_a);
+            }
+            uint4 b0 = load_u8x16_safe(b_mat, kk + b_k + 0u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b1 = load_u8x16_safe(b_mat, kk + b_k + 1u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b2 = load_u8x16_safe(b_mat, kk + b_k + 2u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b3 = load_u8x16_safe(b_mat, kk + b_k + 3u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            store_fp8_b_4x4(lds_b[st], b_c + 0u,  b_k, b0.x, b1.x, b2.x, b3.x);
+            store_fp8_b_4x4(lds_b[st], b_c + 4u,  b_k, b0.y, b1.y, b2.y, b3.y);
+            store_fp8_b_4x4(lds_b[st], b_c + 8u,  b_k, b0.z, b1.z, b2.z, b3.z);
+            store_fp8_b_4x4(lds_b[st], b_c + 12u, b_k, b0.w, b1.w, b2.w, b3.w);
+        };
+
+        load_ab(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab(next_stage, next_kk);
+            }
+            wmma_fp8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int wm = 0u; wm < 4u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 64u + wm * 16u + half_wave * 8u;
+        #pragma unroll
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + lane_mod;
+            if (out_col < p.n) {
+                #pragma unroll
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int out_row = out_row_base + i;
+                    if (out_row < p.m) {
+                        unsigned long long idx = (unsigned long long)out_row * p.ldc + out_col;
+                        float prev = (p.beta == 0.0f) ? 0.0f : (p.beta * c_mat[idx]);
+                        c_mat[idx] = fmaf(p.alpha, acc[wm][wn][i], prev);
+                    }
+                }
+            }
+        }
+    }
+#else
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wave_m = wid >> 1;
+    unsigned int wave_n = wid & 1u;
+    unsigned int block_col = blockIdx.x * 128u;
+    unsigned int block_row = blockIdx.y * 128u;
+    for (unsigned int wm = 0u; wm < 4u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 64u + wm * 16u + (lane >> 4) * 8u;
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + (lane & 15u);
+            if (out_col < p.n) {
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int r = out_row_base + i;
+                    if (r < p.m) {
+                        float acc_s = 0.0f;
+                        for (unsigned int kk = 0u; kk < p.k; ++kk) {
+                            float va = fp8_e4m3_to_f32(a_mat[(unsigned long long)r * p.lda + kk]);
+                            float vb = fp8_e4m3_to_f32(b_mat[(unsigned long long)kk * p.ldb + out_col]);
+                            acc_s = fmaf(va, vb, acc_s);
+                        }
+                        unsigned long long idx = (unsigned long long)r * p.ldc + out_col;
+                        float prev = (p.beta == 0.0f) ? 0.0f : (p.beta * c_mat[idx]);
+                        c_mat[idx] = fmaf(p.alpha, acc_s, prev);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+// High-throughput RDNA 4 (`gfx12`) OCP FP8 (E4M3FN) 128x128x64 WMMA GEMM (`f32` inputs -> `f32` acc):
+// 8 wave32s (256 threads, 4x2 waves, 2x4 WMMA/wave = 64 acc VGPRs -> 0 VGPR spills, 2 WGs/CU),
+// quantizing `f32 -> E4M3FN` on the fly via hardware `v_cvt_pk_fp8_f32` (saturating finite
+// overflow to `±448.0`) inside the 32 KiB double-buffered XOR-swizzled LDS pipeline.
+extern "C" __global__ __launch_bounds__(256, 2) void wmma_gemm_fp8_f32(
+    const float* __restrict__ a_mat,
+    const float* __restrict__ b_mat,
+    float* __restrict__ c_mat,
+    WmmaGemmParams p)
+{
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    __shared__ unsigned char lds_a[2][WMMA_BM][WMMA_FP8_LDS_STRIDE];
+    __shared__ unsigned char lds_b[2][WMMA_BN][WMMA_FP8_LDS_STRIDE];
+
+    unsigned int tid = threadIdx.x; // 0..255
+    unsigned int wid = tid >> 5;    // 0..7
+    unsigned int lane = tid & 31u;
+    unsigned int lane_mod = lane & 15u;
+    unsigned int half_wave = lane >> 4;
+    unsigned int k_sub = half_wave * 8u;
+
+    unsigned int wave_m = wid >> 1; // 0..3 -> 32 rows/wave
+    unsigned int wave_n = wid & 1u; // 0..1 -> 64 cols/wave
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
+
+    bool aligned_a = (((unsigned long long)a_mat & 15ull) == 0ull) && ((p.lda & 3u) == 0u);
+    bool aligned_b = (((unsigned long long)b_mat & 15ull) == 0ull) && ((p.ldb & 3u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_FP8_BK - 1u)) == 0u);
+
+    // A: 128 rows x 16 float4-cols = 2048 float4s -> 256 threads x 8 iters (16 rows/iter)
+    unsigned int a_r = tid >> 4;        // 0..15
+    unsigned int a_k = (tid & 15u) << 2;// 0, 4, ..., 60
+    // B: 16 K-quads x 32 float4-cols = 512 K-quad-float4s -> 256 threads x 2 iters (8 K-quads/iter)
+    unsigned int b_k = (tid >> 5) << 2; // 0, 4, ..., 28
+    unsigned int b_c = (tid & 31u) << 2;// 0, 4, ..., 124
+
+    float8 acc[2][4];
+    #pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+    if (p.k == 0u) { return; }
+
+    auto wmma_fp8_tile = [&](unsigned int st) {
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < WMMA_FP8_BK; ks += 16u) {
+            unsigned int k_lds = ks + k_sub;
+            unsigned int ar0 = wave_m * 32u + lane_mod;
+            unsigned int ar1 = ar0 + 16u;
+            wmma_int2 fa0 = *reinterpret_cast<const wmma_int2*>(&lds_a[st][ar0][wmma_swiz_fp8(ar0, k_lds)]);
+            wmma_int2 fa1 = *reinterpret_cast<const wmma_int2*>(&lds_a[st][ar1][wmma_swiz_fp8(ar1, k_lds)]);
+            #pragma unroll
+            for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                wmma_int2 fb = *reinterpret_cast<const wmma_int2*>(&lds_b[st][bc][wmma_swiz_fp8(bc, k_lds)]);
+                acc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa0, fb, acc[0][wn]);
+                acc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa1, fb, acc[1][wn]);
+            }
+        }
+    };
+
+    if (fast_tile) {
+        auto load_ab_fast = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 8u; ++s) {
+                unsigned int lr = a_r + s * 16u;
+                float4 fv = *reinterpret_cast<const float4*>(
+                    a_mat + (unsigned long long)(block_row + lr) * p.lda + kk + a_k);
+                *reinterpret_cast<unsigned int*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) =
+                    f32x4_to_fp8_u32_gfx12(fv.x, fv.y, fv.z, fv.w);
+            }
+            #pragma unroll
+            for (unsigned int s = 0u; s < 2u; ++s) {
+                unsigned int lk0 = b_k + s * 32u;
+                float4 f0 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 0u) * p.ldb + block_col + b_c);
+                float4 f1 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 1u) * p.ldb + block_col + b_c);
+                float4 f2 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 2u) * p.ldb + block_col + b_c);
+                float4 f3 = *reinterpret_cast<const float4*>(
+                    b_mat + (unsigned long long)(kk + lk0 + 3u) * p.ldb + block_col + b_c);
+                unsigned int r0 = f32x4_to_fp8_u32_gfx12(f0.x, f0.y, f0.z, f0.w);
+                unsigned int r1 = f32x4_to_fp8_u32_gfx12(f1.x, f1.y, f1.z, f1.w);
+                unsigned int r2 = f32x4_to_fp8_u32_gfx12(f2.x, f2.y, f2.z, f2.w);
+                unsigned int r3 = f32x4_to_fp8_u32_gfx12(f3.x, f3.y, f3.z, f3.w);
+                store_fp8_b_4x4(lds_b[st], b_c, lk0, r0, r1, r2, r3);
+            }
+        };
+
+        load_ab_fast(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab_fast(next_stage, next_kk);
+            }
+            wmma_fp8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    } else {
+        auto load_ab = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 8u; ++s) {
+                unsigned int lr = a_r + s * 16u;
+                unsigned int packed = load_f32x4_as_fp8_safe(
+                    a_mat, block_row + lr, kk + a_k, p.m, p.k, p.lda, aligned_a);
+                *reinterpret_cast<unsigned int*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) = packed;
+            }
+            #pragma unroll
+            for (unsigned int s = 0u; s < 2u; ++s) {
+                unsigned int lk0 = b_k + s * 32u;
+                unsigned int r0 = load_f32x4_as_fp8_safe(b_mat, kk + lk0 + 0u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+                unsigned int r1 = load_f32x4_as_fp8_safe(b_mat, kk + lk0 + 1u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+                unsigned int r2 = load_f32x4_as_fp8_safe(b_mat, kk + lk0 + 2u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+                unsigned int r3 = load_f32x4_as_fp8_safe(b_mat, kk + lk0 + 3u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+                store_fp8_b_4x4(lds_b[st], b_c, lk0, r0, r1, r2, r3);
+            }
+        };
+
+        load_ab(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab(next_stage, next_kk);
+            }
+            wmma_fp8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int wm = 0u; wm < 2u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 32u + wm * 16u + half_wave * 8u;
+        #pragma unroll
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + lane_mod;
+            if (out_col < p.n) {
+                #pragma unroll
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int out_row = out_row_base + i;
+                    if (out_row < p.m) {
+                        unsigned long long idx = (unsigned long long)out_row * p.ldc + out_col;
+                        float prev = (p.beta == 0.0f) ? 0.0f : (p.beta * c_mat[idx]);
+                        c_mat[idx] = fmaf(p.alpha, acc[wm][wn][i], prev);
+                    }
+                }
+            }
+        }
+    }
+#else
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wave_m = wid >> 1;
+    unsigned int wave_n = wid & 1u;
+    unsigned int block_col = blockIdx.x * 128u;
+    unsigned int block_row = blockIdx.y * 128u;
+    for (unsigned int wm = 0u; wm < 2u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 32u + wm * 16u + (lane >> 4) * 8u;
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + (lane & 15u);
+            if (out_col < p.n) {
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int r = out_row_base + i;
+                    if (r < p.m) {
+                        float acc_s = 0.0f;
+                        for (unsigned int kk = 0u; kk < p.k; ++kk) {
+                            float va = fp8_e4m3_to_f32(f32_to_fp8_e4m3_rne(a_mat[(unsigned long long)r * p.lda + kk]));
+                            float vb = fp8_e4m3_to_f32(f32_to_fp8_e4m3_rne(b_mat[(unsigned long long)kk * p.ldb + out_col]));
+                            acc_s = fmaf(va, vb, acc_s);
+                        }
+                        unsigned long long idx = (unsigned long long)r * p.ldc + out_col;
+                        float prev = (p.beta == 0.0f) ? 0.0f : (p.beta * c_mat[idx]);
+                        c_mat[idx] = fmaf(p.alpha, acc_s, prev);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Fast GPU conversion kernel `f32 -> u16` (FP16 / BF16) and `f32 -> u8` (OCP FP8 E4M3FN).
+extern "C" __global__ __launch_bounds__(256) void pack_f32_to_f16_u16(
     const float* src,
     unsigned short* dst,
     unsigned int len)
@@ -1013,7 +1888,7 @@ extern "C" __global__ void pack_f32_to_f16_u16(
     dst[gid] = *reinterpret_cast<const unsigned short*>(&h);
 }
 
-extern "C" __global__ void pack_f32_to_bf16_u16(
+extern "C" __global__ __launch_bounds__(256) void pack_f32_to_bf16_u16(
     const float* src,
     unsigned short* dst,
     unsigned int len)
@@ -1023,10 +1898,27 @@ extern "C" __global__ void pack_f32_to_bf16_u16(
     dst[gid] = (unsigned short)f32_to_bf16_rne(src[gid]);
 }
 
-// 2D strided panel conversion kernels `f32 -> packed u16` (FP16 / BF16) with 8-element aligned
-// `dst_ld` so `L21` and `U12` are converted ONCE per panel and consumed via `uint4` loads in
-// `wmma_gemm_{f16,bf16}_u16_f32` across every trailing Schur tile.
-extern "C" __global__ void pack_panel_f32_to_f16_u16(
+extern "C" __global__ __launch_bounds__(256) void pack_f32_to_fp8_u8(
+    const float* src,
+    unsigned char* dst,
+    unsigned int len)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= len) { return; }
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    float v = src[gid];
+    float c = isfinite(v) ? fminf(fmaxf(v, -448.0f), 448.0f) : v;
+    unsigned int pk = __builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0u, false);
+    dst[gid] = (unsigned char)(pk & 0xffu);
+#else
+    dst[gid] = f32_to_fp8_e4m3_rne(src[gid]);
+#endif
+}
+
+// 2D strided panel conversion kernels `f32 -> packed u16/u8` (FP16 / BF16 / FP8 E4M3FN) with
+// 16-byte aligned `dst_ld` so `L21` and `U12` are converted ONCE per panel and consumed via
+// `uint4` loads in `wmma_gemm_{f16_u16,bf16_u16,fp8_u8}_f32` across every trailing Schur tile.
+extern "C" __global__ __launch_bounds__(256) void pack_panel_f32_to_f16_u16(
     const float* src,
     unsigned short* dst,
     const unsigned int* ok_flag,
@@ -1047,7 +1939,7 @@ extern "C" __global__ void pack_panel_f32_to_f16_u16(
     dst[(unsigned long long)r * p.dst_ld + c] = bits;
 }
 
-extern "C" __global__ void pack_panel_f32_to_bf16_u16(
+extern "C" __global__ __launch_bounds__(256) void pack_panel_f32_to_bf16_u16(
     const float* src,
     unsigned short* dst,
     const unsigned int* ok_flag,
@@ -1063,6 +1955,33 @@ extern "C" __global__ void pack_panel_f32_to_bf16_u16(
     unsigned short bits = 0u;
     if (c < p.cols) {
         bits = (unsigned short)f32_to_bf16_rne(src[(unsigned long long)r * p.src_ld + c]);
+    }
+    dst[(unsigned long long)r * p.dst_ld + c] = bits;
+}
+
+extern "C" __global__ __launch_bounds__(256) void pack_panel_f32_to_fp8_u8(
+    const float* src,
+    unsigned char* dst,
+    const unsigned int* ok_flag,
+    PackPanelParams p)
+{
+    if (ok_flag[0] == 0u) { return; }
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = p.rows * p.dst_ld;
+    if (gid >= total) { return; }
+
+    unsigned int r = gid / p.dst_ld;
+    unsigned int c = gid - r * p.dst_ld;
+    unsigned char bits = 0u;
+    if (c < p.cols) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+        float v = src[(unsigned long long)r * p.src_ld + c];
+        float cl = isfinite(v) ? fminf(fmaxf(v, -448.0f), 448.0f) : v;
+        unsigned int pk = __builtin_amdgcn_cvt_pk_fp8_f32(cl, 0.0f, 0u, false);
+        bits = (unsigned char)(pk & 0xffu);
+#else
+        bits = f32_to_fp8_e4m3_rne(src[(unsigned long long)r * p.src_ld + c]);
+#endif
     }
     dst[(unsigned long long)r * p.dst_ld + c] = bits;
 }
@@ -1288,12 +2207,16 @@ extern "C" __global__ void lu_trsm_u12_f32(
 struct WmmaPipelines {
     gemm_f16: Arc<HipPipeline>,
     gemm_bf16: Arc<HipPipeline>,
+    gemm_fp8: Arc<HipPipeline>,
     gemm_f16_u16: Arc<HipPipeline>,
     gemm_bf16_u16: Arc<HipPipeline>,
+    gemm_fp8_u8: Arc<HipPipeline>,
     pack_f16: Arc<HipPipeline>,
     pack_bf16: Arc<HipPipeline>,
+    pack_fp8: Arc<HipPipeline>,
     pack_panel_f16: Arc<HipPipeline>,
     pack_panel_bf16: Arc<HipPipeline>,
+    pack_panel_fp8: Arc<HipPipeline>,
     lu_init_piv: Arc<HipPipeline>,
     lu_factor_panel: Arc<HipPipeline>,
     lu_apply_swaps: Arc<HipPipeline>,
@@ -1306,17 +2229,21 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
     let res = WMMA_PIPES.get_or_init(|| {
         let mut it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_wmma_gemm_v7",
+                "gemmstone_hip_wmma_gemm_v9",
                 WMMA_GEMM_HIP,
                 &[
                     "wmma_gemm_f16_f32",
                     "wmma_gemm_bf16_f32",
+                    "wmma_gemm_fp8_f32",
                     "wmma_gemm_f16_u16_f32",
                     "wmma_gemm_bf16_u16_f32",
+                    "wmma_gemm_fp8_u8_f32",
                     "pack_f32_to_f16_u16",
                     "pack_f32_to_bf16_u16",
+                    "pack_f32_to_fp8_u8",
                     "pack_panel_f32_to_f16_u16",
                     "pack_panel_f32_to_bf16_u16",
+                    "pack_panel_f32_to_fp8_u8",
                     "lu_init_piv_f32",
                     "lu_factor_panel_f32",
                     "lu_apply_swaps_f32",
@@ -1328,12 +2255,16 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
         Ok(WmmaPipelines {
             gemm_f16: it.next().expect("wmma_gemm_f16_f32"),
             gemm_bf16: it.next().expect("wmma_gemm_bf16_f32"),
+            gemm_fp8: it.next().expect("wmma_gemm_fp8_f32"),
             gemm_f16_u16: it.next().expect("wmma_gemm_f16_u16_f32"),
             gemm_bf16_u16: it.next().expect("wmma_gemm_bf16_u16_f32"),
+            gemm_fp8_u8: it.next().expect("wmma_gemm_fp8_u8_f32"),
             pack_f16: it.next().expect("pack_f32_to_f16_u16"),
             pack_bf16: it.next().expect("pack_f32_to_bf16_u16"),
+            pack_fp8: it.next().expect("pack_f32_to_fp8_u8"),
             pack_panel_f16: it.next().expect("pack_panel_f32_to_f16_u16"),
             pack_panel_bf16: it.next().expect("pack_panel_f32_to_bf16_u16"),
+            pack_panel_fp8: it.next().expect("pack_panel_f32_to_fp8_u8"),
             lu_init_piv: it.next().expect("lu_init_piv_f32"),
             lu_factor_panel: it.next().expect("lu_factor_panel_f32"),
             lu_apply_swaps: it.next().expect("lu_apply_swaps_f32"),
@@ -1343,8 +2274,8 @@ fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines, HipError> 
     res.as_ref().map_err(Clone::clone)
 }
 
-/// Direct RDNA 4 (`gfx12`) `FP16`/`BF16` LDS-double-buffered `128x128x32` register-blocked WMMA
-/// `C = alpha * A * B + beta * C` (`FP32` accumulate) helper for row-major matrices.
+/// Direct RDNA 4 (`gfx12`) `FP16`/`BF16`/`FP8` (`E4M3FN`) MALL-swizzled LDS-double-buffered
+/// register-blocked WMMA `C = alpha * A * B + beta * C` (`FP32` accumulate) helper for row-major matrices.
 pub struct HipWmmaGemm;
 
 impl HipWmmaGemm {
@@ -1353,7 +2284,9 @@ impl HipWmmaGemm {
     ///
     /// # Errors
     ///
-    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`] (including if called with
+    /// [`HipWmmaPrecision::Fp8E4m3`]; use [`Self::pack_f32_to_fp8_buffer`] instead), or
+    /// [`HipError::ExecutionFailed`].
     pub fn pack_f32_buffer(
         flight: &HipFlight,
         src_f32: &HipBuffer,
@@ -1374,6 +2307,11 @@ impl HipWmmaGemm {
         let pipe = match precision {
             HipWmmaPrecision::Fp16 => &pipes.pack_f16,
             HipWmmaPrecision::Bf16 => &pipes.pack_bf16,
+            HipWmmaPrecision::Fp8E4m3 => {
+                return Err(HipError::InvalidArgument {
+                    message: "use HipWmmaGemm::pack_f32_to_fp8_buffer for Fp8E4m3".into(),
+                });
+            }
         };
         let len_u32 = u32::try_from(len).map_err(|_| HipError::InvalidArgument {
             message: "pack_f32_buffer length exceeds u32".into(),
@@ -1387,6 +2325,49 @@ impl HipWmmaGemm {
         unsafe {
             flight.launch(
                 pipe,
+                Dim3::grid_1d_for(len_u32, blk),
+                Dim3::new_1d(blk),
+                0,
+                &args,
+            )?;
+        }
+        flight.synchronize()
+    }
+
+    /// Convert a device-resident `f32` buffer (`len` elements) into a packed 8-bit OCP `FP8`
+    /// `E4M3FN` (`u8`) device buffer on `flight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    pub fn pack_f32_to_fp8_buffer(
+        flight: &HipFlight,
+        src_f32: &HipBuffer,
+        dst_u8: &mut HipBuffer,
+        len: usize,
+    ) -> Result<(), HipError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if src_f32.logical_bytes() < len * 4 || dst_u8.logical_bytes() < len {
+            return Err(HipError::InvalidArgument {
+                message: "HipWmmaGemm::pack_f32_to_fp8_buffer buffer too small".into(),
+            });
+        }
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let pipes = wmma_pipelines(ctx)?;
+        let len_u32 = u32::try_from(len).map_err(|_| HipError::InvalidArgument {
+            message: "pack_f32_to_fp8_buffer length exceeds u32".into(),
+        })?;
+        let mut args = HipKernelArgs::with_capacity(3);
+        args.push_buffer(src_f32)
+            .push_buffer(dst_u8)
+            .push_pod(&len_u32);
+        let blk = pipes.pack_fp8.recommended_1d_block_size(len);
+        // SAFETY: Bounds validated above; synchronized below.
+        unsafe {
+            flight.launch(
+                &pipes.pack_fp8,
                 Dim3::grid_1d_for(len_u32, blk),
                 Dim3::new_1d(blk),
                 0,
@@ -1427,9 +2408,10 @@ impl HipWmmaGemm {
         }
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let pipes = wmma_pipelines(ctx)?;
-        let pipe = match precision {
-            HipWmmaPrecision::Fp16 => &pipes.gemm_f16,
-            HipWmmaPrecision::Bf16 => &pipes.gemm_bf16,
+        let (pipe, block_threads) = match precision {
+            HipWmmaPrecision::Fp16 => (&pipes.gemm_f16, 256u32),
+            HipWmmaPrecision::Bf16 => (&pipes.gemm_bf16, 256u32),
+            HipWmmaPrecision::Fp8E4m3 => (&pipes.gemm_fp8, 256u32),
         };
         let params = WmmaGemmParams {
             m: m as u32,
@@ -1449,7 +2431,15 @@ impl HipWmmaGemm {
         let gx = (n as u32).div_ceil(128);
         let gy = (m as u32).div_ceil(128);
         // SAFETY: Caller upholds buffer sizing and lifetimes through `flight` completion.
-        unsafe { flight.launch(pipe, Dim3::new_2d(gx, gy), Dim3::new_1d(256), 0, &args) }
+        unsafe {
+            flight.launch(
+                pipe,
+                Dim3::new_2d(gx, gy),
+                Dim3::new_1d(block_threads),
+                0,
+                &args,
+            )
+        }
     }
 
     /// Enqueue native packed 16-bit (`FP16`/`BF16` `u16` inputs -> `FP32` output) WMMA GEMM onto
@@ -1457,7 +2447,9 @@ impl HipWmmaGemm {
     ///
     /// # Errors
     ///
-    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`] (including if called with
+    /// [`HipWmmaPrecision::Fp8E4m3`]; use [`Self::enqueue_gemm_packed_u8_buffers`] instead), or
+    /// [`HipError::ExecutionFailed`].
     ///
     /// # Safety
     /// Caller guarantees `a_u16` (`m * lda * 2` bytes), `b_u16` (`k * ldb * 2` bytes), and `c_f32`
@@ -1486,6 +2478,11 @@ impl HipWmmaGemm {
         let pipe = match precision {
             HipWmmaPrecision::Fp16 => &pipes.gemm_f16_u16,
             HipWmmaPrecision::Bf16 => &pipes.gemm_bf16_u16,
+            HipWmmaPrecision::Fp8E4m3 => {
+                return Err(HipError::InvalidArgument {
+                    message: "use HipWmmaGemm::enqueue_gemm_packed_u8_buffers for Fp8E4m3".into(),
+                });
+            }
         };
         let params = WmmaGemmParams {
             m: m as u32,
@@ -1506,6 +2503,123 @@ impl HipWmmaGemm {
         let gy = (m as u32).div_ceil(128);
         // SAFETY: Caller upholds buffer sizing and lifetimes through `flight` completion.
         unsafe { flight.launch(pipe, Dim3::new_2d(gx, gy), Dim3::new_1d(256), 0, &args) }
+    }
+
+    /// Enqueue native packed 8-bit OCP `FP8` `E4M3FN` (`u8` inputs -> `FP32` output) `128x128x64`
+    /// 4-wave `4x4` WMMA GEMM onto `flight` for peak RDNA 4 FP8 tensor-core throughput.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    ///
+    /// # Safety
+    /// Caller guarantees `a_u8` (`m * lda` bytes), `b_u8` (`k * ldb` bytes), and `c_f32`
+    /// (`m * ldc * 4` bytes) remain alive and free of data races until `flight` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_gemm_packed_u8_buffers(
+        flight: &HipFlight,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_u8: &HipBuffer,
+        lda: usize,
+        b_u8: &HipBuffer,
+        ldb: usize,
+        c_f32: &mut HipBuffer,
+        ldc: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<(), HipError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let pipes = wmma_pipelines(ctx)?;
+        let params = WmmaGemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            lda: lda as u32,
+            ldb: ldb as u32,
+            ldc: ldc as u32,
+            alpha,
+            beta,
+        };
+        let mut args = HipKernelArgs::with_capacity(4);
+        args.push_buffer(a_u8)
+            .push_buffer(b_u8)
+            .push_buffer(c_f32)
+            .push_pod(&params);
+        let gx = (n as u32).div_ceil(128);
+        let gy = (m as u32).div_ceil(128);
+        // SAFETY: Caller upholds buffer sizing and lifetimes through `flight` completion.
+        unsafe {
+            flight.launch(
+                &pipes.gemm_fp8_u8,
+                Dim3::new_2d(gx, gy),
+                Dim3::new_1d(128),
+                0,
+                &args,
+            )
+        }
+    }
+
+    /// Execute native packed 8-bit OCP `FP8` `E4M3FN` (`u8` inputs -> `FP32` output) WMMA GEMM
+    /// directly on VRAM-resident [`HipBuffer`]s, returning pure kernel GPU milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_packed_u8_buffers(
+        m: usize,
+        n: usize,
+        k: usize,
+        a_u8: &HipBuffer,
+        b_u8: &HipBuffer,
+        c_f32: &mut HipBuffer,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<Option<f32>, HipError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(Some(0.0));
+        }
+        let need_a = m.checked_mul(k).ok_or_else(|| HipError::InvalidArgument {
+            message: "HipWmmaGemm::gemm_packed_u8_buffers A size overflow".into(),
+        })?;
+        let need_b = k.checked_mul(n).ok_or_else(|| HipError::InvalidArgument {
+            message: "HipWmmaGemm::gemm_packed_u8_buffers B size overflow".into(),
+        })?;
+        let need_c = m
+            .checked_mul(n)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "HipWmmaGemm::gemm_packed_u8_buffers C size overflow".into(),
+            })?;
+        if a_u8.logical_bytes() < need_a
+            || b_u8.logical_bytes() < need_b
+            || c_f32.logical_bytes() < need_c
+        {
+            return Err(HipError::InvalidArgument {
+                message: "HipWmmaGemm::gemm_packed_u8_buffers buffer too small for (m, n, k)"
+                    .into(),
+            });
+        }
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let mut pf = PooledFlight::checkout(ctx)?;
+        let fl = pf.flight();
+        fl.record_start()?;
+        // SAFETY: Buffer sizes validated above and synchronized before return.
+        unsafe {
+            Self::enqueue_gemm_packed_u8_buffers(
+                fl, m, n, k, a_u8, k, b_u8, n, c_f32, n, alpha, beta,
+            )?;
+        }
+        fl.record_end()?;
+        fl.synchronize()?;
+        let ms = fl.elapsed_ms().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        pf.mark_clean();
+        Ok(ms)
     }
 
     /// Execute row-major `C[m x n] = alpha * A[m x k] * B[k x n] + beta * C[m x n]` directly on
@@ -1597,9 +2711,10 @@ impl HipWmmaGemm {
         }
         let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
         let pipes = wmma_pipelines(ctx)?;
-        let pipe = match precision {
-            HipWmmaPrecision::Fp16 => &pipes.gemm_f16,
-            HipWmmaPrecision::Bf16 => &pipes.gemm_bf16,
+        let (pipe, block_threads) = match precision {
+            HipWmmaPrecision::Fp16 => (&pipes.gemm_f16, 256u32),
+            HipWmmaPrecision::Bf16 => (&pipes.gemm_bf16, 256u32),
+            HipWmmaPrecision::Fp8E4m3 => (&pipes.gemm_fp8, 256u32),
         };
 
         let a_bytes = std::mem::size_of_val(a);
@@ -1647,7 +2762,13 @@ impl HipWmmaGemm {
                 fl.upload_async(&pin_c, &mut dev_c, c_bytes)?;
             }
             fl.record_start()?;
-            fl.launch(pipe, Dim3::new_2d(gx, gy), Dim3::new_1d(256), 0, &args)?;
+            fl.launch(
+                pipe,
+                Dim3::new_2d(gx, gy),
+                Dim3::new_1d(block_threads),
+                0,
+                &args,
+            )?;
             fl.record_end()?;
             fl.download_async(&dev_c, &mut pin_c, c_bytes)?;
         }
@@ -1942,6 +3063,13 @@ fn compute_higham_scale(precision: HipWmmaPrecision, a_hat_rm: &[f64]) -> Option
         HipWmmaPrecision::Bf16 => {
             if max_abs > 1.0e30 || max_abs < 1.0e-30 {
                 1.0 / max_abs
+            } else {
+                1.0
+            }
+        }
+        HipWmmaPrecision::Fp8E4m3 => {
+            if max_abs > FP8_THETA_MAX || max_abs < FP8_UNDERFLOW_THRESH {
+                FP8_THETA_MAX / max_abs
             } else {
                 1.0
             }
@@ -2847,6 +3975,12 @@ fn refine_equilibrated_gmres_ir(
                 ));
             }
 
+            // Early escalation on slow FP8 residual decay (< 1.5x reduction per GMRES cycle)
+            // so ill-conditioned systems transition rapidly to FP16 -> FP64!
+            if options.wmma_precision == HipWmmaPrecision::Fp8E4m3 && berr > prev_berr * 0.67 {
+                break;
+            }
+
             if berr > 0.9 * prev_berr && r_best_norm > 0.9 * prev_r {
                 stagnant_restarts += 1;
 
@@ -2940,15 +4074,31 @@ impl HipWmmaGmresIr {
             .backward_tol
             .unwrap_or(64.0 * (n as f64) * f64::EPSILON);
 
-        // Try RDNA 4 WMMA 3-precision GMRES-IR when HIP is available and n >= 16.
+        // Try RDNA 4 WMMA 4-precision (`FP8 -> FP16 -> FP32 -> FP64`) / 3-precision GMRES-IR
+        // when HIP is available and n >= 16.
         if !hip_disabled_by_env()
             && n >= 16
             && let Some(ctx) = HipContext::global()
             && let Ok(pipes) = wmma_pipelines(ctx)
-            && let Ok(Some((x, report))) =
-                Self::try_wmma_gmres_ir(ctx, pipes, a, b, options, target_tol)
         {
-            return Ok((x, report));
+            if let Ok(Some((x, report))) =
+                Self::try_wmma_gmres_ir(ctx, pipes, a, b, options, target_tol)
+            {
+                return Ok((x, report));
+            }
+            // 4-precision cascade: if FP8 E4M3FN fails or shows slow residual decay on higher-kappa
+            // matrices, escalate automatically to FP16 WMMA GMRES-IR before falling back to FP64.
+            if options.wmma_precision == HipWmmaPrecision::Fp8E4m3 {
+                let fp16_opts = HipWmmaGmresIrOptions {
+                    wmma_precision: HipWmmaPrecision::Fp16,
+                    ..options
+                };
+                if let Ok(Some((x, report))) =
+                    Self::try_wmma_gmres_ir(ctx, pipes, a, b, fp16_opts, target_tol)
+                {
+                    return Ok((x, report));
+                }
+            }
         }
 
         // Transparent Zen 5 FP64 direct LU fallback.
@@ -2994,20 +4144,36 @@ impl HipWmmaGmresIr {
         factor_scale: f64,
         max_abs_scaled: f64,
     ) -> Result<Option<FactoredWmmaLu>, HipError> {
-        let pack_panel_pipe = match precision {
-            HipWmmaPrecision::Fp16 => &pipes.pack_panel_f16,
-            HipWmmaPrecision::Bf16 => &pipes.pack_panel_bf16,
-        };
-        let gemm_u16_pipe = match precision {
-            HipWmmaPrecision::Fp16 => &pipes.gemm_f16_u16,
-            HipWmmaPrecision::Bf16 => &pipes.gemm_bf16_u16,
-        };
+        let (pack_panel_pipe, gemm_packed_pipe, wmma_block_threads, elem_bytes, ld_align) =
+            match precision {
+                HipWmmaPrecision::Fp16 => (
+                    &pipes.pack_panel_f16,
+                    &pipes.gemm_f16_u16,
+                    256u32,
+                    2usize,
+                    8usize,
+                ),
+                HipWmmaPrecision::Bf16 => (
+                    &pipes.pack_panel_bf16,
+                    &pipes.gemm_bf16_u16,
+                    256u32,
+                    2usize,
+                    8usize,
+                ),
+                HipWmmaPrecision::Fp8E4m3 => (
+                    &pipes.pack_panel_fp8,
+                    &pipes.gemm_fp8_u8,
+                    128u32,
+                    1usize,
+                    16usize,
+                ),
+            };
 
         let mat_bytes = n * n * 4;
         let piv_bytes = n * 4;
         let swaps_bytes = nb * 4;
-        let l21_u16_bytes = n * nb.next_multiple_of(8) * 2;
-        let u12_u16_bytes = nb * n.next_multiple_of(8) * 2;
+        let l21_packed_bytes = n * nb.next_multiple_of(ld_align) * elem_bytes;
+        let u12_packed_bytes = nb * n.next_multiple_of(ld_align) * elem_bytes;
 
         let mut pin_a = lease_arena_pinned_bytes(ctx, mat_bytes)?;
         let mut pin_piv = lease_arena_pinned_bytes(ctx, piv_bytes)?;
@@ -3016,8 +4182,8 @@ impl HipWmmaGmresIr {
         let dev_piv = lease_arena_device_bytes(ctx, piv_bytes)?;
         let dev_swaps = lease_arena_device_bytes(ctx, swaps_bytes)?;
         let dev_ok = lease_arena_device_bytes(ctx, 4)?;
-        let dev_l21_u16 = lease_arena_device_bytes(ctx, l21_u16_bytes)?;
-        let dev_u12_u16 = lease_arena_device_bytes(ctx, u12_u16_bytes)?;
+        let dev_l21_packed = lease_arena_device_bytes(ctx, l21_packed_bytes)?;
+        let dev_u12_packed = lease_arena_device_bytes(ctx, u12_packed_bytes)?;
         let mut pf = PooledFlight::checkout(ctx)?;
 
         {
@@ -3141,11 +4307,12 @@ impl HipWmmaGmresIr {
                     let off_l21 = (k1 * n + k0) * 4;
                     let off_u12 = (k0 * n + k1) * 4;
                     let off_a22 = (k1 * n + k1) * 4;
-                    let l21_ld = kb.next_multiple_of(8);
-                    let u12_ld = rem.next_multiple_of(8);
+                    let l21_ld = kb.next_multiple_of(ld_align);
+                    let u12_ld = rem.next_multiple_of(ld_align);
 
                     // Pre-pack skinny `L21` (rem x kb) and `U12` (kb x rem) ONCE into 16-byte
-                    // aligned `u16` panels so `gemm_{f16,bf16}_u16` skips per-tile f32->u16 ALU.
+                    // aligned `u16`/`u8` panels so `gemm_{f16_u16,bf16_u16,fp8_u8}` skips per-tile
+                    // conversion ALU across every trailing Schur tile.
                     let l21_pack = PackPanelParams {
                         rows: rem as u32,
                         cols: kb as u32,
@@ -3157,7 +4324,7 @@ impl HipWmmaGmresIr {
                     let mut pack_l21_args = HipKernelArgs::with_capacity(4);
                     pack_l21_args
                         .push_buffer_offset(&dev_a, off_l21)?
-                        .push_buffer(&dev_l21_u16)
+                        .push_buffer(&dev_l21_packed)
                         .push_buffer(&dev_ok)
                         .push_pod(&l21_pack);
                     fl.launch(
@@ -3179,7 +4346,7 @@ impl HipWmmaGmresIr {
                     let mut pack_u12_args = HipKernelArgs::with_capacity(4);
                     pack_u12_args
                         .push_buffer_offset(&dev_a, off_u12)?
-                        .push_buffer(&dev_u12_u16)
+                        .push_buffer(&dev_u12_packed)
                         .push_buffer(&dev_ok)
                         .push_pod(&u12_pack);
                     fl.launch(
@@ -3202,16 +4369,16 @@ impl HipWmmaGmresIr {
                     };
                     let mut wmma_args = HipKernelArgs::with_capacity(4);
                     wmma_args
-                        .push_buffer(&dev_l21_u16)
-                        .push_buffer(&dev_u12_u16)
+                        .push_buffer(&dev_l21_packed)
+                        .push_buffer(&dev_u12_packed)
                         .push_buffer_offset(&dev_a, off_a22)?
                         .push_pod(&wmma_params);
                     let gx = (rem as u32).div_ceil(128);
                     let gy = (rem as u32).div_ceil(128);
                     fl.launch(
-                        gemm_u16_pipe,
+                        gemm_packed_pipe,
                         Dim3::new_2d(gx, gy),
-                        Dim3::new_1d(256),
+                        Dim3::new_1d(wmma_block_threads),
                         0,
                         &wmma_args,
                     )?;
@@ -3295,7 +4462,12 @@ impl HipWmmaGmresIr {
             max_abs * primary_scale,
         )?;
 
-        if factored.is_none() && options.wmma_precision == HipWmmaPrecision::Fp16 {
+        if factored.is_none()
+            && matches!(
+                options.wmma_precision,
+                HipWmmaPrecision::Fp16 | HipWmmaPrecision::Fp8E4m3
+            )
+        {
             let backoff_scale = 1.0 / max_abs;
 
             if backoff_scale.is_finite()
@@ -3360,7 +4532,7 @@ mod tests {
     }
 
     /// CPU low-precision blocked LU simulator mirroring `lu_factor_panel_f32` (including safe
-    /// diagonal perturbation) and `FP16`/`BF16` quantized Schur complement updates.
+    /// diagonal perturbation) and `FP16`/`BF16`/`FP8` quantized Schur complement updates.
     fn factor_lowprec_cpu_sim(
         a_scaled: &[f32],
         n: usize,
@@ -3375,6 +4547,7 @@ mod tests {
         let q = |v: f32| match precision {
             HipWmmaPrecision::Fp16 => quantize_f16_sim(v),
             HipWmmaPrecision::Bf16 => quantize_bf16_sim(v),
+            HipWmmaPrecision::Fp8E4m3 => fp8_e4m3_to_f32(f32_to_fp8_e4m3(v)),
         };
 
         for k in 0..n {

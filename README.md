@@ -5,7 +5,7 @@ zero-allocation reusable workspaces, `no_std + alloc` / `wasm32` parity across t
 algorithmic stack, real and complex (`f32`, `f64`, `Complex32`, `Complex64`) support,
 `~105`-bit `DoubleDouble` dense solvers, mathematically certified Rump interval enclosures,
 cooperative cancellation, and hardware-accelerated kernels on Apple Silicon (SME2 `FMOPA`/`BFMOPA`,
-NEON, Metal) and Linux/Windows (AVX2+FMA, AVX-512F, AMD HIP/ROCm).
+NEON, Metal) and Linux/Windows (AVX2+FMA, AVX-512F/VL/BF16 `vdpbf16ps`, AMD HIP/ROCm RDNA 4 `WMMA`).
 
 ```toml
 [dependencies]
@@ -23,7 +23,7 @@ for `no_std + alloc` and `wasm32-unknown-unknown` builds. Parallel worker pools,
 |:--------------- |:---------------- |
 | `fixed`         | Stack-allocated `no_std` small real & complex (`f32`/`f64`/`Complex32`/`Complex64`) matrices, LU, Cholesky, QR, symmetric eigen, and SVD |
 | `matrix`        | Owned `Mat<T>` / `Col<T>`, block assembly (`hstack`/`vstack`/`from_blocks`/`kron`), norms, and structured views (`no_std + alloc`) |
-| `kernels`       | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, POTRF, SIMD BLAS-1/2 (`panel`), and `FP16`/`BF16 -> FP32` widening GEMM with Apple Silicon SME2 (`FMOPA`/`BFMOPA`), ARM64 NEON, and x86_64 AVX2+FMA / AVX-512F microkernels (`no_std + alloc` fallback) |
+| `kernels`       | Blocked GEMM, SYRK/HERK, SYR2K/HER2K, TRSM, POTRF, SIMD BLAS-1/2 (`panel`), and `FP16`/`BF16 -> FP32` widening GEMM with Apple Silicon SME2 (`FMOPA`/`BFMOPA`), ARM64 NEON, and x86_64 AVX2+FMA / AVX-512F/VL + dynamic L3-aware blocking + native Zen 5 `AVX-512 BF16` (`vdpbf16ps`) microkernels (`no_std + alloc` fallback) |
 | `dense`         | Square & rectangular LU, Cholesky (`HermitianDiagPolicy`, $O(N^2)$ incremental append / Givens update / backward orthogonal-Givens downdate), Bunch–Kaufman LDLᵀ, complex-symmetric (`A = Aᵀ`) `ComplexSymmetricLdlt`, tall & wide QR, Compact-WY LQ, column-pivoted QR, SVD, Hermitian & generalized Hermitian eigen, Schur + reordering (`TRSEN`), QZ + reordering (`TGSEN`) & `deflating_subspace_sep`, `Eigen` / `GeneralizedEigen`, polynomial & nonlinear eigensolvers (`solve_pep`, Beyn `solve_nep_contour`, Ruhe `solve_nep_newton`), matrix functions (`expm`, `logm`, `sqrtm`, `signm`, `powm`), Sylvester/Lyapunov & Riccati (`solve_care`, `solve_dare`), `SingularityWitness`, $\kappa_1(A)$-driven `AdaptiveSolver` (`f64` → `DoubleDouble`), and 3-precision `FP32`/`FP16`/`BF16` `MixedLu` / `MixedCholesky` GMRES-IR (`no_std + alloc`) |
 | `lowrank`       | Randomized SVD (`rsvd`) & range finder, shifted Nyström SPD approximation & preconditioner, Frangella–Tropp–Udell `NystromPcg` + matrix-free `KernelLinOp` (with adaptive rank doubling), partially-pivoted `ACA+`, cluster-tree $\mathcal{H}$-matrix (`HMatrix`) + approximate $\mathcal{H}$-LU (`HMatrixLu`), and nested `HssMatrix` (`no_std + alloc`) |
 | `tensor`        | Dense $d$-way `Tensor<T>` with mode-$n$ unfolding/folding and $n$-mode products, Tucker / `HOSVD` / `ST-HOSVD` / `HOOI`, `CP-ALS`, and Oseledets Tensor-Train (`TT-SVD`, `eval`, `dot`, `add`, `round`) (`no_std + alloc`) |
@@ -32,9 +32,28 @@ for `no_std + alloc` and `wasm32-unknown-unknown` builds. Parallel worker pools,
 | `iterative`     | Matrix-free `LinOp` / `Preconditioner` combinators, CG, FCG, MINRES, BiCGSTAB, GMRES, FGMRES, deflated `BlockCg` / `BlockGmres`, recycled `GcroDr`, Harmonic-Balance `BlockDiagonalPreconditioner` / `CirculantBlockPreconditioner`, rectangular `LSQR` / `LSMR`, Thick-Restart Lanczos (+ generalized $M$-orthogonal / shift-invert), and Krylov–Schur implicitly restarted Arnoldi (+ generalized / shift-invert) (`no_std + alloc`) |
 | `sparse`        | CSC/CSR/COO assembly (`u32`, `usize`, `u64`, `i64`), pattern-locked `StampSlot` updates, Dirichlet elimination, Matrix Market (`.mtx`) I/O, parallel `SpMM` and DAG level-set `sptrsv_parallel`, pure-Rust multilevel hypergraph partitioning (`Hypergraph`, `partition_hypergraph_kway`) and `Ordering::MultilevelNd` nested dissection, multifrontal task-DAG `SparseLu` / `SparseCholesky` / `SparseLdlt` / `SparseQr` / `SparseComplexSymmetricLdlt` / `SparseKktSolver`, out-of-core NVMe-streamed `OocCholesky` & `OocLu` under `cauldrun_core::MemoryBudget`, Spectre APS-style `SchurBorderSolver`, incremental rank-$k$ `WoodburySolver`, `SingularityWitness`, `BatchRefactorTape`, `BandLu`, `KronWorkspace`, `SpdSolver`, `IC(0)`, `ILU(0)`/`ILUT`, symmetric & non-symmetric AMG (`NonsymAmgPreconditioner`), Hiptmair–Xu 3D `H(curl)` Maxwell `AmsPreconditioner`, Restricted Additive Schwarz (`RasPreconditioner`), saddle-point KKT preconditioners, Polizzi `FEAST` contour-integral & shift-invert sparse eigensolvers, and passivity-preserving MOR (`PRIMA`, `SPRIM`, `Loewner`) |
 | `metal`         | Apple Silicon Unified-Memory Metal GPU linear-algebra kernels (`Fp32`, `Complex32`, ~48-bit `DoubleSingle` `ds_float2`, and `DoubleSingleComplex` `ds_complex2`), async `MetalFlight`-pipelined `MetalBatchedDenseLu`, `BatchedTapedLu`, VRAM-resident `MetalBatchedSparseLu`, and `MetalSpdSolver`, plus supernodal frontal GPU offload (`MetalFrontalOffload`, `N_front >= 512`) built on `cauldrun-metal` (with transparent CPU fallback) |
-| `hip`           | AMD HIP/ROCm GPU batched dense/taped/sparse LU (`HipBatchedDenseLu`, `HipBatchedTapedLu`, VRAM-resident `64 KiB` XOR-swizzled LDS `HipBatchedSparseLu`), AMG/SPD solvers, and RDNA 4 `FP16`/`BF16` `WMMA` (`70+` TFLOP/s) 3-precision GMRES-IR built on `cauldrun-hip` (with transparent CPU fallback) |
+| `hip`           | AMD HIP/ROCm GPU batched dense/taped/sparse LU (`HipBatchedDenseLu`, `HipBatchedTapedLu`, VRAM-resident `64 KiB` XOR-swizzled LDS + 2×-ILP `VOPD` `ds_float2` `HipBatchedSparseLu`), zero-LDS RDNA 4 DPP/`v_permlanex16` CSR SpMV & AMG/SPD solvers, and RDNA 4 MALL-swizzled `FP16`/`BF16` (`88–114` TF/s) & native OCP `FP8` (`E4M3FN`, `116–181` TF/s) `WMMA` 4-precision GMRES-IR built on `cauldrun-hip` (with transparent CPU fallback) |
 
 Add `serde` separately to enable serialization across supported types in enabled modules.
+
+## Zen 5 (Ryzen 7 9800X3D) + RDNA 4 (RX 9070 XT `gfx1201`) Performance Scorecard
+
+Measured live on AMD Ryzen 7 9800X3D (Zen 5, 8P/16T, `96 MiB` 3D V-Cache, `avx512f/dq/vl/bw/bf16`)
++ AMD Radeon RX 9070 XT (`gfx1201`, 64 CUs, `64 MiB` Infinity Cache MALL, `wave32`, ROCm 7.2 `hiprtc`)
+with `0` VGPR/stack spills audited via `llvm-readelf` / `cargo asm` and `0` hot-path heap allocations:
+
+| Kernel / Workload | Before | After | Gain / Notes |
+|:------------------|:-------|:------|:-------------|
+| RDNA 4 `HipWmmaGemm` `FP16` (`packed16`, `1024³` / `2048³` / `4096³`) | `20.52` / `67.95` / — TF/s | **`52.67` / `88.83` / `111.95` TF/s** | `2.57×` / `+31%`, 8-wide MALL swizzle, `0` spills |
+| RDNA 4 `HipWmmaGemm` `BF16` (`packed16`, `1024³` / `2048³` / `4096³`) | `18.68` / `66.31` / — TF/s | **`50.31` / `83.25` / `114.40` TF/s** | `2.69×` / `+26%`, `__byte_perm` B-transpose, `0` spills |
+| RDNA 4 `HipWmmaGemm` OCP `FP8 E4M3FN` (`packed8`, `2048³` / `4096³`) | — *(new)* | **`116.31` / `181.49` TF/s** | 4-wave `4×4` `128×128×64` WMMA, `0` spills |
+| RDNA 4 `HipWmmaGmresIr` `N=1024` (`FP16` / `BF16` / `FP8→FP16→FP32→FP64`) | `42.61` / `61.03` / — ms | **`36.68` / `38.59` / `58.07` ms** | `2.22×` / `2.11×` / `1.40×` vs Zen 5 FP64 LU, `berr < 5e-12` |
+| RDNA 4 CSR-Adaptive SpMV (Skewed Circuit, `N=32768`, hubs ≤ 2048 nnz) | `294.7 µs` (`15.9 GB/s`) | **`121.3 µs` (`38.6 GB/s`)** | `2.43×` (`7.92×` vs CPU), `ds_bpermute: 30 → 0` |
+| RDNA 4 AMG V-cycle `256×256` (1-lvl / 4-lvl `HipGraph`) | `472.2` / `649.5 µs` | **`378.0` / `546.4 µs`** | Zero-LDS DPP + `v_permlanex16_b32` reductions |
+| RDNA 4 `HipBatchedSparseLu` `DoubleSingle` (`6×6` / `8×8` Tier-2, `B=1024/2048`) | `3.57` / `8.35 ms` | **`3.24` / `8.19 ms`** | 2×-ILP `VOPD` (`41` VGPRs ≤ 48, `0` spills, `berr ≤ 1.4e-14`) |
+| Zen 5 `gemm_bf16_to_f32` (`vdpbf16ps`, `2048³` 1T / 8T) | `0.88 GF/s` (1T scalar) | **`519.5 GF/s` (1T) / `3.35 TF/s` (8T)** | `590×` 1T / `6.45×` 8T scaling, `0` spills, `0` heap allocs |
+| Zen 5 `gemm` `f64` (`1024³` / `2048³`, 1T row-major) | `93.70` / `88.35 GF/s` | **`131.85` / `116.38 GF/s`** | `+40.7%` / `+31.7%`, CPUID `96 MiB` L3 `NC` + 4K anti-alias |
+| Zen 5 `gemm` `f32` (`1024³` / `2048³`, 1T row-major) | `227.92` / `193.48 GF/s` | **`269.04` / `267.95 GF/s`** | `+18.0%` / `+38.5%`, `avx512vl` `k`-masked tails |
 
 ## Choosing a Solver and Workspace
 

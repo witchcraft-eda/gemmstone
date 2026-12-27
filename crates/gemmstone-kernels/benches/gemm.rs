@@ -180,7 +180,7 @@ macro_rules! precision {
 precision!(run32, f32);
 precision!(run64, f64);
 
-fn run_lowprec((m, k, n): (usize, usize, usize), layout: &str, is_bf16: bool) {
+fn run_lowprec((m, k, n): (usize, usize, usize), layout: &str, is_bf16: bool, exec: Executor<'_>) {
     let encode = if is_bf16 {
         f32_to_bf16_bits
     } else {
@@ -203,33 +203,22 @@ fn run_lowprec((m, k, n): (usize, usize, usize), layout: &str, is_bf16: bool) {
                 .unwrap();
 
         if is_bf16 {
-            gemm_bf16_to_f32(
-                black_box(av),
-                black_box(bv),
-                cv,
-                Accum::Replace,
-                1.0,
-                Executor::Seq,
-            )
-            .unwrap();
+            gemm_bf16_to_f32(black_box(av), black_box(bv), cv, Accum::Replace, 1.0, exec).unwrap();
         } else {
-            gemm_f16_to_f32(
-                black_box(av),
-                black_box(bv),
-                cv,
-                Accum::Replace,
-                1.0,
-                Executor::Seq,
-            )
-            .unwrap();
+            gemm_f16_to_f32(black_box(av), black_box(bv), cv, Accum::Replace, 1.0, exec).unwrap();
         }
 
         black_box(&c.values);
     });
 
     let label = if is_bf16 { "bf16" } else { "f16" };
+    let tag = if exec.lanes() > 1 {
+        format!("lowprec_{}t", exec.lanes())
+    } else {
+        "lowprec_1t".to_string()
+    };
     println!(
-        "{label},{layout},{m},{n},{k},sme2_lowprec,{median:.3},{min:.3},{max:.3},{:.3}",
+        "{label},{layout},{m},{n},{k},{tag},{median:.3},{min:.3},{max:.3},{:.3}",
         2.0 * m as f64 * n as f64 * k as f64 / median
     );
 }
@@ -413,10 +402,17 @@ fn main() {
     let layouts = std::env::var("GEMM_LAYOUTS").unwrap_or_else(|_| "row,column,padded,both".into());
     let alphas = std::env::var("GEMM_ALPHAS").unwrap_or_else(|_| "1".into());
     let lowprec = std::env::var("GEMM_LOWPREC").is_ok_and(|v| v == "1");
+    let bf16_only = std::env::var("GEMM_BF16_ONLY").is_ok_and(|v| v == "1");
+    let threads: usize = std::env::var("GEMM_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let pool = (threads > 1).then(|| cauldrun_scheduler::ThreadPool::new(threads));
+    let exec = pool.as_ref().map_or(Executor::Seq, |p| p.executor());
     let panel = std::env::var("GEMM_PANEL").is_ok_and(|v| v == "1");
     let skip_fp = std::env::var("GEMM_SKIP_FP").is_ok_and(|v| v == "1");
 
-    if !skip_fp || lowprec {
+    if !skip_fp || lowprec || bf16_only {
         println!("precision,layout,m,n,k,kernel,median_ns,min_ns,max_ns,gflops");
     }
 
@@ -439,9 +435,11 @@ fn main() {
                 }
             }
 
-            if lowprec {
-                run_lowprec(shape, layout, false);
-                run_lowprec(shape, layout, true);
+            if bf16_only {
+                run_lowprec(shape, layout, true, exec);
+            } else if lowprec {
+                run_lowprec(shape, layout, false, exec);
+                run_lowprec(shape, layout, true, exec);
             }
         }
     }
