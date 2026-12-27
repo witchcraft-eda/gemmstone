@@ -14,7 +14,8 @@ use gemmstone_dense::{Lu, LuOptions, LuWorkspace};
 use gemmstone_hip::{
     HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedSparseLu, HipBatchedSparseLuOptions,
     HipBatchedSparsePrecision, HipBatchedTapedLu, HipContext, HipCsrMatrix, HipGpuPrecision,
-    HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaPrecision,
+    HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrWorkspace,
+    HipWmmaPrecision,
 };
 use gemmstone_matrix::Mat;
 use gemmstone_sparse::{
@@ -996,6 +997,9 @@ fn bench_wmma_and_gmres_ir() {
         }
         let cpu_ms = median_f64(cpu_times);
 
+        let mut wmma_ws = HipWmmaGmresIrWorkspace::with_capacity(n, 20);
+        let mut x_ws = vec![0.0_f64; n];
+
         for prec in [
             HipWmmaPrecision::Fp16,
             HipWmmaPrecision::Bf16,
@@ -1024,6 +1028,30 @@ fn bench_wmma_and_gmres_ir() {
                 rep.ir_iterations,
                 rep.gmres_iterations,
                 rep.backward_error
+            );
+
+            // Warm zero-alloc workspace + cached HipGraphExec replay (`solve_into`)!
+            let _ =
+                HipWmmaGmresIr::solve_into(a.view(), &b, &mut x_ws, opts, &mut wmma_ws).unwrap();
+            let mut ws_walls = Vec::new();
+            let mut ws_rep = None;
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let r = HipWmmaGmresIr::solve_into(a.view(), &b, &mut x_ws, opts, &mut wmma_ws)
+                    .unwrap();
+                ws_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+                ws_rep = Some(r);
+            }
+            let ws_ms = median_f64(ws_walls);
+            let wrep = ws_rep.unwrap();
+            println!(
+                "WmmaGmresIr-WS {prec:?} N={n:4} (graph={}): wall={ws_ms:7.2} ms, cpu_lu64={cpu_ms:7.2} ms, speedup={:.2}x, mode={:?}, ir={}, gmres={}, berr={:.2e}",
+                wmma_ws.is_using_hip_graph(),
+                cpu_ms / ws_ms,
+                wrep.mode,
+                wrep.ir_iterations,
+                wrep.gmres_iterations,
+                wrep.backward_error
             );
         }
     }

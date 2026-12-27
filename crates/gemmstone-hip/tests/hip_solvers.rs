@@ -20,8 +20,8 @@ use gemmstone_hip::{
     HipAmgPreconditioner, HipBatchedDenseLu, HipBatchedSparseLu, HipBatchedSparseLuOptions,
     HipBatchedSparsePrecision, HipBatchedTapedLu, HipContext, HipCoreKernels, HipCsrMatrix,
     HipGpuPrecision, HipSpdSolver, HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions,
-    HipWmmaPrecision, WmmaPrecision, build_csr_adaptive_blocks, f32_to_fp8_e4m3, fp8_e4m3_to_f32,
-    hip_disabled_by_env,
+    HipWmmaGmresIrWorkspace, HipWmmaPrecision, WmmaPrecision, build_csr_adaptive_blocks,
+    f32_to_fp8_e4m3, fp8_e4m3_to_f32, hip_disabled_by_env,
 };
 use gemmstone_matrix::Mat;
 use gemmstone_sparse::{
@@ -1474,6 +1474,104 @@ fn hip_batched_sparse_lu_vopd2x_odd_tails_and_singular_lane_isolation() {
             "VOPD2x batch={batch}: max_berr={:.3e}",
             rep.max_berr
         );
+    }
+}
+
+#[test]
+fn gm19_wmma_gmres_ir_stiff_kappa_1e2_to_1e6_certified_backward_error() {
+    let _gpu_guard = gpu_test_lock();
+    let hip_active = !hip_disabled_by_env() && HipContext::is_available();
+    let n = 128usize;
+
+    // Construct orthonormal DCT-II factor `Q1` and Householder-rotated orthonormal factor `Q2`
+    // so `A = Q1 * diag(sigma) * Q2^T` is dense, non-symmetric, non-diagonally-dominant, and has
+    // exact 2-norm condition number `kappa` that Ruiz diagonal equilibration cannot trivially undo.
+    let mut q1 = vec![0.0_f64; n * n];
+    let inv_sqrt_n = 1.0 / (n as f64).sqrt();
+    let sqrt_2_over_n = (2.0 / (n as f64)).sqrt();
+    for i in 0..n {
+        for j in 0..n {
+            let scale = if j == 0 { inv_sqrt_n } else { sqrt_2_over_n };
+            let angle = std::f64::consts::PI * ((i as f64) + 0.5) * (j as f64) / (n as f64);
+            q1[i * n + j] = scale * angle.cos();
+        }
+    }
+
+    let mut seed = 0x571F_F123_4567_89AB_u64;
+    let u: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+    let u_norm2: f64 = u.iter().map(|&v| v * v).sum();
+    // `Q2 = (I - 2 u u^T / ||u||^2) * Q1`
+    let mut q2 = vec![0.0_f64; n * n];
+    for col in 0..n {
+        let mut dot = 0.0_f64;
+        for row in 0..n {
+            dot += u[row] * q1[row * n + col];
+        }
+        let alpha = 2.0 * dot / u_norm2;
+        for row in 0..n {
+            q2[row * n + col] = q1[row * n + col] - alpha * u[row];
+        }
+    }
+
+    let b: Vec<f64> = (0..n).map(|_| lcg_next(&mut seed)).collect();
+    let mut ws = HipWmmaGmresIrWorkspace::with_capacity(n, 20);
+    let mut x = vec![0.0_f64; n];
+
+    for &kappa in &[1e2_f64, 1e3, 1e4, 1e5, 1e6] {
+        let mut sigma = vec![0.0_f64; n];
+        for (k, s) in sigma.iter_mut().enumerate() {
+            *s = kappa.powf(-(k as f64) / ((n - 1) as f64));
+        }
+
+        let mut a = Mat::<f64>::zeros(n, n);
+        for i in 0..n {
+            for j in 0..n {
+                let mut sum = 0.0_f64;
+                for k in 0..n {
+                    sum = (q1[i * n + k] * sigma[k]).mul_add(q2[j * n + k], sum);
+                }
+                a[(i, j)] = sum;
+            }
+        }
+
+        for prec in [
+            HipWmmaPrecision::Fp16,
+            HipWmmaPrecision::Bf16,
+            HipWmmaPrecision::Fp8E4m3,
+        ] {
+            let opts = HipWmmaGmresIrOptions {
+                wmma_precision: prec,
+                block_size: 32,
+                ..Default::default()
+            };
+            let rep = HipWmmaGmresIr::solve_into(a.view(), &b, &mut x, opts, &mut ws)
+                .expect("stiff kappa solve_into");
+            let verified = componentwise_backward_error(
+                a.view(),
+                gemmstone_core::VectorView::from_slice(&b),
+                gemmstone_core::VectorView::from_slice(&x),
+            )
+            .expect("shewchuk verified berr");
+
+            eprintln!(
+                "[stiff-kappa] kappa={kappa:.0e} prec={prec:?} mode={:?} used_wmma={} ir={} gmres={} rep_berr={:.3e} shewchuk={:.3e}",
+                rep.mode,
+                rep.used_hip_wmma,
+                rep.ir_iterations,
+                rep.gmres_iterations,
+                rep.backward_error,
+                verified
+            );
+
+            assert!(
+                rep.converged && rep.backward_error <= 1e-12 && verified <= 1e-12,
+                "stiff kappa={kappa:.0e} prec={prec:?}: rep_berr={:.3e} verified={verified:.3e} rep={rep:?}",
+                rep.backward_error
+            );
+            if !hip_active {
+                assert!(!rep.used_hip_wmma);
+            }
+        }
     }
 }
 

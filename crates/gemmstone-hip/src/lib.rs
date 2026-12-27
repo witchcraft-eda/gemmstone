@@ -46,6 +46,7 @@ pub use batched_sparse_lu::{
 pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
 #[cfg(feature = "dense")]
 pub use wmma_gmres_ir::{
-    HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport, HipWmmaGmresMode,
-    HipWmmaPrecision, WmmaPrecision, f32_to_fp8_e4m3, fp8_e4m3_to_f32,
+    HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport,
+    HipWmmaGmresIrWorkspace, HipWmmaGmresMode, HipWmmaPrecision, WmmaPrecision, f32_to_fp8_e4m3,
+    fp8_e4m3_to_f32,
 };

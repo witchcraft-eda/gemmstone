@@ -1737,29 +1737,37 @@ pub(crate) fn hip_graph_capture_guard() -> RwLockWriteGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Process-wide cached handle to [`HipArena::global`] so warm arena leases never re-query
+/// `std::env::var("CAULDRUN_DISABLE_HIP")` (which allocates a UTF-16 buffer on Windows).
+#[inline]
+fn cached_global_arena() -> Option<&'static HipArena> {
+    static CACHED_ARENA: OnceLock<Option<&'static HipArena>> = OnceLock::new();
+    *CACHED_ARENA.get_or_init(HipArena::global)
+}
+
 /// Lease a device buffer from [`HipArena::global`] when `ctx` matches the global device,
-/// ensuring 28 ns slab pooling with automatic return on drop.
+/// ensuring 28 ns slab pooling with automatic return on drop and `0` host heap allocations.
 #[inline]
 pub(crate) fn lease_arena_device_bytes(
     ctx: &HipContext,
     bytes: usize,
 ) -> Result<HipBufferLease<'static>, HipError> {
     let _guard = hip_alloc_guard();
-    let arena = HipArena::global().ok_or(HipError::Unavailable)?;
+    let arena = cached_global_arena().ok_or(HipError::Unavailable)?;
     if arena.context().device_id() != ctx.device_id() {
         return Err(HipError::Unavailable);
     }
     arena.lease_device_bytes(bytes)
 }
 
-/// Lease a page-locked pinned host buffer from [`HipArena::global`].
+/// Lease a page-locked pinned host buffer from [`HipArena::global`] with `0` host heap allocations.
 #[inline]
 pub(crate) fn lease_arena_pinned_bytes(
     ctx: &HipContext,
     bytes: usize,
 ) -> Result<PinnedBufferLease<'static>, HipError> {
     let _guard = hip_alloc_guard();
-    let arena = HipArena::global().ok_or(HipError::Unavailable)?;
+    let arena = cached_global_arena().ok_or(HipError::Unavailable)?;
     if arena.context().device_id() != ctx.device_id() {
         return Err(HipError::Unavailable);
     }
