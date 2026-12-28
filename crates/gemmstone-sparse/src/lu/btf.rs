@@ -461,6 +461,94 @@ fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
         return Ok(0);
     }
 
+    // Fast path for CSC matrices whose per-column maxima already lie on distinct rows
+    // (`matched == n`): this is an exact globally optimal MC64 matching with zero dual
+    // potentials (`u = 0, v = 0`), skipping all `O(nnz)` `ln()` calls, column sorting,
+    // `exp()` calls, and Dijkstra workspace initialization.
+    if mat.major() == Major::Col {
+        let min_safe = R::MIN_POSITIVE.to_f64().max(1e-250) * 1e4;
+        let max_safe = R::MAX.to_f64().min(1e250) * 1e-4;
+        let mut fast_matched = 0usize;
+        let mut all_normal = true;
+
+        // Reborrow `scales_out` mutably so we can write `col_scale` directly during the scan
+        // while keeping `scales_out` available for the general fallback if any collision occurs.
+        let mut scales_opt = scales_out;
+
+        for col in 0..n {
+            let (rows, vals) = mat.lane(col);
+            let mut best_abs = 0.0_f64;
+            let mut best_row = UNMATCHED;
+
+            for (&r_i, &val) in rows.iter().zip(vals) {
+                let a = if T::IS_REAL {
+                    val.real().to_f64().abs()
+                } else {
+                    val.abs().to_f64()
+                };
+
+                if !a.is_finite() {
+                    all_normal = false;
+                    break;
+                }
+
+                if a > best_abs {
+                    best_abs = a;
+                    best_row = r_i.to_usize();
+                } else if a == best_abs && a > 0.0 && best_row != UNMATCHED {
+                    let r = r_i.to_usize();
+
+                    if row_match[best_row] != UNMATCHED && row_match[r] == UNMATCHED {
+                        best_row = r;
+                    }
+                }
+            }
+
+            if !all_normal || best_row == UNMATCHED || row_match[best_row] != UNMATCHED {
+                all_normal = false;
+                break;
+            }
+
+            if best_abs < min_safe || best_abs > max_safe {
+                all_normal = false;
+                break;
+            }
+
+            row_match[best_row] = col;
+            col_match[col] = best_row;
+            fast_matched += 1;
+
+            if let Some((_, ref mut col_scale)) = scales_opt {
+                col_scale[col] = R::from_f64(1.0 / best_abs);
+            }
+        }
+
+        if fast_matched == n && all_normal {
+            if let Some((row_scale, _)) = scales_opt {
+                row_scale.fill(R::ONE);
+            }
+
+            return Ok(n);
+        }
+
+        row_match.fill(UNMATCHED);
+        col_match.fill(UNMATCHED);
+        return max_product_transversal_general::<T, R, I>(
+            mat, row_match, col_match, scales_opt, stack,
+        );
+    }
+
+    max_product_transversal_general::<T, R, I>(mat, row_match, col_match, scales_out, stack)
+}
+
+fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseIndex>(
+    mat: CompressedView<'_, T, I>,
+    row_match: &mut [usize],
+    col_match: &mut [usize],
+    scales_out: Option<DualScales<'_, R>>,
+    stack: &mut MemStack,
+) -> Result<usize, SolveError> {
+    let n = mat.nrows();
     let nnz = mat.nnz();
     let (mut col_ptrs, stack) = stack.make_with::<usize>(n + 1, |_| 0);
     let (mut row_idx, stack) = stack.make_with::<usize>(nnz, |_| 0);
@@ -1211,6 +1299,7 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
 mod tests {
     use super::*;
     use crate::coo::Coo;
+    use gemmstone_core::Magnitude;
 
     #[test]
     fn btf_decomposes_block_triangular_and_zero_diagonal_matrices() {
@@ -1320,6 +1409,107 @@ mod tests {
                 assert!(s <= 1.0 + 1e-11, "subnormal scaled[{i},{j}] = {s}");
                 if wt_sub.row_match[i] == j {
                     assert!((s - 1.0).abs() <= 1e-11, "subnormal matched[{i},{j}] = {s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn max_product_transversal_fast_path_matches_general_optimality_bounds() {
+        // 1. Diagonally dominant real CSC matrix (triggers zero-ln/zero-exp fast path).
+        let n = 16usize;
+        let mut coo = Coo::<f64, u32>::new(n, n);
+
+        for i in 0..n {
+            coo.push(i, i, 4.0 + (i as f64) * 0.5);
+
+            if i + 1 < n {
+                coo.push(i, i + 1, -0.75);
+                coo.push(i + 1, i, -0.5);
+            }
+        }
+
+        let (mat, _) = coo.compile_csc().unwrap();
+        let wt = max_product_transversal(mat.as_view()).unwrap();
+        let dense = mat.as_view().to_dense();
+
+        assert_eq!(wt.structural_rank, n);
+
+        for i in 0..n {
+            assert_eq!(wt.row_match[i], i);
+            assert_eq!(wt.col_match[i], i);
+            assert_eq!(wt.row_scale[i], 1.0);
+
+            for j in 0..n {
+                let scaled = (wt.row_scale[i] * dense[(i, j)] * wt.col_scale[j]).abs();
+                assert!(scaled <= 1.0 + 1e-12, "scaled[{i},{j}] = {scaled}");
+
+                if i == j {
+                    assert!((scaled - 1.0).abs() <= 1e-12, "diag[{i}] = {scaled}");
+                }
+            }
+        }
+
+        // 2. Tied maxima matrix (every entry equal in magnitude): fast path must break ties onto
+        //    unmatched rows and still reach full rank `n`.
+        let mut coo_tie = Coo::<f64, u32>::new(4, 4);
+
+        for i in 0..4 {
+            for j in 0..4 {
+                coo_tie.push(i, j, if (i + j) % 2 == 0 { 3.0 } else { -3.0 });
+            }
+        }
+
+        let (mat_tie, _) = coo_tie.compile_csc().unwrap();
+        let wt_tie = max_product_transversal(mat_tie.as_view()).unwrap();
+
+        assert_eq!(wt_tie.structural_rank, 4);
+
+        for i in 0..4 {
+            assert!(wt_tie.row_match[i] < 4);
+            assert_eq!(wt_tie.col_match[wt_tie.row_match[i]], i);
+            assert!((wt_tie.col_scale[i] - 1.0 / 3.0).abs() <= 1e-12);
+        }
+
+        // 3. Complex diagonally dominant CSC matrix.
+        let mut coo_c = Coo::<gemmstone_core::Complex<f64>, u32>::new(6, 6);
+
+        for i in 0..6 {
+            coo_c.push(
+                i,
+                i,
+                gemmstone_core::Complex::from_cartesian(3.0, 4.0 + i as f64),
+            );
+
+            if i + 1 < 6 {
+                coo_c.push(
+                    i,
+                    i + 1,
+                    gemmstone_core::Complex::from_cartesian(-0.5, 0.25),
+                );
+                coo_c.push(
+                    i + 1,
+                    i,
+                    gemmstone_core::Complex::from_cartesian(-0.25, -0.5),
+                );
+            }
+        }
+
+        let (mat_c, _) = coo_c.compile_csc().unwrap();
+        let wt_c = max_product_transversal(mat_c.as_view()).unwrap();
+        let dense_c = mat_c.as_view().to_dense();
+
+        assert_eq!(wt_c.structural_rank, 6);
+
+        for i in 0..6 {
+            assert_eq!(wt_c.row_match[i], i);
+
+            for j in 0..6 {
+                let s = (dense_c[(i, j)].abs()) * wt_c.row_scale[i] * wt_c.col_scale[j];
+                assert!(s <= 1.0 + 1e-12, "complex scaled[{i},{j}] = {s}");
+
+                if i == j {
+                    assert!((s - 1.0).abs() <= 1e-12, "complex diag[{i}] = {s}");
                 }
             }
         }

@@ -148,7 +148,7 @@ fn build_tree(
         return false;
     }
     let (mut seen, _) = stack.make_with::<usize>(n, |_| NONE);
-    let mut remaining = n.saturating_mul(12);
+    let mut remaining = n.saturating_mul(18);
     for j in 0..n {
         for &i in &upper_rows[upper_ptrs_vec[j]..upper_ptrs_vec[j + 1]] {
             let mut k = i;
@@ -166,18 +166,19 @@ fn build_tree(
 }
 
 /// Compute the symmetric elimination tree `parent[0..n]` of the undirected graph of `A + A^T`
-/// using Liu's path-compressed algorithm (`O(nnz × α(n))`), then compute a
-/// deterministic iterative DFS post-ordering `post[0..n]` and relaxed supernode column spans.
+/// using Liu's path-compressed algorithm (`O(nnz × α(n))`), then compute a deterministic
+/// iterative DFS post-ordering `post[0..n]`, remapped `post_parent[0..n]`, and relaxed
+/// supernode column spans.
 fn compute_etree_postorder_and_supernodes(
     n: usize,
     local_ptrs: &[usize],
     local_rows: &[usize],
     target_width: usize,
     stack: &mut MemStack,
-) -> (Vec<usize>, Vec<(usize, usize)>) {
+) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize)>) {
     const NONE: usize = usize::MAX;
     if n <= 2 {
-        return ((0..n).collect(), Vec::new());
+        return ((0..n).collect(), vec![NONE; n], Vec::new());
     }
 
     let (mut parent, stack) = stack.make_with::<usize>(n, |_| NONE);
@@ -222,16 +223,14 @@ fn compute_etree_postorder_and_supernodes(
     }
     debug_assert_eq!(post.len(), n);
 
-    if !prefer_panels {
-        return (post, Vec::new());
-    }
-
     let (mut inv_post, stack) = stack.make_with::<usize>(n, |_| 0);
-    let (mut post_parent, stack) = stack.make_with::<usize>(n, |_| NONE);
+    let mut post_parent = vec![NONE; n];
     let (mut child_deg, _) = stack.make_with::<usize>(n, |_| 0);
+
     for (new_k, &old_k) in post.iter().enumerate() {
         inv_post[old_k] = new_k;
     }
+
     for new_k in 0..n {
         let old_p = parent[post[new_k]];
         if old_p != NONE {
@@ -239,6 +238,10 @@ fn compute_etree_postorder_and_supernodes(
             post_parent[new_k] = new_p;
             child_deg[new_p] += 1;
         }
+    }
+
+    if !prefer_panels {
+        return (post, post_parent, Vec::new());
     }
 
     // Fundamental supernodes (single-child chains where parent[k] == k + 1 and child_deg[k + 1] == 1),
@@ -280,7 +283,7 @@ fn compute_etree_postorder_and_supernodes(
         supernodes.push((s, e));
     }
 
-    (post, supernodes)
+    (post, post_parent, supernodes)
 }
 
 /// Per-block symbolic metadata inside [`SymbolicLu`].
@@ -310,11 +313,13 @@ pub(crate) enum BlockSymbolic<I: SparseIndex> {
     },
 }
 
-/// Build a static binary elimination-tree task-DAG plan for a finalized `bs × bs` diagonal block.
+/// Build a static binary elimination-tree task-DAG plan for a finalized `bs × bs` diagonal block,
+/// reusing a precomputed `etree` parent slice when already constructed during block ordering.
 fn build_lu_etree_parallel_plan<I: SparseIndex>(
     bs: usize,
     col_ptrs: &[usize],
     local_rows: &[I],
+    precomputed_parent: Option<&[usize]>,
 ) -> LuEtreeParallelPlan {
     const NONE: usize = usize::MAX;
 
@@ -322,65 +327,73 @@ fn build_lu_etree_parallel_plan<I: SparseIndex>(
         return LuEtreeParallelPlan::default();
     }
 
-    // Build upper-triangular adjacency of the symmetrized block graph `B + B^T` in final
-    // post-ordered coordinates and compute its elimination tree via Liu's path compression.
-    let mut upper_counts = vec![0usize; bs];
+    let computed_parent;
+    let parent: &[usize] = if let Some(p) = precomputed_parent {
+        p
+    } else {
+        // Build upper-triangular adjacency of the symmetrized block graph `B + B^T` in final
+        // coordinates and compute its elimination tree via Liu's path compression.
+        let mut upper_counts = vec![0usize; bs];
 
-    for j in 0..bs {
-        for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
-            let i = r_i.to_usize();
+        for j in 0..bs {
+            for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
+                let i = r_i.to_usize();
 
-            if i < j {
-                upper_counts[j] += 1;
-            } else if i > j {
-                upper_counts[i] += 1;
-            }
-        }
-    }
-
-    let mut upper_ptrs = vec![0usize; bs + 1];
-
-    for j in 0..bs {
-        upper_ptrs[j + 1] = upper_ptrs[j] + upper_counts[j];
-    }
-
-    let mut fill = upper_ptrs[..bs].to_vec();
-    let mut upper_rows = vec![0usize; upper_ptrs[bs]];
-
-    for j in 0..bs {
-        for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
-            let i = r_i.to_usize();
-
-            if i < j {
-                upper_rows[fill[j]] = i;
-                fill[j] += 1;
-            } else if i > j {
-                upper_rows[fill[i]] = j;
-                fill[i] += 1;
-            }
-        }
-    }
-
-    let mut parent = vec![NONE; bs];
-    let mut ancestor = vec![NONE; bs];
-
-    for j in 0..bs {
-        for &i in &upper_rows[upper_ptrs[j]..upper_ptrs[j + 1]] {
-            let mut r = i;
-
-            while r != NONE && r < j {
-                let next = ancestor[r];
-                ancestor[r] = j;
-
-                if next == NONE {
-                    parent[r] = j;
-                    break;
+                if i < j {
+                    upper_counts[j] += 1;
+                } else if i > j {
+                    upper_counts[i] += 1;
                 }
-
-                r = next;
             }
         }
-    }
+
+        let mut upper_ptrs = vec![0usize; bs + 1];
+
+        for j in 0..bs {
+            upper_ptrs[j + 1] = upper_ptrs[j] + upper_counts[j];
+        }
+
+        let mut fill = upper_ptrs[..bs].to_vec();
+        let mut upper_rows = vec![0usize; upper_ptrs[bs]];
+
+        for j in 0..bs {
+            for &r_i in &local_rows[col_ptrs[j]..col_ptrs[j + 1]] {
+                let i = r_i.to_usize();
+
+                if i < j {
+                    upper_rows[fill[j]] = i;
+                    fill[j] += 1;
+                } else if i > j {
+                    upper_rows[fill[i]] = j;
+                    fill[i] += 1;
+                }
+            }
+        }
+
+        let mut p_vec = vec![NONE; bs];
+        let mut ancestor = vec![NONE; bs];
+
+        for j in 0..bs {
+            for &i in &upper_rows[upper_ptrs[j]..upper_ptrs[j + 1]] {
+                let mut r = i;
+
+                while r != NONE && r < j {
+                    let next = ancestor[r];
+                    ancestor[r] = j;
+
+                    if next == NONE {
+                        p_vec[r] = j;
+                        break;
+                    }
+
+                    r = next;
+                }
+            }
+        }
+
+        computed_parent = p_vec;
+        &computed_parent
+    };
 
     let mut col_work_prefix = Vec::with_capacity(bs + 1);
     col_work_prefix.push(0usize);
@@ -395,7 +408,7 @@ fn build_lu_etree_parallel_plan<I: SparseIndex>(
         0,
         bs,
         0,
-        &parent,
+        parent,
         col_ptrs,
         local_rows,
         &col_work_prefix,
@@ -1131,8 +1144,9 @@ impl<I: SparseIndex> SymbolicLu<I> {
         let (mut inv_row, stack) = stack.make_with::<usize>(n, |_| 0);
 
         // 2. Apply fill-reducing ordering (`Amd` or `Colamd`) + elimination-tree post-ordering
-        //    within each non-trivial block, and record relaxed supernode panel spans.
+        //    within each non-trivial block, and record relaxed supernode panel spans and etrees.
         let mut block_supernodes: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_blocks];
+        let mut block_etrees: Vec<Option<Vec<usize>>> = vec![None; num_blocks];
         {
             for (k, &orig_r) in row_perm.iter().enumerate() {
                 inv_row[orig_r] = k;
@@ -1232,7 +1246,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                                 }
                                 ord_ptrs.push(ord_rows.len());
                             }
-                            let (post, spans) = compute_etree_postorder_and_supernodes(
+                            let (post, post_parent, spans) = compute_etree_postorder_and_supernodes(
                                 bs,
                                 &ord_ptrs,
                                 &ord_rows,
@@ -1246,6 +1260,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                                 col_perm_usize[start + k] = old_cols[pk];
                             }
                             block_supernodes[b] = spans;
+                            block_etrees[b] = Some(post_parent);
                         }
                     }
                 }
@@ -1339,7 +1354,7 @@ impl<I: SparseIndex> SymbolicLu<I> {
                     off_ptrs.push(off_rows.len());
                 }
 
-                let est_nnz = src_indices.len().saturating_mul(2).saturating_add(bs);
+                let est_nnz = src_indices.len().saturating_mul(4).saturating_add(bs);
                 let supernodes = std::mem::take(&mut block_supernodes[b]);
                 if !supernodes.is_empty() {
                     max_panel_block = max_panel_block.max(bs);
@@ -1348,7 +1363,12 @@ impl<I: SparseIndex> SymbolicLu<I> {
                 for &(s0, s1) in &supernodes {
                     max_supernode_width = max_supernode_width.max(s1 - s0);
                 }
-                let etree_plan = build_lu_etree_parallel_plan(bs, &col_ptrs, &local_rows);
+                let etree_plan = build_lu_etree_parallel_plan(
+                    bs,
+                    &col_ptrs,
+                    &local_rows,
+                    block_etrees[b].as_deref(),
+                );
                 has_etree_parallelism |= etree_plan.has_parallelism();
                 blocks.push(BlockSymbolic::Block {
                     offset: start,

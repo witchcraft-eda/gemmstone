@@ -59,6 +59,15 @@ fn gemm_hot_path_zero_heap_allocations() {
     let mut c = vec![0.0_f64; m * n];
     let mut real_buf = MemBuffer::new(gemm_scratch_req::<f64>(m, k, n, exec));
 
+    // Large square `f64` fixture exercising heterogeneous SME2 + NEON parallel split and
+    // streaming `16x32` SME2 packing with zero heap allocations.
+    let big = 512usize;
+    let a_big: Vec<f64> = (0..big * big).map(|i| ((i % 13) as f64) * 0.0625).collect();
+    let b_big: Vec<f64> = (0..big * big).map(|i| ((i % 11) as f64) * 0.0625).collect();
+    let mut c_big_col = vec![0.0_f64; big * big];
+    let mut c_big_row = vec![0.0_f64; big * big];
+    let mut big_buf = MemBuffer::new(gemm_scratch_req::<f64>(big, big, big, exec));
+
     let (cm, ck, cn) = (64, 64, 64);
     let ca = vec![Complex::from_cartesian(1.0_f64, -0.5); cm * ck];
     let cb = vec![Complex::from_cartesian(0.5_f64, 1.0); ck * cn];
@@ -114,6 +123,26 @@ fn gemm_hot_path_zero_heap_allocations() {
         MemStack::new(&mut real_buf),
     )
     .unwrap();
+    gemm(
+        MatrixView::from_col_major(&a_big, big, big).unwrap(),
+        MatrixView::from_col_major(&b_big, big, big).unwrap(),
+        MatrixViewMut::from_col_major(&mut c_big_col, big, big).unwrap(),
+        Accum::Replace,
+        1.0,
+        exec,
+        MemStack::new(&mut big_buf),
+    )
+    .unwrap();
+    gemm(
+        MatrixView::from_row_major(&a_big, big, big).unwrap(),
+        MatrixView::from_row_major(&b_big, big, big).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_big_row, big, big).unwrap(),
+        Accum::Replace,
+        1.0,
+        exec,
+        MemStack::new(&mut big_buf),
+    )
+    .unwrap();
     gemm_f16_to_f32(
         MatrixView::from_row_major(&a_f16, lm, lk).unwrap(),
         MatrixView::from_row_major(&b_f16, lk, ln).unwrap(),
@@ -144,6 +173,26 @@ fn gemm_hot_path_zero_heap_allocations() {
             1.0,
             exec,
             MemStack::new(&mut real_buf),
+        )
+        .unwrap();
+        gemm(
+            MatrixView::from_col_major(&a_big, big, big).unwrap(),
+            MatrixView::from_col_major(&b_big, big, big).unwrap(),
+            MatrixViewMut::from_col_major(&mut c_big_col, big, big).unwrap(),
+            Accum::Replace,
+            1.0,
+            exec,
+            MemStack::new(&mut big_buf),
+        )
+        .unwrap();
+        gemm(
+            MatrixView::from_row_major(&a_big, big, big).unwrap(),
+            MatrixView::from_row_major(&b_big, big, big).unwrap(),
+            MatrixViewMut::from_row_major(&mut c_big_row, big, big).unwrap(),
+            Accum::Replace,
+            1.0,
+            exec,
+            MemStack::new(&mut big_buf),
         )
         .unwrap();
         gemm(
@@ -317,4 +366,57 @@ fn gemm_hot_path_zero_heap_allocations() {
     assert_eq!(sc[sn], 100.0); // lower off-diagonal (1, 0): 64 * 1.25^2 = 100.0
     assert_eq!(hc[0].im, 0.0);
     assert_eq!(hc32[0].im, 0.0);
+
+    // Verify large parallel col-major & row-major GEMM agree with sequential reference.
+    let mut c_big_ref = vec![0.0_f64; big * big];
+    gemm(
+        MatrixView::from_col_major(&a_big, big, big).unwrap(),
+        MatrixView::from_col_major(&b_big, big, big).unwrap(),
+        MatrixViewMut::from_col_major(&mut c_big_ref, big, big).unwrap(),
+        Accum::Replace,
+        1.0,
+        Executor::Seq,
+        MemStack::new(&mut big_buf),
+    )
+    .unwrap();
+    let max_col_err = c_big_col
+        .iter()
+        .zip(&c_big_ref)
+        .map(|(&x, &y)| (x - y).abs() / y.abs().max(1.0))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_col_err <= 1e-13,
+        "col-major parallel err={max_col_err:e}"
+    );
+
+    gemm(
+        MatrixView::from_row_major(&a_big, big, big).unwrap(),
+        MatrixView::from_row_major(&b_big, big, big).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_big_row, big, big).unwrap(),
+        Accum::Replace,
+        1.0,
+        Executor::Seq,
+        MemStack::new(&mut big_buf),
+    )
+    .unwrap();
+    let mut c_big_row_par = vec![0.0_f64; big * big];
+    gemm(
+        MatrixView::from_row_major(&a_big, big, big).unwrap(),
+        MatrixView::from_row_major(&b_big, big, big).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_big_row_par, big, big).unwrap(),
+        Accum::Replace,
+        1.0,
+        exec,
+        MemStack::new(&mut big_buf),
+    )
+    .unwrap();
+    let max_row_err = c_big_row_par
+        .iter()
+        .zip(&c_big_row)
+        .map(|(&x, &y)| (x - y).abs() / y.abs().max(1.0))
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_row_err <= 1e-13,
+        "row-major parallel err={max_row_err:e}"
+    );
 }

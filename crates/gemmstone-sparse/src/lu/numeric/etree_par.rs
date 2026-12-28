@@ -218,76 +218,97 @@ fn factor_range_scalar_into<T: KernelScalar, I: SparseIndex>(
     stack: &mut MemStack,
 ) -> Result<bool, SolveError> {
     let n = ctx.n;
+    let sub_len = base_end - base_start;
     let (mut x, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
     let (mut mark, stack) = stack.make_with::<usize>(n, |_| UNPIVOTED);
-    let (mut dfs_stack, stack) = stack.make_with::<usize>(n, |_| 0);
+    let (mut scratch_list, stack) = stack.make_with::<usize>(n, |_| 0);
     let (mut dfs_ptr, stack) = stack.make_with::<usize>(n, |_| 0);
     let (mut reach, stack) = stack.make_with::<usize>(n, |_| 0);
-    let (mut unpivoted_rows, stack) = stack.make_with::<usize>(n, |_| 0);
-    let (mut row_mark, _) = stack.make_with::<usize>(n, |_| UNPIVOTED);
+    let (mut l_prune_end, stack) = stack.make_with::<usize>(sub_len, |_| UNPIVOTED);
+    let (mut row_mark, _) = stack.make_with::<usize>(n, |_| 0);
+
+    for (local_r, &piv_col) in inv_row_perm.iter().take(sub_len).enumerate() {
+        if piv_col != UNPIVOTED {
+            row_mark[base_start + local_r] = UNPIVOTED;
+        }
+    }
 
     for k in col_begin..col_end {
         if (k - col_begin).is_multiple_of(64) {
             exec.check_cancelled()?;
         }
 
+        let tag = k + 1;
         let c_start = ctx.col_ptrs[k];
         let c_end = ctx.col_ptrs[k + 1];
 
-        // 1. Iterative DFS reachability across already-factored L[:, base_start..k].
+        // 1. Gather local column `k` into `x` and run iterative DFS reachability across
+        //    symmetrically pruned `L[:, base_start..k]`.
         let mut top = n;
+        {
+            let dfs_stack = &mut *scratch_list;
 
-        for pos in c_start..c_end {
-            let v = ctx.mat_values[ctx.src_indices[pos]];
+            for pos in c_start..c_end {
+                let v = ctx.mat_values[ctx.src_indices[pos]];
 
-            if !v.is_finite() {
-                return Err(SolveError::NonFinite);
-            }
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
 
-            let orig_r = ctx.local_rows[pos].to_usize();
-            let j_root = inv_row_perm_at(orig_r, base_start, base_end, inv_row_perm);
+                let orig_r = ctx.local_rows[pos].to_usize();
+                x[orig_r] = v;
+                let j_root = inv_row_perm_at(orig_r, base_start, base_end, inv_row_perm);
 
-            if j_root != UNPIVOTED && mark[j_root] != k {
-                mark[j_root] = k;
-                dfs_stack[0] = j_root;
-                dfs_ptr[0] = buf.l_ptrs[j_root - base_start];
-                let mut sp = 1usize;
+                if j_root != UNPIVOTED && mark[j_root] != k {
+                    mark[j_root] = k;
+                    dfs_stack[0] = j_root;
+                    dfs_ptr[0] = buf.l_ptrs[j_root - base_start];
+                    let mut sp = 1usize;
 
-                while sp > 0 {
-                    let u = dfs_stack[sp - 1];
-                    let p = dfs_ptr[sp - 1];
+                    while sp > 0 {
+                        let u = dfs_stack[sp - 1];
+                        let u_loc = u - base_start;
+                        let mut p = dfs_ptr[sp - 1];
+                        let u_end = l_prune_end[u_loc].min(buf.l_ptrs[u_loc + 1]);
+                        let mut pushed = false;
 
-                    if p < buf.l_ptrs[u - base_start + 1] {
-                        dfs_ptr[sp - 1] = p + 1;
-                        let r_child = buf.l_indices[p].to_usize();
-                        let j_child = inv_row_perm_at(r_child, base_start, base_end, inv_row_perm);
+                        while p < u_end {
+                            let r_child = buf.l_indices[p].to_usize();
+                            p += 1;
+                            let j_child =
+                                inv_row_perm_at(r_child, base_start, base_end, inv_row_perm);
 
-                        if j_child != UNPIVOTED && mark[j_child] != k {
-                            mark[j_child] = k;
-                            dfs_stack[sp] = j_child;
-                            dfs_ptr[sp] = buf.l_ptrs[j_child - base_start];
-                            sp += 1;
+                            if j_child != UNPIVOTED && mark[j_child] != k {
+                                dfs_ptr[sp - 1] = p;
+                                mark[j_child] = k;
+                                dfs_stack[sp] = j_child;
+                                dfs_ptr[sp] = buf.l_ptrs[j_child - base_start];
+                                sp += 1;
+                                pushed = true;
+                                break;
+                            }
                         }
-                    } else {
-                        sp -= 1;
-                        top -= 1;
-                        reach[top] = u;
+
+                        if !pushed {
+                            sp -= 1;
+                            top -= 1;
+                            reach[top] = u;
+                        }
                     }
                 }
             }
         }
 
-        // 2. Scatter local column `k` into dense workspace `x`.
+        let unpivoted_rows = &mut *scratch_list;
+
+        // 2. Record unpivoted rows present in original column `k` (values already in `x`).
         let mut unpiv_count = 0usize;
 
-        for pos in c_start..c_end {
-            let orig_r = ctx.local_rows[pos].to_usize();
-            x[orig_r] = ctx.mat_values[ctx.src_indices[pos]];
+        for &r_i in &ctx.local_rows[c_start..c_end] {
+            let orig_r = r_i.to_usize();
 
-            if inv_row_perm_at(orig_r, base_start, base_end, inv_row_perm) == UNPIVOTED
-                && row_mark[orig_r] != k
-            {
-                row_mark[orig_r] = k;
+            if row_mark[orig_r] < tag {
+                row_mark[orig_r] = tag;
                 unpivoted_rows[unpiv_count] = orig_r;
                 unpiv_count += 1;
             }
@@ -295,9 +316,13 @@ fn factor_range_scalar_into<T: KernelScalar, I: SparseIndex>(
 
         // 3. Sparse triangular solve in topological order `reach[top..n]`.
         let u_col_start = buf.u_indices.len();
+        let reach_len = n - top;
+        buf.u_indices.reserve(reach_len);
+        buf.u_values.reserve(reach_len);
 
         for &j in &reach[top..n] {
-            let piv_orig_r = row_perm[j - base_start];
+            let j_loc = j - base_start;
+            let piv_orig_r = row_perm[j_loc];
             let xj = x[piv_orig_r];
 
             if !xj.is_finite() {
@@ -311,23 +336,80 @@ fn factor_range_scalar_into<T: KernelScalar, I: SparseIndex>(
             buf.u_values.push(xj);
 
             let neg_xj = -xj;
-            let ls = buf.l_ptrs[j - base_start];
-            let le = buf.l_ptrs[j - base_start + 1];
+            let ls = buf.l_ptrs[j_loc];
+            let le = buf.l_ptrs[j_loc + 1];
+            let split = if l_prune_end[j_loc] != UNPIVOTED {
+                l_prune_end[j_loc]
+            } else {
+                ls
+            };
 
-            for (&idx, &lv) in buf.l_indices[ls..le].iter().zip(&buf.l_values[ls..le]) {
+            let (p_idx_chunks, p_idx_rem) = buf.l_indices[ls..split].as_chunks::<4>();
+            let (p_val_chunks, p_val_rem) = buf.l_values[ls..split].as_chunks::<4>();
+
+            for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                p_idx_chunks.iter().zip(p_val_chunks.iter())
+            {
+                let r0 = i0.to_usize();
+                let r1 = i1.to_usize();
+                let r2 = i2.to_usize();
+                let r3 = i3.to_usize();
+
+                x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+            }
+
+            for (&idx, &lv) in p_idx_rem.iter().zip(p_val_rem.iter()) {
                 let r_child = idx.to_usize();
-                let updated = Arithmetic::mul_add(lv, neg_xj, x[r_child]);
+                x[r_child] = Arithmetic::mul_add(lv, neg_xj, x[r_child]);
+            }
 
-                if !updated.is_finite() {
-                    return Err(SolveError::NonFinite);
+            let (t_idx_chunks, t_idx_rem) = buf.l_indices[split..le].as_chunks::<4>();
+            let (t_val_chunks, t_val_rem) = buf.l_values[split..le].as_chunks::<4>();
+
+            for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                t_idx_chunks.iter().zip(t_val_chunks.iter())
+            {
+                let r0 = i0.to_usize();
+                let r1 = i1.to_usize();
+                let r2 = i2.to_usize();
+                let r3 = i3.to_usize();
+
+                x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+
+                if row_mark[r0] < tag {
+                    row_mark[r0] = tag;
+                    unpivoted_rows[unpiv_count] = r0;
+                    unpiv_count += 1;
                 }
+                if row_mark[r1] < tag {
+                    row_mark[r1] = tag;
+                    unpivoted_rows[unpiv_count] = r1;
+                    unpiv_count += 1;
+                }
+                if row_mark[r2] < tag {
+                    row_mark[r2] = tag;
+                    unpivoted_rows[unpiv_count] = r2;
+                    unpiv_count += 1;
+                }
+                if row_mark[r3] < tag {
+                    row_mark[r3] = tag;
+                    unpivoted_rows[unpiv_count] = r3;
+                    unpiv_count += 1;
+                }
+            }
 
-                x[r_child] = updated;
+            for (&idx, &lv) in t_idx_rem.iter().zip(t_val_rem.iter()) {
+                let r_child = idx.to_usize();
+                x[r_child] = Arithmetic::mul_add(lv, neg_xj, x[r_child]);
 
-                if inv_row_perm_at(r_child, base_start, base_end, inv_row_perm) == UNPIVOTED
-                    && row_mark[r_child] != k
-                {
-                    row_mark[r_child] = k;
+                if row_mark[r_child] < tag {
+                    row_mark[r_child] = tag;
                     unpivoted_rows[unpiv_count] = r_child;
                     unpiv_count += 1;
                 }
@@ -367,8 +449,7 @@ fn factor_range_scalar_into<T: KernelScalar, I: SparseIndex>(
             return Err(SolveError::singular(k));
         }
 
-        let piv_row = if inv_row_perm[k - base_start] == UNPIVOTED
-            && row_mark[k] == k
+        let piv_row = if row_mark[k] == tag
             && x[k].abs() >= ctx.piv_tol * max_abs
             && x[k].abs() >= ctx.min_piv
             && x[k].abs() > T::Real::ZERO
@@ -392,28 +473,83 @@ fn factor_range_scalar_into<T: KernelScalar, I: SparseIndex>(
 
         row_perm[k - base_start] = piv_row;
         inv_row_perm[piv_row - base_start] = k;
+        row_mark[piv_row] = UNPIVOTED;
         u_diag[k - base_start] = diag;
 
-        let inv_diag = KernelScalar::div_fast(T::ONE, diag);
-        u_inv_diag[k - base_start] = safe_inv_diag_from(diag, inv_diag);
-        let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+        // Eisenstat–Liu symmetric pruning inside `[base_start..base_end)`.
+        let piv_row_idx = I::try_from_usize(piv_row).ok_or(SolveError::OutOfRange)?;
 
-        for &r in &unpivoted_rows[..unpiv_count] {
-            if r == piv_row {
+        for &j in &reach[top..n] {
+            let j_loc = j - base_start;
+
+            if l_prune_end[j_loc] != UNPIVOTED {
                 continue;
             }
 
-            let xr = x[r];
-            x[r] = T::ZERO;
-            let val = div_with_inv(xr, diag, inv_diag, use_mul);
+            let ls = buf.l_ptrs[j_loc];
+            let le = buf.l_ptrs[j_loc + 1];
 
-            if !val.is_finite() {
-                return Err(SolveError::OutOfRange);
+            if buf.l_indices[ls..le].contains(&piv_row_idx) {
+                let mut write = ls;
+
+                for p in ls..le {
+                    let r = buf.l_indices[p].to_usize();
+
+                    if inv_row_perm_at(r, base_start, base_end, inv_row_perm) != UNPIVOTED {
+                        buf.l_indices.swap(write, p);
+                        buf.l_values.swap(write, p);
+                        write += 1;
+                    }
+                }
+
+                l_prune_end[j_loc] = write;
             }
+        }
 
-            let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
-            buf.l_indices.push(r_idx);
-            buf.l_values.push(val);
+        let inv_diag = KernelScalar::div_fast(T::ONE, diag);
+        let safe_inv = safe_inv_diag_from(diag, inv_diag);
+        u_inv_diag[k - base_start] = safe_inv;
+        buf.l_indices.reserve(unpiv_count);
+        buf.l_values.reserve(unpiv_count);
+
+        if safe_inv != T::ZERO {
+            for &r in &unpivoted_rows[..unpiv_count] {
+                if r == piv_row {
+                    continue;
+                }
+
+                let xr = x[r];
+                x[r] = T::ZERO;
+                let val = KernelScalar::mul_fast(xr, safe_inv);
+
+                if !val.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
+                buf.l_indices.push(r_idx);
+                buf.l_values.push(val);
+            }
+        } else {
+            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+
+            for &r in &unpivoted_rows[..unpiv_count] {
+                if r == piv_row {
+                    continue;
+                }
+
+                let xr = x[r];
+                x[r] = T::ZERO;
+                let val = div_with_inv(xr, diag, inv_diag, use_mul);
+
+                if !val.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
+                buf.l_indices.push(r_idx);
+                buf.l_values.push(val);
+            }
         }
 
         buf.l_ptrs.push(buf.l_indices.len());

@@ -228,7 +228,7 @@ pub(super) fn factor_multifrontal_bk_into<T: KernelScalar, I: SparseIndex>(
     };
 
     // 2. Bottom-up multifrontal traversal across all elimination-tree roots.
-    let est_nnz = symbolic.l_row_indices().len().saturating_add(n);
+    let est_nnz = symbolic.l_nnz().saturating_add(n);
     let mut fac = SubtreeFactor::<T>::with_capacity(n, est_nnz);
     let mut scratch = FrontScratch::<T>::new();
 

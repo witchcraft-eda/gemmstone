@@ -12,7 +12,7 @@ use gemmstone_core::{
     Executor, KernelScalar, LANE_ALIGN, MemStack, OpSide, SolveError, StackReq, StructureError,
 };
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const NONE: usize = usize::MAX;
 
@@ -180,6 +180,82 @@ pub(crate) struct PermutedUpperEntry<I: SparseIndex> {
     pub(crate) conj: bool,
 }
 
+#[derive(Debug)]
+struct LazyLRowIndicesInner<I: SparseIndex> {
+    n: usize,
+    etree: Arc<[usize]>,
+    b_col_ptrs: Arc<[usize]>,
+    b_entries: Arc<[PermutedUpperEntry<I>]>,
+    l_col_ptrs: Arc<[usize]>,
+    cell: OnceLock<Arc<[I]>>,
+}
+
+/// Lazily materialized strict-lower CSC row indices for [`SymbolicCholesky`].
+///
+/// Supernodal Cholesky and LDLᵀ build their supernode row lists directly in `O(nnz(A) + nnz(S))`
+/// without ever allocating or scattering the full simplicial `l_row_indices` array; callers that
+/// inspect [`SymbolicCholesky::l_row_indices`] or CSC factor views materialize it once on demand.
+#[derive(Clone, Debug)]
+pub(crate) struct LazyLRowIndices<I: SparseIndex>(Arc<LazyLRowIndicesInner<I>>);
+
+impl<I: SparseIndex> LazyLRowIndices<I> {
+    fn eager(
+        n: usize,
+        etree: Arc<[usize]>,
+        b_col_ptrs: Arc<[usize]>,
+        b_entries: Arc<[PermutedUpperEntry<I>]>,
+        l_col_ptrs: Arc<[usize]>,
+        rows: Arc<[I]>,
+    ) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(rows);
+
+        Self(Arc::new(LazyLRowIndicesInner {
+            n,
+            etree,
+            b_col_ptrs,
+            b_entries,
+            l_col_ptrs,
+            cell,
+        }))
+    }
+
+    fn deferred(
+        n: usize,
+        etree: Arc<[usize]>,
+        b_col_ptrs: Arc<[usize]>,
+        b_entries: Arc<[PermutedUpperEntry<I>]>,
+        l_col_ptrs: Arc<[usize]>,
+    ) -> Self {
+        Self(Arc::new(LazyLRowIndicesInner {
+            n,
+            etree,
+            b_col_ptrs,
+            b_entries,
+            l_col_ptrs,
+            cell: OnceLock::new(),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> &[I] {
+        let inner = &*self.0;
+        inner
+            .cell
+            .get_or_init(|| {
+                build_l_row_indices(
+                    inner.n,
+                    &inner.etree,
+                    &inner.b_col_ptrs,
+                    &inner.b_entries,
+                    &inner.l_col_ptrs,
+                )
+                .into()
+            })
+            .as_ref()
+    }
+}
+
 /// Persistent symbolic factorization shared by [`crate::cholesky::SparseCholesky`] and
 /// [`crate::cholesky::SparseLdlt`].
 #[derive(Clone, Debug)]
@@ -203,10 +279,10 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
     pub(crate) b_entries: Arc<[PermutedUpperEntry<I>]>,
     /// CSC column pointers (`len == n + 1`) for the strict lower triangle of `L` (`row > col`).
     pub(crate) l_col_ptrs: Arc<[usize]>,
-    /// Strictly ascending row indices (`row > col`) within each column of `L`.
-    pub(crate) l_row_indices: Arc<[I]>,
-    /// Precomputed elimination-tree fork-join plan for parallel simplicial factorization.
-    pub(crate) etree_plan: Arc<EtreeParallelPlan>,
+    /// Strictly ascending row indices (`row > col`) within each column of `L` (materialized on demand for supernodal plans).
+    pub(crate) l_row_indices: LazyLRowIndices<I>,
+    /// Precomputed elimination-tree fork-join plan for parallel simplicial factorization (materialized on demand for supernodal plans).
+    etree_plan: Arc<OnceLock<Arc<EtreeParallelPlan>>>,
     /// Number of amalgamated supernodes (`0` when `n == 0`).
     num_supernodes: usize,
     /// Width of the widest amalgamated supernode (`0` when `n == 0`).
@@ -452,18 +528,28 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
 
         if !enabled || self.n == 0 {
             cloned.use_supernodal = false;
+
+            if self.n > 0 {
+                let _ = cloned.l_row_indices.get();
+                let _ = cloned.etree_plan();
+            }
+
             return cloned;
         }
 
         if cloned.supernodal.is_none() {
             let (col_ptrs, max_w) = amalgamate_supernodes(self.n, &self.etree, &self.l_col_ptrs);
+            let (bl_ptrs, bl_rows) =
+                build_strict_lower_b(self.n, &self.b_col_ptrs, &self.b_entries);
+
             if let Ok(sn) = build_supernodal_symbolic(
                 self.n,
                 &self.etree,
                 &self.b_col_ptrs,
                 &self.b_entries,
+                &bl_ptrs,
+                &bl_rows,
                 &self.l_col_ptrs,
-                &self.l_row_indices,
                 col_ptrs,
                 max_w,
             ) {
@@ -499,6 +585,21 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         };
         let mut mirrors = Vec::new();
         if n == 0 {
+            let etree: Arc<[usize]> = Vec::new().into();
+            let b_col_ptrs: Arc<[usize]> = vec![0].into();
+            let b_entries: Arc<[PermutedUpperEntry<I>]> = Vec::new().into();
+            let l_col_ptrs: Arc<[usize]> = vec![0].into();
+            let l_row_indices = LazyLRowIndices::eager(
+                0,
+                Arc::clone(&etree),
+                Arc::clone(&b_col_ptrs),
+                Arc::clone(&b_entries),
+                Arc::clone(&l_col_ptrs),
+                Vec::new().into(),
+            );
+            let etree_plan_cell = OnceLock::new();
+            let _ = etree_plan_cell.set(Arc::new(EtreeParallelPlan::empty()));
+
             return Ok(Self {
                 plan: Arc::new(()),
                 mirrors: mirrors.into(),
@@ -509,12 +610,12 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 ordering,
                 perm: Vec::new().into(),
                 inv_perm: Vec::new().into(),
-                etree: Vec::new().into(),
-                b_col_ptrs: vec![0].into(),
-                b_entries: Vec::new().into(),
-                l_col_ptrs: vec![0].into(),
-                l_row_indices: Vec::new().into(),
-                etree_plan: Arc::new(EtreeParallelPlan::empty()),
+                etree,
+                b_col_ptrs,
+                b_entries,
+                l_col_ptrs,
+                l_row_indices,
+                etree_plan: Arc::new(etree_plan_cell),
                 num_supernodes: 0,
                 max_supernode_width: 0,
                 avg_supernode_width: 0.0,
@@ -597,17 +698,21 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         };
 
         // When using joint AMD or Nested Dissection, post-order the elimination tree so every
-        // subtree of `L` occupies contiguous columns for cache-optimal traversal.
-        if matches!(
+        // subtree of `L` occupies contiguous columns for cache-optimal traversal, retaining the
+        // exact post-ordered `etree` to avoid rebuilding it a second time.
+        let precomputed_post_etree = if matches!(
             ordering,
             Ordering::Amd | Ordering::NestedDissection | Ordering::MultilevelNd
         ) && !partition_dual
             && n > 2
         {
-            let post = compute_permuted_etree_postorder(n, ptrs, indices, &perm);
+            let (post, post_etree) = compute_permuted_etree_postorder(n, ptrs, indices, &perm);
             let old_perm = perm;
             perm = post.into_iter().map(|p| old_perm[p]).collect();
-        }
+            Some(post_etree)
+        } else {
+            None
+        };
 
         let mut inv_perm = vec![0usize; n];
         for (k, &orig) in perm.iter().enumerate() {
@@ -660,7 +765,9 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             bucket_ptrs.push(total_bucket);
         }
 
-        let mut flat_items: Vec<(usize, usize, bool)> = vec![(0, 0, false); total_bucket];
+        // Pack `(row, (src_offset << 1) | conj)` into 16 bytes instead of 24 bytes so sorting
+        // orders by ascending `row` and places direct (`conj == 0`) before mirror (`conj == 1`).
+        let mut flat_items: Vec<(usize, usize)> = vec![(0, 0); total_bucket];
         let mut bucket_cur = bucket_ptrs[..n].to_vec();
 
         for lane in 0..n {
@@ -683,28 +790,35 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
 
                 if pi <= pk {
                     let dst = bucket_cur[pk];
-                    flat_items[dst] = (pi, pos, false);
+                    flat_items[dst] = (pi, pos << 1);
                     bucket_cur[pk] = dst + 1;
                 } else {
                     let dst = bucket_cur[pi];
-                    flat_items[dst] = (pk, pos, true);
+                    flat_items[dst] = (pk, (pos << 1) | 1);
                     bucket_cur[pi] = dst + 1;
                 }
             }
         }
 
+        mirrors.reserve(strict_upper_nnz.min(strict_lower_nnz));
         let mut b_col_ptrs = Vec::with_capacity(n + 1);
-        let mut b_entries: Vec<PermutedUpperEntry<I>> = Vec::with_capacity(total_bucket);
+        let mut b_entries: Vec<PermutedUpperEntry<I>> =
+            Vec::with_capacity(total_bucket.saturating_sub(strict_upper_nnz.min(strict_lower_nnz)));
         b_col_ptrs.push(0);
 
         for col in 0..n {
             let col_items = &mut flat_items[bucket_ptrs[col]..bucket_ptrs[col + 1]];
-            // Sort by ascending row `i`, placing direct (`conj == false`) before mirror (`conj == true`)
-            // so deduplicating by `i` always keeps the direct unconjugated entry first!
-            col_items.sort_unstable_by_key(|&(row, _, conj)| (row, conj));
+
+            if col_items.len() > 1 {
+                col_items.sort_unstable_by_key(|&(row, packed)| (row, packed & 1));
+            }
+
             let mut last_entry: Option<(usize, usize, usize)> = None;
 
-            for &(row, src_offset, conj) in col_items.iter() {
+            for &(row, packed) in col_items.iter() {
+                let src_offset = packed >> 1;
+                let conj = (packed & 1) != 0;
+
                 if let Some((prev_row, prev_offset, b_idx)) = last_entry
                     && row == prev_row
                 {
@@ -734,75 +848,31 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             return Err(SolveError::NotHermitian);
         }
 
-        // Compute exact elimination tree `etree[0..n]` and column nonzeros `l_col_counts[0..n]`
-        // via Davis's `LDL_symbolic` traversal.
-        let mut etree = vec![NONE; n];
-        let mut flag = vec![NONE; n];
-        let mut l_col_counts = vec![0usize; n];
-        for k in 0..n {
-            if k % 128 == 0 {
-                exec.check_cancelled()?;
-            }
-            flag[k] = k;
-            for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
-                let mut i = entry.row.to_usize();
-                while i < k && flag[i] != k {
-                    if etree[i] == NONE {
-                        etree[i] = k;
-                    }
-                    l_col_counts[i] += 1;
-                    flag[i] = k;
-                    i = etree[i];
-                }
-            }
-        }
+        // Reuse the post-ordered `etree` when available; otherwise build `etree` in
+        // `O(nnz(B) * α(n))` via Liu's path-compressed algorithm.
+        let (etree, etree_is_postordered) = match precomputed_post_etree {
+            Some(et) => (et, true),
+            None => (compute_etree_from_b(n, &b_col_ptrs, &b_entries), false),
+        };
+
+        exec.check_cancelled()?;
+
+        // Compute exact strict-lower column counts of `L` in `O(nnz(B) * α(n))` via
+        // Gilbert–Ng–Peyton (`cs_counts`) rather than `O(nnz(L))` reach traversal.
+        let (bl_ptrs, bl_rows) = build_strict_lower_b(n, &b_col_ptrs, &b_entries);
+        let l_col_counts =
+            compute_l_col_counts_gnp(n, &etree, etree_is_postordered, &bl_ptrs, &bl_rows);
 
         let mut l_col_ptrs = Vec::with_capacity(n + 1);
         l_col_ptrs.push(0);
         let mut total_l_nnz = 0usize;
+
         for &cnt in &l_col_counts {
             total_l_nnz = total_l_nnz
                 .checked_add(cnt)
                 .ok_or(StructureError::IndexOverflow)?;
             l_col_ptrs.push(total_l_nnz);
         }
-
-        // Populate exact strictly-ascending `l_row_indices` for every column `j` of `L`
-        // by sweeping `k = 0..n` in ascending order and appending `k` to each reached `j < k`.
-        let mut l_row_indices = vec![I::zero(); total_l_nnz];
-        let mut cursor = l_col_ptrs[..n].to_vec();
-        let mut reach_tmp = vec![0usize; n];
-        let mut s_stack = vec![0usize; n];
-        flag.fill(NONE);
-
-        for k in 0..n {
-            if k % 128 == 0 {
-                exec.check_cancelled()?;
-            }
-            let k_idx = I::try_from_usize(k).ok_or(StructureError::IndexOverflow)?;
-            let top = ereach_row(
-                k,
-                &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]],
-                &etree,
-                &mut flag,
-                &mut reach_tmp,
-                &mut s_stack,
-            );
-            for &j in &s_stack[top..n] {
-                let dst = cursor[j];
-                l_row_indices[dst] = k_idx;
-                cursor[j] = dst + 1;
-            }
-        }
-        debug_assert_eq!(cursor, l_col_ptrs[1..]);
-
-        let etree_plan = Arc::new(build_etree_parallel_plan(
-            n,
-            &etree,
-            &b_col_ptrs,
-            &b_entries,
-            &l_col_ptrs,
-        ));
 
         let (snode_col_ptrs, max_supernode_width) = amalgamate_supernodes(n, &etree, &l_col_ptrs);
         let num_supernodes = snode_col_ptrs.len().saturating_sub(1);
@@ -829,13 +899,65 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                 &etree,
                 &b_col_ptrs,
                 &b_entries,
+                &bl_ptrs,
+                &bl_rows,
                 &l_col_ptrs,
-                &l_row_indices,
                 snode_col_ptrs,
                 max_supernode_width,
             )?))
         } else {
             None
+        };
+
+        let etree_arc: Arc<[usize]> = etree.into();
+        let b_col_ptrs_arc: Arc<[usize]> = b_col_ptrs.into();
+        let b_entries_arc: Arc<[PermutedUpperEntry<I>]> = b_entries.into();
+        let l_col_ptrs_arc: Arc<[usize]> = l_col_ptrs.into();
+
+        // Supernodal factorization/solves never read simplicial `l_row_indices` or `etree_plan`,
+        // so defer both via `OnceLock` on supernodal plans and populate them eagerly on simplicial
+        // plans so warm simplicial `refactor` remains strictly zero-allocation.
+        let (l_row_indices, etree_plan) = if use_supernodal {
+            (
+                LazyLRowIndices::deferred(
+                    n,
+                    Arc::clone(&etree_arc),
+                    Arc::clone(&b_col_ptrs_arc),
+                    Arc::clone(&b_entries_arc),
+                    Arc::clone(&l_col_ptrs_arc),
+                ),
+                Arc::new(OnceLock::new()),
+            )
+        } else {
+            exec.check_cancelled()?;
+            let rows = build_l_row_indices(
+                n,
+                &etree_arc,
+                &b_col_ptrs_arc,
+                &b_entries_arc,
+                &l_col_ptrs_arc,
+            );
+            let plan = Arc::new(build_etree_parallel_plan(
+                n,
+                &etree_arc,
+                &b_col_ptrs_arc,
+                &b_entries_arc,
+                &l_col_ptrs_arc,
+            ));
+            let plan_cell = OnceLock::new();
+            let _ = plan_cell.set(plan);
+
+            (
+                LazyLRowIndices::eager(
+                    n,
+                    Arc::clone(&etree_arc),
+                    Arc::clone(&b_col_ptrs_arc),
+                    Arc::clone(&b_entries_arc),
+                    Arc::clone(&l_col_ptrs_arc),
+                    rows.into(),
+                ),
+                Arc::new(plan_cell),
+            )
         };
 
         Ok(Self {
@@ -848,11 +970,11 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             ordering,
             perm: perm.into(),
             inv_perm: inv_perm.into(),
-            etree: etree.into(),
-            b_col_ptrs: b_col_ptrs.into(),
-            b_entries: b_entries.into(),
-            l_col_ptrs: l_col_ptrs.into(),
-            l_row_indices: l_row_indices.into(),
+            etree: etree_arc,
+            b_col_ptrs: b_col_ptrs_arc,
+            b_entries: b_entries_arc,
+            l_col_ptrs: l_col_ptrs_arc,
+            l_row_indices,
             etree_plan,
             num_supernodes,
             max_supernode_width,
@@ -894,7 +1016,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     /// Number of strict lower-triangular nonzeros in the factor `L` (excluding the diagonal).
     #[inline]
     pub fn l_nnz(&self) -> usize {
-        self.l_row_indices.len()
+        self.l_col_ptrs[self.n]
     }
 
     #[inline]
@@ -947,7 +1069,22 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
     /// CSC row indices of the strict lower factor `L`.
     #[inline]
     pub fn l_row_indices(&self) -> &[I] {
-        &self.l_row_indices
+        self.l_row_indices.get()
+    }
+
+    #[inline]
+    pub(crate) fn etree_plan(&self) -> &EtreeParallelPlan {
+        self.etree_plan
+            .get_or_init(|| {
+                Arc::new(build_etree_parallel_plan(
+                    self.n,
+                    &self.etree,
+                    &self.b_col_ptrs,
+                    &self.b_entries,
+                    &self.l_col_ptrs,
+                ))
+            })
+            .as_ref()
     }
 
     /// Number of amalgamated supernodes over the elimination tree (`0` when `n == 0`).
@@ -1637,13 +1774,74 @@ fn partitioned_amd_order<I: SparseIndex>(
     out
 }
 
-/// Compute an iterative DFS post-ordering of the elimination tree of `P * (A + A^T) * P^T`.
+/// Compute iterative DFS post-ordering of a rooted forest `parent[0..n]`, returning
+/// `(post, post_parent)` where `post[new_k]` is the old node placed at `new_k` and
+/// `post_parent[new_k]` is its remapped parent in post-order coordinates.
+fn etree_postorder(parent: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let n = parent.len();
+    let mut first_child = vec![NONE; n];
+    let mut next_sib = vec![NONE; n];
+
+    for j in (0..n).rev() {
+        let p = parent[j];
+
+        if p != NONE {
+            next_sib[j] = first_child[p];
+            first_child[p] = j;
+        }
+    }
+
+    let mut post = Vec::with_capacity(n);
+    let mut dfs_stack = Vec::with_capacity(n);
+    let mut child_cursor = first_child;
+
+    for (root, &p) in parent.iter().enumerate() {
+        if p != NONE {
+            continue;
+        }
+
+        dfs_stack.push(root);
+
+        while let Some(&u) = dfs_stack.last() {
+            let ch = child_cursor[u];
+
+            if ch != NONE {
+                child_cursor[u] = next_sib[ch];
+                dfs_stack.push(ch);
+            } else {
+                dfs_stack.pop();
+                post.push(u);
+            }
+        }
+    }
+
+    debug_assert_eq!(post.len(), n);
+
+    let mut inv_post = vec![0usize; n];
+    for (new_k, &old_k) in post.iter().enumerate() {
+        inv_post[old_k] = new_k;
+    }
+
+    let mut post_parent = vec![NONE; n];
+    for new_k in 0..n {
+        let old_p = parent[post[new_k]];
+
+        if old_p != NONE {
+            post_parent[new_k] = inv_post[old_p];
+        }
+    }
+
+    (post, post_parent)
+}
+
+/// Compute an iterative DFS post-ordering of the elimination tree of `P * (A + A^T) * P^T`,
+/// returning `(post, post_etree)` so the caller reuses the exact post-ordered `etree` directly.
 fn compute_permuted_etree_postorder<I: SparseIndex>(
     n: usize,
     ptrs: &[I],
     indices: &[I],
     perm: &[usize],
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<usize>) {
     let mut inv_p = vec![0usize; n];
     for (k, &orig) in perm.iter().enumerate() {
         inv_p[orig] = k;
@@ -1662,10 +1860,12 @@ fn compute_permuted_etree_postorder<I: SparseIndex>(
             }
         }
     }
+
     let mut up_ptrs = vec![0usize; n + 1];
     for k in 0..n {
         up_ptrs[k + 1] = up_ptrs[k] + upper_counts[k];
     }
+
     let mut up_rows = vec![0usize; up_ptrs[n]];
     let mut cursor = up_ptrs[..n].to_vec();
     for lane in 0..n {
@@ -1700,38 +1900,264 @@ fn compute_permuted_etree_postorder<I: SparseIndex>(
         }
     }
 
-    // Iterative DFS post-order traversal across all tree roots.
-    let mut first_child = vec![NONE; n];
-    let mut next_sib = vec![NONE; n];
-    for j in (0..n).rev() {
-        let p = parent[j];
-        if p != NONE {
-            next_sib[j] = first_child[p];
-            first_child[p] = j;
-        }
-    }
+    etree_postorder(&parent)
+}
 
-    let mut post = Vec::with_capacity(n);
-    let mut dfs_stack = Vec::with_capacity(n);
-    let mut child_cursor = first_child;
-    for (root, &p) in parent.iter().enumerate() {
-        if p != NONE {
-            continue;
-        }
-        dfs_stack.push(root);
-        while let Some(&u) = dfs_stack.last() {
-            let ch = child_cursor[u];
-            if ch != NONE {
-                child_cursor[u] = next_sib[ch];
-                dfs_stack.push(ch);
-            } else {
-                dfs_stack.pop();
-                post.push(u);
+/// Build the elimination tree of `B` in `O(nnz(B) * α(n))` via Liu's path-compressed algorithm.
+fn compute_etree_from_b<I: SparseIndex>(
+    n: usize,
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+) -> Vec<usize> {
+    let mut parent = vec![NONE; n];
+    let mut ancestor = vec![NONE; n];
+
+    for k in 0..n {
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            let mut r = entry.row.to_usize();
+
+            while r != NONE && r < k {
+                let next = ancestor[r];
+                ancestor[r] = k;
+
+                if next == NONE {
+                    parent[r] = k;
+                    break;
+                }
+
+                r = next;
             }
         }
     }
-    debug_assert_eq!(post.len(), n);
-    post
+
+    parent
+}
+
+/// Transpose the strict upper triangle `b_entries` (`row < col`) into strict lower CSC columns
+/// `(bl_ptrs, bl_rows)` in `O(n + nnz(B))` with strictly ascending rows in each column.
+fn build_strict_lower_b<I: SparseIndex>(
+    n: usize,
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut counts = vec![0usize; n];
+
+    for k in 0..n {
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            let j = entry.row.to_usize();
+
+            if j < k {
+                counts[j] += 1;
+            }
+        }
+    }
+
+    let mut bl_ptrs = Vec::with_capacity(n + 1);
+    bl_ptrs.push(0usize);
+    let mut total = 0usize;
+
+    for &c in &counts {
+        total += c;
+        bl_ptrs.push(total);
+    }
+
+    let mut bl_rows = vec![0usize; total];
+    let mut cursor = bl_ptrs[..n].to_vec();
+
+    for k in 0..n {
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            let j = entry.row.to_usize();
+
+            if j < k {
+                let dst = cursor[j];
+                bl_rows[dst] = k;
+                cursor[j] = dst + 1;
+            }
+        }
+    }
+
+    (bl_ptrs, bl_rows)
+}
+
+#[inline]
+fn dsu_find(ancestor: &mut [usize], mut x: usize) -> usize {
+    let mut r = x;
+
+    while ancestor[r] != r {
+        r = ancestor[r];
+    }
+
+    while x != r {
+        let next = ancestor[x];
+        ancestor[x] = r;
+        x = next;
+    }
+
+    r
+}
+
+/// Compute exact strict-lower column counts `l_col_counts[0..n]` of `L` in `O(nnz(B) * α(n))`
+/// using the Gilbert–Ng–Peyton skeleton-graph / Tarjan offline LCA algorithm (`cs_counts`).
+fn compute_l_col_counts_gnp(
+    n: usize,
+    etree: &[usize],
+    etree_is_postordered: bool,
+    bl_ptrs: &[usize],
+    bl_rows: &[usize],
+) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let (post_opt, post_parent_owned);
+    let post_parent: &[usize] = if etree_is_postordered {
+        post_opt = None;
+        etree
+    } else {
+        let (post, pp) = etree_postorder(etree);
+        let mut inv_post = vec![0usize; n];
+        for (pk, &old_k) in post.iter().enumerate() {
+            inv_post[old_k] = pk;
+        }
+        post_opt = Some((post, inv_post));
+        post_parent_owned = pp;
+        &post_parent_owned
+    };
+
+    // First (smallest) descendant of every node in post-order coordinates (`O(n)`).
+    let mut first = vec![NONE; n];
+    for pk in 0..n {
+        let mut r = pk;
+
+        while r != NONE && first[r] == NONE {
+            first[r] = pk;
+            r = post_parent[r];
+        }
+    }
+
+    let mut delta = vec![0isize; n];
+    let mut maxfirst = vec![NONE; n];
+    let mut prevleaf = vec![NONE; n];
+    let mut ancestor: Vec<usize> = (0..n).collect();
+
+    if let Some((ref post, ref inv_post)) = post_opt {
+        for pk in 0..n {
+            let j = post[pk];
+            let f_pk = first[pk];
+
+            for &i in &bl_rows[bl_ptrs[j]..bl_ptrs[j + 1]] {
+                let pi = inv_post[i];
+                debug_assert!(pi > pk);
+
+                let prev = prevleaf[pi];
+
+                if prev == NONE {
+                    delta[pk] += 1;
+                    delta[pi] -= 1;
+                    prevleaf[pi] = pk;
+                } else if f_pk > maxfirst[pi] {
+                    let q = dsu_find(&mut ancestor, prev);
+                    delta[pk] += 1;
+                    delta[q] -= 1;
+                    prevleaf[pi] = pk;
+                }
+
+                maxfirst[pi] = pk;
+            }
+
+            let p = post_parent[pk];
+            if p != NONE {
+                ancestor[pk] = p;
+            }
+        }
+    } else {
+        for pk in 0..n {
+            let f_pk = first[pk];
+
+            for &pi in &bl_rows[bl_ptrs[pk]..bl_ptrs[pk + 1]] {
+                debug_assert!(pi > pk);
+
+                let prev = prevleaf[pi];
+
+                if prev == NONE {
+                    delta[pk] += 1;
+                    delta[pi] -= 1;
+                    prevleaf[pi] = pk;
+                } else if f_pk > maxfirst[pi] {
+                    let q = dsu_find(&mut ancestor, prev);
+                    delta[pk] += 1;
+                    delta[q] -= 1;
+                    prevleaf[pi] = pk;
+                }
+
+                maxfirst[pi] = pk;
+            }
+
+            let p = post_parent[pk];
+            if p != NONE {
+                ancestor[pk] = p;
+            }
+        }
+    }
+
+    for pk in 0..n {
+        let p = post_parent[pk];
+
+        if p != NONE {
+            delta[p] += delta[pk];
+        }
+    }
+
+    if let Some((post, _)) = post_opt {
+        let mut out = vec![0usize; n];
+        for (pk, &d) in delta.iter().enumerate() {
+            debug_assert!(d >= 0);
+            out[post[pk]] = d as usize;
+        }
+        out
+    } else {
+        delta
+            .into_iter()
+            .map(|d| {
+                debug_assert!(d >= 0);
+                d as usize
+            })
+            .collect()
+    }
+}
+
+/// Populate exact strictly-ascending simplicial `l_row_indices` for every column of `L`.
+fn build_l_row_indices<I: SparseIndex>(
+    n: usize,
+    etree: &[usize],
+    b_col_ptrs: &[usize],
+    b_entries: &[PermutedUpperEntry<I>],
+    l_col_ptrs: &[usize],
+) -> Vec<I> {
+    let total_l_nnz = l_col_ptrs[n];
+    let mut l_row_indices = vec![I::zero(); total_l_nnz];
+    let mut cursor = l_col_ptrs[..n].to_vec();
+    let mut flag = vec![NONE; n];
+
+    for k in 0..n {
+        let k_idx = I::try_from_usize(k).expect("n fits in SparseIndex");
+        flag[k] = k;
+
+        for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+            let mut i = entry.row.to_usize();
+
+            while i < k && flag[i] != k {
+                flag[i] = k;
+                let dst = cursor[i];
+                l_row_indices[dst] = k_idx;
+                cursor[i] = dst + 1;
+                i = etree[i];
+            }
+        }
+    }
+
+    debug_assert_eq!(cursor, l_col_ptrs[1..]);
+    l_row_indices
 }
 
 #[derive(Clone, Copy)]
@@ -1833,17 +2259,19 @@ fn amalgamate_supernodes(n: usize, etree: &[usize], l_col_ptrs: &[usize]) -> (Ve
     (col_ptrs, max_w)
 }
 
-/// Build compressed supernode row structures, panel storage offsets, pre-resolved lower-triangle
-/// input scatter tables, precomputed left-looking descendant update lists, and the parallel
-/// supernode fork-join tree plan.
+/// Build compressed supernode row structures directly from the supernode elimination tree
+/// (`O(nnz(B) + nnz(S))`, without materializing simplicial `l_row_indices`), panel storage offsets,
+/// pre-resolved lower-triangle input scatter tables, precomputed left-looking descendant update
+/// lists, and the parallel supernode fork-join tree plan.
 #[allow(clippy::too_many_arguments)]
 fn build_supernodal_symbolic<I: SparseIndex>(
     n: usize,
     etree: &[usize],
     b_col_ptrs: &[usize],
     b_entries: &[PermutedUpperEntry<I>],
+    bl_ptrs: &[usize],
+    bl_rows: &[usize],
     l_col_ptrs: &[usize],
-    l_row_indices: &[I],
     col_ptrs: Vec<usize>,
     max_width: usize,
 ) -> Result<SupernodalSymbolic, SolveError> {
@@ -1857,18 +2285,32 @@ fn build_supernodal_symbolic<I: SparseIndex>(
     }
 
     let mut parent = vec![NONE; num_snodes];
-    for (s, slot) in parent.iter_mut().enumerate() {
+    let mut first_child = vec![NONE; num_snodes];
+    let mut next_sib = vec![NONE; num_snodes];
+
+    for s in 0..num_snodes {
         let last_col = col_ptrs[s + 1] - 1;
         let p_col = etree[last_col];
+
         if p_col != NONE {
             let p_snode = col_to_snode[p_col];
             debug_assert!(p_snode > s);
-            *slot = p_snode;
+            parent[s] = p_snode;
+            next_sib[s] = first_child[p_snode];
+            first_child[p_snode] = s;
         }
     }
 
+    let total_rows_est: usize = (0..num_snodes)
+        .map(|s| {
+            let c0 = col_ptrs[s];
+            let c1 = col_ptrs[s + 1];
+            (c1 - c0) + (l_col_ptrs[c1] - l_col_ptrs[c1 - 1])
+        })
+        .sum();
+
     let mut row_ptrs = Vec::with_capacity(num_snodes + 1);
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(total_rows_est);
     let mut val_ptrs = Vec::with_capacity(num_snodes + 1);
     row_ptrs.push(0usize);
     val_ptrs.push(0usize);
@@ -1876,23 +2318,56 @@ fn build_supernodal_symbolic<I: SparseIndex>(
     let mut total_vals = 0usize;
     let mut max_panel_rows = 0usize;
     let mut max_offdiag_rows = 0usize;
+    let mut row_mark = vec![NONE; n];
 
+    // Construct each supernode's strict-lower tail rows bottom-up from direct `B_lower` entries
+    // in `[c0..c1)` unioned with child supernode tails (`r >= c1`).
     for s in 0..num_snodes {
         let c0 = col_ptrs[s];
         let c1 = col_ptrs[s + 1];
         let w = c1 - c0;
-        let tail_start = l_col_ptrs[c1 - 1];
-        let tail_end = l_col_ptrs[c1];
-        let h = tail_end - tail_start;
-        let m = w + h;
+        let h_expected = l_col_ptrs[c1] - l_col_ptrs[c1 - 1];
 
-        rows.reserve(m);
         rows.extend(c0..c1);
-        for &r_i in &l_row_indices[tail_start..tail_end] {
-            rows.push(r_i.to_usize());
+        let tail_start = rows.len();
+
+        for c in c0..c1 {
+            for &r in &bl_rows[bl_ptrs[c]..bl_ptrs[c + 1]] {
+                if r >= c1 && row_mark[r] != s {
+                    row_mark[r] = s;
+                    rows.push(r);
+                }
+            }
         }
+
+        let mut ch = first_child[s];
+        while ch != NONE {
+            let ch_w = col_ptrs[ch + 1] - col_ptrs[ch];
+            let ch_tail_start = row_ptrs[ch] + ch_w;
+            let ch_tail_end = row_ptrs[ch + 1];
+
+            for pos in ch_tail_start..ch_tail_end {
+                let r = rows[pos];
+
+                if r >= c1 && row_mark[r] != s {
+                    row_mark[r] = s;
+                    rows.push(r);
+                }
+            }
+
+            ch = next_sib[ch];
+        }
+
+        let h = rows.len() - tail_start;
+        debug_assert_eq!(h, h_expected);
+
+        if h > 1 {
+            rows[tail_start..].sort_unstable();
+        }
+
         row_ptrs.push(rows.len());
 
+        let m = w + h;
         let panel_elems = m.checked_mul(w).ok_or(StructureError::IndexOverflow)?;
         total_vals = total_vals
             .checked_add(panel_elems)
@@ -1936,26 +2411,36 @@ fn build_supernodal_symbolic<I: SparseIndex>(
     ];
     let mut lower_cursor = lower_ptrs[..num_snodes].to_vec();
 
+    // Monotonic per-supernode cursor into `rows[r0 + w .. r1]`: since `r = col` ascends
+    // monotonically from `0` to `n - 1`, total cursor advances across all supernodes are O(|rows|).
+    let mut row_cursor: Vec<usize> = (0..num_snodes)
+        .map(|s| row_ptrs[s] + (col_ptrs[s + 1] - col_ptrs[s]))
+        .collect();
+
     for col in 0..n {
         let r = col;
+
         for entry in &b_entries[b_col_ptrs[col]..b_col_ptrs[col + 1]] {
             let c = entry.row.to_usize();
             let s = col_to_snode[c];
             let c0 = col_ptrs[s];
             let c1 = col_ptrs[s + 1];
-            let w = c1 - c0;
             let r0 = row_ptrs[s];
-            let r1 = row_ptrs[s + 1];
-            let m = r1 - r0;
+            let m = row_ptrs[s + 1] - r0;
 
             let local_c = c - c0;
             let local_r = if r < c1 {
                 r - c0
             } else {
-                let pos = rows[r0 + w..r1]
-                    .binary_search(&r)
-                    .expect("lower input entry must lie in supernode row structure");
-                w + pos
+                let mut pos = row_cursor[s];
+
+                while rows[pos] < r {
+                    pos += 1;
+                }
+
+                debug_assert_eq!(rows[pos], r);
+                row_cursor[s] = pos;
+                pos - r0
             };
 
             let dst = lower_cursor[s];
@@ -2259,4 +2744,163 @@ fn find_balanced_snode_cut(
     }
 
     best_mid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coo::Coo;
+
+    fn reference_ldl_symbolic<I: SparseIndex>(
+        n: usize,
+        b_col_ptrs: &[usize],
+        b_entries: &[PermutedUpperEntry<I>],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut etree = vec![NONE; n];
+        let mut flag = vec![NONE; n];
+        let mut counts = vec![0usize; n];
+
+        for k in 0..n {
+            flag[k] = k;
+
+            for entry in &b_entries[b_col_ptrs[k]..b_col_ptrs[k + 1]] {
+                let mut i = entry.row.to_usize();
+
+                while i < k && flag[i] != k {
+                    if etree[i] == NONE {
+                        etree[i] = k;
+                    }
+
+                    counts[i] += 1;
+                    flag[i] = k;
+                    i = etree[i];
+                }
+            }
+        }
+
+        (etree, counts)
+    }
+
+    #[test]
+    fn gnp_column_counts_and_lazy_supernode_rows_match_reference_ldl_symbolic() {
+        // 1. 2D 9-point grid + disconnected 5-node block tested across post-ordered and
+        //    non-post-ordered orderings (`Amd`, `Natural`, `Rcm`, `NestedDissection`).
+        let side = 16usize;
+        let grid_n = side * side;
+        let n = grid_n + 5;
+        let mut coo = Coo::<f64, u32>::new(n, n);
+
+        for r in 0..side {
+            for c in 0..side {
+                let u = r * side + c;
+                coo.push(u, u, 8.0);
+
+                if c + 1 < side {
+                    coo.push(u, u + 1, -1.0);
+                    coo.push(u + 1, u, -1.0);
+                }
+                if r + 1 < side {
+                    coo.push(u, u + side, -1.0);
+                    coo.push(u + side, u, -1.0);
+                }
+                if r + 1 < side && c + 1 < side {
+                    coo.push(u, u + side + 1, -0.2);
+                    coo.push(u + side + 1, u, -0.2);
+                }
+            }
+        }
+
+        // Disconnected 5-node cycle component.
+        for i in 0..5 {
+            let u = grid_n + i;
+            let v = grid_n + ((i + 1) % 5);
+            coo.push(u, u, 4.0);
+            coo.push(u, v, -0.5);
+            coo.push(v, u, -0.5);
+        }
+
+        let (mat, _) = coo.compile_csc().unwrap();
+
+        for ordering in [
+            Ordering::Amd,
+            Ordering::Natural,
+            Ordering::Rcm,
+            Ordering::NestedDissection,
+        ] {
+            let sym = SymbolicCholesky::analyze(
+                mat.pattern(),
+                CholeskyOptions { ordering },
+                Executor::Seq,
+                MemStack::new(&mut []),
+            )
+            .unwrap();
+
+            let (ref_etree, ref_counts) =
+                reference_ldl_symbolic(n, &sym.b_col_ptrs, &sym.b_entries);
+
+            assert_eq!(sym.etree_raw(), ref_etree.as_slice(), "{ordering:?} etree");
+
+            let got_counts: Vec<usize> = (0..n)
+                .map(|j| sym.l_col_ptrs[j + 1] - sym.l_col_ptrs[j])
+                .collect();
+            assert_eq!(got_counts, ref_counts, "{ordering:?} l_col_counts");
+            assert_eq!(sym.l_nnz(), ref_counts.iter().sum::<usize>());
+
+            // Materialize lazy `l_row_indices` and verify every supernode's tail rows match
+            // the last column's exact simplicial row list.
+            let l_rows = sym.l_row_indices();
+            assert_eq!(l_rows.len(), sym.l_nnz());
+
+            if let Some(sn) = sym.supernodal_data() {
+                for s in 0..sn.num_supernodes() {
+                    let c0 = sn.col_ptrs[s];
+                    let c1 = sn.col_ptrs[s + 1];
+                    let w = c1 - c0;
+                    let tail = &sn.rows[sn.row_ptrs[s] + w..sn.row_ptrs[s + 1]];
+                    let ref_tail: Vec<usize> = l_rows[sym.l_col_ptrs[c1 - 1]..sym.l_col_ptrs[c1]]
+                        .iter()
+                        .map(|r| r.to_usize())
+                        .collect();
+                    assert_eq!(tail, ref_tail.as_slice(), "{ordering:?} snode {s} tail");
+                }
+            }
+
+            // Lazy `etree_plan()` must also initialize cleanly on supernodal plans.
+            assert!(!sym.etree_plan().nodes.is_empty());
+        }
+
+        // 2. Saddle-point zero-diagonal dual-partitioned pattern (`partition_dual == true`).
+        let np = 12usize;
+        let nd = 4usize;
+        let nk = np + nd;
+        let mut coo_kkt = Coo::<f64, u32>::new(nk, nk);
+
+        for i in 0..np {
+            coo_kkt.push(i, i, 4.0);
+            if i + 1 < np {
+                coo_kkt.push(i, i + 1, -1.0);
+                coo_kkt.push(i + 1, i, -1.0);
+            }
+        }
+        for d in 0..nd {
+            let r = np + d;
+            for offset in 0..3 {
+                let p = (d * 3 + offset) % np;
+                coo_kkt.push(r, p, 1.0);
+                coo_kkt.push(p, r, 1.0);
+            }
+        }
+
+        let (mat_kkt, _) = coo_kkt.compile_csc().unwrap();
+        let sym_kkt = SymbolicCholesky::new(mat_kkt.pattern()).unwrap();
+        let (ref_etree, ref_counts) =
+            reference_ldl_symbolic(nk, &sym_kkt.b_col_ptrs, &sym_kkt.b_entries);
+        let got_counts: Vec<usize> = (0..nk)
+            .map(|j| sym_kkt.l_col_ptrs[j + 1] - sym_kkt.l_col_ptrs[j])
+            .collect();
+
+        assert!(sym_kkt.is_partitioned());
+        assert_eq!(sym_kkt.etree_raw(), ref_etree.as_slice());
+        assert_eq!(got_counts, ref_counts);
+    }
 }

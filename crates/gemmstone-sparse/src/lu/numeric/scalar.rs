@@ -56,11 +56,16 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
         let (mut x, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let (mut mark, stack) = stack.make_with::<usize>(n, |_| UNPIVOTED);
-        let (mut dfs_stack, stack) = stack.make_with::<usize>(n, |_| 0);
+        // `dfs_stack` (Step 1) and `unpivoted_rows` (Steps 2-5) have disjoint lifetimes;
+        // sharing one slice frees a slot for Eisenstat-Liu symmetric pruning (`l_prune_end`)
+        // without changing `scalar_factor_scratch_req`.
+        let (mut scratch_list, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut dfs_ptr, stack) = stack.make_with::<usize>(n, |_| 0);
         let (mut reach, stack) = stack.make_with::<usize>(n, |_| 0);
-        let (mut unpivoted_rows, stack) = stack.make_with::<usize>(n, |_| 0);
-        let (mut row_mark, _) = stack.make_with::<usize>(n, |_| UNPIVOTED);
+        let (mut l_prune_end, stack) = stack.make_with::<usize>(n, |_| UNPIVOTED);
+        // `row_mark[r] == UNPIVOTED` permanently marks pivoted rows, so `row_mark[r] < k + 1`
+        // tests both "unpivoted" and "not yet seen at step k" with a single array lookup.
+        let (mut row_mark, _) = stack.make_with::<usize>(n, |_| 0);
 
         let piv_tol = T::Real::from_f64(options.pivot_tolerance);
         let min_piv = T::Real::from_f64(options.min_pivot_abs);
@@ -69,66 +74,99 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             if k % 64 == 0 {
                 exec.check_cancelled()?;
             }
+
+            let tag = k + 1;
             let c_start = col_ptrs[k];
             let c_end = col_ptrs[k + 1];
 
-            // 1. Iterative DFS reachability across already-factored L[:, 0..k]
+            // 1. Gather local column k into `x` and run iterative DFS reachability across
+            //    symmetrically pruned `L[:, 0..k]`.
             let mut top = n;
-            for pos in c_start..c_end {
-                let v = mat_values[src_indices[pos]];
-                if !v.is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
-                let orig_r = local_rows[pos].to_usize();
-                let j_root = self.inv_row_perm[orig_r];
-                if j_root != UNPIVOTED && mark[j_root] != k {
-                    mark[j_root] = k;
-                    dfs_stack[0] = j_root;
-                    dfs_ptr[0] = self.l_ptrs[j_root];
-                    let mut sp = 1usize;
+            {
+                let dfs_stack = &mut *scratch_list;
 
-                    while sp > 0 {
-                        let u = dfs_stack[sp - 1];
-                        let p = dfs_ptr[sp - 1];
-                        if p < self.l_ptrs[u + 1] {
-                            dfs_ptr[sp - 1] = p + 1;
-                            let r_child = self.l_indices[p].to_usize();
-                            let j_child = self.inv_row_perm[r_child];
-                            if j_child != UNPIVOTED && mark[j_child] != k {
-                                mark[j_child] = k;
-                                dfs_stack[sp] = j_child;
-                                dfs_ptr[sp] = self.l_ptrs[j_child];
-                                sp += 1;
+                for pos in c_start..c_end {
+                    let v = mat_values[src_indices[pos]];
+
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+
+                    let orig_r = local_rows[pos].to_usize();
+                    x[orig_r] = v;
+                    let j_root = self.inv_row_perm[orig_r];
+
+                    if j_root != UNPIVOTED && mark[j_root] != k {
+                        mark[j_root] = k;
+                        dfs_stack[0] = j_root;
+                        dfs_ptr[0] = self.l_ptrs[j_root];
+                        let mut sp = 1usize;
+
+                        while sp > 0 {
+                            let u = dfs_stack[sp - 1];
+                            let mut p = dfs_ptr[sp - 1];
+                            let u_end = l_prune_end[u].min(self.l_ptrs[u + 1]);
+                            let mut pushed = false;
+
+                            while p < u_end {
+                                let r_child = self.l_indices[p].to_usize();
+                                p += 1;
+                                let j_child = self.inv_row_perm[r_child];
+
+                                if j_child != UNPIVOTED && mark[j_child] != k {
+                                    dfs_ptr[sp - 1] = p;
+                                    mark[j_child] = k;
+                                    dfs_stack[sp] = j_child;
+                                    dfs_ptr[sp] = self.l_ptrs[j_child];
+                                    sp += 1;
+                                    pushed = true;
+                                    break;
+                                }
                             }
-                        } else {
-                            sp -= 1;
-                            top -= 1;
-                            reach[top] = u;
+
+                            if !pushed {
+                                sp -= 1;
+                                top -= 1;
+                                reach[top] = u;
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Scatter local column k into dense workspace `x`.
+            let unpivoted_rows = &mut *scratch_list;
+
+            // 2. Record unpivoted rows present in original column k (values already in `x`).
             let mut unpiv_count = 0usize;
-            for pos in c_start..c_end {
-                let orig_r = local_rows[pos].to_usize();
-                x[orig_r] = mat_values[src_indices[pos]];
-                if self.inv_row_perm[orig_r] == UNPIVOTED && row_mark[orig_r] != k {
-                    row_mark[orig_r] = k;
+
+            for &r_i in &local_rows[c_start..c_end] {
+                let orig_r = r_i.to_usize();
+
+                if row_mark[orig_r] < tag {
+                    row_mark[orig_r] = tag;
                     unpivoted_rows[unpiv_count] = orig_r;
                     unpiv_count += 1;
                 }
             }
 
             // 3. Sparse triangular solve in topological order `reach[top..n]`.
+            //    For pruned columns, `[ls..l_prune_end[j])` contains exclusively already-pivoted
+            //    rows (`row_mark == UNPIVOTED`), so those updates run branchless without reading
+            //    `row_mark`. Non-finite values stay non-finite in IEEE-754 and are caught when
+            //    consumed from `reach[top..n]` or in Step 4's pivot magnitude scan.
             let u_col_start = self.u_indices.len();
+            let reach_len = n - top;
+            self.u_indices.reserve(reach_len);
+            self.u_values.reserve(reach_len);
+
             for &j in &reach[top..n] {
                 let piv_orig_r = self.row_perm[j];
                 let xj = x[piv_orig_r];
+
                 if !xj.is_finite() {
                     return Err(SolveError::NonFinite);
                 }
+
                 x[piv_orig_r] = T::ZERO;
 
                 let j_idx = I::try_from_usize(j).ok_or(SolveError::OutOfRange)?;
@@ -138,24 +176,86 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 let neg_xj = -xj;
                 let ls = self.l_ptrs[j];
                 let le = self.l_ptrs[j + 1];
+                let split = if l_prune_end[j] != UNPIVOTED {
+                    l_prune_end[j]
+                } else {
+                    ls
+                };
 
-                for (&idx, &lv) in self.l_indices[ls..le].iter().zip(&self.l_values[ls..le]) {
+                // Pruned prefix: strictly pivoted rows, zero `row_mark` lookups, 4x unrolled.
+                let (p_idx_chunks, p_idx_rem) = self.l_indices[ls..split].as_chunks::<4>();
+                let (p_val_chunks, p_val_rem) = self.l_values[ls..split].as_chunks::<4>();
+
+                for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                    p_idx_chunks.iter().zip(p_val_chunks.iter())
+                {
+                    let r0 = i0.to_usize();
+                    let r1 = i1.to_usize();
+                    let r2 = i2.to_usize();
+                    let r3 = i3.to_usize();
+
+                    x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                    x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                    x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                    x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+                }
+
+                for (&idx, &lv) in p_idx_rem.iter().zip(p_val_rem.iter()) {
                     let r_child = idx.to_usize();
-                    let updated = gemmstone_core::Arithmetic::mul_add(lv, neg_xj, x[r_child]);
+                    x[r_child] = Arithmetic::mul_add(lv, neg_xj, x[r_child]);
+                }
 
-                    if !updated.is_finite() {
-                        return Err(SolveError::NonFinite);
+                // Remaining suffix: may contain unpivoted rows; 4x-unroll FMAs ahead of marks.
+                let (t_idx_chunks, t_idx_rem) = self.l_indices[split..le].as_chunks::<4>();
+                let (t_val_chunks, t_val_rem) = self.l_values[split..le].as_chunks::<4>();
+
+                for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                    t_idx_chunks.iter().zip(t_val_chunks.iter())
+                {
+                    let r0 = i0.to_usize();
+                    let r1 = i1.to_usize();
+                    let r2 = i2.to_usize();
+                    let r3 = i3.to_usize();
+
+                    x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                    x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                    x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                    x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+
+                    if row_mark[r0] < tag {
+                        row_mark[r0] = tag;
+                        unpivoted_rows[unpiv_count] = r0;
+                        unpiv_count += 1;
                     }
+                    if row_mark[r1] < tag {
+                        row_mark[r1] = tag;
+                        unpivoted_rows[unpiv_count] = r1;
+                        unpiv_count += 1;
+                    }
+                    if row_mark[r2] < tag {
+                        row_mark[r2] = tag;
+                        unpivoted_rows[unpiv_count] = r2;
+                        unpiv_count += 1;
+                    }
+                    if row_mark[r3] < tag {
+                        row_mark[r3] = tag;
+                        unpivoted_rows[unpiv_count] = r3;
+                        unpiv_count += 1;
+                    }
+                }
 
-                    x[r_child] = updated;
+                for (&idx, &lv) in t_idx_rem.iter().zip(t_val_rem.iter()) {
+                    let r_child = idx.to_usize();
+                    x[r_child] = Arithmetic::mul_add(lv, neg_xj, x[r_child]);
 
-                    if self.inv_row_perm[r_child] == UNPIVOTED && row_mark[r_child] != k {
-                        row_mark[r_child] = k;
+                    if row_mark[r_child] < tag {
+                        row_mark[r_child] = tag;
                         unpivoted_rows[unpiv_count] = r_child;
                         unpiv_count += 1;
                     }
                 }
             }
+
             self.u_ptrs[k + 1] = self.u_indices.len();
 
             sort_sparse_lane(
@@ -166,11 +266,14 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             // 4. Threshold partial pivoting with local diagonal preference (`k`).
             let mut max_abs = T::Real::ZERO;
             let mut best_row = UNPIVOTED;
+
             for &r in &unpivoted_rows[..unpiv_count] {
                 let a = x[r].abs();
+
                 if !a.is_finite() {
                     return Err(SolveError::NonFinite);
                 }
+
                 if a > max_abs {
                     max_abs = a;
                     best_row = r;
@@ -181,8 +284,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 return Err(SolveError::singular(k));
             }
 
-            let piv_row = if self.inv_row_perm[k] == UNPIVOTED
-                && row_mark[k] == k
+            let piv_row = if row_mark[k] == tag
                 && x[k].abs() >= piv_tol * max_abs
                 && x[k].abs() >= min_piv
                 && x[k].abs() > T::Real::ZERO
@@ -194,32 +296,94 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
             let diag = x[piv_row];
             x[piv_row] = T::ZERO;
+
             if !diag.is_finite() || diag == T::ZERO {
                 return Err(SolveError::singular(k));
             }
 
             self.row_perm[k] = piv_row;
             self.inv_row_perm[piv_row] = k;
+            row_mark[piv_row] = UNPIVOTED;
             self.u_diag[k] = diag;
+
+            // Eisenstat–Liu symmetric pruning: for each unpruned column `j` in `reach(k)` whose
+            // `L[:, j]` contains `piv_row`, partition `L[:, j]` so pivoted rows (including
+            // `piv_row`) precede `l_prune_end[j]`; every remaining unpivoted row is guaranteed
+            // to be covered by `L[:, k]`.
+            let piv_row_idx = I::try_from_usize(piv_row).ok_or(SolveError::OutOfRange)?;
+
+            for &j in &reach[top..n] {
+                if l_prune_end[j] != UNPIVOTED {
+                    continue;
+                }
+
+                let ls = self.l_ptrs[j];
+                let le = self.l_ptrs[j + 1];
+
+                if self.l_indices[ls..le].contains(&piv_row_idx) {
+                    let mut write = ls;
+
+                    for p in ls..le {
+                        let r = self.l_indices[p].to_usize();
+
+                        if self.inv_row_perm[r] != UNPIVOTED {
+                            self.l_indices.swap(write, p);
+                            self.l_values.swap(write, p);
+                            write += 1;
+                        }
+                    }
+
+                    l_prune_end[j] = write;
+                }
+            }
 
             // 5. Store strictly-lower L[:, k] (local unpivoted indices) and clear `x`.
             let inv_diag = KernelScalar::div_fast(T::ONE, diag);
-            self.u_inv_diag[k] = safe_inv_diag_from(diag, inv_diag);
-            let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
-            for &r in &unpivoted_rows[..unpiv_count] {
-                if r == piv_row {
-                    continue;
+            let safe_inv = safe_inv_diag_from(diag, inv_diag);
+            self.u_inv_diag[k] = safe_inv;
+            self.l_indices.reserve(unpiv_count);
+            self.l_values.reserve(unpiv_count);
+
+            if safe_inv != T::ZERO {
+                for &r in &unpivoted_rows[..unpiv_count] {
+                    if r == piv_row {
+                        continue;
+                    }
+
+                    let xr = x[r];
+                    x[r] = T::ZERO;
+                    let val = KernelScalar::mul_fast(xr, safe_inv);
+
+                    if !val.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
+                    self.l_indices.push(r_idx);
+                    self.l_values.push(val);
                 }
-                let xr = x[r];
-                x[r] = T::ZERO;
-                let val = div_with_inv(xr, diag, inv_diag, use_mul);
-                if !val.is_finite() {
-                    return Err(SolveError::OutOfRange);
+            } else {
+                let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;
+
+                for &r in &unpivoted_rows[..unpiv_count] {
+                    if r == piv_row {
+                        continue;
+                    }
+
+                    let xr = x[r];
+                    x[r] = T::ZERO;
+                    let val = div_with_inv(xr, diag, inv_diag, use_mul);
+
+                    if !val.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
+                    self.l_indices.push(r_idx);
+                    self.l_values.push(val);
                 }
-                let r_idx = I::try_from_usize(r).ok_or(SolveError::OutOfRange)?;
-                self.l_indices.push(r_idx);
-                self.l_values.push(val);
             }
+
             self.l_ptrs[k + 1] = self.l_indices.len();
         }
 

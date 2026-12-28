@@ -59,6 +59,16 @@ mod cached;
 ))]
 mod traversal;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
+pub(crate) fn sme2_available() -> bool {
+    sme::sme2_available()
+}
+
 pub(crate) fn fp16_fmopa_available() -> bool {
     #[cfg(all(
         target_arch = "aarch64",

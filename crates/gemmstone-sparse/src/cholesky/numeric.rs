@@ -2,7 +2,7 @@
 //! for [`SparseCholesky`] (`P A Pᵀ = L Lᴴ`) and [`SparseLdlt`] (`P A Pᵀ = L D Lᴴ`).
 use crate::cholesky::multifrontal_bk::{factor_multifrontal_bk_into, should_use_multifrontal_bk};
 use crate::cholesky::symbolic::{
-    EtreeTask, LowerPanelEntry, MAX_SUPERNODE_WIDTH, NONE, PermutedUpperEntry,
+    EtreeTask, LazyLRowIndices, LowerPanelEntry, MAX_SUPERNODE_WIDTH, NONE, PermutedUpperEntry,
     SUPERNODAL_SOLVE_RHS_BLK, SnodeTask, SupernodalSymbolic, SymbolicCholesky, ereach_row,
     ereach_row_shifted,
 };
@@ -221,7 +221,7 @@ struct CholCscCache<T: KernelScalar> {
 #[derive(Clone, Debug)]
 struct SupernodalCscLazy<I: SparseIndex, V> {
     l_col_ptrs: Arc<[usize]>,
-    l_row_indices: Arc<[I]>,
+    l_row_indices: LazyLRowIndices<I>,
     sn: Arc<SupernodalSymbolic>,
     cache: OnceLock<V>,
 }
@@ -432,7 +432,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
         let snode_csc = symbolic.supernodal_arc().map(|sn| {
             Box::new(SupernodalCscLazy {
                 l_col_ptrs: Arc::clone(&symbolic.l_col_ptrs),
-                l_row_indices: Arc::clone(&symbolic.l_row_indices),
+                l_row_indices: symbolic.l_row_indices.clone(),
                 sn: Arc::clone(sn),
                 cache: OnceLock::new(),
             })
@@ -560,7 +560,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
 
         self.state.valid = false;
 
-        if exec.lanes() > 1 && symbolic.etree_plan.has_parallelism() {
+        if exec.lanes() > 1 && symbolic.etree_plan().has_parallelism() {
             factor_chol_node(
                 0,
                 0,
@@ -621,7 +621,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseCholesky<T, I> {
             let mut values = vec![T::ZERO; self.l_nnz];
             extract_csc_from_supernodes_raw(
                 &lazy.l_col_ptrs,
-                &lazy.l_row_indices,
+                lazy.l_row_indices.get(),
                 &lazy.sn,
                 &self.snode_vals,
                 Some(&mut diag),
@@ -936,7 +936,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
         let snode_csc = symbolic.supernodal_arc().map(|sn| {
             Box::new(SupernodalCscLazy {
                 l_col_ptrs: Arc::clone(&symbolic.l_col_ptrs),
-                l_row_indices: Arc::clone(&symbolic.l_row_indices),
+                l_row_indices: symbolic.l_row_indices.clone(),
                 sn: Arc::clone(sn),
                 cache: OnceLock::new(),
             })
@@ -1156,6 +1156,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 &mut s_stack,
             );
 
+            let l_rows = symbolic.l_row_indices();
             let mut d_k = b_kk.real();
             let mut schur_scale = T::Real::ZERO;
             for &j in &s_stack[top..n] {
@@ -1166,7 +1167,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 let neg_wj = -wj;
                 let col_end = col_cursor[j];
                 for pos in symbolic.l_col_ptrs[j]..col_end {
-                    let i = symbolic.l_row_indices[pos].to_usize();
+                    let i = l_rows[pos].to_usize();
                     y[i] = gemmstone_core::Arithmetic::mul_add(self.l_values[pos], neg_wj, y[i]);
                 }
 
@@ -1291,7 +1292,7 @@ impl<T: KernelScalar, I: SparseIndex> SparseLdlt<T, I> {
                 let mut l_values = vec![T::ZERO; self.l_nnz];
                 extract_csc_from_supernodes_raw(
                     &lazy.l_col_ptrs,
-                    &lazy.l_row_indices,
+                    lazy.l_row_indices.get(),
                     &lazy.sn,
                     &self.snode_vals,
                     None,
@@ -3262,6 +3263,7 @@ fn factor_chol_range<T: KernelScalar, I: SparseIndex>(
 ) -> Result<(), SolveError> {
     let val_base = symbolic.l_col_ptrs[base_col];
     let slice_len = flag.len();
+    let l_rows = symbolic.l_row_indices();
 
     for k in col_start..col_end {
         if k.is_multiple_of(128) {
@@ -3323,7 +3325,7 @@ fn factor_chol_range<T: KernelScalar, I: SparseIndex>(
             let neg_lkj_conj = -l_kj_conj;
             let col_end_pos = col_cursor[j_loc];
             for pos in symbolic.l_col_ptrs[j]..col_end_pos {
-                let i = symbolic.l_row_indices[pos].to_usize();
+                let i = l_rows[pos].to_usize();
                 y[i - base_col] =
                     Arithmetic::mul_add(l_values[pos - val_base], neg_lkj_conj, y[i - base_col]);
             }
@@ -3370,7 +3372,7 @@ fn factor_chol_node<T: KernelScalar, I: SparseIndex>(
     col_cursor: &mut [usize],
     exec: Executor<'_>,
 ) -> Result<(), SolveError> {
-    match symbolic.etree_plan.nodes[node_idx] {
+    match symbolic.etree_plan().nodes[node_idx] {
         EtreeTask::Seq { start, end } => factor_chol_range(
             start,
             end,
