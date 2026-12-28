@@ -10,6 +10,122 @@ use crate::batched_dense_lu::{Complex32Pod, DsComplex2};
 use super::schedule::{DsFloat2Pod, MetalChunkSlot, dsc_from_c64_fast};
 use super::{BatchSliceInput, BatchedSparsePrecision, OutputChunkMut, VramLaneState};
 
+/// Convert a contiguous slice of `f64` values into double-single [`DsFloat2Pod`] pairs, using
+/// ARM64 NEON 4-wide vector conversions when available.
+#[inline]
+fn convert_f64_to_ds_slice(src: &[f64], dst: &mut [DsFloat2Pod]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vcombine_f32, vcvt_f32_f64, vcvt_f64_f32, vld1q_f64, vst1q_f32, vsubq_f64, vzip1_f32,
+            vzip2_f32,
+        };
+
+        let src_ptr = src.as_ptr();
+        let dst_ptr = dst.as_mut_ptr().cast::<f32>();
+
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n == src.len() == dst.len()`, `DsFloat2Pod` is `#[repr(C, align(8))]`
+            // containing two contiguous `f32` scalars (`size_of == 8`), and NEON is baseline on aarch64.
+            unsafe {
+                let v0 = vld1q_f64(src_ptr.add(i));
+                let v1 = vld1q_f64(src_ptr.add(i + 2));
+
+                let hi0 = vcvt_f32_f64(v0);
+                let hi1 = vcvt_f32_f64(v1);
+
+                let lo0 = vcvt_f32_f64(vsubq_f64(v0, vcvt_f64_f32(hi0)));
+                let lo1 = vcvt_f32_f64(vsubq_f64(v1, vcvt_f64_f32(hi1)));
+
+                let p0 = vcombine_f32(vzip1_f32(hi0, lo0), vzip2_f32(hi0, lo0));
+                let p1 = vcombine_f32(vzip1_f32(hi1, lo1), vzip2_f32(hi1, lo1));
+
+                vst1q_f32(dst_ptr.add(i * 2), p0);
+                vst1q_f32(dst_ptr.add(i * 2 + 4), p1);
+            }
+            i += 4;
+        }
+    }
+
+    while i < n {
+        dst[i] = DsFloat2Pod::from_f64(src[i]);
+        i += 1;
+    }
+}
+
+/// Convert a contiguous slice of double-single [`DsFloat2Pod`] pairs back to `f64`, using
+/// ARM64 NEON 4-wide vector conversions when available.
+#[inline]
+fn convert_ds_to_f64_slice(src: &[DsFloat2Pod], dst: &mut [f64]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vaddq_f64, vcvt_f64_f32, vld2_f32, vst1q_f64};
+
+        let src_ptr = src.as_ptr().cast::<f32>();
+        let dst_ptr = dst.as_mut_ptr();
+
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n == src.len() == dst.len()`, `DsFloat2Pod` is two contiguous `f32`s.
+            unsafe {
+                let d0 = vld2_f32(src_ptr.add(i * 2));
+                let d1 = vld2_f32(src_ptr.add(i * 2 + 4));
+
+                let r0 = vaddq_f64(vcvt_f64_f32(d0.0), vcvt_f64_f32(d0.1));
+                let r1 = vaddq_f64(vcvt_f64_f32(d1.0), vcvt_f64_f32(d1.1));
+
+                vst1q_f64(dst_ptr.add(i), r0);
+                vst1q_f64(dst_ptr.add(i + 2), r1);
+            }
+            i += 4;
+        }
+    }
+
+    while i < n {
+        dst[i] = src[i].to_f64();
+        i += 1;
+    }
+}
+
+#[inline]
+fn convert_c64_to_dsc_slice(src: &[Complex<f64>], dst: &mut [DsComplex2]) {
+    const _: () = {
+        assert!(std::mem::size_of::<Complex<f64>>() == 2 * std::mem::size_of::<f64>());
+        assert!(std::mem::align_of::<Complex<f64>>() == std::mem::align_of::<f64>());
+        assert!(std::mem::size_of::<DsComplex2>() == 2 * std::mem::size_of::<DsFloat2Pod>());
+        assert!(std::mem::align_of::<DsComplex2>() == std::mem::align_of::<DsFloat2Pod>());
+    };
+
+    debug_assert_eq!(src.len(), dst.len());
+
+    // SAFETY: `Complex<f64>` is `#[repr(C)] { re: f64, im: f64 }` and `DsComplex2` is
+    // `#[repr(C, align(8))] { re: [f32; 2], im: [f32; 2] }`, matching `[DsFloat2Pod; 2]`.
+    let src_f64 = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f64>(), src.len() * 2) };
+    let dst_ds = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<DsFloat2Pod>(), dst.len() * 2)
+    };
+    convert_f64_to_ds_slice(src_f64, dst_ds);
+}
+
+#[inline]
+fn convert_dsc_to_c64_slice(src: &[DsComplex2], dst: &mut [Complex<f64>]) {
+    debug_assert_eq!(src.len(), dst.len());
+
+    // SAFETY: Same ABI-verified layout correspondence as `convert_c64_to_dsc_slice`.
+    let src_ds =
+        unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<DsFloat2Pod>(), src.len() * 2) };
+    let dst_f64 =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f64>(), dst.len() * 2) };
+    convert_ds_to_f64_slice(src_ds, dst_f64);
+}
+
 /// Minimum lane count at which host SoA packing/unpacking fans out across [`Executor`] lanes.
 pub(super) const PARALLEL_PACK_MIN_LANES: usize = 64;
 
@@ -200,9 +316,7 @@ pub(super) fn pack_chunk_real<I: BatchSliceInput<f64>>(
                         for local in 0..count {
                             let src = input.vals_lane(chunk_start + off + local);
                             let dst_lane = &mut out[local * nnz..(local + 1) * nnz];
-                            for (d, &v) in dst_lane.iter_mut().zip(src.iter()) {
-                                *d = DsFloat2Pod::from_f64(v);
-                            }
+                            convert_f64_to_ds_slice(src, dst_lane);
                         }
                     });
                 }
@@ -213,9 +327,7 @@ pub(super) fn pack_chunk_real<I: BatchSliceInput<f64>>(
                         for local in 0..count {
                             let src = input.rhs_lane(chunk_start + off + local);
                             let dst_lane = &mut out[local * nr..(local + 1) * nr];
-                            for (d, &v) in dst_lane.iter_mut().zip(src.iter()) {
-                                *d = DsFloat2Pod::from_f64(v);
-                            }
+                            convert_f64_to_ds_slice(src, dst_lane);
                         }
                     });
                 }
@@ -355,9 +467,7 @@ pub(super) fn pack_vals_real_contiguous(
                 let dst = dst_buf.as_mut_slice::<DsFloat2Pod>(total);
                 dispatch_lane_chunks(exec, dst, batch_size, nnz, |off, count, out| {
                     let src = &values_batch[off * nnz..(off + count) * nnz];
-                    for (d, &v) in out.iter_mut().zip(src.iter()) {
-                        *d = DsFloat2Pod::from_f64(v);
-                    }
+                    convert_f64_to_ds_slice(src, out);
                 });
             }
             BatchedSparsePrecision::Complex32 | BatchedSparsePrecision::DoubleSingleComplex => {
@@ -549,9 +659,7 @@ pub(super) fn read_rhs_io_real(
             }
             BatchedSparsePrecision::DoubleSingle => {
                 let src = &rhs_io.as_slice::<DsFloat2Pod>(total)[base..base + nr];
-                for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                    *d = v.to_f64();
-                }
+                convert_ds_to_f64_slice(src, &mut dst[..nr]);
             }
             BatchedSparsePrecision::Complex32 | BatchedSparsePrecision::DoubleSingleComplex => {
                 unreachable!("real precision expected");
@@ -825,9 +933,7 @@ pub(super) fn pack_chunk_complex<I: BatchSliceInput<Complex<f64>>>(
                         for local in 0..count {
                             let src = input.vals_lane(chunk_start + off + local);
                             let dst_lane = &mut out[local * nnz..(local + 1) * nnz];
-                            for (d, &v) in dst_lane.iter_mut().zip(src.iter()) {
-                                *d = dsc_from_c64_fast(v);
-                            }
+                            convert_c64_to_dsc_slice(src, dst_lane);
                         }
                     });
                 }
@@ -838,9 +944,7 @@ pub(super) fn pack_chunk_complex<I: BatchSliceInput<Complex<f64>>>(
                         for local in 0..count {
                             let src = input.rhs_lane(chunk_start + off + local);
                             let dst_lane = &mut out[local * nr..(local + 1) * nr];
-                            for (d, &v) in dst_lane.iter_mut().zip(src.iter()) {
-                                *d = dsc_from_c64_fast(v);
-                            }
+                            convert_c64_to_dsc_slice(src, dst_lane);
                         }
                     });
                 }
@@ -1179,9 +1283,7 @@ pub(super) fn read_rhs_io_complex(
             }
             BatchedSparsePrecision::DoubleSingleComplex => {
                 let src = &rhs_io.as_slice::<DsComplex2>(total)[base..base + nr];
-                for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                    *d = v.to_complex64();
-                }
+                convert_dsc_to_c64_slice(src, &mut dst[..nr]);
             }
             BatchedSparsePrecision::Fp32 | BatchedSparsePrecision::DoubleSingle => {
                 unreachable!("complex precision expected");

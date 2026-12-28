@@ -48,6 +48,7 @@ impl SparseHostState {
         } = desc;
 
         let status = slot.status.as_slice::<u32>(chunk_len);
+        let berr_out = slot.berr_out.as_slice::<f32>(chunk_len);
         let n = self.dim;
         let nr = n * nrhs;
         let io_precision = if self.use_gpu_ir {
@@ -89,6 +90,36 @@ impl SparseHostState {
         let mut local = 0usize;
 
         while local < chunk_len {
+            // Fast zero-SpMV path when the GPU already verified componentwise backward error
+            // in double-single precision well within `target_berr`.
+            if nrhs == 1 && status[local] >= 3 {
+                let lane = chunk_start + local;
+
+                if !pre_unpacked {
+                    read_rhs_io_real(
+                        io_layout,
+                        &slot.rhs_io,
+                        local,
+                        slot_stride,
+                        n,
+                        output.lane_mut(lane),
+                    );
+                }
+
+                let berr = f64::from(berr_out[local]);
+                if berr.is_finite() {
+                    stats.converged += 1;
+                    if status[local] == 4 {
+                        stats.polished += 1;
+                    }
+                    if berr > stats.max_berr {
+                        stats.max_berr = berr;
+                    }
+                    local += 1;
+                    continue;
+                }
+            }
+
             // Fast 4-lane fused CSR backward-error verification when 4 consecutive lanes succeeded.
             if nrhs == 1
                 && local + 4 <= chunk_len
@@ -96,6 +127,10 @@ impl SparseHostState {
                 && status[local + 1] >= 1
                 && status[local + 2] >= 1
                 && status[local + 3] >= 1
+                && (status[local] < 3
+                    || status[local + 1] < 3
+                    || status[local + 2] < 3
+                    || status[local + 3] < 3)
             {
                 let l0 = chunk_start + local;
                 if !pre_unpacked {
@@ -282,6 +317,7 @@ impl SparseHostState {
         let vram_slots = bufs.vram_slots;
         let rhs_io = &bufs.slot.rhs_io;
         let status = bufs.slot.status.as_slice::<u32>(chunk_len);
+        let berr_out = bufs.slot.berr_out.as_slice::<f32>(chunk_len);
 
         let n = self.dim;
         let nnz = self.nnz_pattern;
@@ -332,6 +368,35 @@ impl SparseHostState {
             let l0 = chunk_start + local;
 
             if nrhs == 1
+                && self.vram_lane_state[l0] == VramLaneState::GpuFactored
+                && status[local] >= 3
+            {
+                if !pre_unpacked {
+                    read_rhs_io_real(
+                        io_layout,
+                        rhs_io,
+                        local,
+                        io_stride,
+                        n,
+                        &mut x_out[l0 * n..(l0 + 1) * n],
+                    );
+                }
+
+                let berr = f64::from(berr_out[local]);
+                if berr.is_finite() {
+                    stats.converged += 1;
+                    if status[local] == 4 {
+                        stats.polished += 1;
+                    }
+                    if berr > stats.max_berr {
+                        stats.max_berr = berr;
+                    }
+                    local += 1;
+                    continue;
+                }
+            }
+
+            if nrhs == 1
                 && local + 4 <= chunk_len
                 && self.vram_lane_state[l0] == VramLaneState::GpuFactored
                 && self.vram_lane_state[l0 + 1] == VramLaneState::GpuFactored
@@ -341,6 +406,10 @@ impl SparseHostState {
                 && status[local + 1] >= 1
                 && status[local + 2] >= 1
                 && status[local + 3] >= 1
+                && (status[local] < 3
+                    || status[local + 1] < 3
+                    || status[local + 2] < 3
+                    || status[local + 3] < 3)
             {
                 if !pre_unpacked {
                     for k in 0..4 {

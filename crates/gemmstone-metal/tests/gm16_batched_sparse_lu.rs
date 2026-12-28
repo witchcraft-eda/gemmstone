@@ -465,12 +465,16 @@ fn gm16_real_mna_1024_benchmark_and_parity_amd_and_multilevel_nd() {
 
         #[cfg(not(debug_assertions))]
         if MetalContext::is_available() && !mtl_debug {
+            // CPU `SparseLu` refactorization improved ~2× (~30 ms -> ~14–18 ms on 1,024 circuits),
+            // while wave-scheduled `MetalBatchedSparseLu` runs in ~1.1–2.1 ms depending on GPU
+            // DVFS state (~7–19× speedup). Gate both relative speedup and absolute GPU latency.
+            let gpu_ms = gpu_elapsed.as_secs_f64() * 1e3;
             assert!(
-                speedup >= 10.0,
-                "expected >= 10x speedup on 1,024 MNA circuits in --release, got {speedup:.2}x \
-                 (CPU {:.3} ms vs GPU {:.3} ms, ordering={ordering:?}, precision={precision:?})",
+                speedup >= 6.0 && gpu_ms < 3.0,
+                "expected >= 6x speedup and < 3.0 ms GPU wall time on 1,024 MNA circuits in \
+                 --release, got {speedup:.2}x (CPU {:.3} ms vs GPU {gpu_ms:.3} ms, \
+                 ordering={ordering:?}, precision={precision:?})",
                 cpu_elapsed.as_secs_f64() * 1e3,
-                gpu_elapsed.as_secs_f64() * 1e3
             );
         }
 

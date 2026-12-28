@@ -19,13 +19,14 @@ struct BatchedSparseLuParams {
     uint write_slots;
     uint has_val_pos;
     float target_berr_f32;
-    uint _pad0;
-    uint _pad1;
-    uint _pad2;
+    uint num_elim_levels;
+    uint num_fwd_levels;
+    uint num_back_levels;
 };
 
 static_assert(sizeof(ushort2) == 4 && alignof(ushort2) == 4, "ushort2 ABI");
 static_assert(sizeof(ushort4) == 8 && alignof(ushort4) == 8, "ushort4 ABI");
+static_assert(sizeof(uint4) == 16 && alignof(uint4) == 16, "uint4 ABI");
 static_assert(sizeof(BatchedSparseLuParams) == 64, "BatchedSparseLuParams ABI size");
 static_assert(sizeof(uint2) == 8 && alignof(uint2) == 8, "uint2 ABI");
 static_assert(sizeof(float2) == 8 && alignof(float2) == 8, "ds_float2 ABI");
@@ -113,20 +114,13 @@ inline float2 ds_rcp_fast(float2 b) {
     float p1_hi = q1 * b.x;
     float p1_lo = metal::fma(q1, b.x, -p1_hi);
     float c1 = metal::fma(q1, b.y, p1_lo);
-    float t1_hi = p1_hi + c1;
-    float t1_lo = c1 - (t1_hi - p1_hi);
-    float2 r1 = ds_sub_fast(float2(1.0f, 0.0f), float2(t1_hi, t1_lo));
-    float q2 = r1.x * q1;
-    float p2_hi = q2 * b.x;
-    float p2_lo = metal::fma(q2, b.x, -p2_hi);
-    float c2 = metal::fma(q2, b.y, p2_lo);
-    float t2_hi = p2_hi + c2;
-    float t2_lo = c2 - (t2_hi - p2_hi);
-    float2 r2 = ds_sub_fast(r1, float2(t2_hi, t2_lo));
-    float q3 = r2.x * q1;
-    float s = q1 + q2;
-    float e = q2 - (s - q1);
-    return ds_add_fast(float2(s, e), float2(q3, 0.0f));
+    // `|1 - p1_hi| <= 2^-23`, so `(1 - p1_hi)` is exact by Sterbenz's lemma and one Newton
+    // correction reaches full ~47-48 bit double-single mantissa precision.
+    float r1 = (1.0f - p1_hi) - c1;
+    float q2 = r1 * q1;
+    float r_hi = q1 + q2;
+    float r_lo = q2 - (r_hi - q1);
+    return float2(r_hi, r_lo);
 }
 
 inline ds_complex2 dsc_mul_fast(ds_complex2 a, ds_complex2 b) {
@@ -534,27 +528,55 @@ kernel void batched_sparse_lu_dsc(
     status_out[tid] = ok;
 }
 
+inline void coop_barrier() {
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+}
+
+inline bool coop_all_barrier(bool local_ok) {
+    bool sg = metal::simd_all(local_ok);
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    return sg;
+}
+
+inline float coop_max_barrier(float local_v) {
+    float sg = metal::simd_max(local_v);
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    return sg;
+}
+
 kernel void batched_sparse_lu_coop_ds(
     device const uint* slot_src_idx [[buffer(0)]],
     device const uint* diag_slots [[buffer(1)]],
-    device const uint* div_ptr [[buffer(2)]],
-    device const ushort2* div_l_ops [[buffer(3)]],
-    device const uint* fma_ptr [[buffer(4)]],
-    device const ushort4* fma_ops [[buffer(5)]],
-    device const uint* u_col_ptr [[buffer(6)]],
-    device const ushort2* u_col_ops [[buffer(7)]],
-    device const uint* row_perm [[buffer(8)]],
-    device const uint* col_perm [[buffer(9)]],
-    device const float2* vals_in [[buffer(10)]],
-    device float2* slots [[buffer(11)]],
-    device float2* rhs_io [[buffer(12)]],
-    device uint* status_out [[buffer(13)]],
-    constant BatchedSparseLuParams& p [[buffer(14)]],
+    device const uint4* elim_lvl_meta [[buffer(2)]],
+    device const ushort* piv_lvl_slots [[buffer(3)]],
+    device const ushort2* div_lvl_ops [[buffer(4)]],
+    device const uint* fma_wave_ptr [[buffer(5)]],
+    device const ushort4* fma_wave_ops [[buffer(6)]],
+    device const uint* fwd_wave_ptr [[buffer(7)]],
+    device const ushort4* fwd_wave_ops [[buffer(8)]],
+    device const uint2* back_wave_meta [[buffer(9)]],
+    device const ushort* back_scale_rows [[buffer(10)]],
+    device const ushort4* back_wave_ops [[buffer(11)]],
+    device const uint* row_perm [[buffer(12)]],
+    device const uint* col_perm [[buffer(13)]],
+    device const uint* inv_col_perm [[buffer(14)]],
+    device const uint* csr_row_ptr [[buffer(15)]],
+    device const uint* csr_col_idx [[buffer(16)]],
+    device const uint* csr_val_pos [[buffer(17)]],
+    device const float2* vals_in [[buffer(18)]],
+    device float2* slots [[buffer(19)]],
+    device float2* rhs_io [[buffer(20)]],
+    device uint* status_out [[buffer(21)]],
+    device float* berr_out [[buffer(22)]],
+    constant BatchedSparseLuParams& p [[buffer(23)]],
     threadgroup float2* tg_slots [[threadgroup(0)]],
     threadgroup float2* tg_rhs [[threadgroup(1)]],
     uint cid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+    const uint tg_size = 32u;
+    (void)inv_col_perm;
+
     if (cid >= p.batch_size) {
         return;
     }
@@ -568,18 +590,20 @@ kernel void batched_sparse_lu_coop_ds(
         return;
     }
 
+    device const float2* my_vals = vals_in + slot_cid * p.nnz;
     uint ok = 1u;
+    uint verified = 0u;
+    float final_berr = 1.0f;
 
     if (p.mode == 2u) {
         device const float2* src_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             tg_slots[s] = src_slots[s];
         }
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        coop_barrier();
     } else {
-        device const float2* my_vals = vals_in + cid * p.nnz;
         bool local_ok = true;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             uint src = slot_src_idx[s];
             float2 v = (src != 0xFFFFFFFFu) ? my_vals[src] : float2(0.0f, 0.0f);
             if (!ds_is_finite(v)) {
@@ -587,59 +611,51 @@ kernel void batched_sparse_lu_coop_ds(
             }
             tg_slots[s] = v;
         }
-        ok = metal::simd_all(local_ok) ? 1u : 0u;
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        ok = coop_all_barrier(local_ok) ? 1u : 0u;
 
         if (ok == 1u) {
-            for (uint k = 0u; k < N; ++k) {
-                uint d_slot = diag_slots[k];
-                float2 inv_piv = float2(0.0f, 0.0f);
-                uint step_ok = 1u;
-                if (lid == 0u) {
+            for (uint lvl = 0u; lvl < p.num_elim_levels; ++lvl) {
+                uint4 cur = elim_lvl_meta[lvl];
+                uint4 nxt = elim_lvl_meta[lvl + 1u];
+
+                bool piv_ok = true;
+                for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                    uint d_slot = piv_lvl_slots[i];
                     float2 piv = tg_slots[d_slot];
                     if (!ds_is_finite(piv) || piv.x == 0.0f || metal::fabs(piv.x) < min_piv) {
-                        step_ok = 0u;
+                        piv_ok = false;
                     } else {
-                        inv_piv = ds_rcp_fast(piv);
+                        float2 inv_piv = ds_rcp_fast(piv);
                         if (!ds_is_finite(inv_piv)) {
-                            step_ok = 0u;
+                            piv_ok = false;
                         } else {
                             tg_slots[d_slot] = inv_piv;
                         }
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
+                if (!coop_all_barrier(piv_ok)) {
                     ok = 0u;
                     break;
                 }
-                inv_piv = metal::simd_broadcast(inv_piv, 0u);
 
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds < de) {
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        uint l_slot = div_l_ops[op].y;
-                        tg_slots[l_slot] = ds_mul_fast(tg_slots[l_slot], inv_piv);
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort2 dop = div_lvl_ops[op];
+                        tg_slots[dop.y] = ds_mul_fast(tg_slots[dop.y], tg_slots[dop.x]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
 
-                uint fs = fma_ptr[k];
-                uint fe = fma_ptr[k + 1u];
-                if (fs < fe) {
-                    for (uint op = fs + lid; op < fe; op += 32u) {
-                        ushort4 fop = fma_ops[op];
-                        tg_slots[fop.x] = ds_fnma_fast(
-                            tg_slots[fop.x],
-                            tg_slots[fop.y],
-                            tg_slots[fop.z]
-                        );
+                for (uint w = cur.z; w < nxt.z; ++w) {
+                    uint os = fma_wave_ptr[w];
+                    uint oe = fma_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fma_wave_ops[op];
+                        tg_slots[fop.x] = ds_fnma_fast(tg_slots[fop.x], tg_slots[fop.y], tg_slots[fop.z]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
     }
 
@@ -647,67 +663,92 @@ kernel void batched_sparse_lu_coop_ds(
         for (uint col = 0u; col < p.nrhs; ++col) {
             device float2* my_io = rhs_io + (cid * p.nrhs + col) * N;
             bool local_ok = true;
-            for (uint piv_r = lid; piv_r < N; piv_r += 32u) {
+            for (uint piv_r = lid; piv_r < N; piv_r += tg_size) {
                 float2 b = my_io[row_perm[piv_r]];
                 if (!ds_is_finite(b)) {
                     local_ok = false;
                 }
                 tg_rhs[piv_r] = b;
             }
-            if (!metal::simd_all(local_ok)) {
+            if (!coop_all_barrier(local_ok)) {
                 ok = 0u;
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint k = 0u; k < N; ++k) {
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds == de) {
-                    continue;
+            for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                uint os = fwd_wave_ptr[w];
+                uint oe = fwd_wave_ptr[w + 1u];
+                for (uint op = os + lid; op < oe; op += tg_size) {
+                    ushort4 fop = fwd_wave_ops[op];
+                    tg_rhs[fop.x] = ds_fnma_fast(tg_rhs[fop.x], tg_slots[fop.z], tg_rhs[fop.y]);
                 }
-                float2 yk = metal::simd_broadcast(lid == 0u ? tg_rhs[k] : float2(0.0f, 0.0f), 0u);
-                for (uint op = ds + lid; op < de; op += 32u) {
-                    ushort2 lo = div_l_ops[op];
-                    tg_rhs[lo.x] = ds_fnma_fast(tg_rhs[lo.x], tg_slots[lo.y], yk);
-                }
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
 
-            for (uint step = 0u; step < N; ++step) {
-                uint k = N - 1u - step;
-                float2 xk = float2(0.0f, 0.0f);
-                uint step_ok = 1u;
-                if (lid == 0u) {
-                    xk = ds_mul_fast(tg_rhs[k], tg_slots[diag_slots[k]]);
-                    if (!ds_is_finite(xk)) {
-                        step_ok = 0u;
-                    } else {
-                        tg_rhs[k] = xk;
+            for (uint w = 0u; w < p.num_back_levels; ++w) {
+                uint2 cur = back_wave_meta[w];
+                uint2 nxt = back_wave_meta[w + 1u];
+                if (cur.x < nxt.x) {
+                    bool scale_ok = true;
+                    for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                        uint r = back_scale_rows[i];
+                        float2 xk = ds_mul_fast(tg_rhs[r], tg_slots[diag_slots[r]]);
+                        if (!ds_is_finite(xk)) {
+                            scale_ok = false;
+                        } else {
+                            tg_rhs[r] = xk;
+                        }
+                    }
+                    if (!coop_all_barrier(scale_ok)) {
+                        ok = 0u;
+                        break;
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
-                    ok = 0u;
-                    break;
-                }
-                uint us = u_col_ptr[step];
-                uint ue = u_col_ptr[step + 1u];
-                if (us < ue) {
-                    xk = metal::simd_broadcast(xk, 0u);
-                    for (uint op = us + lid; op < ue; op += 32u) {
-                        ushort2 uo = u_col_ops[op];
-                        tg_rhs[uo.x] = ds_fnma_fast(tg_rhs[uo.x], tg_slots[uo.y], xk);
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort4 bop = back_wave_ops[op];
+                        tg_rhs[bop.x] = ds_fnma_fast(tg_rhs[bop.x], tg_slots[bop.z], tg_rhs[bop.y]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
             if (ok == 0u) {
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint piv_c = lid; piv_c < N; piv_c += 32u) {
+            if (p.nrhs == 1u && p.target_berr_f32 >= 1.0e-13f) {
+                float local_max_berr = 0.0f;
+                for (uint row = lid; row < N; row += tg_size) {
+                    float2 bi = my_io[row];
+                    float2 ax = float2(0.0f, 0.0f);
+                    float m = metal::fabs(bi.x);
+                    uint rs = csr_row_ptr[row];
+                    uint re = csr_row_ptr[row + 1u];
+                    for (uint pos = rs; pos < re; ++pos) {
+                        uint c = csr_col_idx[pos];
+                        uint vp = (p.has_val_pos != 0u) ? csr_val_pos[pos] : pos;
+                        float2 a = my_vals[vp];
+                        float2 xj = tg_rhs[c];
+                        ax = ds_fma_fast(ax, a, xj);
+                        m = metal::fma(metal::fabs(a.x), metal::fabs(xj.x), m);
+                    }
+                    float2 ri = ds_sub_fast(bi, ax);
+                    if (!ds_is_finite(ri)) {
+                        local_max_berr = INFINITY;
+                    } else {
+                        float ra = metal::fabs(ri.x);
+                        float berr = (ra == 0.0f) ? 0.0f : ((m > 0.0f && metal::isfinite(m)) ? (ra / m) : 1.0f);
+                        local_max_berr = metal::fmax(local_max_berr, berr);
+                    }
+                }
+                float max_berr = coop_max_barrier(local_max_berr);
+                if (metal::isfinite(max_berr) && max_berr <= 0.5f * p.target_berr_f32) {
+                    verified = 1u;
+                    final_berr = max_berr;
+                }
+            }
+
+            for (uint piv_c = lid; piv_c < N; piv_c += tg_size) {
                 my_io[col_perm[piv_c]] = tg_rhs[piv_c];
             }
         }
@@ -715,37 +756,54 @@ kernel void batched_sparse_lu_coop_ds(
 
     if (ok == 1u && p.mode != 2u && (p.mode == 1u || p.write_slots != 0u)) {
         device float2* dst_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             dst_slots[s] = tg_slots[s];
         }
     }
 
     if (lid == 0u) {
-        status_out[cid] = ok;
+        if (ok == 1u) {
+            berr_out[cid] = final_berr;
+            status_out[cid] = (verified != 0u) ? 3u : 1u;
+        } else {
+            status_out[cid] = 0u;
+        }
     }
 }
 
 kernel void batched_sparse_lu_coop_dsc(
     device const uint* slot_src_idx [[buffer(0)]],
     device const uint* diag_slots [[buffer(1)]],
-    device const uint* div_ptr [[buffer(2)]],
-    device const ushort2* div_l_ops [[buffer(3)]],
-    device const uint* fma_ptr [[buffer(4)]],
-    device const ushort4* fma_ops [[buffer(5)]],
-    device const uint* u_col_ptr [[buffer(6)]],
-    device const ushort2* u_col_ops [[buffer(7)]],
-    device const uint* row_perm [[buffer(8)]],
-    device const uint* col_perm [[buffer(9)]],
-    device const ds_complex2* vals_in [[buffer(10)]],
-    device ds_complex2* slots [[buffer(11)]],
-    device ds_complex2* rhs_io [[buffer(12)]],
-    device uint* status_out [[buffer(13)]],
-    constant BatchedSparseLuParams& p [[buffer(14)]],
+    device const uint4* elim_lvl_meta [[buffer(2)]],
+    device const ushort* piv_lvl_slots [[buffer(3)]],
+    device const ushort2* div_lvl_ops [[buffer(4)]],
+    device const uint* fma_wave_ptr [[buffer(5)]],
+    device const ushort4* fma_wave_ops [[buffer(6)]],
+    device const uint* fwd_wave_ptr [[buffer(7)]],
+    device const ushort4* fwd_wave_ops [[buffer(8)]],
+    device const uint2* back_wave_meta [[buffer(9)]],
+    device const ushort* back_scale_rows [[buffer(10)]],
+    device const ushort4* back_wave_ops [[buffer(11)]],
+    device const uint* row_perm [[buffer(12)]],
+    device const uint* col_perm [[buffer(13)]],
+    device const uint* inv_col_perm [[buffer(14)]],
+    device const uint* csr_row_ptr [[buffer(15)]],
+    device const uint* csr_col_idx [[buffer(16)]],
+    device const uint* csr_val_pos [[buffer(17)]],
+    device const ds_complex2* vals_in [[buffer(18)]],
+    device ds_complex2* slots [[buffer(19)]],
+    device ds_complex2* rhs_io [[buffer(20)]],
+    device uint* status_out [[buffer(21)]],
+    device float* berr_out [[buffer(22)]],
+    constant BatchedSparseLuParams& p [[buffer(23)]],
     threadgroup ds_complex2* tg_slots [[threadgroup(0)]],
     threadgroup ds_complex2* tg_rhs [[threadgroup(1)]],
     uint cid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+    const uint tg_size = 32u;
+    (void)inv_col_perm;
+
     if (cid >= p.batch_size) {
         return;
     }
@@ -760,18 +818,20 @@ kernel void batched_sparse_lu_coop_dsc(
         return;
     }
 
+    device const ds_complex2* my_vals = vals_in + slot_cid * p.nnz;
     uint ok = 1u;
+    uint verified = 0u;
+    float final_berr = 1.0f;
 
     if (p.mode == 2u) {
         device const ds_complex2* src_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             tg_slots[s] = src_slots[s];
         }
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        coop_barrier();
     } else {
-        device const ds_complex2* my_vals = vals_in + cid * p.nnz;
         bool local_ok = true;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             uint src = slot_src_idx[s];
             ds_complex2 v = (src != 0xFFFFFFFFu) ? my_vals[src] : zero_z;
             if (!dsc_is_finite(v)) {
@@ -779,76 +839,64 @@ kernel void batched_sparse_lu_coop_dsc(
             }
             tg_slots[s] = v;
         }
-        ok = metal::simd_all(local_ok) ? 1u : 0u;
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        ok = coop_all_barrier(local_ok) ? 1u : 0u;
 
         if (ok == 1u) {
-            for (uint k = 0u; k < N; ++k) {
-                uint d_slot = diag_slots[k];
-                ds_complex2 inv_piv = zero_z;
-                uint step_ok = 1u;
-                if (lid == 0u) {
+            for (uint lvl = 0u; lvl < p.num_elim_levels; ++lvl) {
+                uint4 cur = elim_lvl_meta[lvl];
+                uint4 nxt = elim_lvl_meta[lvl + 1u];
+
+                bool piv_ok = true;
+                for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                    uint d_slot = piv_lvl_slots[i];
                     ds_complex2 piv = tg_slots[d_slot];
                     if (!dsc_is_finite(piv)) {
-                        step_ok = 0u;
+                        piv_ok = false;
                     } else {
                         float piv_abs = dsc_piv_abs(piv);
                         if (piv_abs == 0.0f || piv_abs < min_piv || piv_abs < 1.0e-35f || piv_abs > 1.0e35f) {
-                            step_ok = 0u;
+                            piv_ok = false;
                         } else {
-                            inv_piv = dsc_div(dsc_make(float2(1.0f, 0.0f), float2(0.0f, 0.0f)), piv);
+                            ds_complex2 inv_piv = dsc_div(dsc_make(float2(1.0f, 0.0f), float2(0.0f, 0.0f)), piv);
                             if (!dsc_is_finite(inv_piv)) {
-                                step_ok = 0u;
+                                piv_ok = false;
                             } else {
                                 tg_slots[d_slot] = inv_piv;
                             }
                         }
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
+                if (!coop_all_barrier(piv_ok)) {
                     ok = 0u;
                     break;
                 }
-                inv_piv = dsc_make(
-                    metal::simd_broadcast(inv_piv.re, 0u),
-                    metal::simd_broadcast(inv_piv.im, 0u)
-                );
 
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds < de) {
+                if (cur.y < nxt.y) {
                     bool div_ok = true;
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        uint l_slot = div_l_ops[op].y;
-                        ds_complex2 q = dsc_mul_fast(tg_slots[l_slot], inv_piv);
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort2 dop = div_lvl_ops[op];
+                        ds_complex2 q = dsc_mul_fast(tg_slots[dop.y], tg_slots[dop.x]);
                         if (!dsc_is_finite(q)) {
                             div_ok = false;
                         }
-                        tg_slots[l_slot] = q;
+                        tg_slots[dop.y] = q;
                     }
-                    if (!metal::simd_all(div_ok)) {
+                    if (!coop_all_barrier(div_ok)) {
                         ok = 0u;
                         break;
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
                 }
 
-                uint fs = fma_ptr[k];
-                uint fe = fma_ptr[k + 1u];
-                if (fs < fe) {
-                    for (uint op = fs + lid; op < fe; op += 32u) {
-                        ushort4 fop = fma_ops[op];
-                        tg_slots[fop.x] = dsc_fnma_fast(
-                            tg_slots[fop.x],
-                            tg_slots[fop.y],
-                            tg_slots[fop.z]
-                        );
+                for (uint w = cur.z; w < nxt.z; ++w) {
+                    uint os = fma_wave_ptr[w];
+                    uint oe = fma_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fma_wave_ops[op];
+                        tg_slots[fop.x] = dsc_fnma_fast(tg_slots[fop.x], tg_slots[fop.y], tg_slots[fop.z]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
     }
 
@@ -856,74 +904,96 @@ kernel void batched_sparse_lu_coop_dsc(
         for (uint col = 0u; col < p.nrhs; ++col) {
             device ds_complex2* my_io = rhs_io + (cid * p.nrhs + col) * N;
             bool local_ok = true;
-            for (uint piv_r = lid; piv_r < N; piv_r += 32u) {
+            for (uint piv_r = lid; piv_r < N; piv_r += tg_size) {
                 ds_complex2 b = my_io[row_perm[piv_r]];
                 if (!dsc_is_finite(b)) {
                     local_ok = false;
                 }
                 tg_rhs[piv_r] = b;
             }
-            if (!metal::simd_all(local_ok)) {
+            if (!coop_all_barrier(local_ok)) {
                 ok = 0u;
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint k = 0u; k < N; ++k) {
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds == de) {
-                    continue;
+            for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                uint os = fwd_wave_ptr[w];
+                uint oe = fwd_wave_ptr[w + 1u];
+                for (uint op = os + lid; op < oe; op += tg_size) {
+                    ushort4 fop = fwd_wave_ops[op];
+                    tg_rhs[fop.x] = dsc_fnma_fast(tg_rhs[fop.x], tg_slots[fop.z], tg_rhs[fop.y]);
                 }
-                ds_complex2 yk_local = (lid == 0u) ? tg_rhs[k] : zero_z;
-                ds_complex2 yk = dsc_make(
-                    metal::simd_broadcast(yk_local.re, 0u),
-                    metal::simd_broadcast(yk_local.im, 0u)
-                );
-                for (uint op = ds + lid; op < de; op += 32u) {
-                    ushort2 lo = div_l_ops[op];
-                    tg_rhs[lo.x] = dsc_fnma_fast(tg_rhs[lo.x], tg_slots[lo.y], yk);
-                }
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
 
-            for (uint step = 0u; step < N; ++step) {
-                uint k = N - 1u - step;
-                ds_complex2 xk = zero_z;
-                uint step_ok = 1u;
-                if (lid == 0u) {
-                    xk = dsc_mul_fast(tg_rhs[k], tg_slots[diag_slots[k]]);
-                    if (!dsc_is_finite(xk)) {
-                        step_ok = 0u;
-                    } else {
-                        tg_rhs[k] = xk;
+            for (uint w = 0u; w < p.num_back_levels; ++w) {
+                uint2 cur = back_wave_meta[w];
+                uint2 nxt = back_wave_meta[w + 1u];
+                if (cur.x < nxt.x) {
+                    bool scale_ok = true;
+                    for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                        uint r = back_scale_rows[i];
+                        ds_complex2 xk = dsc_mul_fast(tg_rhs[r], tg_slots[diag_slots[r]]);
+                        if (!dsc_is_finite(xk)) {
+                            scale_ok = false;
+                        } else {
+                            tg_rhs[r] = xk;
+                        }
+                    }
+                    if (!coop_all_barrier(scale_ok)) {
+                        ok = 0u;
+                        break;
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
-                    ok = 0u;
-                    break;
-                }
-                uint us = u_col_ptr[step];
-                uint ue = u_col_ptr[step + 1u];
-                if (us < ue) {
-                    xk = dsc_make(
-                        metal::simd_broadcast(xk.re, 0u),
-                        metal::simd_broadcast(xk.im, 0u)
-                    );
-                    for (uint op = us + lid; op < ue; op += 32u) {
-                        ushort2 uo = u_col_ops[op];
-                        tg_rhs[uo.x] = dsc_fnma_fast(tg_rhs[uo.x], tg_slots[uo.y], xk);
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort4 bop = back_wave_ops[op];
+                        tg_rhs[bop.x] = dsc_fnma_fast(tg_rhs[bop.x], tg_slots[bop.z], tg_rhs[bop.y]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
             if (ok == 0u) {
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint piv_c = lid; piv_c < N; piv_c += 32u) {
+            if (p.nrhs == 1u && p.target_berr_f32 >= 1.0e-13f) {
+                float local_max_berr = 0.0f;
+                for (uint row = lid; row < N; row += tg_size) {
+                    ds_complex2 bi = my_io[row];
+                    ds_complex2 ax = zero_z;
+                    float m = c32_abs_ir(float2(bi.re.x, bi.im.x));
+                    uint rs = csr_row_ptr[row];
+                    uint re = csr_row_ptr[row + 1u];
+                    for (uint pos = rs; pos < re; ++pos) {
+                        uint c = csr_col_idx[pos];
+                        uint vp = (p.has_val_pos != 0u) ? csr_val_pos[pos] : pos;
+                        ds_complex2 a = my_vals[vp];
+                        ds_complex2 xj = tg_rhs[c];
+                        ax = dsc_add_fast(ax, dsc_mul_fast(a, xj));
+                        m = metal::fma(
+                            c32_abs_ir(float2(a.re.x, a.im.x)),
+                            c32_abs_ir(float2(xj.re.x, xj.im.x)),
+                            m
+                        );
+                    }
+                    ds_complex2 ri = dsc_sub_fast(bi, ax);
+                    if (!dsc_is_finite(ri)) {
+                        local_max_berr = INFINITY;
+                    } else {
+                        float ra = c32_abs_ir(float2(ri.re.x, ri.im.x));
+                        float berr = (ra == 0.0f) ? 0.0f : ((m > 0.0f && metal::isfinite(m)) ? (ra / m) : 1.0f);
+                        local_max_berr = metal::fmax(local_max_berr, berr);
+                    }
+                }
+                float max_berr = coop_max_barrier(local_max_berr);
+                if (metal::isfinite(max_berr) && max_berr <= 0.5f * p.target_berr_f32) {
+                    verified = 1u;
+                    final_berr = max_berr;
+                }
+            }
+
+            for (uint piv_c = lid; piv_c < N; piv_c += tg_size) {
                 my_io[col_perm[piv_c]] = tg_rhs[piv_c];
             }
         }
@@ -931,42 +1001,54 @@ kernel void batched_sparse_lu_coop_dsc(
 
     if (ok == 1u && p.mode != 2u && (p.mode == 1u || p.write_slots != 0u)) {
         device ds_complex2* dst_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             dst_slots[s] = tg_slots[s];
         }
     }
 
     if (lid == 0u) {
-        status_out[cid] = ok;
+        if (ok == 1u) {
+            berr_out[cid] = final_berr;
+            status_out[cid] = (verified != 0u) ? 3u : 1u;
+        } else {
+            status_out[cid] = 0u;
+        }
     }
 }
 
 kernel void batched_sparse_lu_coop_f32_ir(
     device const uint* slot_src_idx [[buffer(0)]],
     device const uint* diag_slots [[buffer(1)]],
-    device const uint* div_ptr [[buffer(2)]],
-    device const ushort2* div_l_ops [[buffer(3)]],
-    device const uint* fma_ptr [[buffer(4)]],
-    device const ushort4* fma_ops [[buffer(5)]],
-    device const uint* u_col_ptr [[buffer(6)]],
-    device const ushort2* u_col_ops [[buffer(7)]],
-    device const uint* row_perm [[buffer(8)]],
-    device const uint* col_perm [[buffer(9)]],
-    device const uint* inv_row_perm [[buffer(10)]],
-    device const uint* csr_row_ptr [[buffer(11)]],
-    device const uint* csr_col_idx [[buffer(12)]],
-    device const uint* csr_val_pos [[buffer(13)]],
-    device const float2* vals_in [[buffer(14)]],
-    device float* slots [[buffer(15)]],
-    device float2* rhs_io [[buffer(16)]],
-    device uint* status_out [[buffer(17)]],
-    constant BatchedSparseLuParams& p [[buffer(18)]],
+    device const uint4* elim_lvl_meta [[buffer(2)]],
+    device const ushort* piv_lvl_slots [[buffer(3)]],
+    device const ushort2* div_lvl_ops [[buffer(4)]],
+    device const uint* fma_wave_ptr [[buffer(5)]],
+    device const ushort4* fma_wave_ops [[buffer(6)]],
+    device const uint* fwd_wave_ptr [[buffer(7)]],
+    device const ushort4* fwd_wave_ops [[buffer(8)]],
+    device const uint2* back_wave_meta [[buffer(9)]],
+    device const ushort* back_scale_rows [[buffer(10)]],
+    device const ushort4* back_wave_ops [[buffer(11)]],
+    device const uint* row_perm [[buffer(12)]],
+    device const uint* col_perm [[buffer(13)]],
+    device const uint* inv_row_perm [[buffer(14)]],
+    device const uint* csr_row_ptr [[buffer(15)]],
+    device const uint* csr_col_idx [[buffer(16)]],
+    device const uint* csr_val_pos [[buffer(17)]],
+    device const float2* vals_in [[buffer(18)]],
+    device float* slots [[buffer(19)]],
+    device float2* rhs_io [[buffer(20)]],
+    device uint* status_out [[buffer(21)]],
+    device float* berr_out [[buffer(22)]],
+    constant BatchedSparseLuParams& p [[buffer(23)]],
     threadgroup float* tg_slots [[threadgroup(0)]],
     threadgroup float* tg_rhs [[threadgroup(1)]],
     threadgroup float2* tg_x [[threadgroup(2)]],
     uint cid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+    const uint tg_size = 32u;
+
     if (cid >= p.batch_size) {
         return;
     }
@@ -983,16 +1065,18 @@ kernel void batched_sparse_lu_coop_f32_ir(
     device const float2* my_vals = vals_in + slot_cid * p.nnz;
     uint ok = 1u;
     uint polished = 0u;
+    uint verified = 0u;
+    float final_berr = 1.0f;
 
     if (p.mode == 2u) {
         device const float* src_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             tg_slots[s] = src_slots[s];
         }
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        coop_barrier();
     } else {
         bool local_ok = true;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             uint src = slot_src_idx[s];
             float2 v_ds = (src != 0xFFFFFFFFu) ? my_vals[src] : float2(0.0f, 0.0f);
             if (!ds_is_finite(v_ds)) {
@@ -1000,133 +1084,123 @@ kernel void batched_sparse_lu_coop_f32_ir(
             }
             tg_slots[s] = v_ds.x;
         }
-        ok = metal::simd_all(local_ok) ? 1u : 0u;
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        ok = coop_all_barrier(local_ok) ? 1u : 0u;
 
         if (ok == 1u) {
-            for (uint k = 0u; k < N; ++k) {
-                uint d_slot = diag_slots[k];
-                float inv_piv = 0.0f;
-                uint step_ok = 1u;
-                if (lid == 0u) {
+            for (uint lvl = 0u; lvl < p.num_elim_levels; ++lvl) {
+                uint4 cur = elim_lvl_meta[lvl];
+                uint4 nxt = elim_lvl_meta[lvl + 1u];
+
+                bool piv_ok = true;
+                for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                    uint d_slot = piv_lvl_slots[i];
                     float piv = tg_slots[d_slot];
                     if (!metal::isfinite(piv) || piv == 0.0f || metal::fabs(piv) < min_piv) {
-                        step_ok = 0u;
+                        piv_ok = false;
                     } else {
-                        inv_piv = 1.0f / piv;
+                        float inv_piv = 1.0f / piv;
                         if (!metal::isfinite(inv_piv)) {
-                            step_ok = 0u;
+                            piv_ok = false;
                         } else {
                             tg_slots[d_slot] = inv_piv;
                         }
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
+                if (!coop_all_barrier(piv_ok)) {
                     ok = 0u;
                     break;
                 }
-                inv_piv = metal::simd_broadcast(inv_piv, 0u);
 
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds < de) {
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        uint l_slot = div_l_ops[op].y;
-                        tg_slots[l_slot] *= inv_piv;
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort2 dop = div_lvl_ops[op];
+                        tg_slots[dop.y] *= tg_slots[dop.x];
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
 
-                uint fs = fma_ptr[k];
-                uint fe = fma_ptr[k + 1u];
-                if (fs < fe) {
-                    for (uint op = fs + lid; op < fe; op += 32u) {
-                        ushort4 fop = fma_ops[op];
-                        tg_slots[fop.x] = metal::fma(
-                            -tg_slots[fop.y],
-                            tg_slots[fop.z],
-                            tg_slots[fop.x]
-                        );
+                for (uint w = cur.z; w < nxt.z; ++w) {
+                    uint os = fma_wave_ptr[w];
+                    uint oe = fma_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fma_wave_ops[op];
+                        tg_slots[fop.x] = metal::fma(-tg_slots[fop.y], tg_slots[fop.z], tg_slots[fop.x]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
     }
 
     if (ok == 1u && p.mode != 1u) {
+        const float stop_tol = (p.target_berr_f32 >= 1.0e-13f) ? (0.5f * p.target_berr_f32) : p.target_berr_f32;
         for (uint col = 0u; col < p.nrhs; ++col) {
             device float2* my_io = rhs_io + (cid * p.nrhs + col) * N;
             bool local_ok = true;
-            for (uint piv_r = lid; piv_r < N; piv_r += 32u) {
+            for (uint piv_r = lid; piv_r < N; piv_r += tg_size) {
                 float2 b_ds = my_io[row_perm[piv_r]];
                 if (!ds_is_finite(b_ds)) {
                     local_ok = false;
                 }
                 tg_rhs[piv_r] = b_ds.x;
             }
-            if (!metal::simd_all(local_ok)) {
+            if (!coop_all_barrier(local_ok)) {
                 ok = 0u;
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint k = 0u; k < N; ++k) {
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds == de) {
-                    continue;
+            for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                uint os = fwd_wave_ptr[w];
+                uint oe = fwd_wave_ptr[w + 1u];
+                for (uint op = os + lid; op < oe; op += tg_size) {
+                    ushort4 fop = fwd_wave_ops[op];
+                    tg_rhs[fop.x] = metal::fma(-tg_slots[fop.z], tg_rhs[fop.y], tg_rhs[fop.x]);
                 }
-                float yk = metal::simd_broadcast(lid == 0u ? tg_rhs[k] : 0.0f, 0u);
-                for (uint op = ds + lid; op < de; op += 32u) {
-                    ushort2 lo = div_l_ops[op];
-                    tg_rhs[lo.x] = metal::fma(-tg_slots[lo.y], yk, tg_rhs[lo.x]);
-                }
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
 
-            for (uint step = 0u; step < N; ++step) {
-                uint k = N - 1u - step;
-                float xk = 0.0f;
-                uint step_ok = 1u;
-                if (lid == 0u) {
-                    xk = tg_rhs[k] * tg_slots[diag_slots[k]];
-                    if (!metal::isfinite(xk)) {
-                        step_ok = 0u;
-                    } else {
-                        tg_x[col_perm[k]] = float2(xk, 0.0f);
+            for (uint w = 0u; w < p.num_back_levels; ++w) {
+                uint2 cur = back_wave_meta[w];
+                uint2 nxt = back_wave_meta[w + 1u];
+                if (cur.x < nxt.x) {
+                    bool scale_ok = true;
+                    for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                        uint r = back_scale_rows[i];
+                        float xk = tg_rhs[r] * tg_slots[diag_slots[r]];
+                        if (!metal::isfinite(xk)) {
+                            scale_ok = false;
+                        } else {
+                            tg_rhs[r] = xk;
+                        }
+                    }
+                    if (!coop_all_barrier(scale_ok)) {
+                        ok = 0u;
+                        break;
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
-                    ok = 0u;
-                    break;
-                }
-                uint us = u_col_ptr[step];
-                uint ue = u_col_ptr[step + 1u];
-                if (us < ue) {
-                    xk = metal::simd_broadcast(xk, 0u);
-                    for (uint op = us + lid; op < ue; op += 32u) {
-                        ushort2 uo = u_col_ops[op];
-                        tg_rhs[uo.x] = metal::fma(-tg_slots[uo.y], xk, tg_rhs[uo.x]);
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort4 bop = back_wave_ops[op];
+                        tg_rhs[bop.x] = metal::fma(-tg_slots[bop.z], tg_rhs[bop.y], tg_rhs[bop.x]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
             if (ok == 0u) {
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            for (uint k = lid; k < N; k += tg_size) {
+                tg_x[col_perm[k]] = float2(tg_rhs[k], 0.0f);
+            }
+            coop_barrier();
 
             const uint MAX_IR_ITERS = 8u;
             float prev_berr = INFINITY;
 
             for (uint ir = 0u; ir < MAX_IR_ITERS; ++ir) {
                 float local_max_berr = 0.0f;
-                bool ir_ok = true;
-                for (uint row = lid; row < N; row += 32u) {
+                for (uint row = lid; row < N; row += tg_size) {
                     float2 bi = my_io[row];
                     float2 ax = float2(0.0f, 0.0f);
                     float m = metal::fabs(bi.x);
@@ -1142,7 +1216,7 @@ kernel void batched_sparse_lu_coop_f32_ir(
                     }
                     float2 ri = ds_sub_fast(bi, ax);
                     if (!ds_is_finite(ri)) {
-                        ir_ok = false;
+                        local_max_berr = INFINITY;
                         tg_rhs[inv_row_perm[row]] = 0.0f;
                     } else {
                         float ra = metal::fabs(ri.x);
@@ -1151,74 +1225,76 @@ kernel void batched_sparse_lu_coop_f32_ir(
                         tg_rhs[inv_row_perm[row]] = ri.x;
                     }
                 }
-                if (!metal::simd_all(ir_ok)) {
+                float max_berr = coop_max_barrier(local_max_berr);
+                if (!metal::isfinite(max_berr)) {
                     ok = 0u;
                     break;
                 }
-                float max_berr = metal::simd_max(local_max_berr);
-                if (max_berr <= p.target_berr_f32) {
+                final_berr = max_berr;
+                if (max_berr <= stop_tol) {
+                    if (p.nrhs == 1u && p.target_berr_f32 >= 1.0e-13f) {
+                        verified = 1u;
+                    }
                     break;
                 }
                 if (ir >= 1u && max_berr >= prev_berr * 0.95f) {
                     break;
                 }
                 prev_berr = max_berr;
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-                for (uint k = 0u; k < N; ++k) {
-                    uint ds = div_ptr[k];
-                    uint de = div_ptr[k + 1u];
-                    if (ds == de) {
-                        continue;
+                for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                    uint os = fwd_wave_ptr[w];
+                    uint oe = fwd_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fwd_wave_ops[op];
+                        tg_rhs[fop.x] = metal::fma(-tg_slots[fop.z], tg_rhs[fop.y], tg_rhs[fop.x]);
                     }
-                    float yk = metal::simd_broadcast(lid == 0u ? tg_rhs[k] : 0.0f, 0u);
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        ushort2 lo = div_l_ops[op];
-                        tg_rhs[lo.x] = metal::fma(-tg_slots[lo.y], yk, tg_rhs[lo.x]);
-                    }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
 
-                for (uint step = 0u; step < N; ++step) {
-                    uint k = N - 1u - step;
-                    float dxk = 0.0f;
-                    uint step_ok = 1u;
-                    if (lid == 0u) {
-                        dxk = tg_rhs[k] * tg_slots[diag_slots[k]];
-                        if (!metal::isfinite(dxk)) {
-                            step_ok = 0u;
-                        } else {
-                            uint oc = col_perm[k];
-                            tg_x[oc] = ds_add_fast(tg_x[oc], float2(dxk, 0.0f));
+                for (uint w = 0u; w < p.num_back_levels; ++w) {
+                    uint2 cur = back_wave_meta[w];
+                    uint2 nxt = back_wave_meta[w + 1u];
+                    if (cur.x < nxt.x) {
+                        bool scale_ok = true;
+                        for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                            uint r = back_scale_rows[i];
+                            float dxk = tg_rhs[r] * tg_slots[diag_slots[r]];
+                            if (!metal::isfinite(dxk)) {
+                                scale_ok = false;
+                            } else {
+                                tg_rhs[r] = dxk;
+                            }
+                        }
+                        if (!coop_all_barrier(scale_ok)) {
+                            ok = 0u;
+                            break;
                         }
                     }
-                    step_ok = metal::simd_broadcast(step_ok, 0u);
-                    if (step_ok == 0u) {
-                        ok = 0u;
-                        break;
-                    }
-                    uint us = u_col_ptr[step];
-                    uint ue = u_col_ptr[step + 1u];
-                    if (us < ue) {
-                        dxk = metal::simd_broadcast(dxk, 0u);
-                        for (uint op = us + lid; op < ue; op += 32u) {
-                            ushort2 uo = u_col_ops[op];
-                            tg_rhs[uo.x] = metal::fma(-tg_slots[uo.y], dxk, tg_rhs[uo.x]);
+                    if (cur.y < nxt.y) {
+                        for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                            ushort4 bop = back_wave_ops[op];
+                            tg_rhs[bop.x] = metal::fma(-tg_slots[bop.z], tg_rhs[bop.y], tg_rhs[bop.x]);
                         }
-                        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        coop_barrier();
                     }
                 }
                 if (ok == 0u) {
                     break;
                 }
+
+                for (uint k = lid; k < N; k += tg_size) {
+                    uint oc = col_perm[k];
+                    tg_x[oc] = ds_add_fast(tg_x[oc], float2(tg_rhs[k], 0.0f));
+                }
                 polished = 1u;
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
             if (ok == 0u) {
                 break;
             }
 
-            for (uint i = lid; i < N; i += 32u) {
+            for (uint i = lid; i < N; i += tg_size) {
                 my_io[i] = tg_x[i];
             }
         }
@@ -1226,42 +1302,54 @@ kernel void batched_sparse_lu_coop_f32_ir(
 
     if (ok == 1u && p.mode != 2u && (p.mode == 1u || p.write_slots != 0u)) {
         device float* dst_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             dst_slots[s] = tg_slots[s];
         }
     }
 
     if (lid == 0u) {
-        status_out[cid] = (ok == 1u) ? (1u + polished) : 0u;
+        if (ok == 1u) {
+            berr_out[cid] = final_berr;
+            status_out[cid] = (verified != 0u) ? (3u + polished) : (1u + polished);
+        } else {
+            status_out[cid] = 0u;
+        }
     }
 }
 
 kernel void batched_sparse_lu_coop_c32_ir(
     device const uint* slot_src_idx [[buffer(0)]],
     device const uint* diag_slots [[buffer(1)]],
-    device const uint* div_ptr [[buffer(2)]],
-    device const ushort2* div_l_ops [[buffer(3)]],
-    device const uint* fma_ptr [[buffer(4)]],
-    device const ushort4* fma_ops [[buffer(5)]],
-    device const uint* u_col_ptr [[buffer(6)]],
-    device const ushort2* u_col_ops [[buffer(7)]],
-    device const uint* row_perm [[buffer(8)]],
-    device const uint* col_perm [[buffer(9)]],
-    device const uint* inv_row_perm [[buffer(10)]],
-    device const uint* csr_row_ptr [[buffer(11)]],
-    device const uint* csr_col_idx [[buffer(12)]],
-    device const uint* csr_val_pos [[buffer(13)]],
-    device const ds_complex2* vals_in [[buffer(14)]],
-    device float2* slots [[buffer(15)]],
-    device ds_complex2* rhs_io [[buffer(16)]],
-    device uint* status_out [[buffer(17)]],
-    constant BatchedSparseLuParams& p [[buffer(18)]],
+    device const uint4* elim_lvl_meta [[buffer(2)]],
+    device const ushort* piv_lvl_slots [[buffer(3)]],
+    device const ushort2* div_lvl_ops [[buffer(4)]],
+    device const uint* fma_wave_ptr [[buffer(5)]],
+    device const ushort4* fma_wave_ops [[buffer(6)]],
+    device const uint* fwd_wave_ptr [[buffer(7)]],
+    device const ushort4* fwd_wave_ops [[buffer(8)]],
+    device const uint2* back_wave_meta [[buffer(9)]],
+    device const ushort* back_scale_rows [[buffer(10)]],
+    device const ushort4* back_wave_ops [[buffer(11)]],
+    device const uint* row_perm [[buffer(12)]],
+    device const uint* col_perm [[buffer(13)]],
+    device const uint* inv_row_perm [[buffer(14)]],
+    device const uint* csr_row_ptr [[buffer(15)]],
+    device const uint* csr_col_idx [[buffer(16)]],
+    device const uint* csr_val_pos [[buffer(17)]],
+    device const ds_complex2* vals_in [[buffer(18)]],
+    device float2* slots [[buffer(19)]],
+    device ds_complex2* rhs_io [[buffer(20)]],
+    device uint* status_out [[buffer(21)]],
+    device float* berr_out [[buffer(22)]],
+    constant BatchedSparseLuParams& p [[buffer(23)]],
     threadgroup float2* tg_slots [[threadgroup(0)]],
     threadgroup float2* tg_rhs [[threadgroup(1)]],
     threadgroup ds_complex2* tg_x [[threadgroup(2)]],
     uint cid [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]])
 {
+    const uint tg_size = 32u;
+
     if (cid >= p.batch_size) {
         return;
     }
@@ -1279,16 +1367,18 @@ kernel void batched_sparse_lu_coop_c32_ir(
     device const ds_complex2* my_vals = vals_in + slot_cid * p.nnz;
     uint ok = 1u;
     uint polished = 0u;
+    uint verified = 0u;
+    float final_berr = 1.0f;
 
     if (p.mode == 2u) {
         device const float2* src_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             tg_slots[s] = src_slots[s];
         }
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        coop_barrier();
     } else {
         bool local_ok = true;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             uint src = slot_src_idx[s];
             ds_complex2 v_ds = (src != 0xFFFFFFFFu) ? my_vals[src] : zero_z;
             if (!dsc_is_finite(v_ds)) {
@@ -1296,147 +1386,137 @@ kernel void batched_sparse_lu_coop_c32_ir(
             }
             tg_slots[s] = float2(v_ds.re.x, v_ds.im.x);
         }
-        ok = metal::simd_all(local_ok) ? 1u : 0u;
-        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        ok = coop_all_barrier(local_ok) ? 1u : 0u;
 
         if (ok == 1u) {
-            for (uint k = 0u; k < N; ++k) {
-                uint d_slot = diag_slots[k];
-                float2 inv_piv = float2(0.0f, 0.0f);
-                uint step_ok = 1u;
-                if (lid == 0u) {
+            for (uint lvl = 0u; lvl < p.num_elim_levels; ++lvl) {
+                uint4 cur = elim_lvl_meta[lvl];
+                uint4 nxt = elim_lvl_meta[lvl + 1u];
+
+                bool piv_ok = true;
+                for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                    uint d_slot = piv_lvl_slots[i];
                     float2 piv = tg_slots[d_slot];
                     if (!c32_is_finite_ir(piv)) {
-                        step_ok = 0u;
+                        piv_ok = false;
                     } else {
                         float piv_abs = c32_abs_ir(piv);
                         if (piv_abs == 0.0f || piv_abs < min_piv || piv_abs < 1.0e-35f || piv_abs > 1.0e35f) {
-                            step_ok = 0u;
+                            piv_ok = false;
                         } else {
-                            inv_piv = c32_rcp_ir(piv);
+                            float2 inv_piv = c32_rcp_ir(piv);
                             if (!c32_is_finite_ir(inv_piv)) {
-                                step_ok = 0u;
+                                piv_ok = false;
                             } else {
                                 tg_slots[d_slot] = inv_piv;
                             }
                         }
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
+                if (!coop_all_barrier(piv_ok)) {
                     ok = 0u;
                     break;
                 }
-                inv_piv = metal::simd_broadcast(inv_piv, 0u);
 
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds < de) {
+                if (cur.y < nxt.y) {
                     bool div_ok = true;
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        uint l_slot = div_l_ops[op].y;
-                        float2 q = c32_mul_ir(tg_slots[l_slot], inv_piv);
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort2 dop = div_lvl_ops[op];
+                        float2 q = c32_mul_ir(tg_slots[dop.y], tg_slots[dop.x]);
                         if (!c32_is_finite_ir(q)) {
                             div_ok = false;
                         }
-                        tg_slots[l_slot] = q;
+                        tg_slots[dop.y] = q;
                     }
-                    if (!metal::simd_all(div_ok)) {
+                    if (!coop_all_barrier(div_ok)) {
                         ok = 0u;
                         break;
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
                 }
 
-                uint fs = fma_ptr[k];
-                uint fe = fma_ptr[k + 1u];
-                if (fs < fe) {
-                    for (uint op = fs + lid; op < fe; op += 32u) {
-                        ushort4 fop = fma_ops[op];
-                        tg_slots[fop.x] = c32_fnma_ir(
-                            tg_slots[fop.y],
-                            tg_slots[fop.z],
-                            tg_slots[fop.x]
-                        );
+                for (uint w = cur.z; w < nxt.z; ++w) {
+                    uint os = fma_wave_ptr[w];
+                    uint oe = fma_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fma_wave_ops[op];
+                        tg_slots[fop.x] = c32_fnma_ir(tg_slots[fop.y], tg_slots[fop.z], tg_slots[fop.x]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }
     }
 
     if (ok == 1u && p.mode != 1u) {
+        const float stop_tol = (p.target_berr_f32 >= 1.0e-13f) ? (0.5f * p.target_berr_f32) : p.target_berr_f32;
         for (uint col = 0u; col < p.nrhs; ++col) {
             device ds_complex2* my_io = rhs_io + (cid * p.nrhs + col) * N;
             bool local_ok = true;
-            for (uint piv_r = lid; piv_r < N; piv_r += 32u) {
+            for (uint piv_r = lid; piv_r < N; piv_r += tg_size) {
                 ds_complex2 b_ds = my_io[row_perm[piv_r]];
                 if (!dsc_is_finite(b_ds)) {
                     local_ok = false;
                 }
                 tg_rhs[piv_r] = float2(b_ds.re.x, b_ds.im.x);
             }
-            if (!metal::simd_all(local_ok)) {
+            if (!coop_all_barrier(local_ok)) {
                 ok = 0u;
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-            for (uint k = 0u; k < N; ++k) {
-                uint ds = div_ptr[k];
-                uint de = div_ptr[k + 1u];
-                if (ds == de) {
-                    continue;
+            for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                uint os = fwd_wave_ptr[w];
+                uint oe = fwd_wave_ptr[w + 1u];
+                for (uint op = os + lid; op < oe; op += tg_size) {
+                    ushort4 fop = fwd_wave_ops[op];
+                    tg_rhs[fop.x] = c32_fnma_ir(tg_slots[fop.z], tg_rhs[fop.y], tg_rhs[fop.x]);
                 }
-                float2 yk = metal::simd_broadcast(lid == 0u ? tg_rhs[k] : float2(0.0f, 0.0f), 0u);
-                for (uint op = ds + lid; op < de; op += 32u) {
-                    ushort2 lo = div_l_ops[op];
-                    tg_rhs[lo.x] = c32_fnma_ir(tg_slots[lo.y], yk, tg_rhs[lo.x]);
-                }
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
 
-            for (uint step = 0u; step < N; ++step) {
-                uint k = N - 1u - step;
-                float2 xk = float2(0.0f, 0.0f);
-                uint step_ok = 1u;
-                if (lid == 0u) {
-                    xk = c32_mul_ir(tg_rhs[k], tg_slots[diag_slots[k]]);
-                    if (!c32_is_finite_ir(xk)) {
-                        step_ok = 0u;
-                    } else {
-                        tg_x[col_perm[k]] = dsc_make(float2(xk.x, 0.0f), float2(xk.y, 0.0f));
+            for (uint w = 0u; w < p.num_back_levels; ++w) {
+                uint2 cur = back_wave_meta[w];
+                uint2 nxt = back_wave_meta[w + 1u];
+                if (cur.x < nxt.x) {
+                    bool scale_ok = true;
+                    for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                        uint r = back_scale_rows[i];
+                        float2 xk = c32_mul_ir(tg_rhs[r], tg_slots[diag_slots[r]]);
+                        if (!c32_is_finite_ir(xk)) {
+                            scale_ok = false;
+                        } else {
+                            tg_rhs[r] = xk;
+                        }
+                    }
+                    if (!coop_all_barrier(scale_ok)) {
+                        ok = 0u;
+                        break;
                     }
                 }
-                step_ok = metal::simd_broadcast(step_ok, 0u);
-                if (step_ok == 0u) {
-                    ok = 0u;
-                    break;
-                }
-                uint us = u_col_ptr[step];
-                uint ue = u_col_ptr[step + 1u];
-                if (us < ue) {
-                    xk = metal::simd_broadcast(xk, 0u);
-                    for (uint op = us + lid; op < ue; op += 32u) {
-                        ushort2 uo = u_col_ops[op];
-                        tg_rhs[uo.x] = c32_fnma_ir(tg_slots[uo.y], xk, tg_rhs[uo.x]);
+                if (cur.y < nxt.y) {
+                    for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                        ushort4 bop = back_wave_ops[op];
+                        tg_rhs[bop.x] = c32_fnma_ir(tg_slots[bop.z], tg_rhs[bop.y], tg_rhs[bop.x]);
                     }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
             }
             if (ok == 0u) {
                 break;
             }
-            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            for (uint k = lid; k < N; k += tg_size) {
+                float2 xk = tg_rhs[k];
+                tg_x[col_perm[k]] = dsc_make(float2(xk.x, 0.0f), float2(xk.y, 0.0f));
+            }
+            coop_barrier();
 
             const uint MAX_IR_ITERS = 8u;
             float prev_berr = INFINITY;
 
             for (uint ir = 0u; ir < MAX_IR_ITERS; ++ir) {
                 float local_max_berr = 0.0f;
-                bool ir_ok = true;
-                for (uint row = lid; row < N; row += 32u) {
+                for (uint row = lid; row < N; row += tg_size) {
                     ds_complex2 bi = my_io[row];
                     ds_complex2 ax = zero_z;
                     float m = c32_abs_ir(float2(bi.re.x, bi.im.x));
@@ -1456,7 +1536,7 @@ kernel void batched_sparse_lu_coop_c32_ir(
                     }
                     ds_complex2 ri = dsc_sub_fast(bi, ax);
                     if (!dsc_is_finite(ri)) {
-                        ir_ok = false;
+                        local_max_berr = INFINITY;
                         tg_rhs[inv_row_perm[row]] = float2(0.0f, 0.0f);
                     } else {
                         float2 r_hi = float2(ri.re.x, ri.im.x);
@@ -1466,77 +1546,80 @@ kernel void batched_sparse_lu_coop_c32_ir(
                         tg_rhs[inv_row_perm[row]] = r_hi;
                     }
                 }
-                if (!metal::simd_all(ir_ok)) {
+                float max_berr = coop_max_barrier(local_max_berr);
+                if (!metal::isfinite(max_berr)) {
                     ok = 0u;
                     break;
                 }
-                float max_berr = metal::simd_max(local_max_berr);
-                if (max_berr <= p.target_berr_f32) {
+                final_berr = max_berr;
+                if (max_berr <= stop_tol) {
+                    if (p.nrhs == 1u && p.target_berr_f32 >= 1.0e-13f) {
+                        verified = 1u;
+                    }
                     break;
                 }
                 if (ir >= 1u && max_berr >= prev_berr * 0.95f) {
                     break;
                 }
                 prev_berr = max_berr;
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-                for (uint k = 0u; k < N; ++k) {
-                    uint ds = div_ptr[k];
-                    uint de = div_ptr[k + 1u];
-                    if (ds == de) {
-                        continue;
+                for (uint w = 0u; w < p.num_fwd_levels; ++w) {
+                    uint os = fwd_wave_ptr[w];
+                    uint oe = fwd_wave_ptr[w + 1u];
+                    for (uint op = os + lid; op < oe; op += tg_size) {
+                        ushort4 fop = fwd_wave_ops[op];
+                        tg_rhs[fop.x] = c32_fnma_ir(tg_slots[fop.z], tg_rhs[fop.y], tg_rhs[fop.x]);
                     }
-                    float2 yk = metal::simd_broadcast(lid == 0u ? tg_rhs[k] : float2(0.0f, 0.0f), 0u);
-                    for (uint op = ds + lid; op < de; op += 32u) {
-                        ushort2 lo = div_l_ops[op];
-                        tg_rhs[lo.x] = c32_fnma_ir(tg_slots[lo.y], yk, tg_rhs[lo.x]);
-                    }
-                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                    coop_barrier();
                 }
 
-                for (uint step = 0u; step < N; ++step) {
-                    uint k = N - 1u - step;
-                    float2 dxk = float2(0.0f, 0.0f);
-                    uint step_ok = 1u;
-                    if (lid == 0u) {
-                        dxk = c32_mul_ir(tg_rhs[k], tg_slots[diag_slots[k]]);
-                        if (!c32_is_finite_ir(dxk)) {
-                            step_ok = 0u;
-                        } else {
-                            uint oc = col_perm[k];
-                            tg_x[oc] = dsc_add_fast(
-                                tg_x[oc],
-                                dsc_make(float2(dxk.x, 0.0f), float2(dxk.y, 0.0f))
-                            );
+                for (uint w = 0u; w < p.num_back_levels; ++w) {
+                    uint2 cur = back_wave_meta[w];
+                    uint2 nxt = back_wave_meta[w + 1u];
+                    if (cur.x < nxt.x) {
+                        bool scale_ok = true;
+                        for (uint i = cur.x + lid; i < nxt.x; i += tg_size) {
+                            uint r = back_scale_rows[i];
+                            float2 dxk = c32_mul_ir(tg_rhs[r], tg_slots[diag_slots[r]]);
+                            if (!c32_is_finite_ir(dxk)) {
+                                scale_ok = false;
+                            } else {
+                                tg_rhs[r] = dxk;
+                            }
+                        }
+                        if (!coop_all_barrier(scale_ok)) {
+                            ok = 0u;
+                            break;
                         }
                     }
-                    step_ok = metal::simd_broadcast(step_ok, 0u);
-                    if (step_ok == 0u) {
-                        ok = 0u;
-                        break;
-                    }
-                    uint us = u_col_ptr[step];
-                    uint ue = u_col_ptr[step + 1u];
-                    if (us < ue) {
-                        dxk = metal::simd_broadcast(dxk, 0u);
-                        for (uint op = us + lid; op < ue; op += 32u) {
-                            ushort2 uo = u_col_ops[op];
-                            tg_rhs[uo.x] = c32_fnma_ir(tg_slots[uo.y], dxk, tg_rhs[uo.x]);
+                    if (cur.y < nxt.y) {
+                        for (uint op = cur.y + lid; op < nxt.y; op += tg_size) {
+                            ushort4 bop = back_wave_ops[op];
+                            tg_rhs[bop.x] = c32_fnma_ir(tg_slots[bop.z], tg_rhs[bop.y], tg_rhs[bop.x]);
                         }
-                        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                        coop_barrier();
                     }
                 }
                 if (ok == 0u) {
                     break;
                 }
+
+                for (uint k = lid; k < N; k += tg_size) {
+                    uint oc = col_perm[k];
+                    float2 dxk = tg_rhs[k];
+                    tg_x[oc] = dsc_add_fast(
+                        tg_x[oc],
+                        dsc_make(float2(dxk.x, 0.0f), float2(dxk.y, 0.0f))
+                    );
+                }
                 polished = 1u;
-                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                coop_barrier();
             }
             if (ok == 0u) {
                 break;
             }
 
-            for (uint i = lid; i < N; i += 32u) {
+            for (uint i = lid; i < N; i += tg_size) {
                 my_io[i] = tg_x[i];
             }
         }
@@ -1544,13 +1627,18 @@ kernel void batched_sparse_lu_coop_c32_ir(
 
     if (ok == 1u && p.mode != 2u && (p.mode == 1u || p.write_slots != 0u)) {
         device float2* dst_slots = slots + slot_cid * num_slots;
-        for (uint s = lid; s < num_slots; s += 32u) {
+        for (uint s = lid; s < num_slots; s += tg_size) {
             dst_slots[s] = tg_slots[s];
         }
     }
 
     if (lid == 0u) {
-        status_out[cid] = (ok == 1u) ? (1u + polished) : 0u;
+        if (ok == 1u) {
+            berr_out[cid] = final_berr;
+            status_out[cid] = (verified != 0u) ? (3u + polished) : (1u + polished);
+        } else {
+            status_out[cid] = 0u;
+        }
     }
 }
 "#;

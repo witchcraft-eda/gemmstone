@@ -20,12 +20,22 @@ use crate::batched_harness::{
 use super::shaders::batched_sparse_lu_pipelines;
 use super::{BatchedSparseLuOptions, BatchedSparsePrecision};
 
-/// `#[repr(C, align(8))]` pair of `u32` slot indices matching MSL `uint2`.
+/// `#[repr(C, align(8))]` pair of `u32` indices matching MSL `uint2`.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PodU32Pair {
     x: u32,
     y: u32,
+}
+
+/// `#[repr(C, align(16))]` quadruple of `u32` level offsets matching MSL `uint4`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PodU32Quad {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
 }
 
 /// `#[repr(C, align(4))]` pair of `u16` indices matching MSL `ushort2`.
@@ -36,14 +46,14 @@ struct PodU16Pair {
     y: u16,
 }
 
-/// `#[repr(C, align(8))]` compact 16-bit FMA slot triple matching MSL `ushort4`.
+/// `#[repr(C, align(8))]` compact 16-bit wave op triple matching MSL `ushort4`.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PodU16Quad {
-    dst_slot: u16,
-    l_slot: u16,
-    u_slot: u16,
-    _pad: u16,
+    x: u16,
+    y: u16,
+    z: u16,
+    w: u16,
 }
 
 /// `#[repr(C, align(8))]` double-single pair matching MSL `float2(hi, lo)`.
@@ -77,8 +87,8 @@ pub(super) fn dsc_from_c64_fast(z: Complex<f64>) -> DsComplex2 {
     DsComplex2::new([re_hi, re_lo], [im_hi, im_lo])
 }
 
-/// Uniform dispatch descriptor bound at `[[buffer(14)]]` (cooperative SRAM), `[[buffer(18)]]`
-/// (mixed-precision cooperative SRAM with GPU DS IR), or `[[buffer(17)]]` (Doolittle fallback).
+/// Uniform dispatch descriptor bound at `[[buffer(24)]]` (level-set cooperative SRAM / IR)
+/// or `[[buffer(17)]]` (device-memory Doolittle fallback).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BatchedSparseLuParams {
@@ -95,9 +105,9 @@ pub(super) struct BatchedSparseLuParams {
     pub(super) write_slots: u32,
     pub(super) has_val_pos: u32,
     pub(super) target_berr_f32: f32,
-    pub(super) _pad0: u32,
-    pub(super) _pad1: u32,
-    pub(super) _pad2: u32,
+    pub(super) num_elim_levels: u32,
+    pub(super) num_fwd_levels: u32,
+    pub(super) num_back_levels: u32,
 }
 
 const _: () = {
@@ -106,6 +116,13 @@ const _: () = {
     assert!(std::mem::offset_of!(PodU32Pair, x) == 0);
     assert!(std::mem::offset_of!(PodU32Pair, y) == 4);
 
+    assert!(std::mem::size_of::<PodU32Quad>() == 16);
+    assert!(std::mem::align_of::<PodU32Quad>() == 16);
+    assert!(std::mem::offset_of!(PodU32Quad, x) == 0);
+    assert!(std::mem::offset_of!(PodU32Quad, y) == 4);
+    assert!(std::mem::offset_of!(PodU32Quad, z) == 8);
+    assert!(std::mem::offset_of!(PodU32Quad, w) == 12);
+
     assert!(std::mem::size_of::<PodU16Pair>() == 4);
     assert!(std::mem::align_of::<PodU16Pair>() == 4);
     assert!(std::mem::offset_of!(PodU16Pair, x) == 0);
@@ -113,10 +130,10 @@ const _: () = {
 
     assert!(std::mem::size_of::<PodU16Quad>() == 8);
     assert!(std::mem::align_of::<PodU16Quad>() == 8);
-    assert!(std::mem::offset_of!(PodU16Quad, dst_slot) == 0);
-    assert!(std::mem::offset_of!(PodU16Quad, l_slot) == 2);
-    assert!(std::mem::offset_of!(PodU16Quad, u_slot) == 4);
-    assert!(std::mem::offset_of!(PodU16Quad, _pad) == 6);
+    assert!(std::mem::offset_of!(PodU16Quad, x) == 0);
+    assert!(std::mem::offset_of!(PodU16Quad, y) == 2);
+    assert!(std::mem::offset_of!(PodU16Quad, z) == 4);
+    assert!(std::mem::offset_of!(PodU16Quad, w) == 6);
 
     assert!(std::mem::size_of::<DsFloat2Pod>() == 8);
     assert!(std::mem::align_of::<DsFloat2Pod>() == 8);
@@ -138,64 +155,61 @@ const _: () = {
     assert!(std::mem::offset_of!(BatchedSparseLuParams, write_slots) == 40);
     assert!(std::mem::offset_of!(BatchedSparseLuParams, has_val_pos) == 44);
     assert!(std::mem::offset_of!(BatchedSparseLuParams, target_berr_f32) == 48);
-    assert!(std::mem::offset_of!(BatchedSparseLuParams, _pad0) == 52);
-    assert!(std::mem::offset_of!(BatchedSparseLuParams, _pad1) == 56);
-    assert!(std::mem::offset_of!(BatchedSparseLuParams, _pad2) == 60);
+    assert!(std::mem::offset_of!(BatchedSparseLuParams, num_elim_levels) == 52);
+    assert!(std::mem::offset_of!(BatchedSparseLuParams, num_fwd_levels) == 56);
+    assert!(std::mem::offset_of!(BatchedSparseLuParams, num_back_levels) == 60);
 };
 
 // SAFETY: Every POD struct below is `#[repr(C)]` over initialized integer/`f32` scalars with
 // zero uninitialized padding and all bit patterns valid.
 unsafe impl MetalPod for PodU32Pair {}
+unsafe impl MetalPod for PodU32Quad {}
 unsafe impl MetalPod for PodU16Pair {}
 unsafe impl MetalPod for PodU16Quad {}
 unsafe impl MetalPod for DsFloat2Pod {}
 unsafe impl MetalPod for BatchedSparseLuParams {}
 
+struct CoopLevelSetBuffers {
+    tg_mem: [(usize, usize); 3],
+    tg_mem_len: usize,
+    slot_src_idx: SharedMetalBuffer,
+    diag_slots: SharedMetalBuffer,
+    elim_lvl_meta: SharedMetalBuffer,
+    piv_lvl_slots: SharedMetalBuffer,
+    div_lvl_ops: SharedMetalBuffer,
+    fma_wave_ptr: SharedMetalBuffer,
+    fma_wave_ops: SharedMetalBuffer,
+    fwd_wave_ptr: SharedMetalBuffer,
+    fwd_wave_ops: SharedMetalBuffer,
+    back_wave_meta: SharedMetalBuffer,
+    back_scale_rows: SharedMetalBuffer,
+    back_wave_ops: SharedMetalBuffer,
+    row_perm: SharedMetalBuffer,
+    col_perm: SharedMetalBuffer,
+    aux_perm: SharedMetalBuffer,
+    csr_row_ptr: SharedMetalBuffer,
+    csr_col_idx: SharedMetalBuffer,
+    csr_val_pos: SharedMetalBuffer,
+}
+
+struct DeviceDoolittleBuffers {
+    slot_src_idx: SharedMetalBuffer,
+    slot_row_ptr: SharedMetalBuffer,
+    slot_col_idx: SharedMetalBuffer,
+    diag_slots: SharedMetalBuffer,
+    dot_ptr: SharedMetalBuffer,
+    dot_ops: SharedMetalBuffer,
+    fwd_ptr: SharedMetalBuffer,
+    fwd_ops: SharedMetalBuffer,
+    back_ptr: SharedMetalBuffer,
+    back_ops: SharedMetalBuffer,
+    row_perm: SharedMetalBuffer,
+    col_perm: SharedMetalBuffer,
+}
+
 enum UploadedScheduleBuffers {
-    CoopSram {
-        tg_mem: [(usize, usize); 2],
-        slot_src_idx: SharedMetalBuffer,
-        diag_slots: SharedMetalBuffer,
-        div_ptr: SharedMetalBuffer,
-        div_l_ops: SharedMetalBuffer,
-        fma_ptr: SharedMetalBuffer,
-        fma_ops: SharedMetalBuffer,
-        u_col_ptr: SharedMetalBuffer,
-        u_col_ops: SharedMetalBuffer,
-        row_perm: SharedMetalBuffer,
-        col_perm: SharedMetalBuffer,
-    },
-    CoopSramIr {
-        tg_mem: [(usize, usize); 3],
-        slot_src_idx: SharedMetalBuffer,
-        diag_slots: SharedMetalBuffer,
-        div_ptr: SharedMetalBuffer,
-        div_l_ops: SharedMetalBuffer,
-        fma_ptr: SharedMetalBuffer,
-        fma_ops: SharedMetalBuffer,
-        u_col_ptr: SharedMetalBuffer,
-        u_col_ops: SharedMetalBuffer,
-        row_perm: SharedMetalBuffer,
-        col_perm: SharedMetalBuffer,
-        inv_row_perm: SharedMetalBuffer,
-        csr_row_ptr: SharedMetalBuffer,
-        csr_col_idx: SharedMetalBuffer,
-        csr_val_pos: SharedMetalBuffer,
-    },
-    DeviceDoolittle {
-        slot_src_idx: SharedMetalBuffer,
-        slot_row_ptr: SharedMetalBuffer,
-        slot_col_idx: SharedMetalBuffer,
-        diag_slots: SharedMetalBuffer,
-        dot_ptr: SharedMetalBuffer,
-        dot_ops: SharedMetalBuffer,
-        fwd_ptr: SharedMetalBuffer,
-        fwd_ops: SharedMetalBuffer,
-        back_ptr: SharedMetalBuffer,
-        back_ops: SharedMetalBuffer,
-        row_perm: SharedMetalBuffer,
-        col_perm: SharedMetalBuffer,
-    },
+    CoopLevelSet(Box<CoopLevelSetBuffers>),
+    DeviceDoolittle(Box<DeviceDoolittleBuffers>),
 }
 
 pub(super) struct UploadedSparseSchedule {
@@ -203,15 +217,17 @@ pub(super) struct UploadedSparseSchedule {
     pipeline: &'static MetalPipeline,
     io_elem_size: usize,
     slot_elem_size: usize,
-    coop_tg_size: usize,
     pub(super) use_coop_sram: bool,
     pub(super) use_gpu_ir: bool,
+    pub(super) num_elim_levels: u32,
+    pub(super) num_fwd_levels: u32,
+    pub(super) num_back_levels: u32,
     bufs: UploadedScheduleBuffers,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct SlotBindings<'a> {
-    bufs: [MetalBufferBinding<'a>; 19],
+    bufs: [MetalBufferBinding<'a>; 24],
     len: usize,
 }
 
@@ -222,6 +238,7 @@ pub(super) struct DispatchBuffers<'a> {
     pub(super) rhs_io: &'a SharedMetalBuffer,
     pub(super) rhs_work: &'a SharedMetalBuffer,
     pub(super) status_out: &'a SharedMetalBuffer,
+    pub(super) berr_out: &'a SharedMetalBuffer,
 }
 
 impl<'a> DispatchBuffers<'a> {
@@ -233,6 +250,7 @@ impl<'a> DispatchBuffers<'a> {
             rhs_io: &slot.rhs_io,
             rhs_work: &slot.rhs_work,
             status_out: &slot.status,
+            berr_out: &slot.berr_out,
         }
     }
 
@@ -248,6 +266,7 @@ impl<'a> DispatchBuffers<'a> {
             rhs_io: &slot.rhs_io,
             rhs_work: &slot.rhs_work,
             status_out: &slot.status,
+            berr_out: &slot.berr_out,
         }
     }
 
@@ -259,6 +278,7 @@ impl<'a> DispatchBuffers<'a> {
             rhs_io: &vram.dummy_rhs,
             rhs_work: &vram.dummy_rhs,
             status_out: &vram.status,
+            berr_out: &vram.dummy_berr,
         }
     }
 }
@@ -281,120 +301,66 @@ impl UploadedSparseSchedule {
             rhs_io,
             rhs_work,
             status_out,
+            berr_out,
         } = bufs;
 
         let dummy = MetalBufferBinding::new(0, params_buf);
 
         match &self.bufs {
-            UploadedScheduleBuffers::CoopSram {
-                slot_src_idx,
-                diag_slots,
-                div_ptr,
-                div_l_ops,
-                fma_ptr,
-                fma_ops,
-                u_col_ptr,
-                u_col_ops,
-                row_perm,
-                col_perm,
-                ..
-            } => SlotBindings {
+            UploadedScheduleBuffers::CoopLevelSet(b) => SlotBindings {
                 bufs: [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, diag_slots),
-                    MetalBufferBinding::new(2, div_ptr),
-                    MetalBufferBinding::new(3, div_l_ops),
-                    MetalBufferBinding::new(4, fma_ptr),
-                    MetalBufferBinding::new(5, fma_ops),
-                    MetalBufferBinding::new(6, u_col_ptr),
-                    MetalBufferBinding::new(7, u_col_ops),
-                    MetalBufferBinding::new(8, row_perm),
-                    MetalBufferBinding::new(9, col_perm),
-                    MetalBufferBinding::new(10, vals_in),
-                    MetalBufferBinding::new(11, slots),
-                    MetalBufferBinding::new(12, rhs_io),
-                    MetalBufferBinding::new(13, status_out),
-                    MetalBufferBinding::new(14, params_buf),
-                    dummy,
-                    dummy,
-                    dummy,
-                    dummy,
+                    MetalBufferBinding::new(0, &b.slot_src_idx),
+                    MetalBufferBinding::new(1, &b.diag_slots),
+                    MetalBufferBinding::new(2, &b.elim_lvl_meta),
+                    MetalBufferBinding::new(3, &b.piv_lvl_slots),
+                    MetalBufferBinding::new(4, &b.div_lvl_ops),
+                    MetalBufferBinding::new(5, &b.fma_wave_ptr),
+                    MetalBufferBinding::new(6, &b.fma_wave_ops),
+                    MetalBufferBinding::new(7, &b.fwd_wave_ptr),
+                    MetalBufferBinding::new(8, &b.fwd_wave_ops),
+                    MetalBufferBinding::new(9, &b.back_wave_meta),
+                    MetalBufferBinding::new(10, &b.back_scale_rows),
+                    MetalBufferBinding::new(11, &b.back_wave_ops),
+                    MetalBufferBinding::new(12, &b.row_perm),
+                    MetalBufferBinding::new(13, &b.col_perm),
+                    MetalBufferBinding::new(14, &b.aux_perm),
+                    MetalBufferBinding::new(15, &b.csr_row_ptr),
+                    MetalBufferBinding::new(16, &b.csr_col_idx),
+                    MetalBufferBinding::new(17, &b.csr_val_pos),
+                    MetalBufferBinding::new(18, vals_in),
+                    MetalBufferBinding::new(19, slots),
+                    MetalBufferBinding::new(20, rhs_io),
+                    MetalBufferBinding::new(21, status_out),
+                    MetalBufferBinding::new(22, berr_out),
+                    MetalBufferBinding::new(23, params_buf),
                 ],
-                len: 15,
+                len: 24,
             },
-            UploadedScheduleBuffers::CoopSramIr {
-                slot_src_idx,
-                diag_slots,
-                div_ptr,
-                div_l_ops,
-                fma_ptr,
-                fma_ops,
-                u_col_ptr,
-                u_col_ops,
-                row_perm,
-                col_perm,
-                inv_row_perm,
-                csr_row_ptr,
-                csr_col_idx,
-                csr_val_pos,
-                ..
-            } => SlotBindings {
+            UploadedScheduleBuffers::DeviceDoolittle(b) => SlotBindings {
                 bufs: [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, diag_slots),
-                    MetalBufferBinding::new(2, div_ptr),
-                    MetalBufferBinding::new(3, div_l_ops),
-                    MetalBufferBinding::new(4, fma_ptr),
-                    MetalBufferBinding::new(5, fma_ops),
-                    MetalBufferBinding::new(6, u_col_ptr),
-                    MetalBufferBinding::new(7, u_col_ops),
-                    MetalBufferBinding::new(8, row_perm),
-                    MetalBufferBinding::new(9, col_perm),
-                    MetalBufferBinding::new(10, inv_row_perm),
-                    MetalBufferBinding::new(11, csr_row_ptr),
-                    MetalBufferBinding::new(12, csr_col_idx),
-                    MetalBufferBinding::new(13, csr_val_pos),
-                    MetalBufferBinding::new(14, vals_in),
-                    MetalBufferBinding::new(15, slots),
-                    MetalBufferBinding::new(16, rhs_io),
-                    MetalBufferBinding::new(17, status_out),
-                    MetalBufferBinding::new(18, params_buf),
-                ],
-                len: 19,
-            },
-            UploadedScheduleBuffers::DeviceDoolittle {
-                slot_src_idx,
-                slot_row_ptr,
-                slot_col_idx,
-                diag_slots,
-                dot_ptr,
-                dot_ops,
-                fwd_ptr,
-                fwd_ops,
-                back_ptr,
-                back_ops,
-                row_perm,
-                col_perm,
-            } => SlotBindings {
-                bufs: [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, slot_row_ptr),
-                    MetalBufferBinding::new(2, slot_col_idx),
-                    MetalBufferBinding::new(3, diag_slots),
-                    MetalBufferBinding::new(4, dot_ptr),
-                    MetalBufferBinding::new(5, dot_ops),
-                    MetalBufferBinding::new(6, fwd_ptr),
-                    MetalBufferBinding::new(7, fwd_ops),
-                    MetalBufferBinding::new(8, back_ptr),
-                    MetalBufferBinding::new(9, back_ops),
-                    MetalBufferBinding::new(10, row_perm),
-                    MetalBufferBinding::new(11, col_perm),
+                    MetalBufferBinding::new(0, &b.slot_src_idx),
+                    MetalBufferBinding::new(1, &b.slot_row_ptr),
+                    MetalBufferBinding::new(2, &b.slot_col_idx),
+                    MetalBufferBinding::new(3, &b.diag_slots),
+                    MetalBufferBinding::new(4, &b.dot_ptr),
+                    MetalBufferBinding::new(5, &b.dot_ops),
+                    MetalBufferBinding::new(6, &b.fwd_ptr),
+                    MetalBufferBinding::new(7, &b.fwd_ops),
+                    MetalBufferBinding::new(8, &b.back_ptr),
+                    MetalBufferBinding::new(9, &b.back_ops),
+                    MetalBufferBinding::new(10, &b.row_perm),
+                    MetalBufferBinding::new(11, &b.col_perm),
                     MetalBufferBinding::new(12, vals_in),
                     MetalBufferBinding::new(13, slots),
                     MetalBufferBinding::new(14, rhs_io),
                     MetalBufferBinding::new(15, rhs_work),
                     MetalBufferBinding::new(16, status_out),
                     MetalBufferBinding::new(17, params_buf),
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
                     dummy,
                 ],
                 len: 18,
@@ -406,31 +372,20 @@ impl UploadedSparseSchedule {
         &'a self,
         bindings: &'a SlotBindings<'a>,
         batch_size: usize,
-        solve_only: bool,
+        _solve_only: bool,
     ) -> Result<MetalFlight<'a>, MetalError> {
-        let coop_tg = if solve_only { 32 } else { self.coop_tg_size };
         let spec = match &self.bufs {
-            UploadedScheduleBuffers::CoopSram { tg_mem, .. } => MetalDispatchSpec {
+            UploadedScheduleBuffers::CoopLevelSet(b) => MetalDispatchSpec {
                 pipeline: self.pipeline,
                 buffers: &bindings.bufs[..bindings.len],
                 bytes: &[],
-                threadgroup_mem: tg_mem,
+                threadgroup_mem: &b.tg_mem[..b.tg_mem_len],
                 dispatch_by_threadgroups: true,
                 grid: MtlSize::new_1d(batch_size),
-                threadgroup: MtlSize::new_1d(coop_tg),
+                threadgroup: MtlSize::new_1d(32),
                 memory_barrier: false,
             },
-            UploadedScheduleBuffers::CoopSramIr { tg_mem, .. } => MetalDispatchSpec {
-                pipeline: self.pipeline,
-                buffers: &bindings.bufs[..bindings.len],
-                bytes: &[],
-                threadgroup_mem: tg_mem,
-                dispatch_by_threadgroups: true,
-                grid: MtlSize::new_1d(batch_size),
-                threadgroup: MtlSize::new_1d(coop_tg),
-                memory_barrier: false,
-            },
-            UploadedScheduleBuffers::DeviceDoolittle { .. } => {
+            UploadedScheduleBuffers::DeviceDoolittle(_) => {
                 let tg = self.simd_threadgroup_width();
                 MetalDispatchSpec {
                     pipeline: self.pipeline,
@@ -446,7 +401,7 @@ impl UploadedSparseSchedule {
         };
 
         // SAFETY: All schedule index buffers were compiled and bounds-checked against
-        // `(n, nnz, num_slots)`; threadgroup SRAM lengths cover `(num_slots, n)` elements
+        // `(n, nnz, num_slots)`; threadgroup SRAM lengths cover `(num_slots, n[, n])` elements
         // rounded to 16-byte alignment; working buffers and `params_buf` cover `batch_size`
         // circuits; and all GPU-written buffers remain exclusively owned until the returned
         // `MetalFlight` completes.
@@ -464,49 +419,47 @@ impl UploadedSparseSchedule {
             rhs_io,
             rhs_work,
             status_out,
+            berr_out,
         } = bufs;
 
         let batch_size = params.batch_size as usize;
 
         match &self.bufs {
-            UploadedScheduleBuffers::CoopSram {
-                tg_mem,
-                slot_src_idx,
-                diag_slots,
-                div_ptr,
-                div_l_ops,
-                fma_ptr,
-                fma_ops,
-                u_col_ptr,
-                u_col_ops,
-                row_perm,
-                col_perm,
-            } => {
+            UploadedScheduleBuffers::CoopLevelSet(b) => {
                 let buffers = [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, diag_slots),
-                    MetalBufferBinding::new(2, div_ptr),
-                    MetalBufferBinding::new(3, div_l_ops),
-                    MetalBufferBinding::new(4, fma_ptr),
-                    MetalBufferBinding::new(5, fma_ops),
-                    MetalBufferBinding::new(6, u_col_ptr),
-                    MetalBufferBinding::new(7, u_col_ops),
-                    MetalBufferBinding::new(8, row_perm),
-                    MetalBufferBinding::new(9, col_perm),
-                    MetalBufferBinding::new(10, vals_in),
-                    MetalBufferBinding::new(11, slots),
-                    MetalBufferBinding::new(12, rhs_io),
-                    MetalBufferBinding::new(13, status_out),
+                    MetalBufferBinding::new(0, &b.slot_src_idx),
+                    MetalBufferBinding::new(1, &b.diag_slots),
+                    MetalBufferBinding::new(2, &b.elim_lvl_meta),
+                    MetalBufferBinding::new(3, &b.piv_lvl_slots),
+                    MetalBufferBinding::new(4, &b.div_lvl_ops),
+                    MetalBufferBinding::new(5, &b.fma_wave_ptr),
+                    MetalBufferBinding::new(6, &b.fma_wave_ops),
+                    MetalBufferBinding::new(7, &b.fwd_wave_ptr),
+                    MetalBufferBinding::new(8, &b.fwd_wave_ops),
+                    MetalBufferBinding::new(9, &b.back_wave_meta),
+                    MetalBufferBinding::new(10, &b.back_scale_rows),
+                    MetalBufferBinding::new(11, &b.back_wave_ops),
+                    MetalBufferBinding::new(12, &b.row_perm),
+                    MetalBufferBinding::new(13, &b.col_perm),
+                    MetalBufferBinding::new(14, &b.aux_perm),
+                    MetalBufferBinding::new(15, &b.csr_row_ptr),
+                    MetalBufferBinding::new(16, &b.csr_col_idx),
+                    MetalBufferBinding::new(17, &b.csr_val_pos),
+                    MetalBufferBinding::new(18, vals_in),
+                    MetalBufferBinding::new(19, slots),
+                    MetalBufferBinding::new(20, rhs_io),
+                    MetalBufferBinding::new(21, status_out),
+                    MetalBufferBinding::new(22, berr_out),
                 ];
-                let bytes = [MetalBytesBinding::from_pod(14, &params)];
+                let bytes = [MetalBytesBinding::from_pod(23, &params)];
                 let spec = MetalDispatchSpec {
                     pipeline: self.pipeline,
                     buffers: &buffers,
                     bytes: &bytes,
-                    threadgroup_mem: tg_mem,
+                    threadgroup_mem: &b.tg_mem[..b.tg_mem_len],
                     dispatch_by_threadgroups: true,
                     grid: MtlSize::new_1d(batch_size),
-                    threadgroup: MtlSize::new_1d(self.coop_tg_size),
+                    threadgroup: MtlSize::new_1d(32),
                     memory_barrier: false,
                 };
 
@@ -514,87 +467,21 @@ impl UploadedSparseSchedule {
                 let receipt = unsafe { self.ctx.execute_batch_timed(&[spec]) }?;
                 Ok(receipt.effective_elapsed_us())
             }
-            UploadedScheduleBuffers::CoopSramIr {
-                tg_mem,
-                slot_src_idx,
-                diag_slots,
-                div_ptr,
-                div_l_ops,
-                fma_ptr,
-                fma_ops,
-                u_col_ptr,
-                u_col_ops,
-                row_perm,
-                col_perm,
-                inv_row_perm,
-                csr_row_ptr,
-                csr_col_idx,
-                csr_val_pos,
-            } => {
-                let buffers = [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, diag_slots),
-                    MetalBufferBinding::new(2, div_ptr),
-                    MetalBufferBinding::new(3, div_l_ops),
-                    MetalBufferBinding::new(4, fma_ptr),
-                    MetalBufferBinding::new(5, fma_ops),
-                    MetalBufferBinding::new(6, u_col_ptr),
-                    MetalBufferBinding::new(7, u_col_ops),
-                    MetalBufferBinding::new(8, row_perm),
-                    MetalBufferBinding::new(9, col_perm),
-                    MetalBufferBinding::new(10, inv_row_perm),
-                    MetalBufferBinding::new(11, csr_row_ptr),
-                    MetalBufferBinding::new(12, csr_col_idx),
-                    MetalBufferBinding::new(13, csr_val_pos),
-                    MetalBufferBinding::new(14, vals_in),
-                    MetalBufferBinding::new(15, slots),
-                    MetalBufferBinding::new(16, rhs_io),
-                    MetalBufferBinding::new(17, status_out),
-                ];
-                let bytes = [MetalBytesBinding::from_pod(18, &params)];
-                let spec = MetalDispatchSpec {
-                    pipeline: self.pipeline,
-                    buffers: &buffers,
-                    bytes: &bytes,
-                    threadgroup_mem: tg_mem,
-                    dispatch_by_threadgroups: true,
-                    grid: MtlSize::new_1d(batch_size),
-                    threadgroup: MtlSize::new_1d(self.coop_tg_size),
-                    memory_barrier: false,
-                };
-
-                // SAFETY: Same invariants as `dispatch_bound_async` for synchronous `execute_batch_timed`.
-                let receipt = unsafe { self.ctx.execute_batch_timed(&[spec]) }?;
-                Ok(receipt.effective_elapsed_us())
-            }
-            UploadedScheduleBuffers::DeviceDoolittle {
-                slot_src_idx,
-                slot_row_ptr,
-                slot_col_idx,
-                diag_slots,
-                dot_ptr,
-                dot_ops,
-                fwd_ptr,
-                fwd_ops,
-                back_ptr,
-                back_ops,
-                row_perm,
-                col_perm,
-            } => {
+            UploadedScheduleBuffers::DeviceDoolittle(b) => {
                 let tg = self.simd_threadgroup_width();
                 let buffers = [
-                    MetalBufferBinding::new(0, slot_src_idx),
-                    MetalBufferBinding::new(1, slot_row_ptr),
-                    MetalBufferBinding::new(2, slot_col_idx),
-                    MetalBufferBinding::new(3, diag_slots),
-                    MetalBufferBinding::new(4, dot_ptr),
-                    MetalBufferBinding::new(5, dot_ops),
-                    MetalBufferBinding::new(6, fwd_ptr),
-                    MetalBufferBinding::new(7, fwd_ops),
-                    MetalBufferBinding::new(8, back_ptr),
-                    MetalBufferBinding::new(9, back_ops),
-                    MetalBufferBinding::new(10, row_perm),
-                    MetalBufferBinding::new(11, col_perm),
+                    MetalBufferBinding::new(0, &b.slot_src_idx),
+                    MetalBufferBinding::new(1, &b.slot_row_ptr),
+                    MetalBufferBinding::new(2, &b.slot_col_idx),
+                    MetalBufferBinding::new(3, &b.diag_slots),
+                    MetalBufferBinding::new(4, &b.dot_ptr),
+                    MetalBufferBinding::new(5, &b.dot_ops),
+                    MetalBufferBinding::new(6, &b.fwd_ptr),
+                    MetalBufferBinding::new(7, &b.fwd_ops),
+                    MetalBufferBinding::new(8, &b.back_ptr),
+                    MetalBufferBinding::new(9, &b.back_ops),
+                    MetalBufferBinding::new(10, &b.row_perm),
+                    MetalBufferBinding::new(11, &b.col_perm),
                     MetalBufferBinding::new(12, vals_in),
                     MetalBufferBinding::new(13, slots),
                     MetalBufferBinding::new(14, rhs_io),
@@ -638,6 +525,7 @@ pub(super) struct MetalChunkSlot {
     pub(super) rhs_io: SharedMetalBuffer,
     pub(super) rhs_work: SharedMetalBuffer,
     pub(super) status: SharedMetalBuffer,
+    pub(super) berr_out: SharedMetalBuffer,
     pub(super) params: SharedMetalBuffer,
 }
 
@@ -660,6 +548,7 @@ impl MetalChunkSlot {
         let rhs_io_bytes = checked_mul4(stride, nrhs_cap.max(1), n.max(1), io_elem_size, overflow)?;
         let rhs_work_bytes = checked_mul3(n.max(1), stride, slot_elem_size, overflow)?;
         let status_bytes = checked_status_bytes(chunk_cap.max(1))?;
+        let berr_bytes = checked_mul2(chunk_cap.max(1), std::mem::size_of::<f32>(), overflow)?;
 
         Ok(Self {
             vals_in: ctx.alloc_shared_bytes(vals_bytes)?,
@@ -667,6 +556,7 @@ impl MetalChunkSlot {
             rhs_io: ctx.alloc_shared_bytes(rhs_io_bytes)?,
             rhs_work: ctx.alloc_shared_bytes(rhs_work_bytes)?,
             status: ctx.alloc_shared_bytes(status_bytes)?,
+            berr_out: ctx.alloc_shared_bytes(berr_bytes)?,
             params: ctx.alloc_shared_bytes(std::mem::size_of::<BatchedSparseLuParams>())?,
         })
     }
@@ -682,6 +572,7 @@ pub(super) struct MetalVramFactorSlot {
     pub(super) slots: SharedMetalBuffer,
     pub(super) dummy_rhs: SharedMetalBuffer,
     pub(super) status: SharedMetalBuffer,
+    pub(super) dummy_berr: SharedMetalBuffer,
 }
 
 impl MetalVramFactorSlot {
@@ -704,6 +595,7 @@ impl MetalVramFactorSlot {
             slots: ctx.alloc_shared_bytes(slots_bytes)?,
             dummy_rhs: ctx.alloc_shared_bytes(io_elem_size.max(16))?,
             status: ctx.alloc_shared_bytes(status_bytes)?,
+            dummy_berr: ctx.alloc_shared_bytes(16)?,
         })
     }
 }
@@ -868,9 +760,10 @@ pub(super) fn try_init_gpu_state(
     let overflow = "VRAM buffer byte length overflow";
     let single_slots_bytes = checked_mul2(num_slots.max(1), slot_elem_size, overflow)?;
     let single_rhs_bytes = checked_mul2(n.max(1), slot_elem_size, overflow)?;
+    let single_x_bytes = checked_mul2(n.max(1), ds_elem_size, overflow)?;
     let tg_slots_bytes = single_slots_bytes.next_multiple_of(16);
     let tg_rhs_bytes = single_rhs_bytes.next_multiple_of(16);
-    let tg_x_bytes = checked_mul2(n.max(1), ds_elem_size, overflow)?.next_multiple_of(16);
+    let tg_x_bytes = single_x_bytes.next_multiple_of(16);
 
     let want_gpu_ir = options.polish_fp64
         && matches!(
@@ -902,13 +795,13 @@ pub(super) fn try_init_gpu_state(
         && tg_slots_bytes
             .saturating_add(tg_rhs_bytes)
             .saturating_add(tg_x_bytes)
-            <= 28 * 1024;
+            <= 32 * 1024;
     let use_coop_sram = use_gpu_ir
         || (n > 0
             && fits_u16
             && coop_pipe.thread_execution_width() == 32
             && coop_pipe.max_threads_per_threadgroup() >= 32
-            && tg_slots_bytes.saturating_add(tg_rhs_bytes) <= 28 * 1024);
+            && tg_slots_bytes.saturating_add(tg_rhs_bytes) <= 32 * 1024);
 
     let io_elem_size = if use_gpu_ir {
         ds_elem_size
@@ -916,88 +809,88 @@ pub(super) fn try_init_gpu_state(
         slot_elem_size
     };
 
-    let (pipeline, bufs) = if use_gpu_ir {
+    let (pipeline, bufs, num_elim_levels, num_fwd_levels, num_back_levels) = if use_coop_sram {
         let slot_src_idx = build_slot_src_idx(num_slots, pattern_slots);
-        let div_l_ops = build_coop_div_l_ops_u16(tape);
-        let (u_col_ptr, u_col_ops) =
-            build_coop_u_col_ops_u16(tape).map_err(|_| MetalError::InvalidArgument {
-                message: "cooperative U column op count overflow".into(),
-            })?;
-        let fma_pod: Vec<PodU16Quad> = tape
-            .fma_ops()
-            .iter()
-            .map(|op| PodU16Quad {
-                dst_slot: op.dst_slot as u16,
-                l_slot: op.l_slot as u16,
-                u_slot: op.u_slot as u16,
-                _pad: 0,
-            })
-            .collect();
+        let lvl = build_coop_level_schedule(tape).map_err(|_| MetalError::InvalidArgument {
+            message: "cooperative level-set schedule index overflow".into(),
+        })?;
 
-        let mut inv_row_perm = vec![0u32; n];
-        for (piv_r, &orig_r) in tape.row_perm().iter().enumerate() {
-            inv_row_perm[orig_r as usize] = piv_r as u32;
-        }
+        let (tg_mem, tg_mem_len, chosen_pipe) = if use_gpu_ir {
+            (
+                [
+                    (0usize, tg_slots_bytes),
+                    (1usize, tg_rhs_bytes),
+                    (2usize, tg_x_bytes),
+                ],
+                3usize,
+                coop_ir_pipe,
+            )
+        } else {
+            (
+                [
+                    (0usize, tg_slots_bytes),
+                    (1usize, tg_rhs_bytes),
+                    (0usize, 0usize),
+                ],
+                2usize,
+                coop_pipe,
+            )
+        };
+
+        let aux_perm_vec: Vec<u32> = if use_gpu_ir {
+            let mut inv_row_perm = vec![0u32; n];
+            for (piv_r, &orig_r) in tape.row_perm().iter().enumerate() {
+                inv_row_perm[orig_r as usize] = piv_r as u32;
+            }
+            inv_row_perm
+        } else {
+            let mut inv_col_perm = vec![0u32; n];
+            for (piv_c, &orig_c) in tape.col_perm().iter().enumerate() {
+                inv_col_perm[orig_c as usize] = piv_c as u32;
+            }
+            inv_col_perm
+        };
+
         let csr_row_ptr_u32: Vec<u32> = csr_map.row_ptr.iter().map(|&v| v as u32).collect();
-        let csr_col_idx_u32: Vec<u32> = csr_map.col_idx.iter().map(|&v| v as u32).collect();
+        let csr_col_idx_u32: Vec<u32> = if use_gpu_ir {
+            csr_map.col_idx.iter().map(|&v| v as u32).collect()
+        } else {
+            // Pre-bake `inv_col_perm[c]` into `csr_col_idx` so non-IR `cberr` indexes `tg_rhs`
+            // directly without a dependent indirect load per nonzero.
+            csr_map.col_idx.iter().map(|&c| aux_perm_vec[c]).collect()
+        };
         let csr_val_pos_u32: Vec<u32> = csr_map.val_pos.iter().map(|&v| v as u32).collect();
 
-        let bufs = UploadedScheduleBuffers::CoopSramIr {
-            tg_mem: [
-                (0usize, tg_slots_bytes),
-                (1usize, tg_rhs_bytes),
-                (2usize, tg_x_bytes),
-            ],
+        let bufs = UploadedScheduleBuffers::CoopLevelSet(Box::new(CoopLevelSetBuffers {
+            tg_mem,
+            tg_mem_len,
             slot_src_idx: upload_nonempty(ctx, &slot_src_idx)?,
             diag_slots: upload_nonempty(ctx, tape.diag_slots())?,
-            div_ptr: upload_nonempty(ctx, tape.div_ptr())?,
-            div_l_ops: upload_nonempty(ctx, &div_l_ops)?,
-            fma_ptr: upload_nonempty(ctx, tape.fma_ptr())?,
-            fma_ops: upload_nonempty(ctx, &fma_pod)?,
-            u_col_ptr: upload_nonempty(ctx, &u_col_ptr)?,
-            u_col_ops: upload_nonempty(ctx, &u_col_ops)?,
+            elim_lvl_meta: upload_nonempty(ctx, &lvl.elim_lvl_meta)?,
+            piv_lvl_slots: upload_nonempty(ctx, &lvl.piv_lvl_slots)?,
+            div_lvl_ops: upload_nonempty(ctx, &lvl.div_lvl_ops)?,
+            fma_wave_ptr: upload_nonempty(ctx, &lvl.fma_wave_ptr)?,
+            fma_wave_ops: upload_nonempty(ctx, &lvl.fma_wave_ops)?,
+            fwd_wave_ptr: upload_nonempty(ctx, &lvl.fwd_wave_ptr)?,
+            fwd_wave_ops: upload_nonempty(ctx, &lvl.fwd_wave_ops)?,
+            back_wave_meta: upload_nonempty(ctx, &lvl.back_wave_meta)?,
+            back_scale_rows: upload_nonempty(ctx, &lvl.back_scale_rows)?,
+            back_wave_ops: upload_nonempty(ctx, &lvl.back_wave_ops)?,
             row_perm: upload_nonempty(ctx, tape.row_perm())?,
             col_perm: upload_nonempty(ctx, tape.col_perm())?,
-            inv_row_perm: upload_nonempty(ctx, &inv_row_perm)?,
+            aux_perm: upload_nonempty(ctx, &aux_perm_vec)?,
             csr_row_ptr: upload_nonempty(ctx, &csr_row_ptr_u32)?,
             csr_col_idx: upload_nonempty(ctx, &csr_col_idx_u32)?,
             csr_val_pos: upload_nonempty(ctx, &csr_val_pos_u32)?,
-        };
+        }));
 
-        (coop_ir_pipe, bufs)
-    } else if use_coop_sram {
-        let slot_src_idx = build_slot_src_idx(num_slots, pattern_slots);
-        let div_l_ops = build_coop_div_l_ops_u16(tape);
-        let (u_col_ptr, u_col_ops) =
-            build_coop_u_col_ops_u16(tape).map_err(|_| MetalError::InvalidArgument {
-                message: "cooperative U column op count overflow".into(),
-            })?;
-        let fma_pod: Vec<PodU16Quad> = tape
-            .fma_ops()
-            .iter()
-            .map(|op| PodU16Quad {
-                dst_slot: op.dst_slot as u16,
-                l_slot: op.l_slot as u16,
-                u_slot: op.u_slot as u16,
-                _pad: 0,
-            })
-            .collect();
-
-        let bufs = UploadedScheduleBuffers::CoopSram {
-            tg_mem: [(0usize, tg_slots_bytes), (1usize, tg_rhs_bytes)],
-            slot_src_idx: upload_nonempty(ctx, &slot_src_idx)?,
-            diag_slots: upload_nonempty(ctx, tape.diag_slots())?,
-            div_ptr: upload_nonempty(ctx, tape.div_ptr())?,
-            div_l_ops: upload_nonempty(ctx, &div_l_ops)?,
-            fma_ptr: upload_nonempty(ctx, tape.fma_ptr())?,
-            fma_ops: upload_nonempty(ctx, &fma_pod)?,
-            u_col_ptr: upload_nonempty(ctx, &u_col_ptr)?,
-            u_col_ops: upload_nonempty(ctx, &u_col_ops)?,
-            row_perm: upload_nonempty(ctx, tape.row_perm())?,
-            col_perm: upload_nonempty(ctx, tape.col_perm())?,
-        };
-
-        (coop_pipe, bufs)
+        (
+            chosen_pipe,
+            bufs,
+            lvl.num_elim_levels,
+            lvl.num_fwd_levels,
+            lvl.num_back_levels,
+        )
     } else {
         let pipe: &'static MetalPipeline = match options.precision {
             BatchedSparsePrecision::Fp32 => &pipes.f32_pipe,
@@ -1032,7 +925,7 @@ pub(super) fn try_init_gpu_state(
             })
             .collect();
 
-        let bufs = UploadedScheduleBuffers::DeviceDoolittle {
+        let bufs = UploadedScheduleBuffers::DeviceDoolittle(Box::new(DeviceDoolittleBuffers {
             slot_src_idx: upload_nonempty(ctx, &slot_src_idx)?,
             slot_row_ptr: upload_nonempty(ctx, tape.slot_row_ptr())?,
             slot_col_idx: upload_nonempty(ctx, tape.slot_col_idx())?,
@@ -1045,21 +938,21 @@ pub(super) fn try_init_gpu_state(
             back_ops: upload_nonempty(ctx, &back_pairs)?,
             row_perm: upload_nonempty(ctx, tape.row_perm())?,
             col_perm: upload_nonempty(ctx, tape.col_perm())?,
-        };
+        }));
 
-        (pipe, bufs)
+        (pipe, bufs, 0u32, 0u32, 0u32)
     };
-
-    let coop_tg_size = 32usize;
 
     let schedule = UploadedSparseSchedule {
         ctx,
         pipeline,
         io_elem_size,
         slot_elem_size,
-        coop_tg_size,
         use_coop_sram,
         use_gpu_ir,
+        num_elim_levels,
+        num_fwd_levels,
+        num_back_levels,
         bufs,
     };
 
@@ -1100,72 +993,293 @@ pub(super) fn try_init_gpu_state(
     })
 }
 
-fn build_coop_div_l_ops_u16(tape: &BatchRefactorTape) -> Vec<PodU16Pair> {
-    let mut slot_row = vec![0u16; tape.num_slots()];
-    let row_ptr = tape.slot_row_ptr();
-
-    for r in 0..tape.nrows() {
-        let rs = row_ptr[r] as usize;
-        let re = row_ptr[r + 1] as usize;
-        slot_row[rs..re].fill(r as u16);
-    }
-
-    tape.div_ops()
-        .iter()
-        .map(|op| PodU16Pair {
-            x: slot_row[op.dst_slot as usize],
-            y: op.dst_slot as u16,
-        })
-        .collect()
+struct CoopLevelSchedule {
+    num_elim_levels: u32,
+    elim_lvl_meta: Vec<PodU32Quad>,
+    piv_lvl_slots: Vec<u16>,
+    div_lvl_ops: Vec<PodU16Pair>,
+    fma_wave_ptr: Vec<u32>,
+    fma_wave_ops: Vec<PodU16Quad>,
+    num_fwd_levels: u32,
+    fwd_wave_ptr: Vec<u32>,
+    fwd_wave_ops: Vec<PodU16Quad>,
+    num_back_levels: u32,
+    back_wave_meta: Vec<PodU32Pair>,
+    back_scale_rows: Vec<u16>,
+    back_wave_ops: Vec<PodU16Quad>,
 }
 
-fn build_coop_u_col_ops_u16(
-    tape: &BatchRefactorTape,
-) -> Result<(Vec<u32>, Vec<PodU16Pair>), SolveError> {
+fn build_coop_level_schedule(tape: &BatchRefactorTape) -> Result<CoopLevelSchedule, SolveError> {
     let n = tape.nrows();
+    let num_slots = tape.num_slots();
     let row_ptr = tape.slot_row_ptr();
-    let col_idx = tape.slot_col_idx();
+    let slot_col = tape.slot_col_idx();
     let diag_slots = tape.diag_slots();
 
-    let mut counts = vec![0u32; n];
+    let mut slot_row = vec![0usize; num_slots];
     for r in 0..n {
-        let u_start = diag_slots[r] as usize + 1;
-        let u_end = row_ptr[r + 1] as usize;
-        for &c in &col_idx[u_start..u_end] {
-            let step = n - 1 - c as usize;
-            counts[step] = counts[step]
-                .checked_add(1)
-                .ok_or(StructureError::IndexOverflow)?;
+        let rs = row_ptr[r] as usize;
+        let re = row_ptr[r + 1] as usize;
+        slot_row[rs..re].fill(r);
+    }
+
+    // 1. Exact elimination DAG level-set scheduling with flat conflict-free FMA waves:
+    // Pivot `j`'s FMA updating `(r, c)` (`r > j, c > j`) must complete before pivot `r` or `c`.
+    let mut piv_level = vec![0usize; n];
+    let fma_ptr = tape.fma_ptr();
+    let fma_ops = tape.fma_ops();
+
+    for k in 0..n {
+        let lvl_k = piv_level[k];
+        let fs = fma_ptr[k] as usize;
+        let fe = fma_ptr[k + 1] as usize;
+
+        for op in &fma_ops[fs..fe] {
+            let dst = op.dst_slot as usize;
+            let dep = slot_row[dst].min(slot_col[dst] as usize);
+
+            if lvl_k + 1 > piv_level[dep] {
+                piv_level[dep] = lvl_k + 1;
+            }
         }
     }
 
-    let mut u_col_ptr = Vec::with_capacity(n + 1);
-    let mut total = 0u32;
-    u_col_ptr.push(0u32);
-    for &cnt in &counts {
-        total = total
-            .checked_add(cnt)
-            .ok_or(StructureError::IndexOverflow)?;
-        u_col_ptr.push(total);
+    let num_elim_levels = piv_level.iter().copied().max().map_or(0, |m| m + 1);
+    let mut pivots_by_lvl: Vec<Vec<usize>> = vec![Vec::new(); num_elim_levels];
+    for (k, &lvl) in piv_level.iter().enumerate() {
+        pivots_by_lvl[lvl].push(k);
     }
 
-    let mut cursor = u_col_ptr[..n].to_vec();
-    let mut u_col_ops = vec![PodU16Pair::default(); total as usize];
-    for r in 0..n {
-        let u_start = diag_slots[r] as usize + 1;
-        let u_end = row_ptr[r + 1] as usize;
-        for (off, &c) in col_idx[u_start..u_end].iter().enumerate() {
-            let step = n - 1 - c as usize;
-            let pos = cursor[step] as usize;
-            u_col_ops[pos] = PodU16Pair {
+    let div_ptr = tape.div_ptr();
+    let div_ops = tape.div_ops();
+    let mut elim_lvl_meta = Vec::with_capacity(num_elim_levels + 1);
+    let mut piv_lvl_slots = Vec::with_capacity(n);
+    let mut div_lvl_ops = Vec::with_capacity(div_ops.len());
+    let mut fma_wave_ptr = Vec::with_capacity(num_elim_levels * 2 + 1);
+    let mut fma_wave_ops = Vec::with_capacity(fma_ops.len());
+
+    let mut slot_wave_epoch = vec![0u32; num_slots];
+    let mut slot_wave_cnt = vec![0usize; num_slots];
+    let mut lvl_waves: Vec<Vec<PodU16Quad>> = Vec::new();
+    let mut epoch = 0u32;
+
+    for pivs in &pivots_by_lvl {
+        epoch += 1;
+        let piv_start =
+            u32::try_from(piv_lvl_slots.len()).map_err(|_| StructureError::IndexOverflow)?;
+        let div_start =
+            u32::try_from(div_lvl_ops.len()).map_err(|_| StructureError::IndexOverflow)?;
+        let fma_wave_start =
+            u32::try_from(fma_wave_ptr.len()).map_err(|_| StructureError::IndexOverflow)?;
+
+        elim_lvl_meta.push(PodU32Quad {
+            x: piv_start,
+            y: div_start,
+            z: fma_wave_start,
+            w: 0,
+        });
+
+        for w in &mut lvl_waves {
+            w.clear();
+        }
+        let mut used_waves = 0usize;
+
+        for &k in pivs {
+            let d_slot = diag_slots[k] as u16;
+            piv_lvl_slots.push(d_slot);
+
+            let ds = div_ptr[k] as usize;
+            let de = div_ptr[k + 1] as usize;
+            for op in &div_ops[ds..de] {
+                div_lvl_ops.push(PodU16Pair {
+                    x: d_slot,
+                    y: op.dst_slot as u16,
+                });
+            }
+
+            let fs = fma_ptr[k] as usize;
+            let fe = fma_ptr[k + 1] as usize;
+            for op in &fma_ops[fs..fe] {
+                let dst = op.dst_slot as usize;
+                let w_idx = if slot_wave_epoch[dst] == epoch {
+                    let prev = slot_wave_cnt[dst];
+                    slot_wave_cnt[dst] = prev + 1;
+                    prev
+                } else {
+                    slot_wave_epoch[dst] = epoch;
+                    slot_wave_cnt[dst] = 1;
+                    0
+                };
+
+                if w_idx >= lvl_waves.len() {
+                    lvl_waves.resize_with(w_idx + 1, Vec::new);
+                }
+                if w_idx + 1 > used_waves {
+                    used_waves = w_idx + 1;
+                }
+
+                lvl_waves[w_idx].push(PodU16Quad {
+                    x: op.dst_slot as u16,
+                    y: op.l_slot as u16,
+                    z: op.u_slot as u16,
+                    w: 0,
+                });
+            }
+        }
+
+        for wave in lvl_waves.iter().take(used_waves) {
+            fma_wave_ptr.push(
+                u32::try_from(fma_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?,
+            );
+            fma_wave_ops.extend_from_slice(wave);
+        }
+    }
+
+    elim_lvl_meta.push(PodU32Quad {
+        x: u32::try_from(piv_lvl_slots.len()).map_err(|_| StructureError::IndexOverflow)?,
+        y: u32::try_from(div_lvl_ops.len()).map_err(|_| StructureError::IndexOverflow)?,
+        z: u32::try_from(fma_wave_ptr.len()).map_err(|_| StructureError::IndexOverflow)?,
+        w: 0,
+    });
+    fma_wave_ptr
+        .push(u32::try_from(fma_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?);
+
+    // 2. Column-scatter conflict-free wave schedule for `L y = b`:
+    // Runs independent leaf columns in parallel AND scatters dense-separator columns across all
+    // 32 lanes without serializing on `lid == 0`.
+    let mut row_last_write = vec![0usize; n];
+    let mut fwd_waves: Vec<Vec<PodU16Quad>> = Vec::new();
+
+    for k in 0..n {
+        let ready_k = row_last_write[k];
+        let ds = div_ptr[k] as usize;
+        let de = div_ptr[k + 1] as usize;
+
+        for op in &div_ops[ds..de] {
+            let r = slot_row[op.dst_slot as usize];
+            let w_idx = ready_k.max(row_last_write[r]);
+            row_last_write[r] = w_idx + 1;
+
+            if w_idx >= fwd_waves.len() {
+                fwd_waves.resize_with(w_idx + 1, Vec::new);
+            }
+            fwd_waves[w_idx].push(PodU16Quad {
                 x: r as u16,
-                y: (u_start + off) as u16,
-            };
-            cursor[step] += 1;
+                y: k as u16,
+                z: op.dst_slot as u16,
+                w: 0,
+            });
         }
     }
 
-    Ok((u_col_ptr, u_col_ops))
+    let num_fwd_waves = fwd_waves.len();
+    let mut fwd_wave_ptr = Vec::with_capacity(num_fwd_waves + 1);
+    let mut fwd_wave_ops = Vec::with_capacity(div_ops.len());
+    for wave in &fwd_waves {
+        fwd_wave_ptr
+            .push(u32::try_from(fwd_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?);
+        fwd_wave_ops.extend_from_slice(wave);
+    }
+    fwd_wave_ptr
+        .push(u32::try_from(fwd_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?);
+
+    // 3. Column-scatter conflict-free wave schedule for `U x = y`:
+    // Each wave scales all newly-ready diagonal rows in parallel, then scatters their `U` columns
+    // in conflict-free parallel waves.
+    let mut u_col_counts = vec![0usize; n];
+    for r in 0..n {
+        let u_start = diag_slots[r] as usize + 1;
+        let u_end = row_ptr[r + 1] as usize;
+        for &c in &slot_col[u_start..u_end] {
+            u_col_counts[c as usize] += 1;
+        }
+    }
+    let mut u_col_ptr = Vec::with_capacity(n + 1);
+    let mut u_total = 0usize;
+    u_col_ptr.push(0usize);
+    for &cnt in &u_col_counts {
+        u_total += cnt;
+        u_col_ptr.push(u_total);
+    }
+    let mut u_cursor = u_col_ptr[..n].to_vec();
+    let mut u_col_entries = vec![(0u16, 0u16); u_total];
+    for r in 0..n {
+        let u_start = diag_slots[r] as usize + 1;
+        let u_end = row_ptr[r + 1] as usize;
+        for (off, &c) in slot_col[u_start..u_end].iter().enumerate() {
+            let pos = u_cursor[c as usize];
+            u_col_entries[pos] = (r as u16, (u_start + off) as u16);
+            u_cursor[c as usize] = pos + 1;
+        }
+    }
+
+    let mut row_next_free = vec![0usize; n];
+    let mut back_scales: Vec<Vec<u16>> = Vec::new();
+    let mut back_waves: Vec<Vec<PodU16Quad>> = Vec::new();
+
+    for k in (0..n).rev() {
+        let scale_w = row_next_free[k];
+        if scale_w >= back_scales.len() {
+            back_scales.resize_with(scale_w + 1, Vec::new);
+            back_waves.resize_with(scale_w + 1, Vec::new);
+        }
+        back_scales[scale_w].push(k as u16);
+
+        let us = u_col_ptr[k];
+        let ue = u_col_ptr[k + 1];
+        for &(r_u16, u_slot) in &u_col_entries[us..ue] {
+            let r = r_u16 as usize;
+            let w_idx = scale_w.max(row_next_free[r]);
+            row_next_free[r] = w_idx + 1;
+
+            if w_idx >= back_waves.len() {
+                back_scales.resize_with(w_idx + 1, Vec::new);
+                back_waves.resize_with(w_idx + 1, Vec::new);
+            }
+            back_waves[w_idx].push(PodU16Quad {
+                x: r_u16,
+                y: k as u16,
+                z: u_slot,
+                w: 0,
+            });
+        }
+    }
+
+    let num_back_waves = back_scales.len();
+    let mut back_wave_meta = Vec::with_capacity(num_back_waves + 1);
+    let mut back_scale_rows = Vec::with_capacity(n);
+    let mut back_wave_ops = Vec::with_capacity(u_total);
+
+    for w in 0..num_back_waves {
+        back_wave_meta.push(PodU32Pair {
+            x: u32::try_from(back_scale_rows.len()).map_err(|_| StructureError::IndexOverflow)?,
+            y: u32::try_from(back_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?,
+        });
+        back_scale_rows.extend_from_slice(&back_scales[w]);
+        back_wave_ops.extend_from_slice(&back_waves[w]);
+    }
+    back_wave_meta.push(PodU32Pair {
+        x: u32::try_from(back_scale_rows.len()).map_err(|_| StructureError::IndexOverflow)?,
+        y: u32::try_from(back_wave_ops.len()).map_err(|_| StructureError::IndexOverflow)?,
+    });
+
+    Ok(CoopLevelSchedule {
+        num_elim_levels: u32::try_from(num_elim_levels)
+            .map_err(|_| StructureError::IndexOverflow)?,
+        elim_lvl_meta,
+        piv_lvl_slots,
+        div_lvl_ops,
+        fma_wave_ptr,
+        fma_wave_ops,
+        num_fwd_levels: u32::try_from(num_fwd_waves).map_err(|_| StructureError::IndexOverflow)?,
+        fwd_wave_ptr,
+        fwd_wave_ops,
+        num_back_levels: u32::try_from(num_back_waves)
+            .map_err(|_| StructureError::IndexOverflow)?,
+        back_wave_meta,
+        back_scale_rows,
+        back_wave_ops,
+    })
 }
 
 fn build_slot_src_idx(num_slots: usize, pattern_slots: &[u32]) -> Vec<u32> {

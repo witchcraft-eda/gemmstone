@@ -315,9 +315,9 @@ impl MetalBatchedSparseLu {
                 write_slots: 1,
                 has_val_pos: u32::from(!self.host.csr_map.val_pos.is_empty()),
                 target_berr_f32: self.host.options.target_berr as f32,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
+                num_elim_levels: gpu.schedule.num_elim_levels,
+                num_fwd_levels: gpu.schedule.num_fwd_levels,
+                num_back_levels: gpu.schedule.num_back_levels,
             };
 
             if let Ok(gpu_us) = gpu
@@ -557,9 +557,9 @@ impl MetalBatchedSparseLu {
                 write_slots: 0,
                 has_val_pos,
                 target_berr_f32,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
+                num_elim_levels: schedule.num_elim_levels,
+                num_fwd_levels: schedule.num_fwd_levels,
+                num_back_levels: schedule.num_back_levels,
             };
 
             let io_layout = PackLayout {
@@ -873,9 +873,9 @@ impl MetalBatchedSparseLu {
                 write_slots: u32::from(write_slots),
                 has_val_pos,
                 target_berr_f32,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
+                num_elim_levels: schedule.num_elim_levels,
+                num_fwd_levels: schedule.num_fwd_levels,
+                num_back_levels: schedule.num_back_levels,
             };
 
             let io_layout = PackLayout {
