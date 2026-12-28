@@ -359,6 +359,11 @@ pub fn rot_pair_contiguous<T: KernelScalar>(
     let a = &mut a[..n];
     let b = &mut b[..n];
 
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if simd_neon::try_rot_pair(a, b, c, s_ab, s_ba) {
+        return;
+    }
+
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if crate::x86::has_avx512f() {
         if simd_x86_avx512::try_rot_pair(a, b, c, s_ab, s_ba) {
@@ -397,6 +402,63 @@ pub fn rot_pair_contiguous<T: KernelScalar>(
         let bv = *bi;
         *ai = Arithmetic::mul_add(s_ab, bv, av.scale(c));
         *bi = Arithmetic::mul_add(s_ba, av, bv.scale(c));
+    }
+}
+
+/// Apply 4 sequential plane rotations to four contiguous columns `(a0, a1, a2, a3)` against a
+/// single shared vector `b` in exact order `0 -> 1 -> 2 -> 3`, loading and storing `b` once per
+/// 4 columns for 4× lower memory traffic with bit-identical FMA ordering.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn rot_pair_cols4_contiguous<T: KernelScalar>(
+    a0: &mut [T],
+    a1: &mut [T],
+    a2: &mut [T],
+    a3: &mut [T],
+    b: &mut [T],
+    c: [T::Real; 4],
+    s_ab: [T; 4],
+    s_ba: [T; 4],
+) {
+    let n = a0
+        .len()
+        .min(a1.len())
+        .min(a2.len())
+        .min(a3.len())
+        .min(b.len());
+    if n == 0 {
+        return;
+    }
+
+    let a0 = &mut a0[..n];
+    let a1 = &mut a1[..n];
+    let a2 = &mut a2[..n];
+    let a3 = &mut a3[..n];
+    let b = &mut b[..n];
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if simd_neon::try_rot_pair_cols4(a0, a1, a2, a3, b, c, s_ab, s_ba) {
+        return;
+    }
+
+    for i in 0..n {
+        let mut bv = b[i];
+
+        let v0 = a0[i];
+        a0[i] = Arithmetic::mul_add(s_ab[0], bv, v0.scale(c[0]));
+        bv = Arithmetic::mul_add(s_ba[0], v0, bv.scale(c[0]));
+
+        let v1 = a1[i];
+        a1[i] = Arithmetic::mul_add(s_ab[1], bv, v1.scale(c[1]));
+        bv = Arithmetic::mul_add(s_ba[1], v1, bv.scale(c[1]));
+
+        let v2 = a2[i];
+        a2[i] = Arithmetic::mul_add(s_ab[2], bv, v2.scale(c[2]));
+        bv = Arithmetic::mul_add(s_ba[2], v2, bv.scale(c[2]));
+
+        let v3 = a3[i];
+        a3[i] = Arithmetic::mul_add(s_ab[3], bv, v3.scale(c[3]));
+        b[i] = Arithmetic::mul_add(s_ba[3], v3, bv.scale(c[3]));
     }
 }
 
@@ -658,6 +720,11 @@ pub fn hemv_lower_col_range<T: KernelScalar>(
         return Ok(());
     }
 
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if simd_neon::try_hemv_lower_col_range(cols, n, j_start, j_end, x, y) {
+        return Ok(());
+    }
+
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if crate::x86::has_avx512f() {
         if simd_x86_avx512::try_hemv_lower_col_range(cols, n, j_start, j_end, x, y) {
@@ -861,60 +928,108 @@ pub fn gemv<T: KernelScalar>(
     };
 
     let mut row = 0;
+    let (rs, cs) = a.strides();
 
     // Keep an independent sum for each row and stream unit-stride lanes.
     // The FMA order along `k` is identical to the strided path.
-    if let (Some(columns), Some(xs), Some(ys)) =
-        (a.as_col_major_slice(), x.as_slice(), y.as_mut_slice())
+    if rs == 1
+        && (k <= 1 || cs >= m as isize)
+        && let (Some(xs), Some(ys)) = (x.as_slice(), y.as_mut_slice())
     {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            row = simd_neon::gemv_col_major(columns, m, k, xs, ys, conjugate, accum, alpha);
+            let lda = if k <= 1 { m } else { cs as usize };
+            // SAFETY: `a` has unit row stride, non-negative column stride `lda` (`>= m` when
+            // `k > 1`), and shape `(m, k)`, so `a.as_ptr().add(j * lda + r)` is strictly in
+            // bounds for all `j < k` and `r < m`.
+            row = unsafe {
+                simd_neon::gemv_col_major(a.as_ptr(), lda, m, k, xs, ys, conjugate, accum, alpha)
+            };
         }
 
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if crate::x86::has_avx512f() {
-            row = simd_x86_avx512::gemv_col_major(columns, m, k, xs, ys, conjugate, accum, alpha);
-        } else if crate::x86::has_avx2_fma() {
-            row = simd_x86::gemv_col_major(columns, m, k, xs, ys, conjugate, accum, alpha);
-        }
-
-        if row == 0 {
-            for out in ys.as_chunks_mut::<LANES>().0 {
-                let mut sums = [T::ZERO; LANES];
-                for (col, &v) in columns.chunks_exact(m).zip(xs) {
-                    let entries = &col[row..row + LANES];
-                    for i in 0..LANES {
-                        let a = if conjugate {
-                            entries[i].conj()
-                        } else {
-                            entries[i]
-                        };
-                        sums[i] = Arithmetic::mul_add(a, v, sums[i]);
-                    }
-                }
-                for (dst, s) in out.iter_mut().zip(sums) {
-                    store(dst, s);
-                }
-                row += LANES;
+        if let Some(columns) = a.as_col_major_slice() {
+            if crate::x86::has_avx512f() {
+                row =
+                    simd_x86_avx512::gemv_col_major(columns, m, k, xs, ys, conjugate, accum, alpha);
+            } else if crate::x86::has_avx2_fma() {
+                row = simd_x86::gemv_col_major(columns, m, k, xs, ys, conjugate, accum, alpha);
             }
         }
-    } else if let (Some(rows), Some(xs), Some(ys)) =
-        (a.as_row_major_slice(), x.as_slice(), y.as_mut_slice())
+
+        if row == 0 {
+            if let Some(columns) = a.as_col_major_slice() {
+                for out in ys.as_chunks_mut::<LANES>().0 {
+                    let mut sums = [T::ZERO; LANES];
+                    for (col, &v) in columns.chunks_exact(m).zip(xs) {
+                        let entries = &col[row..row + LANES];
+                        for i in 0..LANES {
+                            let a = if conjugate {
+                                entries[i].conj()
+                            } else {
+                                entries[i]
+                            };
+                            sums[i] = Arithmetic::mul_add(a, v, sums[i]);
+                        }
+                    }
+                    for (dst, s) in out.iter_mut().zip(sums) {
+                        store(dst, s);
+                    }
+                    row += LANES;
+                }
+            } else {
+                for out in ys.as_chunks_mut::<LANES>().0 {
+                    let mut sums = [T::ZERO; LANES];
+                    for (j, &v) in xs.iter().enumerate() {
+                        let col = a
+                            .column(j)
+                            .expect("col in bounds")
+                            .as_slice()
+                            .expect("unit rs");
+                        let entries = &col[row..row + LANES];
+                        for i in 0..LANES {
+                            let av = if conjugate {
+                                entries[i].conj()
+                            } else {
+                                entries[i]
+                            };
+                            sums[i] = Arithmetic::mul_add(av, v, sums[i]);
+                        }
+                    }
+                    for (dst, s) in out.iter_mut().zip(sums) {
+                        store(dst, s);
+                    }
+                    row += LANES;
+                }
+            }
+        }
+    } else if cs == 1
+        && (m <= 1 || rs >= k as isize)
+        && let (Some(xs), Some(ys)) = (x.as_slice(), y.as_mut_slice())
     {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            row = simd_neon::gemv_row_major(rows, m, k, xs, ys, conjugate, accum, alpha);
+            let lda = if m <= 1 { k } else { rs as usize };
+            // SAFETY: `a` has unit column stride, non-negative row stride `lda` (`>= k` when
+            // `m > 1`), and shape `(m, k)`, so `a.as_ptr().add(r * lda + j)` is strictly in
+            // bounds for all `r < m` and `j < k`.
+            row = unsafe {
+                simd_neon::gemv_row_major(a.as_ptr(), lda, m, k, xs, ys, conjugate, accum, alpha)
+            };
         }
 
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if crate::x86::has_avx512f() {
-            row = simd_x86_avx512::gemv_row_major(rows, m, k, xs, ys, conjugate, accum, alpha);
-        } else if crate::x86::has_avx2_fma() {
-            row = simd_x86::gemv_row_major(rows, m, k, xs, ys, conjugate, accum, alpha);
+        if let Some(rows) = a.as_row_major_slice() {
+            if crate::x86::has_avx512f() {
+                row = simd_x86_avx512::gemv_row_major(rows, m, k, xs, ys, conjugate, accum, alpha);
+            } else if crate::x86::has_avx2_fma() {
+                row = simd_x86::gemv_row_major(rows, m, k, xs, ys, conjugate, accum, alpha);
+            }
         }
 
-        if row == 0 {
+        if row == 0
+            && let Some(rows) = a.as_row_major_slice()
+        {
             const ROW_LANES: usize = 4;
             for (out, block) in ys
                 .as_chunks_mut::<ROW_LANES>()
@@ -946,11 +1061,16 @@ pub fn gemv<T: KernelScalar>(
             }
         }
 
-        for (dst, rslice) in ys[row..].iter_mut().zip(rows[row * k..].chunks_exact(k)) {
+        for (i, dst) in ys[row..].iter_mut().enumerate() {
+            let rslice = a
+                .row(row + i)
+                .expect("row in bounds")
+                .as_slice()
+                .expect("unit cs");
             let mut sum = T::ZERO;
             for (&entry, &v) in rslice.iter().zip(xs) {
-                let a = if conjugate { entry.conj() } else { entry };
-                sum = Arithmetic::mul_add(a, v, sum);
+                let av = if conjugate { entry.conj() } else { entry };
+                sum = Arithmetic::mul_add(av, v, sum);
             }
             store(dst, sum);
         }
@@ -1291,8 +1411,9 @@ mod simd_neon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_col_major<T: KernelScalar>(
-        columns: &[T],
+    pub(super) unsafe fn gemv_col_major<T: KernelScalar>(
+        columns_ptr: *const T,
+        lda: usize,
         m: usize,
         k: usize,
         xs: &[T],
@@ -1303,9 +1424,9 @@ mod simd_neon {
     ) -> usize {
         if TypeId::of::<T>() == TypeId::of::<f64>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == f64`; `columns` has `m * k` elements and `ys` has `m`.
+            // SAFETY: Caller guarantees `columns_ptr.add(j * lda + r)` is valid for `j < k, r < m`.
             unsafe {
-                let cp = columns.as_ptr().cast::<f64>();
+                let cp = columns_ptr.cast::<f64>();
                 let xp = xs.as_ptr().cast::<f64>();
                 let do_prefetch = m >= 64;
 
@@ -1317,9 +1438,9 @@ mod simd_neon {
 
                     for j in 0..k {
                         if do_prefetch && j + 4 < k {
-                            prefetch_l1(cp.add((j + 4) * m + row).cast());
+                            prefetch_l1(cp.add((j + 4) * lda + row).cast());
                         }
-                        let col = cp.add(j * m + row);
+                        let col = cp.add(j * lda + row);
                         let xv = *xp.add(j);
                         s0 = vfmaq_n_f64(s0, vld1q_f64(col), xv);
                         s1 = vfmaq_n_f64(s1, vld1q_f64(col.add(2)), xv);
@@ -1353,7 +1474,7 @@ mod simd_neon {
                     let z = vdupq_n_f64(0.0);
                     let (mut s0, mut s1, mut s2, mut s3) = (z, z, z, z);
                     for j in 0..k {
-                        let col = cp.add(j * m + row);
+                        let col = cp.add(j * lda + row);
                         let xv = *xp.add(j);
                         s0 = vfmaq_n_f64(s0, vld1q_f64(col), xv);
                         s1 = vfmaq_n_f64(s1, vld1q_f64(col.add(2)), xv);
@@ -1376,9 +1497,9 @@ mod simd_neon {
         }
         if TypeId::of::<T>() == TypeId::of::<f32>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == f32`; `columns` has `m * k` elements and `ys` has `m`.
+            // SAFETY: Caller guarantees `columns_ptr.add(j * lda + r)` is valid for `j < k, r < m`.
             unsafe {
-                let cp = columns.as_ptr().cast::<f32>();
+                let cp = columns_ptr.cast::<f32>();
                 let xp = xs.as_ptr().cast::<f32>();
                 let do_prefetch = m >= 128;
 
@@ -1390,9 +1511,9 @@ mod simd_neon {
 
                     for j in 0..k {
                         if do_prefetch && j + 4 < k {
-                            prefetch_l1(cp.add((j + 4) * m + row).cast());
+                            prefetch_l1(cp.add((j + 4) * lda + row).cast());
                         }
-                        let col = cp.add(j * m + row);
+                        let col = cp.add(j * lda + row);
                         let xv = *xp.add(j);
                         s0 = vfmaq_n_f32(s0, vld1q_f32(col), xv);
                         s1 = vfmaq_n_f32(s1, vld1q_f32(col.add(4)), xv);
@@ -1426,7 +1547,7 @@ mod simd_neon {
                     let z = vdupq_n_f32(0.0);
                     let (mut s0, mut s1) = (z, z);
                     for j in 0..k {
-                        let col = cp.add(j * m + row);
+                        let col = cp.add(j * lda + row);
                         let xv = *xp.add(j);
                         s0 = vfmaq_n_f32(s0, vld1q_f32(col), xv);
                         s1 = vfmaq_n_f32(s1, vld1q_f32(col.add(4)), xv);
@@ -1445,9 +1566,9 @@ mod simd_neon {
         }
         if TypeId::of::<T>() == TypeId::of::<Complex<f64>>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == Complex<f64>`, `#[repr(C)] [f64; 2]`.
+            // SAFETY: Caller guarantees `columns_ptr.add(j * lda + r)` is valid for `j < k, r < m`.
             unsafe {
-                let cp = columns.as_ptr().cast::<f64>();
+                let cp = columns_ptr.cast::<f64>();
                 let xp = xs.as_ptr().cast::<Complex<f64>>();
                 let sign = vld1q_f64([-1.0_f64, 1.0].as_ptr());
                 let conj_sign = vld1q_f64([1.0_f64, -1.0].as_ptr());
@@ -1461,9 +1582,9 @@ mod simd_neon {
 
                     for j in 0..k {
                         if do_prefetch && j + 4 < k {
-                            prefetch_l1(cp.add((j + 4) * m * 2 + row * 2).cast());
+                            prefetch_l1(cp.add((j + 4) * lda * 2 + row * 2).cast());
                         }
-                        let col = cp.add((j * m + row) * 2);
+                        let col = cp.add((j * lda + row) * 2);
                         let xj = *xp.add(j);
                         let xr = vdupq_n_f64(xj.re);
                         let xi = vdupq_n_f64(xj.im);
@@ -1529,7 +1650,7 @@ mod simd_neon {
                     let z = vdupq_n_f64(0.0);
                     let (mut s0, mut s1, mut s2, mut s3) = (z, z, z, z);
                     for j in 0..k {
-                        let col = cp.add((j * m + row) * 2);
+                        let col = cp.add((j * lda + row) * 2);
                         let xj = *xp.add(j);
                         let xr = vdupq_n_f64(xj.re);
                         let xi = vdupq_n_f64(xj.im);
@@ -1569,9 +1690,9 @@ mod simd_neon {
         }
         if TypeId::of::<T>() == TypeId::of::<Complex<f32>>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == Complex<f32>`, `#[repr(C)] [f32; 2]`.
+            // SAFETY: Caller guarantees `columns_ptr.add(j * lda + r)` is valid for `j < k, r < m`.
             unsafe {
-                let cp = columns.as_ptr().cast::<f32>();
+                let cp = columns_ptr.cast::<f32>();
                 let xp = xs.as_ptr().cast::<Complex<f32>>();
                 let sign = vld1q_f32([-1.0_f32, 1.0, -1.0, 1.0].as_ptr());
                 let conj_sign = vld1q_f32([1.0_f32, -1.0, 1.0, -1.0].as_ptr());
@@ -1584,9 +1705,9 @@ mod simd_neon {
 
                     for j in 0..k {
                         if do_prefetch && j + 4 < k {
-                            prefetch_l1(cp.add((j + 4) * m * 2 + row * 2).cast());
+                            prefetch_l1(cp.add((j + 4) * lda * 2 + row * 2).cast());
                         }
-                        let col = cp.add((j * m + row) * 2);
+                        let col = cp.add((j * lda + row) * 2);
                         let xj = *xp.add(j);
                         let xr = vdupq_n_f32(xj.re);
                         let xi = vdupq_n_f32(xj.im);
@@ -1652,7 +1773,7 @@ mod simd_neon {
                     let z = vdupq_n_f32(0.0);
                     let (mut s0, mut s1) = (z, z);
                     for j in 0..k {
-                        let col = cp.add((j * m + row) * 2);
+                        let col = cp.add((j * lda + row) * 2);
                         let xj = *xp.add(j);
                         let xr = vdupq_n_f32(xj.re);
                         let xi = vdupq_n_f32(xj.im);
@@ -1686,8 +1807,9 @@ mod simd_neon {
     /// Row-major SIMD `gemv` using in-register transpose so every output lane keeps the exact
     /// deterministic `j = 0..k` FMA accumulation order.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_row_major<T: KernelScalar>(
-        rows: &[T],
+    pub(super) unsafe fn gemv_row_major<T: KernelScalar>(
+        rows_ptr: *const T,
+        lda: usize,
         m: usize,
         k: usize,
         xs: &[T],
@@ -1698,15 +1820,15 @@ mod simd_neon {
     ) -> usize {
         if TypeId::of::<T>() == TypeId::of::<f32>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == f32`; `rows` has `m * k` elements, `xs` has `k`.
+            // SAFETY: Caller guarantees `rows_ptr.add(r * lda + j)` is valid for `r < m, j < k`.
             unsafe {
-                let rp = rows.as_ptr().cast::<f32>();
+                let rp = rows_ptr.cast::<f32>();
                 let xp = xs.as_ptr().cast::<f32>();
 
                 // 16-row panel (4 independent NEON accumulators) hides FMA latency while
                 // keeping exact deterministic j = 0..k FMA order per output lane.
                 while row + 16 <= m {
-                    let base = rp.add(row * k);
+                    let base = rp.add(row * lda);
                     let mut s0 = vdupq_n_f32(0.0);
                     let mut s1 = vdupq_n_f32(0.0);
                     let mut s2 = vdupq_n_f32(0.0);
@@ -1718,11 +1840,11 @@ mod simd_neon {
 
                         macro_rules! step_4rows {
                             ($acc:ident, $off:expr) => {{
-                                let p0 = base.add($off * k + j);
+                                let p0 = base.add($off * lda + j);
                                 let a0 = vld1q_f32(p0);
-                                let a1 = vld1q_f32(p0.add(k));
-                                let a2 = vld1q_f32(p0.add(2 * k));
-                                let a3 = vld1q_f32(p0.add(3 * k));
+                                let a1 = vld1q_f32(p0.add(lda));
+                                let a2 = vld1q_f32(p0.add(2 * lda));
+                                let a3 = vld1q_f32(p0.add(3 * lda));
                                 let ab0 = vreinterpretq_f64_f32(vtrn1q_f32(a0, a1));
                                 let ab1 = vreinterpretq_f64_f32(vtrn2q_f32(a0, a1));
                                 let cd0 = vreinterpretq_f64_f32(vtrn1q_f32(a2, a3));
@@ -1755,7 +1877,7 @@ mod simd_neon {
                     while j < k {
                         let xv = *xp.add(j);
                         for (i, slot) in tmp.iter_mut().enumerate() {
-                            *slot = (*base.add(i * k + j)).mul_add(xv, *slot);
+                            *slot = (*base.add(i * lda + j)).mul_add(xv, *slot);
                         }
                         j += 1;
                     }
@@ -1769,10 +1891,10 @@ mod simd_neon {
                 }
 
                 while row + 4 <= m {
-                    let r0 = rp.add(row * k);
-                    let r1 = rp.add((row + 1) * k);
-                    let r2 = rp.add((row + 2) * k);
-                    let r3 = rp.add((row + 3) * k);
+                    let r0 = rp.add(row * lda);
+                    let r1 = rp.add((row + 1) * lda);
+                    let r2 = rp.add((row + 2) * lda);
+                    let r3 = rp.add((row + 3) * lda);
                     let mut sums = vdupq_n_f32(0.0);
                     let mut j = 0usize;
                     while j + 4 <= k {
@@ -1816,22 +1938,22 @@ mod simd_neon {
         }
         if TypeId::of::<T>() == TypeId::of::<f64>() {
             let mut row = 0usize;
-            // SAFETY: `TypeId` proves `T == f64`; `rows` has `m * k` elements, `xs` has `k`.
+            // SAFETY: Caller guarantees `rows_ptr.add(r * lda + j)` is valid for `r < m, j < k`.
             unsafe {
-                let rp = rows.as_ptr().cast::<f64>();
+                let rp = rows_ptr.cast::<f64>();
                 let xp = xs.as_ptr().cast::<f64>();
 
                 // 8-row panel (4 independent NEON accumulators) saturates Apple Silicon FMA
                 // pipes while keeping exact deterministic j = 0..k FMA order per row.
                 while row + 8 <= m {
-                    let r0 = rp.add(row * k);
-                    let r1 = rp.add((row + 1) * k);
-                    let r2 = rp.add((row + 2) * k);
-                    let r3 = rp.add((row + 3) * k);
-                    let r4 = rp.add((row + 4) * k);
-                    let r5 = rp.add((row + 5) * k);
-                    let r6 = rp.add((row + 6) * k);
-                    let r7 = rp.add((row + 7) * k);
+                    let r0 = rp.add(row * lda);
+                    let r1 = rp.add((row + 1) * lda);
+                    let r2 = rp.add((row + 2) * lda);
+                    let r3 = rp.add((row + 3) * lda);
+                    let r4 = rp.add((row + 4) * lda);
+                    let r5 = rp.add((row + 5) * lda);
+                    let r6 = rp.add((row + 6) * lda);
+                    let r7 = rp.add((row + 7) * lda);
                     let mut s01 = vdupq_n_f64(0.0);
                     let mut s23 = vdupq_n_f64(0.0);
                     let mut s45 = vdupq_n_f64(0.0);
@@ -1900,10 +2022,10 @@ mod simd_neon {
                 }
 
                 while row + 4 <= m {
-                    let r0 = rp.add(row * k);
-                    let r1 = rp.add((row + 1) * k);
-                    let r2 = rp.add((row + 2) * k);
-                    let r3 = rp.add((row + 3) * k);
+                    let r0 = rp.add(row * lda);
+                    let r1 = rp.add((row + 1) * lda);
+                    let r2 = rp.add((row + 2) * lda);
+                    let r3 = rp.add((row + 3) * lda);
                     let mut s01 = vdupq_n_f64(0.0);
                     let mut s23 = vdupq_n_f64(0.0);
                     let mut j = 0usize;
@@ -1940,6 +2062,559 @@ mod simd_neon {
             return row;
         }
         0
+    }
+
+    unsafe fn hemv_lower_col_range_f64(
+        cols: &[f64],
+        n: usize,
+        j_start: usize,
+        j_end: usize,
+        x: &[f64],
+        y: &mut [f64],
+    ) {
+        // SAFETY: Caller verified `cols.len() == n * n`, `x.len() == n`, `y.len() == n`,
+        // and `j_start <= j_end <= n`.
+        unsafe {
+            let kp = cols.as_ptr();
+            let xp = x.as_ptr();
+            let yp = y.as_mut_ptr();
+            let mut j = j_start;
+
+            while j + 4 <= j_end {
+                let c0 = kp.add(j * n);
+                let c1 = kp.add((j + 1) * n);
+                let c2 = kp.add((j + 2) * n);
+                let c3 = kp.add((j + 3) * n);
+
+                let xj0 = *xp.add(j);
+                let xj1 = *xp.add(j + 1);
+                let xj2 = *xp.add(j + 2);
+                let xj3 = *xp.add(j + 3);
+
+                let mut s0 = (*c0.add(j)).mul_add(xj0, *yp.add(j));
+                let mut s1 = (*c1.add(j + 1)).mul_add(xj1, *yp.add(j + 1));
+                let mut s2 = (*c2.add(j + 2)).mul_add(xj2, *yp.add(j + 2));
+                let mut s3 = (*c3.add(j + 3)).mul_add(xj3, *yp.add(j + 3));
+
+                let a10 = *c0.add(j + 1);
+                s1 = a10.mul_add(xj0, s1);
+                s0 = a10.mul_add(xj1, s0);
+
+                let a20 = *c0.add(j + 2);
+                s2 = a20.mul_add(xj0, s2);
+                s0 = a20.mul_add(xj2, s0);
+
+                let a21 = *c1.add(j + 2);
+                s2 = a21.mul_add(xj1, s2);
+                s1 = a21.mul_add(xj2, s1);
+
+                let a30 = *c0.add(j + 3);
+                s3 = a30.mul_add(xj0, s3);
+                s0 = a30.mul_add(xj3, s0);
+
+                let a31 = *c1.add(j + 3);
+                s3 = a31.mul_add(xj1, s3);
+                s1 = a31.mul_add(xj3, s1);
+
+                let a32 = *c2.add(j + 3);
+                s3 = a32.mul_add(xj2, s3);
+                s2 = a32.mul_add(xj3, s2);
+
+                let z = vdupq_n_f64(0.0);
+                let (mut d0_lo, mut d1_lo, mut d2_lo, mut d3_lo) = (z, z, z, z);
+                let (mut d0_hi, mut d1_hi, mut d2_hi, mut d3_hi) = (z, z, z, z);
+
+                let mut i = j + 4;
+                while i + 4 <= n {
+                    let xv_lo = vld1q_f64(xp.add(i));
+                    let xv_hi = vld1q_f64(xp.add(i + 2));
+                    let mut yv_lo = vld1q_f64(yp.add(i));
+                    let mut yv_hi = vld1q_f64(yp.add(i + 2));
+
+                    let a0_lo = vld1q_f64(c0.add(i));
+                    let a0_hi = vld1q_f64(c0.add(i + 2));
+                    let a1_lo = vld1q_f64(c1.add(i));
+                    let a1_hi = vld1q_f64(c1.add(i + 2));
+                    let a2_lo = vld1q_f64(c2.add(i));
+                    let a2_hi = vld1q_f64(c2.add(i + 2));
+                    let a3_lo = vld1q_f64(c3.add(i));
+                    let a3_hi = vld1q_f64(c3.add(i + 2));
+
+                    yv_lo = vfmaq_n_f64(yv_lo, a0_lo, xj0);
+                    yv_hi = vfmaq_n_f64(yv_hi, a0_hi, xj0);
+                    d0_lo = vfmaq_f64(d0_lo, a0_lo, xv_lo);
+                    d0_hi = vfmaq_f64(d0_hi, a0_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f64(yv_lo, a1_lo, xj1);
+                    yv_hi = vfmaq_n_f64(yv_hi, a1_hi, xj1);
+                    d1_lo = vfmaq_f64(d1_lo, a1_lo, xv_lo);
+                    d1_hi = vfmaq_f64(d1_hi, a1_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f64(yv_lo, a2_lo, xj2);
+                    yv_hi = vfmaq_n_f64(yv_hi, a2_hi, xj2);
+                    d2_lo = vfmaq_f64(d2_lo, a2_lo, xv_lo);
+                    d2_hi = vfmaq_f64(d2_hi, a2_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f64(yv_lo, a3_lo, xj3);
+                    yv_hi = vfmaq_n_f64(yv_hi, a3_hi, xj3);
+                    d3_lo = vfmaq_f64(d3_lo, a3_lo, xv_lo);
+                    d3_hi = vfmaq_f64(d3_hi, a3_hi, xv_hi);
+
+                    vst1q_f64(yp.add(i), yv_lo);
+                    vst1q_f64(yp.add(i + 2), yv_hi);
+                    i += 4;
+                }
+
+                s0 += vaddvq_f64(vaddq_f64(d0_lo, d0_hi));
+                s1 += vaddvq_f64(vaddq_f64(d1_lo, d1_hi));
+                s2 += vaddvq_f64(vaddq_f64(d2_lo, d2_hi));
+                s3 += vaddvq_f64(vaddq_f64(d3_lo, d3_hi));
+
+                while i < n {
+                    let xi = *xp.add(i);
+                    let mut yi = *yp.add(i);
+                    let a0 = *c0.add(i);
+                    let a1 = *c1.add(i);
+                    let a2 = *c2.add(i);
+                    let a3 = *c3.add(i);
+
+                    yi = a0.mul_add(xj0, yi);
+                    s0 = a0.mul_add(xi, s0);
+                    yi = a1.mul_add(xj1, yi);
+                    s1 = a1.mul_add(xi, s1);
+                    yi = a2.mul_add(xj2, yi);
+                    s2 = a2.mul_add(xi, s2);
+                    yi = a3.mul_add(xj3, yi);
+                    s3 = a3.mul_add(xi, s3);
+
+                    *yp.add(i) = yi;
+                    i += 1;
+                }
+
+                *yp.add(j) = s0;
+                *yp.add(j + 1) = s1;
+                *yp.add(j + 2) = s2;
+                *yp.add(j + 3) = s3;
+                j += 4;
+            }
+
+            while j < j_end {
+                let c0 = kp.add(j * n);
+                let xj0 = *xp.add(j);
+                let mut s0 = (*c0.add(j)).mul_add(xj0, *yp.add(j));
+                let mut d0 = vdupq_n_f64(0.0);
+                let mut i = j + 1;
+
+                while i + 2 <= n {
+                    let a0 = vld1q_f64(c0.add(i));
+                    let xv = vld1q_f64(xp.add(i));
+                    let yv = vld1q_f64(yp.add(i));
+                    vst1q_f64(yp.add(i), vfmaq_n_f64(yv, a0, xj0));
+                    d0 = vfmaq_f64(d0, a0, xv);
+                    i += 2;
+                }
+                s0 += vaddvq_f64(d0);
+
+                while i < n {
+                    let a0 = *c0.add(i);
+                    *yp.add(i) = a0.mul_add(xj0, *yp.add(i));
+                    s0 = a0.mul_add(*xp.add(i), s0);
+                    i += 1;
+                }
+
+                *yp.add(j) = s0;
+                j += 1;
+            }
+        }
+    }
+
+    unsafe fn hemv_lower_col_range_f32(
+        cols: &[f32],
+        n: usize,
+        j_start: usize,
+        j_end: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) {
+        // SAFETY: Caller verified `cols.len() == n * n`, `x.len() == n`, `y.len() == n`,
+        // and `j_start <= j_end <= n`.
+        unsafe {
+            let kp = cols.as_ptr();
+            let xp = x.as_ptr();
+            let yp = y.as_mut_ptr();
+            let mut j = j_start;
+
+            while j + 4 <= j_end {
+                let c0 = kp.add(j * n);
+                let c1 = kp.add((j + 1) * n);
+                let c2 = kp.add((j + 2) * n);
+                let c3 = kp.add((j + 3) * n);
+
+                let xj0 = *xp.add(j);
+                let xj1 = *xp.add(j + 1);
+                let xj2 = *xp.add(j + 2);
+                let xj3 = *xp.add(j + 3);
+
+                let mut s0 = (*c0.add(j)).mul_add(xj0, *yp.add(j));
+                let mut s1 = (*c1.add(j + 1)).mul_add(xj1, *yp.add(j + 1));
+                let mut s2 = (*c2.add(j + 2)).mul_add(xj2, *yp.add(j + 2));
+                let mut s3 = (*c3.add(j + 3)).mul_add(xj3, *yp.add(j + 3));
+
+                let a10 = *c0.add(j + 1);
+                s1 = a10.mul_add(xj0, s1);
+                s0 = a10.mul_add(xj1, s0);
+
+                let a20 = *c0.add(j + 2);
+                s2 = a20.mul_add(xj0, s2);
+                s0 = a20.mul_add(xj2, s0);
+
+                let a21 = *c1.add(j + 2);
+                s2 = a21.mul_add(xj1, s2);
+                s1 = a21.mul_add(xj2, s1);
+
+                let a30 = *c0.add(j + 3);
+                s3 = a30.mul_add(xj0, s3);
+                s0 = a30.mul_add(xj3, s0);
+
+                let a31 = *c1.add(j + 3);
+                s3 = a31.mul_add(xj1, s3);
+                s1 = a31.mul_add(xj3, s1);
+
+                let a32 = *c2.add(j + 3);
+                s3 = a32.mul_add(xj2, s3);
+                s2 = a32.mul_add(xj3, s2);
+
+                let z = vdupq_n_f32(0.0);
+                let (mut d0_lo, mut d1_lo, mut d2_lo, mut d3_lo) = (z, z, z, z);
+                let (mut d0_hi, mut d1_hi, mut d2_hi, mut d3_hi) = (z, z, z, z);
+
+                let mut i = j + 4;
+                while i + 8 <= n {
+                    let xv_lo = vld1q_f32(xp.add(i));
+                    let xv_hi = vld1q_f32(xp.add(i + 4));
+                    let mut yv_lo = vld1q_f32(yp.add(i));
+                    let mut yv_hi = vld1q_f32(yp.add(i + 4));
+
+                    let a0_lo = vld1q_f32(c0.add(i));
+                    let a0_hi = vld1q_f32(c0.add(i + 4));
+                    let a1_lo = vld1q_f32(c1.add(i));
+                    let a1_hi = vld1q_f32(c1.add(i + 4));
+                    let a2_lo = vld1q_f32(c2.add(i));
+                    let a2_hi = vld1q_f32(c2.add(i + 4));
+                    let a3_lo = vld1q_f32(c3.add(i));
+                    let a3_hi = vld1q_f32(c3.add(i + 4));
+
+                    yv_lo = vfmaq_n_f32(yv_lo, a0_lo, xj0);
+                    yv_hi = vfmaq_n_f32(yv_hi, a0_hi, xj0);
+                    d0_lo = vfmaq_f32(d0_lo, a0_lo, xv_lo);
+                    d0_hi = vfmaq_f32(d0_hi, a0_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f32(yv_lo, a1_lo, xj1);
+                    yv_hi = vfmaq_n_f32(yv_hi, a1_hi, xj1);
+                    d1_lo = vfmaq_f32(d1_lo, a1_lo, xv_lo);
+                    d1_hi = vfmaq_f32(d1_hi, a1_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f32(yv_lo, a2_lo, xj2);
+                    yv_hi = vfmaq_n_f32(yv_hi, a2_hi, xj2);
+                    d2_lo = vfmaq_f32(d2_lo, a2_lo, xv_lo);
+                    d2_hi = vfmaq_f32(d2_hi, a2_hi, xv_hi);
+
+                    yv_lo = vfmaq_n_f32(yv_lo, a3_lo, xj3);
+                    yv_hi = vfmaq_n_f32(yv_hi, a3_hi, xj3);
+                    d3_lo = vfmaq_f32(d3_lo, a3_lo, xv_lo);
+                    d3_hi = vfmaq_f32(d3_hi, a3_hi, xv_hi);
+
+                    vst1q_f32(yp.add(i), yv_lo);
+                    vst1q_f32(yp.add(i + 4), yv_hi);
+                    i += 8;
+                }
+
+                s0 += vaddvq_f32(vaddq_f32(d0_lo, d0_hi));
+                s1 += vaddvq_f32(vaddq_f32(d1_lo, d1_hi));
+                s2 += vaddvq_f32(vaddq_f32(d2_lo, d2_hi));
+                s3 += vaddvq_f32(vaddq_f32(d3_lo, d3_hi));
+
+                while i < n {
+                    let xi = *xp.add(i);
+                    let mut yi = *yp.add(i);
+                    let a0 = *c0.add(i);
+                    let a1 = *c1.add(i);
+                    let a2 = *c2.add(i);
+                    let a3 = *c3.add(i);
+
+                    yi = a0.mul_add(xj0, yi);
+                    s0 = a0.mul_add(xi, s0);
+                    yi = a1.mul_add(xj1, yi);
+                    s1 = a1.mul_add(xi, s1);
+                    yi = a2.mul_add(xj2, yi);
+                    s2 = a2.mul_add(xi, s2);
+                    yi = a3.mul_add(xj3, yi);
+                    s3 = a3.mul_add(xi, s3);
+
+                    *yp.add(i) = yi;
+                    i += 1;
+                }
+
+                *yp.add(j) = s0;
+                *yp.add(j + 1) = s1;
+                *yp.add(j + 2) = s2;
+                *yp.add(j + 3) = s3;
+                j += 4;
+            }
+
+            while j < j_end {
+                let c0 = kp.add(j * n);
+                let xj0 = *xp.add(j);
+                let mut s0 = (*c0.add(j)).mul_add(xj0, *yp.add(j));
+                let mut i = j + 1;
+
+                while i < n {
+                    let a0 = *c0.add(i);
+                    *yp.add(i) = a0.mul_add(xj0, *yp.add(i));
+                    s0 = a0.mul_add(*xp.add(i), s0);
+                    i += 1;
+                }
+
+                *yp.add(j) = s0;
+                j += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn try_rot_pair<T: KernelScalar>(
+        a: &mut [T],
+        b: &mut [T],
+        c: T::Real,
+        s_ab: T,
+        s_ba: T,
+    ) -> bool {
+        let n = a.len();
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `T == f64`; `a` and `b` have equal length `n`.
+            unsafe {
+                let cv = *(&c as *const T::Real).cast::<f64>();
+                let sab = *(&s_ab as *const T).cast::<f64>();
+                let sba = *(&s_ba as *const T).cast::<f64>();
+                let ap = a.as_mut_ptr().cast::<f64>();
+                let bp = b.as_mut_ptr().cast::<f64>();
+                let mut i = 0usize;
+
+                while i + 8 <= n {
+                    let a0 = vld1q_f64(ap.add(i));
+                    let a1 = vld1q_f64(ap.add(i + 2));
+                    let a2 = vld1q_f64(ap.add(i + 4));
+                    let a3 = vld1q_f64(ap.add(i + 6));
+                    let b0 = vld1q_f64(bp.add(i));
+                    let b1 = vld1q_f64(bp.add(i + 2));
+                    let b2 = vld1q_f64(bp.add(i + 4));
+                    let b3 = vld1q_f64(bp.add(i + 6));
+
+                    vst1q_f64(ap.add(i), vfmaq_n_f64(vmulq_n_f64(a0, cv), b0, sab));
+                    vst1q_f64(ap.add(i + 2), vfmaq_n_f64(vmulq_n_f64(a1, cv), b1, sab));
+                    vst1q_f64(ap.add(i + 4), vfmaq_n_f64(vmulq_n_f64(a2, cv), b2, sab));
+                    vst1q_f64(ap.add(i + 6), vfmaq_n_f64(vmulq_n_f64(a3, cv), b3, sab));
+
+                    vst1q_f64(bp.add(i), vfmaq_n_f64(vmulq_n_f64(b0, cv), a0, sba));
+                    vst1q_f64(bp.add(i + 2), vfmaq_n_f64(vmulq_n_f64(b1, cv), a1, sba));
+                    vst1q_f64(bp.add(i + 4), vfmaq_n_f64(vmulq_n_f64(b2, cv), a2, sba));
+                    vst1q_f64(bp.add(i + 6), vfmaq_n_f64(vmulq_n_f64(b3, cv), a3, sba));
+                    i += 8;
+                }
+                while i + 2 <= n {
+                    let a0 = vld1q_f64(ap.add(i));
+                    let b0 = vld1q_f64(bp.add(i));
+                    vst1q_f64(ap.add(i), vfmaq_n_f64(vmulq_n_f64(a0, cv), b0, sab));
+                    vst1q_f64(bp.add(i), vfmaq_n_f64(vmulq_n_f64(b0, cv), a0, sba));
+                    i += 2;
+                }
+                while i < n {
+                    let av = *ap.add(i);
+                    let bv = *bp.add(i);
+                    *ap.add(i) = sab.mul_add(bv, av * cv);
+                    *bp.add(i) = sba.mul_add(av, bv * cv);
+                    i += 1;
+                }
+            }
+            return true;
+        }
+        if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `T == f32`; `a` and `b` have equal length `n`.
+            unsafe {
+                let cv = *(&c as *const T::Real).cast::<f32>();
+                let sab = *(&s_ab as *const T).cast::<f32>();
+                let sba = *(&s_ba as *const T).cast::<f32>();
+                let ap = a.as_mut_ptr().cast::<f32>();
+                let bp = b.as_mut_ptr().cast::<f32>();
+                let mut i = 0usize;
+
+                while i + 8 <= n {
+                    let a0 = vld1q_f32(ap.add(i));
+                    let a1 = vld1q_f32(ap.add(i + 4));
+                    let b0 = vld1q_f32(bp.add(i));
+                    let b1 = vld1q_f32(bp.add(i + 4));
+
+                    vst1q_f32(ap.add(i), vfmaq_n_f32(vmulq_n_f32(a0, cv), b0, sab));
+                    vst1q_f32(ap.add(i + 4), vfmaq_n_f32(vmulq_n_f32(a1, cv), b1, sab));
+                    vst1q_f32(bp.add(i), vfmaq_n_f32(vmulq_n_f32(b0, cv), a0, sba));
+                    vst1q_f32(bp.add(i + 4), vfmaq_n_f32(vmulq_n_f32(b1, cv), a1, sba));
+                    i += 8;
+                }
+                while i < n {
+                    let av = *ap.add(i);
+                    let bv = *bp.add(i);
+                    *ap.add(i) = sab.mul_add(bv, av * cv);
+                    *bp.add(i) = sba.mul_add(av, bv * cv);
+                    i += 1;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn try_rot_pair_cols4<T: KernelScalar>(
+        a0: &mut [T],
+        a1: &mut [T],
+        a2: &mut [T],
+        a3: &mut [T],
+        b: &mut [T],
+        c: [T::Real; 4],
+        s_ab: [T; 4],
+        s_ba: [T; 4],
+    ) -> bool {
+        let n = a0.len();
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `T == f64`; all 5 slices have length `n`.
+            unsafe {
+                let cv = *(&c as *const [T::Real; 4]).cast::<[f64; 4]>();
+                let sab = *(&s_ab as *const [T; 4]).cast::<[f64; 4]>();
+                let sba = *(&s_ba as *const [T; 4]).cast::<[f64; 4]>();
+                let p0 = a0.as_mut_ptr().cast::<f64>();
+                let p1 = a1.as_mut_ptr().cast::<f64>();
+                let p2 = a2.as_mut_ptr().cast::<f64>();
+                let p3 = a3.as_mut_ptr().cast::<f64>();
+                let bp = b.as_mut_ptr().cast::<f64>();
+                let mut i = 0usize;
+
+                while i + 4 <= n {
+                    let mut bv_lo = vld1q_f64(bp.add(i));
+                    let mut bv_hi = vld1q_f64(bp.add(i + 2));
+
+                    let v0_lo = vld1q_f64(p0.add(i));
+                    let v0_hi = vld1q_f64(p0.add(i + 2));
+                    vst1q_f64(
+                        p0.add(i),
+                        vfmaq_n_f64(vmulq_n_f64(v0_lo, cv[0]), bv_lo, sab[0]),
+                    );
+                    vst1q_f64(
+                        p0.add(i + 2),
+                        vfmaq_n_f64(vmulq_n_f64(v0_hi, cv[0]), bv_hi, sab[0]),
+                    );
+                    bv_lo = vfmaq_n_f64(vmulq_n_f64(bv_lo, cv[0]), v0_lo, sba[0]);
+                    bv_hi = vfmaq_n_f64(vmulq_n_f64(bv_hi, cv[0]), v0_hi, sba[0]);
+
+                    let v1_lo = vld1q_f64(p1.add(i));
+                    let v1_hi = vld1q_f64(p1.add(i + 2));
+                    vst1q_f64(
+                        p1.add(i),
+                        vfmaq_n_f64(vmulq_n_f64(v1_lo, cv[1]), bv_lo, sab[1]),
+                    );
+                    vst1q_f64(
+                        p1.add(i + 2),
+                        vfmaq_n_f64(vmulq_n_f64(v1_hi, cv[1]), bv_hi, sab[1]),
+                    );
+                    bv_lo = vfmaq_n_f64(vmulq_n_f64(bv_lo, cv[1]), v1_lo, sba[1]);
+                    bv_hi = vfmaq_n_f64(vmulq_n_f64(bv_hi, cv[1]), v1_hi, sba[1]);
+
+                    let v2_lo = vld1q_f64(p2.add(i));
+                    let v2_hi = vld1q_f64(p2.add(i + 2));
+                    vst1q_f64(
+                        p2.add(i),
+                        vfmaq_n_f64(vmulq_n_f64(v2_lo, cv[2]), bv_lo, sab[2]),
+                    );
+                    vst1q_f64(
+                        p2.add(i + 2),
+                        vfmaq_n_f64(vmulq_n_f64(v2_hi, cv[2]), bv_hi, sab[2]),
+                    );
+                    bv_lo = vfmaq_n_f64(vmulq_n_f64(bv_lo, cv[2]), v2_lo, sba[2]);
+                    bv_hi = vfmaq_n_f64(vmulq_n_f64(bv_hi, cv[2]), v2_hi, sba[2]);
+
+                    let v3_lo = vld1q_f64(p3.add(i));
+                    let v3_hi = vld1q_f64(p3.add(i + 2));
+                    vst1q_f64(
+                        p3.add(i),
+                        vfmaq_n_f64(vmulq_n_f64(v3_lo, cv[3]), bv_lo, sab[3]),
+                    );
+                    vst1q_f64(
+                        p3.add(i + 2),
+                        vfmaq_n_f64(vmulq_n_f64(v3_hi, cv[3]), bv_hi, sab[3]),
+                    );
+                    bv_lo = vfmaq_n_f64(vmulq_n_f64(bv_lo, cv[3]), v3_lo, sba[3]);
+                    bv_hi = vfmaq_n_f64(vmulq_n_f64(bv_hi, cv[3]), v3_hi, sba[3]);
+
+                    vst1q_f64(bp.add(i), bv_lo);
+                    vst1q_f64(bp.add(i + 2), bv_hi);
+                    i += 4;
+                }
+
+                while i < n {
+                    let mut bv = *bp.add(i);
+                    let v0 = *p0.add(i);
+                    *p0.add(i) = sab[0].mul_add(bv, v0 * cv[0]);
+                    bv = sba[0].mul_add(v0, bv * cv[0]);
+
+                    let v1 = *p1.add(i);
+                    *p1.add(i) = sab[1].mul_add(bv, v1 * cv[1]);
+                    bv = sba[1].mul_add(v1, bv * cv[1]);
+
+                    let v2 = *p2.add(i);
+                    *p2.add(i) = sab[2].mul_add(bv, v2 * cv[2]);
+                    bv = sba[2].mul_add(v2, bv * cv[2]);
+
+                    let v3 = *p3.add(i);
+                    *p3.add(i) = sab[3].mul_add(bv, v3 * cv[3]);
+                    *bp.add(i) = sba[3].mul_add(v3, bv * cv[3]);
+                    i += 1;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn try_hemv_lower_col_range<T: KernelScalar>(
+        cols: &[T],
+        n: usize,
+        j_start: usize,
+        j_end: usize,
+        x: &[T],
+        y: &mut [T],
+    ) -> bool {
+        if TypeId::of::<T>() == TypeId::of::<f64>() {
+            // SAFETY: `TypeId` proves `T == f64`; caller validated all slice bounds.
+            unsafe {
+                let cs = core::slice::from_raw_parts(cols.as_ptr().cast::<f64>(), cols.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<f64>(), x.len());
+                let ys = core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f64>(), y.len());
+                hemv_lower_col_range_f64(cs, n, j_start, j_end, xs, ys);
+            }
+            return true;
+        }
+        if TypeId::of::<T>() == TypeId::of::<f32>() {
+            // SAFETY: `TypeId` proves `T == f32`; caller validated all slice bounds.
+            unsafe {
+                let cs = core::slice::from_raw_parts(cols.as_ptr().cast::<f32>(), cols.len());
+                let xs = core::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
+                let ys = core::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<f32>(), y.len());
+                hemv_lower_col_range_f32(cs, n, j_start, j_end, xs, ys);
+            }
+            return true;
+        }
+        false
     }
 }
 

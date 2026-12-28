@@ -91,7 +91,24 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                     let ls = l_ptrs[j];
                     let le = l_ptrs[j + 1];
 
-                    for (&idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                    let (idx_chunks, idx_rem) = l_indices[ls..le].as_chunks::<4>();
+                    let (val_chunks, val_rem) = l_values[ls..le].as_chunks::<4>();
+
+                    for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                        idx_chunks.iter().zip(val_chunks.iter())
+                    {
+                        let r0 = i0.to_usize();
+                        let r1 = i1.to_usize();
+                        let r2 = i2.to_usize();
+                        let r3 = i3.to_usize();
+
+                        local[r0] = Arithmetic::mul_add(l0, neg_yj, local[r0]);
+                        local[r1] = Arithmetic::mul_add(l1, neg_yj, local[r1]);
+                        local[r2] = Arithmetic::mul_add(l2, neg_yj, local[r2]);
+                        local[r3] = Arithmetic::mul_add(l3, neg_yj, local[r3]);
+                    }
+
+                    for (&idx, &lv) in idx_rem.iter().zip(val_rem.iter()) {
                         let i = idx.to_usize();
                         local[i] = Arithmetic::mul_add(lv, neg_yj, local[i]);
                     }
@@ -113,7 +130,24 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                     let us = u_ptrs[j];
                     let ue = u_ptrs[j + 1];
 
-                    for (&idx, &uv) in u_indices[us..ue].iter().zip(&u_values[us..ue]) {
+                    let (idx_chunks, idx_rem) = u_indices[us..ue].as_chunks::<4>();
+                    let (val_chunks, val_rem) = u_values[us..ue].as_chunks::<4>();
+
+                    for (&[i0, i1, i2, i3], &[u0, u1, u2, u3]) in
+                        idx_chunks.iter().zip(val_chunks.iter())
+                    {
+                        let r0 = i0.to_usize();
+                        let r1 = i1.to_usize();
+                        let r2 = i2.to_usize();
+                        let r3 = i3.to_usize();
+
+                        local[r0] = Arithmetic::mul_add(u0, neg_zj, local[r0]);
+                        local[r1] = Arithmetic::mul_add(u1, neg_zj, local[r1]);
+                        local[r2] = Arithmetic::mul_add(u2, neg_zj, local[r2]);
+                        local[r3] = Arithmetic::mul_add(u3, neg_zj, local[r3]);
+                    }
+
+                    for (&idx, &uv) in idx_rem.iter().zip(val_rem.iter()) {
                         let i = idx.to_usize();
                         local[i] = Arithmetic::mul_add(uv, neg_zj, local[i]);
                     }

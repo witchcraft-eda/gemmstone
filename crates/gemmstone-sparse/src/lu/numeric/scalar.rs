@@ -12,6 +12,14 @@ use super::{
     safe_inv_diag_from, sort_sparse_lane,
 };
 
+/// Branchless IEEE-754 sticky non-finite probe (`v - v` yields `0` for any finite `v` and
+/// `NaN` for `±inf` or `NaN`).
+#[inline(always)]
+#[allow(clippy::eq_op)]
+fn sticky_nan<T: KernelScalar>(v: T) -> T {
+    v - v
+}
+
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn factor_block_scalar(
@@ -326,20 +334,48 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             }
         }
 
-        // Fast Path B: Pre-resolved branchless scalar RefactorTape with stack-resident
-        // power-of-two bounds-check-free workspaces for `n <= 1024`.
+        // Fast Path B: Pre-resolved branchless scalar RefactorTape with power-of-two
+        // bounds-check-free workspaces (stack-resident for `n <= 1024`, `MemStack`-backed
+        // for `1024 < n <= 16384`).
         let needs_repivot = if self.tape.valid {
             if n <= 128 {
-                self.refactor_tape_fixed::<128>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                let mut x = [T::ZERO; 128];
+                self.refactor_tape_masked::<128>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
                 )?
             } else if n <= 256 {
-                self.refactor_tape_fixed::<256>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                let mut x = [T::ZERO; 256];
+                self.refactor_tape_masked::<256>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
                 )?
             } else if n <= 1024 {
-                self.refactor_tape_fixed::<1024>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec,
+                let mut x = [T::ZERO; 1024];
+                self.refactor_tape_masked::<1024>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
+                )?
+            } else if n <= 2048 && stack.can_hold(StackReq::new_aligned::<T>(2048, LANE_ALIGN)) {
+                let (mut x_buf, _) = stack.make_aligned_with::<T>(2048, LANE_ALIGN, |_| T::ZERO);
+                let x_arr: &mut [T; 2048] = (&mut *x_buf).try_into().expect("2048 len");
+                self.refactor_tape_masked::<2048>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
+                )?
+            } else if n <= 4096 && stack.can_hold(StackReq::new_aligned::<T>(4096, LANE_ALIGN)) {
+                let (mut x_buf, _) = stack.make_aligned_with::<T>(4096, LANE_ALIGN, |_| T::ZERO);
+                let x_arr: &mut [T; 4096] = (&mut *x_buf).try_into().expect("4096 len");
+                self.refactor_tape_masked::<4096>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
+                )?
+            } else if n <= 8192 && stack.can_hold(StackReq::new_aligned::<T>(8192, LANE_ALIGN)) {
+                let (mut x_buf, _) = stack.make_aligned_with::<T>(8192, LANE_ALIGN, |_| T::ZERO);
+                let x_arr: &mut [T; 8192] = (&mut *x_buf).try_into().expect("8192 len");
+                self.refactor_tape_masked::<8192>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
+                )?
+            } else if n <= 16384 && stack.can_hold(StackReq::new_aligned::<T>(16384, LANE_ALIGN)) {
+                let (mut x_buf, _) = stack.make_aligned_with::<T>(16384, LANE_ALIGN, |_| T::ZERO);
+                let x_arr: &mut [T; 16384] = (&mut *x_buf).try_into().expect("16384 len");
+                self.refactor_tape_masked::<16384>(
+                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
                 )?
             } else {
                 self.refactor_tape_scalar_inner(
@@ -560,9 +596,26 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 let ls = l_ptrs[j];
                 let le = l_ptrs[j + 1];
 
-                for (&l_idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                let (idx_chunks, idx_rem) = l_indices[ls..le].as_chunks::<4>();
+                let (val_chunks, val_rem) = l_values[ls..le].as_chunks::<4>();
+
+                for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                    idx_chunks.iter().zip(val_chunks.iter())
+                {
+                    let r0 = i0.to_usize();
+                    let r1 = i1.to_usize();
+                    let r2 = i2.to_usize();
+                    let r3 = i3.to_usize();
+
+                    x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                    x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                    x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                    x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+                }
+
+                for (&l_idx, &lv) in idx_rem.iter().zip(val_rem.iter()) {
                     let i = l_idx.to_usize();
-                    x[i] = gemmstone_core::Arithmetic::mul_add(lv, neg_xj, x[i]);
+                    x[i] = Arithmetic::mul_add(lv, neg_xj, x[i]);
                 }
             }
 
@@ -689,11 +742,12 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         Ok(false)
     }
 
-    /// Stack-resident power-of-two scalar RefactorTape for `n <= CAP` (`CAP = 128, 256, 1024`):
-    /// preserves `O(nnz)` L1 cache footprint while eliminating every per-FMA `x[i]` bounds check
-    /// under `#![forbid(unsafe_code)]`.
+    /// Power-of-two masked scalar RefactorTape for `n <= CAP` (`CAP = 128..16384`):
+    /// eliminates every per-FMA `x[i]` bounds check under `#![forbid(unsafe_code)]`,
+    /// 4x-unrolls the inner `L` scatter loop, and folds finiteness checks via sticky IEEE NaN
+    /// propagation (`v - v`) out of inner scatter, `U`, and real `L` scaling loops.
     #[allow(clippy::too_many_arguments)]
-    fn refactor_tape_fixed<const CAP: usize>(
+    fn refactor_tape_masked<const CAP: usize>(
         &mut self,
         col_ptrs: &[usize],
         mat_values: &[T],
@@ -701,13 +755,13 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         refac_tol: T::Real,
         min_piv: T::Real,
         exec: Executor<'_>,
+        x: &mut [T; CAP],
     ) -> Result<bool, SolveError> {
         const { assert!(CAP.is_power_of_two()) };
         let mask = CAP - 1;
         let n = self.size;
         debug_assert!(n <= CAP);
 
-        let mut x = [T::ZERO; CAP];
         let scatter_pairs = &self.tape.scatter_pairs;
         let u_indices = &self.u_indices;
         let l_indices = &self.l_indices;
@@ -730,13 +784,11 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             let c_start = col_ptrs[k];
             let c_end = col_ptrs[k + 1];
             let mut col_max_m = T::Real::ZERO;
+            let mut scatter_nan = T::ZERO;
 
             for &(src, piv_r) in &scatter_pairs[c_start..c_end] {
                 let v = mat_values[src as usize];
-
-                if !v.is_finite() {
-                    return Err(SolveError::NonFinite);
-                }
+                scatter_nan += sticky_nan(v);
 
                 let a = fast_mag(v);
 
@@ -747,7 +799,11 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 x[(piv_r as usize) & mask] = v;
             }
 
-            let mut nonfinite = false;
+            if !scatter_nan.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+
+            let mut u_nan = T::ZERO;
             let us = u_ptrs[k];
             let ue = u_ptrs[k + 1];
 
@@ -755,11 +811,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 let j = u_idx.to_usize() & mask;
                 let xj = x[j];
                 x[j] = T::ZERO;
-
-                if !xj.is_finite() {
-                    nonfinite = true;
-                }
-
+                u_nan += sticky_nan(xj);
                 *u_slot = xj;
 
                 if xj == T::ZERO {
@@ -770,7 +822,24 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 let ls = l_ptrs[j];
                 let le = l_ptrs[j + 1];
 
-                for (&l_idx, &lv) in l_indices[ls..le].iter().zip(&l_values[ls..le]) {
+                let (idx_chunks, idx_rem) = l_indices[ls..le].as_chunks::<4>();
+                let (val_chunks, val_rem) = l_values[ls..le].as_chunks::<4>();
+
+                for (&[i0, i1, i2, i3], &[l0, l1, l2, l3]) in
+                    idx_chunks.iter().zip(val_chunks.iter())
+                {
+                    let r0 = i0.to_usize() & mask;
+                    let r1 = i1.to_usize() & mask;
+                    let r2 = i2.to_usize() & mask;
+                    let r3 = i3.to_usize() & mask;
+
+                    x[r0] = Arithmetic::mul_add(l0, neg_xj, x[r0]);
+                    x[r1] = Arithmetic::mul_add(l1, neg_xj, x[r1]);
+                    x[r2] = Arithmetic::mul_add(l2, neg_xj, x[r2]);
+                    x[r3] = Arithmetic::mul_add(l3, neg_xj, x[r3]);
+                }
+
+                for (&l_idx, &lv) in idx_rem.iter().zip(val_rem.iter()) {
                     let i = l_idx.to_usize() & mask;
                     x[i] = Arithmetic::mul_add(lv, neg_xj, x[i]);
                 }
@@ -779,7 +848,7 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             let diag = x[k & mask];
             x[k & mask] = T::ZERO;
 
-            if nonfinite || !diag.is_finite() || diag == T::ZERO {
+            if !u_nan.is_finite() || !diag.is_finite() || diag == T::ZERO {
                 return Ok(true);
             }
 
@@ -819,25 +888,50 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             let mut l_nonfinite = false;
 
             if safe_inv != T::ZERO {
-                for (&r_idx, l_slot) in l_indices[l_start..l_end]
-                    .iter()
-                    .zip(&mut l_values[l_start..l_end])
-                {
-                    let i = r_idx.to_usize() & mask;
-                    let xi = x[i];
-                    x[i] = T::ZERO;
+                if T::IS_REAL {
+                    let mut l_nan = T::ZERO;
 
-                    let a = fast_mag(xi);
+                    for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                        .iter()
+                        .zip(&mut l_values[l_start..l_end])
+                    {
+                        let i = r_idx.to_usize() & mask;
+                        let xi = x[i];
+                        x[i] = T::ZERO;
 
-                    if !a.is_finite() {
-                        need_exact_below = true;
-                    } else if a > max_below_m {
-                        max_below_m = a;
+                        let a = fast_mag(xi);
+
+                        if a > max_below_m {
+                            max_below_m = a;
+                        }
+
+                        let val = KernelScalar::mul_fast(xi, safe_inv);
+                        l_nan += sticky_nan(xi) + sticky_nan(val);
+                        *l_slot = val;
                     }
 
-                    let val = KernelScalar::mul_fast(xi, safe_inv);
-                    l_nonfinite |= !xi.is_finite() || !val.is_finite();
-                    *l_slot = val;
+                    l_nonfinite = !l_nan.is_finite();
+                } else {
+                    for (&r_idx, l_slot) in l_indices[l_start..l_end]
+                        .iter()
+                        .zip(&mut l_values[l_start..l_end])
+                    {
+                        let i = r_idx.to_usize() & mask;
+                        let xi = x[i];
+                        x[i] = T::ZERO;
+
+                        let a = fast_mag(xi);
+
+                        if !a.is_finite() {
+                            need_exact_below = true;
+                        } else if a > max_below_m {
+                            max_below_m = a;
+                        }
+
+                        let val = KernelScalar::mul_fast(xi, safe_inv);
+                        l_nonfinite |= !xi.is_finite() || !val.is_finite();
+                        *l_slot = val;
+                    }
                 }
             } else {
                 let use_mul = inv_diag.is_finite() && inv_diag != T::ZERO;

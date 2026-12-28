@@ -999,6 +999,15 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
         }
     }
 
+    #[inline]
+    pub(crate) fn supernodal_arc(&self) -> Option<&Arc<SupernodalSymbolic>> {
+        if self.use_supernodal {
+            self.supernodal.as_ref()
+        } else {
+            None
+        }
+    }
+
     fn snode_kernel_scratch_req<T: KernelScalar>(
         sn: &SupernodalSymbolic,
         exec: Executor<'_>,

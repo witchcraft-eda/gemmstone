@@ -929,7 +929,90 @@ impl<T: KernelScalar> Cholesky<T> {
 
                 let mut factors = self.factors_mut();
                 if factors.layout().row_stride() == 1 {
-                    for k in (0..n).rev() {
+                    let mut rem = n;
+                    while rem >= 4 {
+                        let k0 = rem - 4;
+                        let (_, tail) = factors.reborrow().split_at_columns(k0)?;
+                        let (mut m0, tail) = tail.split_at_columns(1)?;
+                        let (mut m1, tail) = tail.split_at_columns(1)?;
+                        let (mut m2, tail) = tail.split_at_columns(1)?;
+                        let (mut m3, _) = tail.split_at_columns(1)?;
+
+                        let mut v0 = m0.column_mut(0)?;
+                        let mut v1 = m1.column_mut(0)?;
+                        let mut v2 = m2.column_mut(0)?;
+                        let mut v3 = m3.column_mut(0)?;
+
+                        let c0 = v0.as_mut_slice().expect("unit row stride");
+                        let c1 = v1.as_mut_slice().expect("unit row stride");
+                        let c2 = v2.as_mut_slice().expect("unit row stride");
+                        let c3 = v3.as_mut_slice().expect("unit row stride");
+
+                        let (k1, k2, k3) = (k0 + 1, k0 + 2, k0 + 3);
+                        let cs4 = [cs[k3], cs[k2], cs[k1], cs[k0]];
+                        let sba4 = [sn[k3], sn[k2], sn[k1], sn[k0]];
+                        let sab4 = [
+                            -sba4[0].conj(),
+                            -sba4[1].conj(),
+                            -sba4[2].conj(),
+                            -sba4[3].conj(),
+                        ];
+
+                        // Apply the 4x4 lower-triangular corner in exact order k3 -> k2 -> k1 -> k0.
+                        let l33 = c3[k3].real();
+                        c3[k3] = T::from_real(cs4[0] * l33);
+                        z[k3] = sba4[0].scale(l33);
+
+                        let l22 = c2[k2].real();
+                        c2[k2] = T::from_real(cs4[1] * l22);
+                        z[k2] = sba4[1].scale(l22);
+                        apply_rot_pair_slice(
+                            &mut c2[k3..rem],
+                            &mut z[k3..rem],
+                            cs4[1],
+                            sab4[1],
+                            sba4[1],
+                        );
+
+                        let l11 = c1[k1].real();
+                        c1[k1] = T::from_real(cs4[2] * l11);
+                        z[k1] = sba4[2].scale(l11);
+                        apply_rot_pair_slice(
+                            &mut c1[k2..rem],
+                            &mut z[k2..rem],
+                            cs4[2],
+                            sab4[2],
+                            sba4[2],
+                        );
+
+                        let l00 = c0[k0].real();
+                        c0[k0] = T::from_real(cs4[3] * l00);
+                        z[k0] = sba4[3].scale(l00);
+                        apply_rot_pair_slice(
+                            &mut c0[k1..rem],
+                            &mut z[k1..rem],
+                            cs4[3],
+                            sab4[3],
+                            sba4[3],
+                        );
+
+                        if rem < n {
+                            gemmstone_kernels::panel::rot_pair_cols4_contiguous(
+                                &mut c3[rem..n],
+                                &mut c2[rem..n],
+                                &mut c1[rem..n],
+                                &mut c0[rem..n],
+                                &mut z[rem..n],
+                                cs4,
+                                sab4,
+                                sba4,
+                            );
+                        }
+
+                        rem = k0;
+                    }
+
+                    for k in (0..rem).rev() {
                         let c = cs[k];
                         let s = sn[k];
                         let neg_s_conj = -s.conj();
@@ -1399,28 +1482,52 @@ fn solve_lower_vec_downdate<T: KernelScalar>(
     l: MatrixView<'_, T>,
     p: &mut [T],
 ) -> Result<(), SolveError> {
+    const NB: usize = 16;
     let n = p.len();
+
     if l.layout().row_stride() == 1 {
-        for j in 0..n {
-            let col = l.column(j)?.as_slice().expect("unit row stride");
-            let ljj = col[j].real();
-            if p[j].real().is_nan() || p[j].imag().is_nan() {
-                return Err(SolveError::NonFinite);
+        let mut j0 = 0usize;
+        while j0 < n {
+            let jb = (n - j0).min(NB);
+            let j_end = j0 + jb;
+
+            for j in j0..j_end {
+                let col = l.column(j)?.as_slice().expect("unit row stride");
+                let ljj = col[j].real();
+                if p[j].real().is_nan() || p[j].imag().is_nan() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                let pj = KernelScalar::div_fast(p[j], T::from_real(ljj));
+                if !pj.is_finite() {
+                    return Err(SolveError::not_positive_definite(j));
+                }
+                p[j] = pj;
+
+                if pj == T::ZERO {
+                    continue;
+                }
+
+                let neg_pj = -pj;
+                for i in (j + 1)..j_end {
+                    p[i] = Arithmetic::mul_add(neg_pj, col[i], p[i]);
+                }
             }
 
-            let pj = KernelScalar::div_fast(p[j], T::from_real(ljj));
-            if !pj.is_finite() {
-                return Err(SolveError::not_positive_definite(j));
+            if j_end < n {
+                let (p_head, p_tail) = p.split_at_mut(j_end);
+                let sub = l.slice(j_end..n, j0..j_end)?;
+                gemmstone_kernels::panel::gemv(
+                    sub,
+                    ConjTrans::NoTrans,
+                    VectorView::from_slice(&p_head[j0..j_end]),
+                    VectorViewMut::from_slice(p_tail),
+                    Accum::Add,
+                    -T::ONE,
+                )?;
             }
-            p[j] = pj;
 
-            if pj == T::ZERO {
-                continue;
-            }
-
-            let neg_pj = -pj;
-            let _ =
-                gemmstone_kernels::panel::axpy_contiguous(neg_pj, &col[j + 1..n], &mut p[j + 1..n]);
+            j0 = j_end;
         }
     } else {
         for j in 0..n {
