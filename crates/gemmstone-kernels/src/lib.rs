@@ -37,7 +37,7 @@ pub use syrk::{
     herk_with_options, syr2k, syr2k_scratch_req, syr2k_with_options, syrk, syrk_scratch_req,
     syrk_with_options,
 };
-pub use trsm::{trsm, trsm_scratch_req};
+pub use trsm::{trsm, trsm_scratch_req, trsm_validated_with_options, trsm_with_options};
 
 #[cfg(test)]
 mod api_tests;

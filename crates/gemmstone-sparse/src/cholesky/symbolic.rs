@@ -614,37 +614,36 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             inv_perm[orig] = k;
         }
 
-        // Build permuted upper-triangular gather structure `B[i, k] = A[perm[i], perm[k]]` (`i <= k`).
-        // Prefer direct unconjugated `(orig_r, orig_c)` entries when both triangles are stored,
-        // falling back to conjugated mirror `(orig_c, orig_r)` when only one triangle is stored.
+        // Build permuted upper-triangular gather structure `B[i, k] = A[perm[i], perm[k]]` (`i <= k`)
+        // using a flat two-pass counting bucket sort (eliminates `n` per-column `Vec` heap allocations).
         let mut strict_upper_nnz = 0usize;
         let mut strict_lower_nnz = 0usize;
-        let mut col_lists: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); n];
+        let mut col_counts = vec![0usize; n];
+
         for lane in 0..n {
             if lane % 128 == 0 {
                 exec.check_cancelled()?;
             }
+
             let start = ptrs[lane].to_usize();
             let end = ptrs[lane + 1].to_usize();
-            for (offset, &index) in indices[start..end].iter().enumerate() {
-                let pos = start + offset;
+
+            for &index in &indices[start..end] {
                 let minor = index.to_usize();
                 let (orig_r, orig_c) = match major {
                     Major::Col => (minor, lane),
                     Major::Row => (lane, minor),
                 };
+
                 if orig_r < orig_c {
                     strict_upper_nnz += 1;
                 } else if orig_r > orig_c {
                     strict_lower_nnz += 1;
                 }
+
                 let pi = inv_perm[orig_r];
                 let pk = inv_perm[orig_c];
-                if pi <= pk {
-                    col_lists[pk].push((pi, pos, false));
-                } else {
-                    col_lists[pi].push((pk, pos, true));
-                }
+                col_counts[pi.max(pk)] += 1;
             }
         }
 
@@ -652,14 +651,59 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
             return Err(SolveError::NotHermitian);
         }
 
+        let mut bucket_ptrs = Vec::with_capacity(n + 1);
+        bucket_ptrs.push(0usize);
+        let mut total_bucket = 0usize;
+
+        for &cnt in &col_counts {
+            total_bucket += cnt;
+            bucket_ptrs.push(total_bucket);
+        }
+
+        let mut flat_items: Vec<(usize, usize, bool)> = vec![(0, 0, false); total_bucket];
+        let mut bucket_cur = bucket_ptrs[..n].to_vec();
+
+        for lane in 0..n {
+            if lane % 128 == 0 {
+                exec.check_cancelled()?;
+            }
+
+            let start = ptrs[lane].to_usize();
+            let end = ptrs[lane + 1].to_usize();
+
+            for (offset, &index) in indices[start..end].iter().enumerate() {
+                let pos = start + offset;
+                let minor = index.to_usize();
+                let (orig_r, orig_c) = match major {
+                    Major::Col => (minor, lane),
+                    Major::Row => (lane, minor),
+                };
+                let pi = inv_perm[orig_r];
+                let pk = inv_perm[orig_c];
+
+                if pi <= pk {
+                    let dst = bucket_cur[pk];
+                    flat_items[dst] = (pi, pos, false);
+                    bucket_cur[pk] = dst + 1;
+                } else {
+                    let dst = bucket_cur[pi];
+                    flat_items[dst] = (pk, pos, true);
+                    bucket_cur[pi] = dst + 1;
+                }
+            }
+        }
+
         let mut b_col_ptrs = Vec::with_capacity(n + 1);
-        let mut b_entries: Vec<PermutedUpperEntry<I>> = Vec::new();
+        let mut b_entries: Vec<PermutedUpperEntry<I>> = Vec::with_capacity(total_bucket);
         b_col_ptrs.push(0);
-        for col_items in &mut col_lists {
+
+        for col in 0..n {
+            let col_items = &mut flat_items[bucket_ptrs[col]..bucket_ptrs[col + 1]];
             // Sort by ascending row `i`, placing direct (`conj == false`) before mirror (`conj == true`)
             // so deduplicating by `i` always keeps the direct unconjugated entry first!
             col_items.sort_unstable_by_key(|&(row, _, conj)| (row, conj));
             let mut last_entry: Option<(usize, usize, usize)> = None;
+
             for &(row, src_offset, conj) in col_items.iter() {
                 if let Some((prev_row, prev_offset, b_idx)) = last_entry
                     && row == prev_row
@@ -668,6 +712,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                     b_entries[b_idx].mirror_offset = src_offset;
                     continue;
                 }
+
                 let b_idx = b_entries.len();
                 last_entry = Some((row, src_offset, b_idx));
                 let row_i = I::try_from_usize(row).ok_or(StructureError::IndexOverflow)?;
@@ -678,6 +723,7 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
                     conj,
                 });
             }
+
             b_col_ptrs.push(b_entries.len());
         }
 
@@ -985,16 +1031,25 @@ impl<I: SparseIndex> SymbolicCholesky<I> {
 
         if let Some(sn) = self.supernodal_data() {
             let scale_req = StackReq::new_aligned::<T::Real>(self.n, LANE_ALIGN);
+            let row_map_req = StackReq::new::<usize>(self.n);
             let rel_map_req = StackReq::new::<usize>(sn.max_panel_rows);
             let upd_req = StackReq::new_aligned::<T>(sn.max_upd_elems, LANE_ALIGN);
             let a1_scaled_req = StackReq::new_aligned::<T>(sn.max_upd_a1_elems, LANE_ALIGN);
 
             let kernel_seq = Self::snode_kernel_scratch_req::<T>(sn, Executor::Seq);
-            let per_lane = rel_map_req.and(upd_req).and(a1_scaled_req).and(kernel_seq);
+            let per_lane = row_map_req
+                .and(rel_map_req)
+                .and(upd_req)
+                .and(a1_scaled_req)
+                .and(kernel_seq);
 
             let body = if exec.lanes() > 1 {
                 let kernel_par = Self::snode_kernel_scratch_req::<T>(sn, exec);
-                let sep_req = rel_map_req.and(upd_req).and(a1_scaled_req).and(kernel_par);
+                let sep_req = row_map_req
+                    .and(rel_map_req)
+                    .and(upd_req)
+                    .and(a1_scaled_req)
+                    .and(kernel_par);
                 exec.fission_scratch_req(per_lane).or(sep_req)
             } else {
                 per_lane

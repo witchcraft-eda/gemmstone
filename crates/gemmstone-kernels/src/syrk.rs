@@ -15,10 +15,13 @@ use gemmstone_core::{
     Side, StackReq, Zero, check_shape,
 };
 
-/// Base-case threshold (`n <= 32`) computed directly in L1 cache without recursion or `MemStack`.
-const SYRK_BASE: usize = 32;
+/// Base-case threshold (`n <= 8`) computed directly in L1/registers without recursion or `MemStack`.
+const SYRK_BASE: usize = 8;
 
-/// Alignment quantum (`16`) for recursive split points (`n > 32`), ensuring off-diagonal
+/// Packed triangle capacity for `rk_base` (`SYRK_BASE * (SYRK_BASE + 1) / 2`).
+const SYRK_BASE_TRI_CAP: usize = SYRK_BASE * (SYRK_BASE + 1) / 2;
+
+/// Alignment quantum (`16`) for large recursive split points (`n > 32`), ensuring off-diagonal
 /// rectangular GEMM blocks hit full `16 × 16` `SME2` ZA tiles (and `8 × 8` / `8 × 4` SIMD tiles).
 const TILE_ALIGN: usize = 16;
 
@@ -92,7 +95,14 @@ impl TryFrom<ConjTrans> for HerkTrans {
 const fn syrk_split(n: usize) -> usize {
     debug_assert!(n > SYRK_BASE);
     let half = n / 2;
-    (half / TILE_ALIGN) * TILE_ALIGN
+
+    if n > 32 {
+        (half / TILE_ALIGN) * TILE_ALIGN
+    } else if n > 16 {
+        (half / 8) * 8
+    } else {
+        (half / 4) * 4
+    }
 }
 
 /// Scratch memory requirement for [`syrk`] and [`syrk_with_options`] on output dimension `n`,
@@ -102,12 +112,12 @@ pub fn syrk_scratch_req<T: KernelScalar>(n: usize, k: usize, exec: Executor<'_>)
         return StackReq::EMPTY;
     }
     let mut per_lane = StackReq::EMPTY;
-    let mut active = [0usize; 8];
+    let mut active = [0usize; 16];
     let mut active_len = 1usize;
     active[0] = n;
 
     while active_len > 0 {
-        let mut next = [0usize; 8];
+        let mut next = [0usize; 16];
         let mut next_len = 0usize;
         for &cur in &active[..active_len] {
             let mid = syrk_split(cur);
@@ -1193,11 +1203,167 @@ fn rk_base<T: KernelScalar>(
         return;
     }
 
-    // Fast path 2: contiguous columns (`rs == 1`, e.g. `Trans` / `ConjTrans` on row-major `A`) —
-    // rank-1 outer accumulation into a stack-resident triangular buffer (`<= 528` scalars in L1).
+    // Fast path 2: contiguous columns (`rs == 1`, e.g. column-major `A` in `NoTrans`, or
+    // `Trans` / `ConjTrans` on row-major `A`).
     if rs == 1 {
-        const TRI_CAP: usize = SYRK_BASE * (SYRK_BASE + 1) / 2;
-        let mut tri = [T::ZERO; TRI_CAP];
+        // Direct scalar fast path for `n == 1` (zero stack buffer initialization).
+        if n == 1 {
+            if hermitian_diag {
+                let mut diag_sum = <T::Real as Zero>::ZERO;
+
+                if is_real {
+                    for p in 0..k {
+                        let vr = b[(0, p)].real();
+                        diag_sum = gemmstone_core::Arithmetic::mul_add(vr, vr, diag_sum);
+                    }
+                } else {
+                    for p in 0..k {
+                        let v = b[(0, p)];
+                        let vr = v.real();
+                        let vi = v.imag();
+                        diag_sum = gemmstone_core::Arithmetic::mul_add(
+                            vr,
+                            vr,
+                            gemmstone_core::Arithmetic::mul_add(vi, vi, diag_sum),
+                        );
+                    }
+                }
+
+                write_hermitian_diag(&mut c, 0, diag_sum, accum, alpha_real);
+            } else {
+                let mut sum = T::ZERO;
+
+                for p in 0..k {
+                    let v = apply_conj(b[(0, p)], conj_row);
+                    sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
+                }
+
+                write_off_diag(&mut c, 0, 0, sum, false, accum, alpha_t, alpha_real);
+            }
+
+            return;
+        }
+
+        // Register-resident column-major lower accumulation for `n <= 8` when `c.row_stride() == 1`:
+        // accumulates `<= 36` scalars on stack across all `p = 0..k` and writes `c` once at the end.
+        if side == Side::Lower && c.layout().row_stride() == 1 {
+            let mut acc = [T::ZERO; SYRK_BASE_TRI_CAP];
+            let mut diag_re = [<T::Real as Zero>::ZERO; SYRK_BASE];
+
+            // Column-major packed lower triangle: column `j` (`j < n`) starts at
+            // `col_base(j) = j * n - j * (j - 1) / 2` and holds `n - j` rows `j..n`.
+            for p in 0..k {
+                let b_col_view = b.column(p).expect("col p in bounds");
+                let b_col = b_col_view
+                    .as_slice()
+                    .expect("rs == 1 guarantees contiguous column slice");
+
+                let mut base = 0usize;
+
+                for j in 0..n {
+                    let raw_bj = b_col[j];
+
+                    if hermitian_diag {
+                        if is_real {
+                            let vr = raw_bj.real();
+                            diag_re[j] = gemmstone_core::Arithmetic::mul_add(vr, vr, diag_re[j]);
+                        } else {
+                            let vr = raw_bj.real();
+                            let vi = raw_bj.imag();
+                            diag_re[j] = gemmstone_core::Arithmetic::mul_add(
+                                vr,
+                                vr,
+                                gemmstone_core::Arithmetic::mul_add(vi, vi, diag_re[j]),
+                            );
+                        }
+                    } else {
+                        let v = apply_conj(raw_bj, conj_row);
+                        acc[base] = gemmstone_core::Arithmetic::mul_add(
+                            v,
+                            apply_conj(raw_bj, conj_col),
+                            acc[base],
+                        );
+                    }
+
+                    let bj = apply_conj(raw_bj, conj_col);
+                    let len = n - j;
+
+                    if is_real {
+                        for off in 1..len {
+                            acc[base + off] = gemmstone_core::Arithmetic::mul_add(
+                                b_col[j + off],
+                                bj,
+                                acc[base + off],
+                            );
+                        }
+                    } else {
+                        for off in 1..len {
+                            let bi = apply_conj(b_col[j + off], conj_row);
+                            acc[base + off] =
+                                gemmstone_core::Arithmetic::mul_add(bi, bj, acc[base + off]);
+                        }
+                    }
+
+                    base += len;
+                }
+            }
+
+            let mut base = 0usize;
+
+            for j in 0..n {
+                let mut c_col_view = c.column_mut(j).expect("col j in bounds");
+                let c_col = c_col_view.as_mut_slice().expect("unit row stride");
+                let len = n - j;
+
+                if hermitian_diag {
+                    let scaled = if alpha_real == <T::Real as One>::ONE {
+                        diag_re[j]
+                    } else {
+                        KernelScalar::mul_fast(alpha_real, diag_re[j])
+                    };
+                    c_col[j] = match accum {
+                        Accum::Replace => T::from_real(scaled),
+                        Accum::Add => T::from_real(c_col[j].real() + scaled),
+                    };
+                } else {
+                    let s0 = if alpha_t == T::ONE {
+                        acc[base]
+                    } else {
+                        KernelScalar::mul_fast(alpha_t, acc[base])
+                    };
+                    match accum {
+                        Accum::Replace => c_col[j] = s0,
+                        Accum::Add => c_col[j] += s0,
+                    }
+                }
+
+                for off in 1..len {
+                    let sum = acc[base + off];
+                    let scaled = if hermitian_diag {
+                        if alpha_real == <T::Real as One>::ONE {
+                            sum
+                        } else {
+                            sum.scale(alpha_real)
+                        }
+                    } else if alpha_t == T::ONE {
+                        sum
+                    } else {
+                        KernelScalar::mul_fast(alpha_t, sum)
+                    };
+
+                    match accum {
+                        Accum::Replace => c_col[j + off] = scaled,
+                        Accum::Add => c_col[j + off] += scaled,
+                    }
+                }
+
+                base += len;
+            }
+
+            return;
+        }
+
+        let mut tri = [T::ZERO; SYRK_BASE_TRI_CAP];
         let mut diag_re = [<T::Real as Zero>::ZERO; SYRK_BASE];
 
         for p in 0..k {

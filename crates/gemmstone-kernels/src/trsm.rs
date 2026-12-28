@@ -3,12 +3,14 @@
 //! Supports `OpSide::{Left, Right}`, `Side::{Lower, Upper}`, `Diag::{NonUnit, Unit}`,
 //! and `ConjTrans::{NoTrans, Trans, ConjTrans}` with unit-stride specializations and
 //! recursive blocking backed by `crate::gemm`.
-use crate::{Accum, Conj, gemm_conj, gemm_scratch_req};
+use crate::{Accum, Conj, GemmDispatchOptions, gemm_conj_with_options, gemm_scratch_req};
 use gemmstone_core::checked_div_field;
 use gemmstone_core::{Arithmetic, ConjTrans, Diag, Float, Magnitude, OpSide, Side, SolveError};
 use gemmstone_core::{Executor, KernelScalar, MatrixView, MatrixViewMut, MemStack, StackReq};
 
 const TRSM_BLOCK: usize = 64;
+const TRSM_RIGHT_GEMM_BLOCK: usize = 16;
+const INV_STACK_CAP: usize = 64;
 
 #[cold]
 #[inline(never)]
@@ -35,6 +37,46 @@ fn safe_inv_diag<T: KernelScalar>(diag: T) -> T {
     }
 }
 
+/// Scale a contiguous slice `col /= d` in place using branchless vectorizable multiplication
+/// when `inv_d != 0`, falling back to exact `checked_div_cold` only if any entry overflows,
+/// underflows from non-zero to zero, or is non-finite.
+#[inline]
+fn scale_slice_div_cached<T: KernelScalar>(
+    col: &mut [T],
+    d: T,
+    inv_d: T,
+) -> Result<(), SolveError> {
+    if !T::IS_REAL || inv_d == T::ZERO {
+        for v in col.iter_mut() {
+            *v = div_with_cached_inv(*v, d, inv_d)?;
+        }
+
+        return Ok(());
+    }
+
+    // Fast path for real scalars: branchless SIMD-friendly multiply with deferred flags.
+    let mut non_finite_in = false;
+    let mut bad_out = false;
+
+    for v in col.iter_mut() {
+        let orig = *v;
+        non_finite_in |= !orig.is_finite();
+        let scaled = KernelScalar::mul_fast(orig, inv_d);
+        bad_out |= !scaled.is_finite() || (scaled == T::ZERO && orig != T::ZERO);
+        *v = scaled;
+    }
+
+    if !bad_out && !non_finite_in {
+        return Ok(());
+    }
+
+    if non_finite_in {
+        Err(SolveError::NonFinite)
+    } else {
+        Err(SolveError::OutOfRange)
+    }
+}
+
 #[inline(always)]
 fn div_with_cached_inv<T: KernelScalar>(v: T, diag: T, inv_diag: T) -> Result<T, SolveError> {
     if inv_diag != T::ZERO {
@@ -55,19 +97,19 @@ pub fn trsm_scratch_req<T: KernelScalar>(
     n: usize,
     exec: Executor<'_>,
 ) -> StackReq {
-    let k = match op_side {
-        OpSide::Left => m,
-        OpSide::Right => n,
+    let (k, block_limit) = match op_side {
+        OpSide::Left => (m, TRSM_BLOCK),
+        OpSide::Right => (n, TRSM_RIGHT_GEMM_BLOCK),
     };
 
-    if k <= TRSM_BLOCK || m == 0 || n == 0 {
+    if k <= block_limit || m == 0 || n == 0 {
         return StackReq::EMPTY;
     }
 
     let mut req = StackReq::EMPTY;
     let mut cur = k;
 
-    while cur > TRSM_BLOCK {
+    while cur > block_limit {
         let half = cur / 2;
         let rest = cur - half;
         // Cover both forward `(rest, half, n)/(m, half, rest)` and backward `(half, rest, n)/(m, rest, half)`
@@ -273,13 +315,19 @@ pub fn trsm<T: KernelScalar>(
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
-    trsm_inner(op_side, side, diag, trans, a, b, true, exec, stack)
+    let opts = GemmDispatchOptions::for_executor(exec);
+    trsm_inner(
+        op_side, side, diag, trans, a, b, true, true, opts, exec, stack,
+    )
 }
 
-/// Pre-validated `TRSM` entry point for internal callers (`potrf`, `lu`, etc.) that already
-/// checked shapes, finiteness, and non-zero diagonals.
+/// Like [`trsm`], with explicit [`GemmDispatchOptions`] for deterministic backend selection.
+///
+/// # Errors
+///
+/// Returns the same [`SolveError`] variants as [`trsm`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trsm_validated<T: KernelScalar>(
+pub fn trsm_with_options<T: KernelScalar>(
     op_side: OpSide,
     side: Side,
     diag: Diag,
@@ -287,9 +335,55 @@ pub(crate) fn trsm_validated<T: KernelScalar>(
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
     exec: Executor<'_>,
+    opts: GemmDispatchOptions,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
-    trsm_inner(op_side, side, diag, trans, a, b, false, exec, stack)
+    trsm_inner(
+        op_side, side, diag, trans, a, b, true, true, opts, exec, stack,
+    )
+}
+
+/// Pre-validated `TRSM` entry point for callers (sparse supernodal Cholesky/LDLT) that
+/// already validated finiteness of `a` and `b` and non-zero diagonals of `a`, with explicit
+/// [`GemmDispatchOptions`].
+///
+/// # Errors
+///
+/// Returns [`SolveError`] on cancellation, shape mismatch, or arithmetic overflow/underflow.
+#[allow(clippy::too_many_arguments)]
+pub fn trsm_validated_with_options<T: KernelScalar>(
+    op_side: OpSide,
+    side: Side,
+    diag: Diag,
+    trans: ConjTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixViewMut<'_, T>,
+    exec: Executor<'_>,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    trsm_inner(
+        op_side, side, diag, trans, a, b, false, false, opts, exec, stack,
+    )
+}
+
+/// Pre-validated `TRSM` entry point for internal callers (`potrf`, `lu`, etc.) that already
+/// checked `a`'s finiteness and non-zero diagonals (still validates `b` finiteness upfront).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trsm_validated_b_checked<T: KernelScalar>(
+    op_side: OpSide,
+    side: Side,
+    diag: Diag,
+    trans: ConjTrans,
+    a: MatrixView<'_, T>,
+    b: MatrixViewMut<'_, T>,
+    exec: Executor<'_>,
+    opts: GemmDispatchOptions,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    trsm_inner(
+        op_side, side, diag, trans, a, b, false, true, opts, exec, stack,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,7 +394,9 @@ fn trsm_inner<T: KernelScalar>(
     trans: ConjTrans,
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
-    validate: bool,
+    validate_a: bool,
+    validate_b: bool,
+    opts: GemmDispatchOptions,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
@@ -333,9 +429,9 @@ fn trsm_inner<T: KernelScalar>(
         return Ok(());
     }
 
-    if validate {
+    if validate_a {
         validate_trsm_inputs(side, diag, a, b.as_view())?;
-    } else {
+    } else if validate_b {
         validate_b_finite(b.as_view())?;
     }
 
@@ -345,7 +441,13 @@ fn trsm_inner<T: KernelScalar>(
         OpSide::Right => m == 1,
     };
 
-    if k <= TRSM_BLOCK || single_rhs {
+    let block_limit = match op_side {
+        OpSide::Left => TRSM_BLOCK,
+        OpSide::Right if m >= 16 => TRSM_RIGHT_GEMM_BLOCK,
+        OpSide::Right => TRSM_BLOCK,
+    };
+
+    if k <= block_limit || single_rhs {
         return trsm_unblocked(op_side, side, diag, trans, a, b);
     }
 
@@ -370,21 +472,65 @@ fn trsm_inner<T: KernelScalar>(
 
             while rem.ncols() > panel_cols {
                 let (head, tail) = rem.split_at_columns(panel_cols)?;
-                trsm_blocked(op_side, side, diag, trans, a, head, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a,
+                    head,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
                 rem = tail;
             }
 
             if rem.ncols() > 0 {
-                trsm_blocked(op_side, side, diag, trans, a, rem, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a,
+                    rem,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
             }
 
             return Ok(());
         }
 
-        return trsm_blocked(op_side, side, diag, trans, a, b, exec, stack);
+        return trsm_blocked(
+            op_side,
+            side,
+            diag,
+            trans,
+            a,
+            b,
+            block_limit,
+            opts,
+            exec,
+            stack,
+        );
     }
 
-    trsm_blocked(op_side, side, diag, trans, a, b, exec, stack)
+    trsm_blocked(
+        op_side,
+        side,
+        diag,
+        trans,
+        a,
+        b,
+        block_limit,
+        opts,
+        exec,
+        stack,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,13 +541,15 @@ fn trsm_blocked<T: KernelScalar>(
     trans: ConjTrans,
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
+    block_limit: usize,
+    opts: GemmDispatchOptions,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     exec.check_cancelled()?;
     let k = a.nrows();
 
-    if k <= TRSM_BLOCK {
+    if k <= block_limit {
         return trsm_unblocked(op_side, side, diag, trans, a, b);
     }
 
@@ -422,7 +570,18 @@ fn trsm_blocked<T: KernelScalar>(
 
             if forward {
                 // Solve A00_op * X0 = B0, update B1 -= A10_op * X0, solve A11_op * X1 = B1.
-                trsm_blocked(op_side, side, diag, trans, a00, b0.reborrow(), exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a00,
+                    b0.reborrow(),
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
                 let off = match trans {
                     ConjTrans::NoTrans => a10,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a01.transpose(),
@@ -432,13 +591,36 @@ fn trsm_blocked<T: KernelScalar>(
                     trans == ConjTrans::ConjTrans,
                     b0.as_view(),
                     b1.reborrow(),
+                    opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(op_side, side, diag, trans, a11, b1, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a11,
+                    b1,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
             } else {
                 // Solve A11_op * X1 = B1, update B0 -= A01_op * X1, solve A00_op * X0 = B0.
-                trsm_blocked(op_side, side, diag, trans, a11, b1.reborrow(), exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a11,
+                    b1.reborrow(),
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
                 let off = match trans {
                     ConjTrans::NoTrans => a01,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a10.transpose(),
@@ -448,10 +630,22 @@ fn trsm_blocked<T: KernelScalar>(
                     trans == ConjTrans::ConjTrans,
                     b1.as_view(),
                     b0.reborrow(),
+                    opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(op_side, side, diag, trans, a00, b0, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a00,
+                    b0,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
             }
         }
         OpSide::Right => {
@@ -464,7 +658,18 @@ fn trsm_blocked<T: KernelScalar>(
 
             if forward {
                 // Solve X0 * A00_op = B0, update B1 -= X0 * A01_op, solve X1 * A11_op = B1.
-                trsm_blocked(op_side, side, diag, trans, a00, b0.reborrow(), exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a00,
+                    b0.reborrow(),
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
                 let off = match trans {
                     ConjTrans::NoTrans => a01,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a10.transpose(),
@@ -474,13 +679,36 @@ fn trsm_blocked<T: KernelScalar>(
                     off,
                     trans == ConjTrans::ConjTrans,
                     b1.reborrow(),
+                    opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(op_side, side, diag, trans, a11, b1, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a11,
+                    b1,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
             } else {
                 // Solve X1 * A11_op = B1, update B0 -= X1 * A10_op, solve X0 * A00_op = B0.
-                trsm_blocked(op_side, side, diag, trans, a11, b1.reborrow(), exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a11,
+                    b1.reborrow(),
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
                 let off = match trans {
                     ConjTrans::NoTrans => a10,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a01.transpose(),
@@ -490,10 +718,22 @@ fn trsm_blocked<T: KernelScalar>(
                     off,
                     trans == ConjTrans::ConjTrans,
                     b0.reborrow(),
+                    opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(op_side, side, diag, trans, a00, b0, exec, stack)?;
+                trsm_blocked(
+                    op_side,
+                    side,
+                    diag,
+                    trans,
+                    a00,
+                    b0,
+                    block_limit,
+                    opts,
+                    exec,
+                    stack,
+                )?;
             }
         }
     }
@@ -544,11 +784,12 @@ fn gemm_sub_left<T: KernelScalar>(
     conj_lhs: bool,
     rhs: MatrixView<'_, T>,
     mut dst: MatrixViewMut<'_, T>,
+    opts: GemmDispatchOptions,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let conj_l = if conj_lhs { Conj::Yes } else { Conj::No };
-    gemm_conj(
+    gemm_conj_with_options(
         lhs,
         conj_l,
         rhs,
@@ -557,6 +798,7 @@ fn gemm_sub_left<T: KernelScalar>(
         Accum::Add,
         -T::ONE,
         exec,
+        opts,
         stack,
     )?;
     check_finite_matrix(dst.as_view())
@@ -568,11 +810,12 @@ fn gemm_sub_right<T: KernelScalar>(
     rhs: MatrixView<'_, T>,
     conj_rhs: bool,
     mut dst: MatrixViewMut<'_, T>,
+    opts: GemmDispatchOptions,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let conj_r = if conj_rhs { Conj::Yes } else { Conj::No };
-    gemm_conj(
+    gemm_conj_with_options(
         lhs,
         Conj::No,
         rhs,
@@ -581,14 +824,21 @@ fn gemm_sub_right<T: KernelScalar>(
         Accum::Add,
         -T::ONE,
         exec,
+        opts,
         stack,
     )?;
-    check_finite_matrix(dst.as_view())
+    Ok(())
 }
 
 /// Fast column-major stride-1 `OpSide::Left` unblocked `TRSM` (`a.row_stride() == 1` and
 /// `b.row_stride() == 1`): every column of `B` streams contiguously against columns of `A`
 /// with zero inner-loop finiteness branches so LLVM auto-vectorizes AXPY / dot loops to NEON.
+#[inline(always)]
+unsafe fn a_elem_col_major<T: Copy>(a_ptr: *const T, a_cs: isize, r: usize, c: usize) -> T {
+    // SAFETY: caller guarantees `r < n` and `c < n` within unit-row-stride `a`.
+    unsafe { *a_ptr.offset((c as isize) * a_cs + (r as isize)) }
+}
+
 fn trsm_unblocked_left_col_major<T: KernelScalar>(
     side: Side,
     diag: Diag,
@@ -597,15 +847,26 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
     mut b: MatrixViewMut<'_, T>,
 ) -> Result<(), SolveError> {
     let (m, n) = b.shape();
+    let a_ptr = a.as_ptr();
+    let a_cs = a.strides().1;
+    let b_ptr = b.as_mut_ptr();
+    let b_cs = b.strides().1;
+    debug_assert!(a.layout().row_stride() == 1 && b.layout().row_stride() == 1);
 
     // Validate diagonal once upfront for `Diag::NonUnit` and pre-cache safe reciprocals on stack
-    // for `m <= TRSM_BLOCK` (or compute on the fly when `m > TRSM_BLOCK` single-RHS `TRSV`).
-    let mut inv_stack = [T::ZERO; TRSM_BLOCK];
-    let use_inv_cache = diag == Diag::NonUnit && m <= TRSM_BLOCK;
+    // for `m <= INV_STACK_CAP` (or compute on the fly when `m > INV_STACK_CAP` single-RHS `TRSV`).
+    let mut inv_stack = [T::ZERO; INV_STACK_CAP];
+    let inv_cache: &mut [T] = if diag == Diag::NonUnit && m <= INV_STACK_CAP {
+        &mut inv_stack[..m]
+    } else {
+        &mut []
+    };
 
     if diag == Diag::NonUnit {
         for i in 0..m {
-            let d = apply_conj(a[(i, i)], trans);
+            // SAFETY: `row_stride == 1` and `i < m` stay within `a`'s logical bounds.
+            let raw_d = unsafe { *a_ptr.offset((i as isize) * a_cs + (i as isize)) };
+            let d = apply_conj(raw_d, trans);
 
             if !d.is_finite() {
                 return Err(SolveError::NonFinite);
@@ -615,8 +876,8 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                 return Err(SolveError::singular(i));
             }
 
-            if use_inv_cache {
-                inv_stack[i] = safe_inv_diag(d);
+            if let Some(slot) = inv_cache.get_mut(i) {
+                *slot = safe_inv_diag(d);
             }
         }
     }
@@ -624,18 +885,22 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
     match (side, trans) {
         (Side::Lower, ConjTrans::NoTrans) => {
             for col in 0..n {
-                let mut b_col_view = b.column_mut(col)?;
-                let x = b_col_view.as_mut_slice().expect("unit row stride");
+                // SAFETY: `b` has unit row stride and `col < n` grants exclusive access to column `col`.
+                let x = unsafe {
+                    core::slice::from_raw_parts_mut(b_ptr.offset((col as isize) * b_cs), m)
+                };
 
                 for j in 0..m {
-                    let a_col = a.column(j)?.as_slice().expect("unit row stride");
+                    // SAFETY: `a` has unit row stride and `j < m`.
+                    let a_col = unsafe {
+                        core::slice::from_raw_parts(a_ptr.offset((j as isize) * a_cs), m)
+                    };
 
                     if diag == Diag::NonUnit {
-                        let inv_d = if use_inv_cache {
-                            inv_stack[j]
-                        } else {
-                            safe_inv_diag(a_col[j])
-                        };
+                        let inv_d = inv_cache
+                            .get(j)
+                            .copied()
+                            .unwrap_or_else(|| safe_inv_diag(a_col[j]));
                         x[j] = div_with_cached_inv(x[j], a_col[j], inv_d)?;
                     } else if !x[j].is_finite() {
                         return Err(SolveError::OutOfRange);
@@ -648,25 +913,37 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                     }
 
                     let neg_xj = -xj;
-                    let _ =
-                        crate::panel::axpy_contiguous(neg_xj, &a_col[j + 1..m], &mut x[j + 1..m]);
+                    let src = &a_col[j + 1..m];
+                    let dst = &mut x[j + 1..m];
+
+                    if src.len() >= 16 {
+                        let _ = crate::panel::axpy_contiguous(neg_xj, src, dst);
+                    } else {
+                        for (out, &v) in dst.iter_mut().zip(src) {
+                            *out = Arithmetic::mul_add(neg_xj, v, *out);
+                        }
+                    }
                 }
             }
         }
         (Side::Upper, ConjTrans::NoTrans) => {
             for col in 0..n {
-                let mut b_col_view = b.column_mut(col)?;
-                let x = b_col_view.as_mut_slice().expect("unit row stride");
+                // SAFETY: `b` has unit row stride and `col < n` grants exclusive access to column `col`.
+                let x = unsafe {
+                    core::slice::from_raw_parts_mut(b_ptr.offset((col as isize) * b_cs), m)
+                };
 
                 for j in (0..m).rev() {
-                    let a_col = a.column(j)?.as_slice().expect("unit row stride");
+                    // SAFETY: `a` has unit row stride and `j < m`.
+                    let a_col = unsafe {
+                        core::slice::from_raw_parts(a_ptr.offset((j as isize) * a_cs), m)
+                    };
 
                     if diag == Diag::NonUnit {
-                        let inv_d = if use_inv_cache {
-                            inv_stack[j]
-                        } else {
-                            safe_inv_diag(a_col[j])
-                        };
+                        let inv_d = inv_cache
+                            .get(j)
+                            .copied()
+                            .unwrap_or_else(|| safe_inv_diag(a_col[j]));
                         x[j] = div_with_cached_inv(x[j], a_col[j], inv_d)?;
                     } else if !x[j].is_finite() {
                         return Err(SolveError::OutOfRange);
@@ -687,11 +964,16 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
             let conj = trans == ConjTrans::ConjTrans;
 
             for col in 0..n {
-                let mut b_col_view = b.column_mut(col)?;
-                let x = b_col_view.as_mut_slice().expect("unit row stride");
+                // SAFETY: `b` has unit row stride and `col < n` grants exclusive access to column `col`.
+                let x = unsafe {
+                    core::slice::from_raw_parts_mut(b_ptr.offset((col as isize) * b_cs), m)
+                };
 
                 for j in 0..m {
-                    let a_col = a.column(j)?.as_slice().expect("unit row stride");
+                    // SAFETY: `a` has unit row stride and `j < m`.
+                    let a_col = unsafe {
+                        core::slice::from_raw_parts(a_ptr.offset((j as isize) * a_cs), m)
+                    };
                     let mut sum = x[j];
 
                     if conj {
@@ -706,11 +988,10 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
 
                     if diag == Diag::NonUnit {
                         let d = if conj { a_col[j].conj() } else { a_col[j] };
-                        let inv_d = if use_inv_cache {
-                            inv_stack[j]
-                        } else {
-                            safe_inv_diag(d)
-                        };
+                        let inv_d = inv_cache
+                            .get(j)
+                            .copied()
+                            .unwrap_or_else(|| safe_inv_diag(d));
                         x[j] = div_with_cached_inv(sum, d, inv_d)?;
                     } else {
                         if !sum.is_finite() {
@@ -726,11 +1007,16 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
             let conj = trans == ConjTrans::ConjTrans;
 
             for col in 0..n {
-                let mut b_col_view = b.column_mut(col)?;
-                let x = b_col_view.as_mut_slice().expect("unit row stride");
+                // SAFETY: `b` has unit row stride and `col < n` grants exclusive access to column `col`.
+                let x = unsafe {
+                    core::slice::from_raw_parts_mut(b_ptr.offset((col as isize) * b_cs), m)
+                };
 
                 for j in (0..m).rev() {
-                    let a_col = a.column(j)?.as_slice().expect("unit row stride");
+                    // SAFETY: `a` has unit row stride and `j < m`.
+                    let a_col = unsafe {
+                        core::slice::from_raw_parts(a_ptr.offset((j as isize) * a_cs), m)
+                    };
                     let mut sum = x[j];
 
                     if conj {
@@ -745,11 +1031,10 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
 
                     if diag == Diag::NonUnit {
                         let d = if conj { a_col[j].conj() } else { a_col[j] };
-                        let inv_d = if use_inv_cache {
-                            inv_stack[j]
-                        } else {
-                            safe_inv_diag(d)
-                        };
+                        let inv_d = inv_cache
+                            .get(j)
+                            .copied()
+                            .unwrap_or_else(|| safe_inv_diag(d));
                         x[j] = div_with_cached_inv(sum, d, inv_d)?;
                     } else {
                         if !sum.is_finite() {
@@ -757,6 +1042,295 @@ fn trsm_unblocked_left_col_major<T: KernelScalar>(
                         }
 
                         x[j] = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Fast column-major stride-1 `OpSide::Right` unblocked `TRSM` (`a.row_stride() == 1` and
+/// `b.row_stride() == 1`): scales contiguous columns of `B` via pre-cached reciprocals and updates
+/// columns via 4-way unrolled left-looking sweeps with zero `Layout::slice` / `Layout::split` calls.
+fn trsm_unblocked_right_col_major<T: KernelScalar>(
+    side: Side,
+    diag: Diag,
+    trans: ConjTrans,
+    a: MatrixView<'_, T>,
+    mut b: MatrixViewMut<'_, T>,
+) -> Result<(), SolveError> {
+    let (m, n) = b.shape();
+    let a_ptr = a.as_ptr();
+    let a_cs = a.strides().1;
+    let b_ptr = b.as_mut_ptr();
+    let b_cs = b.strides().1;
+    debug_assert!(a.layout().row_stride() == 1 && b.layout().row_stride() == 1);
+    debug_assert!(b_cs.unsigned_abs() >= m);
+
+    let mut inv_stack = [T::ZERO; INV_STACK_CAP];
+    let inv_cache: &mut [T] = if diag == Diag::NonUnit && n <= INV_STACK_CAP {
+        &mut inv_stack[..n]
+    } else {
+        &mut []
+    };
+
+    if diag == Diag::NonUnit {
+        for j in 0..n {
+            // SAFETY: `a` has unit row stride and `j < n`.
+            let raw_d = unsafe { *a_ptr.offset((j as isize) * a_cs + (j as isize)) };
+            let d = apply_conj(raw_d, trans);
+
+            if !d.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+
+            if d == T::ZERO {
+                return Err(SolveError::singular(j));
+            }
+
+            if let Some(slot) = inv_cache.get_mut(j) {
+                *slot = safe_inv_diag(d);
+            }
+        }
+    }
+
+    let forward = matches!(
+        (side, trans),
+        (Side::Upper, ConjTrans::NoTrans) | (Side::Lower, ConjTrans::Trans | ConjTrans::ConjTrans)
+    );
+    let transposed = !matches!(trans, ConjTrans::NoTrans);
+
+    if forward {
+        for j in 0..n {
+            // SAFETY: `|b_cs| >= m` guarantees column `j` is disjoint from columns `0..j`.
+            let col_j =
+                unsafe { core::slice::from_raw_parts_mut(b_ptr.offset((j as isize) * b_cs), m) };
+
+            let mut k = 0usize;
+            while k + 4 <= j {
+                // SAFETY: `k + 3 < j < n` within `a` and `b`, and `|b_cs| >= m` guarantees
+                // columns `k..k+4` are strictly disjoint from `col_j`.
+                let (m0, m1, m2, m3, c0, c1, c2, c3) = unsafe {
+                    let (r0, c0_idx, r1, c1_idx, r2, c2_idx, r3, c3_idx) = if transposed {
+                        (j, k, j, k + 1, j, k + 2, j, k + 3)
+                    } else {
+                        (k, j, k + 1, j, k + 2, j, k + 3, j)
+                    };
+                    (
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r0, c0_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r1, c1_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r2, c2_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r3, c3_idx), trans),
+                        core::slice::from_raw_parts(b_ptr.offset((k as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 1) as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 2) as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 3) as isize) * b_cs), m),
+                    )
+                };
+
+                if m0 != T::ZERO || m1 != T::ZERO || m2 != T::ZERO || m3 != T::ZERO {
+                    let mut i = 0usize;
+                    while i + 4 <= m {
+                        let d0 = col_j[i];
+                        let d1 = col_j[i + 1];
+                        let d2 = col_j[i + 2];
+                        let d3 = col_j[i + 3];
+
+                        let d0 = Arithmetic::mul_add(m0, c0[i], d0);
+                        let d1 = Arithmetic::mul_add(m0, c0[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m0, c0[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m0, c0[i + 3], d3);
+
+                        let d0 = Arithmetic::mul_add(m1, c1[i], d0);
+                        let d1 = Arithmetic::mul_add(m1, c1[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m1, c1[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m1, c1[i + 3], d3);
+
+                        let d0 = Arithmetic::mul_add(m2, c2[i], d0);
+                        let d1 = Arithmetic::mul_add(m2, c2[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m2, c2[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m2, c2[i + 3], d3);
+
+                        col_j[i] = Arithmetic::mul_add(m3, c3[i], d0);
+                        col_j[i + 1] = Arithmetic::mul_add(m3, c3[i + 1], d1);
+                        col_j[i + 2] = Arithmetic::mul_add(m3, c3[i + 2], d2);
+                        col_j[i + 3] = Arithmetic::mul_add(m3, c3[i + 3], d3);
+
+                        i += 4;
+                    }
+
+                    while i < m {
+                        let s0 = Arithmetic::mul_add(m0, c0[i], col_j[i]);
+                        let s1 = Arithmetic::mul_add(m1, c1[i], s0);
+                        let s2 = Arithmetic::mul_add(m2, c2[i], s1);
+                        col_j[i] = Arithmetic::mul_add(m3, c3[i], s2);
+                        i += 1;
+                    }
+                }
+
+                k += 4;
+            }
+
+            while k < j {
+                // SAFETY: `k < j < n` within `a` and `b`, disjoint from `col_j`.
+                let mult = unsafe {
+                    let raw = if transposed {
+                        a_elem_col_major(a_ptr, a_cs, j, k)
+                    } else {
+                        a_elem_col_major(a_ptr, a_cs, k, j)
+                    };
+                    apply_conj(raw, trans)
+                };
+
+                if mult != T::ZERO {
+                    // SAFETY: `k < j`, disjoint from `col_j`.
+                    let ck = unsafe {
+                        core::slice::from_raw_parts(b_ptr.offset((k as isize) * b_cs), m)
+                    };
+                    let neg_m = -mult;
+
+                    if m >= 16 {
+                        let _ = crate::panel::axpy_contiguous(neg_m, ck, col_j);
+                    } else {
+                        for (out, &v) in col_j.iter_mut().zip(ck) {
+                            *out = Arithmetic::mul_add(neg_m, v, *out);
+                        }
+                    }
+                }
+
+                k += 1;
+            }
+
+            if diag == Diag::NonUnit {
+                // SAFETY: `j < n`.
+                let d = apply_conj(unsafe { a_elem_col_major(a_ptr, a_cs, j, j) }, trans);
+                let inv_d = inv_cache
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| safe_inv_diag(d));
+                scale_slice_div_cached(col_j, d, inv_d)?;
+            } else {
+                for &v in col_j.iter() {
+                    if !v.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                }
+            }
+        }
+    } else {
+        for j in (0..n).rev() {
+            // SAFETY: `|b_cs| >= m` guarantees column `j` is disjoint from columns `j+1..n`.
+            let col_j =
+                unsafe { core::slice::from_raw_parts_mut(b_ptr.offset((j as isize) * b_cs), m) };
+
+            let mut k = j + 1;
+            while k + 4 <= n {
+                // SAFETY: `j < k <= k + 3 < n`, disjoint from `col_j`.
+                let (m0, m1, m2, m3, c0, c1, c2, c3) = unsafe {
+                    let (r0, c0_idx, r1, c1_idx, r2, c2_idx, r3, c3_idx) = if transposed {
+                        (j, k, j, k + 1, j, k + 2, j, k + 3)
+                    } else {
+                        (k, j, k + 1, j, k + 2, j, k + 3, j)
+                    };
+                    (
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r0, c0_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r1, c1_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r2, c2_idx), trans),
+                        -apply_conj(a_elem_col_major(a_ptr, a_cs, r3, c3_idx), trans),
+                        core::slice::from_raw_parts(b_ptr.offset((k as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 1) as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 2) as isize) * b_cs), m),
+                        core::slice::from_raw_parts(b_ptr.offset(((k + 3) as isize) * b_cs), m),
+                    )
+                };
+
+                if m0 != T::ZERO || m1 != T::ZERO || m2 != T::ZERO || m3 != T::ZERO {
+                    let mut i = 0usize;
+                    while i + 4 <= m {
+                        let d0 = col_j[i];
+                        let d1 = col_j[i + 1];
+                        let d2 = col_j[i + 2];
+                        let d3 = col_j[i + 3];
+
+                        let d0 = Arithmetic::mul_add(m0, c0[i], d0);
+                        let d1 = Arithmetic::mul_add(m0, c0[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m0, c0[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m0, c0[i + 3], d3);
+
+                        let d0 = Arithmetic::mul_add(m1, c1[i], d0);
+                        let d1 = Arithmetic::mul_add(m1, c1[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m1, c1[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m1, c1[i + 3], d3);
+
+                        let d0 = Arithmetic::mul_add(m2, c2[i], d0);
+                        let d1 = Arithmetic::mul_add(m2, c2[i + 1], d1);
+                        let d2 = Arithmetic::mul_add(m2, c2[i + 2], d2);
+                        let d3 = Arithmetic::mul_add(m2, c2[i + 3], d3);
+
+                        col_j[i] = Arithmetic::mul_add(m3, c3[i], d0);
+                        col_j[i + 1] = Arithmetic::mul_add(m3, c3[i + 1], d1);
+                        col_j[i + 2] = Arithmetic::mul_add(m3, c3[i + 2], d2);
+                        col_j[i + 3] = Arithmetic::mul_add(m3, c3[i + 3], d3);
+
+                        i += 4;
+                    }
+
+                    while i < m {
+                        let s0 = Arithmetic::mul_add(m0, c0[i], col_j[i]);
+                        let s1 = Arithmetic::mul_add(m1, c1[i], s0);
+                        let s2 = Arithmetic::mul_add(m2, c2[i], s1);
+                        col_j[i] = Arithmetic::mul_add(m3, c3[i], s2);
+                        i += 1;
+                    }
+                }
+
+                k += 4;
+            }
+
+            while k < n {
+                // SAFETY: `j < k < n`, disjoint from `col_j`.
+                let mult = unsafe {
+                    let raw = if transposed {
+                        a_elem_col_major(a_ptr, a_cs, j, k)
+                    } else {
+                        a_elem_col_major(a_ptr, a_cs, k, j)
+                    };
+                    apply_conj(raw, trans)
+                };
+
+                if mult != T::ZERO {
+                    // SAFETY: `j < k < n`, disjoint from `col_j`.
+                    let ck = unsafe {
+                        core::slice::from_raw_parts(b_ptr.offset((k as isize) * b_cs), m)
+                    };
+                    let neg_m = -mult;
+
+                    if m >= 16 {
+                        let _ = crate::panel::axpy_contiguous(neg_m, ck, col_j);
+                    } else {
+                        for (out, &v) in col_j.iter_mut().zip(ck) {
+                            *out = Arithmetic::mul_add(neg_m, v, *out);
+                        }
+                    }
+                }
+
+                k += 1;
+            }
+
+            if diag == Diag::NonUnit {
+                // SAFETY: `j < n`.
+                let d = apply_conj(unsafe { a_elem_col_major(a_ptr, a_cs, j, j) }, trans);
+                let inv_d = inv_cache
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| safe_inv_diag(d));
+                scale_slice_div_cached(col_j, d, inv_d)?;
+            } else {
+                for &v in col_j.iter() {
+                    if !v.is_finite() {
+                        return Err(SolveError::OutOfRange);
                     }
                 }
             }
@@ -781,8 +1355,14 @@ pub(crate) fn trsm_unblocked<T: KernelScalar>(
         return Ok(());
     }
 
-    if op_side == OpSide::Left && a.layout().row_stride() == 1 && b.layout().row_stride() == 1 {
-        return trsm_unblocked_left_col_major(side, diag, trans, a, b);
+    if a.layout().row_stride() == 1 && b.layout().row_stride() == 1 {
+        match op_side {
+            OpSide::Left => return trsm_unblocked_left_col_major(side, diag, trans, a, b),
+            OpSide::Right if b.strides().1.unsigned_abs() >= m => {
+                return trsm_unblocked_right_col_major(side, diag, trans, a, b);
+            }
+            OpSide::Right => {}
+        }
     }
 
     match op_side {

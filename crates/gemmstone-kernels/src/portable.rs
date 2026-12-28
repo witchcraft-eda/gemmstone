@@ -127,7 +127,7 @@ fn blis_panel_req<S: KernelScalar>(mc_cap: usize, kc_cap: usize, nc_cap: usize) 
 
 #[inline]
 pub(crate) fn scratch_req<S: KernelScalar>(rows: usize, depth: usize, cols: usize) -> StackReq {
-    if rows < 4 || cols < 4 || depth < 8 || (rows <= 8 && cols <= 8 && depth <= 8) {
+    if rows < 4 || cols < 4 || depth < 4 || (rows <= 8 && cols <= 8 && depth <= 4) {
         return StackReq::EMPTY;
     }
     let base = panel_req::<S>(BLOCK_KC, BLOCK_NC);
@@ -183,9 +183,9 @@ pub(crate) fn multiply<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
         }
         return;
     }
-    // Transpose column-major outputs (`rs == 1, cs != 1`) so the hot AVX-512F epilogue
-    // writes contiguous unit-column-stride rows for both row-major and column-major C.
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // Transpose column-major outputs (`rs == 1, cs != 1`) so hot SIMD epilogues (`AVX-512F` on
+    // `x86_64`, `NEON` on `aarch64`) write contiguous unit-column-stride rows.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
     if !force_scalar && output.strides().0 == 1 && output.strides().1 != 1 {
         multiply_oriented(
             right.transpose(),
@@ -235,8 +235,8 @@ fn multiply_oriented<A: Copy + 'static, B: Copy + 'static, S: KernelScalar>(
 ) {
     let use_blocked = !(left.nrows() < 4
         || right.ncols() < 4
-        || left.ncols() < 8
-        || (left.nrows() <= 8 && right.ncols() <= 8 && left.ncols() <= 8));
+        || left.ncols() < 4
+        || (left.nrows() <= 8 && right.ncols() <= 8 && left.ncols() <= 4));
     if use_blocked {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if !force_scalar && crate::x86::has_avx512f() {
@@ -834,6 +834,45 @@ fn basic<A: Copy, B: Copy, S: KernelScalar>(
                 };
                 for (cv, &bv) in cv.iter_mut().zip(bv) {
                     *cv = gemmstone_core::Arithmetic::mul_add(av, b(bv), *cv);
+                }
+            }
+        }
+    } else if left.strides().0 == 1 && output.strides().0 == 1 && left.nrows() >= 4 {
+        let m = left.nrows();
+        let k = left.ncols();
+        let n = right.ncols();
+        let a_ptr = left.as_ptr();
+        let a_cs = left.strides().1;
+        let c_ptr = output.as_mut_ptr();
+        let c_cs = output.strides().1;
+
+        for j in 0..n {
+            // SAFETY: `output` has unit row stride and `j < n` grants exclusive access to column `j`.
+            let c_col =
+                unsafe { core::slice::from_raw_parts_mut(c_ptr.offset((j as isize) * c_cs), m) };
+
+            if accum == Accum::Replace {
+                c_col.fill(S::ZERO);
+            }
+
+            for p in 0..k {
+                let bpj = b(right[(p, j)]);
+                let scale = if unit_alpha {
+                    bpj
+                } else {
+                    KernelScalar::mul_fast(alpha, bpj)
+                };
+
+                if scale == S::ZERO {
+                    continue;
+                }
+
+                // SAFETY: `left` has unit row stride and `p < k`.
+                let a_col =
+                    unsafe { core::slice::from_raw_parts(a_ptr.offset((p as isize) * a_cs), m) };
+
+                for i in 0..m {
+                    c_col[i] = gemmstone_core::Arithmetic::mul_add(a(a_col[i]), scale, c_col[i]);
                 }
             }
         }

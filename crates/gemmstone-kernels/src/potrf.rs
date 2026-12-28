@@ -5,8 +5,8 @@
 use gemmstone_core::div_entry_scale;
 use gemmstone_core::{ConjTrans, Diag, OpSide, Side, SolveError};
 
-use crate::trsm::{trsm, trsm_scratch_req, trsm_validated};
-use crate::{Accum, HerkTrans, herk, herk_scratch_req};
+use crate::trsm::{trsm, trsm_scratch_req, trsm_validated_b_checked};
+use crate::{Accum, GemmDispatchOptions, HerkTrans, herk_scratch_req, herk_with_options};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
@@ -71,10 +71,28 @@ pub fn factor_in_place<T: KernelScalar>(
 /// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the requested Hermitian
 /// diagonal check, is not positive definite, or if execution is cancelled.
 pub fn factor_in_place_with_policy<T: KernelScalar>(
+    mat: MatrixViewMut<'_, T>,
+    side: Side,
+    diag_policy: HermitianDiagPolicy,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let opts = GemmDispatchOptions::for_executor(exec);
+    factor_in_place_with_options(mat, side, diag_policy, exec, opts, stack)
+}
+
+/// Factor a positive definite matrix in the selected triangle in place under an explicit
+/// [`HermitianDiagPolicy`] and deterministic [`GemmDispatchOptions`].
+///
+/// # Errors
+/// Returns [`SolveError`] if `mat` is non-square, non-finite, fails the requested Hermitian
+/// diagonal check, is not positive definite, or if execution is cancelled.
+pub fn factor_in_place_with_options<T: KernelScalar>(
     mut mat: MatrixViewMut<'_, T>,
     side: Side,
     diag_policy: HermitianDiagPolicy,
     exec: Executor<'_>,
+    opts: GemmDispatchOptions,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     exec.check_cancelled()?;
@@ -88,12 +106,27 @@ pub fn factor_in_place_with_policy<T: KernelScalar>(
         return Ok(());
     }
 
-    // Validate initial diagonal Hermiticity and positivity once upfront before Schur updates
-    // force updated diagonal entries to exact real values.
+    // Validate initial diagonal Hermiticity and positivity once upfront without computing a
+    // discarded square root.
     match diag_policy {
         HermitianDiagPolicy::Strict => {
+            let imag_scale = T::Real::EPSILON
+                * T::Real::from_usize(n.max(1).saturating_mul(16)).unwrap_or(T::Real::ONE);
+
             for i in 0..n {
-                validate_spd_diag(mat[(i, i)], n, i)?;
+                let d = mat[(i, i)];
+                if !d.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                let re = d.real();
+                if re <= T::Real::ZERO {
+                    return Err(SolveError::not_positive_definite(i));
+                }
+
+                if d.imag().abs() > imag_scale * re {
+                    return Err(SolveError::NotHermitian);
+                }
             }
         }
         HermitianDiagPolicy::ProjectReal => {
@@ -103,9 +136,12 @@ pub fn factor_in_place_with_policy<T: KernelScalar>(
                     return Err(SolveError::NonFinite);
                 }
 
-                let projected = T::from_real(d.real());
-                validate_spd_diag(projected, n, i)?;
-                mat[(i, i)] = projected;
+                let re = d.real();
+                if re <= T::Real::ZERO {
+                    return Err(SolveError::not_positive_definite(i));
+                }
+
+                mat[(i, i)] = T::from_real(re);
             }
         }
     }
@@ -115,8 +151,8 @@ pub fn factor_in_place_with_policy<T: KernelScalar>(
     }
 
     match side {
-        Side::Lower => cholesky_blocked_lower(mat, exec, stack),
-        Side::Upper => cholesky_blocked_upper(mat, exec, stack),
+        Side::Lower => cholesky_blocked_lower(mat, exec, opts, stack),
+        Side::Upper => cholesky_blocked_upper(mat, exec, opts, stack),
     }
 }
 /// Solve `A * X = B` directly from caller-owned Cholesky factors (e.g., after [`factor_in_place`]).
@@ -233,11 +269,258 @@ fn validate_spd_diag<T: KernelScalar>(
     Ok(root)
 }
 
+#[inline]
+fn safe_inv_real<R: Float>(d: R) -> R {
+    let inv = R::ONE / d;
+
+    if !inv.is_finite() || inv == R::ZERO {
+        return R::ZERO;
+    }
+
+    let min_norm = R::MIN_POSITIVE * R::from_f64(1024.0);
+
+    if d.abs() >= min_norm && inv.abs() >= min_norm {
+        inv
+    } else {
+        R::ZERO
+    }
+}
+
+/// Column-major (`row_stride == 1`) lower Cholesky fast path using stack-buffered 4-way unrolled
+/// left-looking updates for `n <= CHOL_BLOCK` (zero `Layout::slice` calls, single write-back per
+/// column) and right-looking `axpy_contiguous` for larger unblocked fallbacks.
+fn cholesky_unblocked_lower_col_major<T: KernelScalar>(
+    mut mat: MatrixViewMut<'_, T>,
+) -> Result<(), SolveError> {
+    let n = mat.nrows();
+    let cs = mat.strides().1;
+
+    if n <= CHOL_BLOCK && cs.unsigned_abs() >= n {
+        let mut buf = [T::ZERO; CHOL_BLOCK];
+        let base = mat.as_mut_ptr();
+
+        for j in 0..n {
+            // SAFETY: `row_stride == 1`, `|cs| >= n`, and `j < n` guarantee disjoint in-bounds
+            // column slices within `mat`.
+            let col_j_ro =
+                unsafe { core::slice::from_raw_parts(base.offset((j as isize) * cs), n) };
+            buf[j..n].copy_from_slice(&col_j_ro[j..n]);
+
+            // 4-way unrolled left-looking update from columns `0..j` (read-only disjoint slices).
+            let mut k = 0usize;
+            while k + 4 <= j {
+                // SAFETY: `k + 3 < j < n` and `|cs| >= n` guarantee in-bounds disjoint columns.
+                let (c0, c1, c2, c3) = unsafe {
+                    (
+                        core::slice::from_raw_parts(base.offset((k as isize) * cs), n),
+                        core::slice::from_raw_parts(base.offset(((k + 1) as isize) * cs), n),
+                        core::slice::from_raw_parts(base.offset(((k + 2) as isize) * cs), n),
+                        core::slice::from_raw_parts(base.offset(((k + 3) as isize) * cs), n),
+                    )
+                };
+
+                let a0 = -c0[j].conj();
+                let a1 = -c1[j].conj();
+                let a2 = -c2[j].conj();
+                let a3 = -c3[j].conj();
+
+                let d_sub = c0[j].abs_sq() + c1[j].abs_sq() + c2[j].abs_sq() + c3[j].abs_sq();
+                buf[j] = T::from_real(buf[j].real() - d_sub);
+
+                let dst = &mut buf[j + 1..n];
+                let s0 = &c0[j + 1..n];
+                let s1 = &c1[j + 1..n];
+                let s2 = &c2[j + 1..n];
+                let s3 = &c3[j + 1..n];
+
+                let len = dst.len();
+                let mut i = 0usize;
+                while i + 4 <= len {
+                    let d0 = Arithmetic::mul_add(a0, s0[i], dst[i]);
+                    let d1 = Arithmetic::mul_add(a0, s0[i + 1], dst[i + 1]);
+                    let d2 = Arithmetic::mul_add(a0, s0[i + 2], dst[i + 2]);
+                    let d3 = Arithmetic::mul_add(a0, s0[i + 3], dst[i + 3]);
+
+                    let d0 = Arithmetic::mul_add(a1, s1[i], d0);
+                    let d1 = Arithmetic::mul_add(a1, s1[i + 1], d1);
+                    let d2 = Arithmetic::mul_add(a1, s1[i + 2], d2);
+                    let d3 = Arithmetic::mul_add(a1, s1[i + 3], d3);
+
+                    let d0 = Arithmetic::mul_add(a2, s2[i], d0);
+                    let d1 = Arithmetic::mul_add(a2, s2[i + 1], d1);
+                    let d2 = Arithmetic::mul_add(a2, s2[i + 2], d2);
+                    let d3 = Arithmetic::mul_add(a2, s2[i + 3], d3);
+
+                    dst[i] = Arithmetic::mul_add(a3, s3[i], d0);
+                    dst[i + 1] = Arithmetic::mul_add(a3, s3[i + 1], d1);
+                    dst[i + 2] = Arithmetic::mul_add(a3, s3[i + 2], d2);
+                    dst[i + 3] = Arithmetic::mul_add(a3, s3[i + 3], d3);
+
+                    i += 4;
+                }
+
+                while i < len {
+                    let t0 = Arithmetic::mul_add(a0, s0[i], dst[i]);
+                    let t1 = Arithmetic::mul_add(a1, s1[i], t0);
+                    let t2 = Arithmetic::mul_add(a2, s2[i], t1);
+                    dst[i] = Arithmetic::mul_add(a3, s3[i], t2);
+                    i += 1;
+                }
+
+                k += 4;
+            }
+
+            while k < j {
+                // SAFETY: `k < j < n` and `|cs| >= n` guarantee in-bounds column slice.
+                let ck = unsafe { core::slice::from_raw_parts(base.offset((k as isize) * cs), n) };
+                let l_jk = ck[j];
+
+                if l_jk != T::ZERO {
+                    buf[j] = T::from_real(buf[j].real() - l_jk.abs_sq());
+                    let neg_ljk = -l_jk.conj();
+                    let dst = &mut buf[j + 1..n];
+                    let sk = &ck[j + 1..n];
+
+                    for i in 0..dst.len() {
+                        dst[i] = Arithmetic::mul_add(neg_ljk, sk[i], dst[i]);
+                    }
+                }
+
+                k += 1;
+            }
+
+            let ljj = validate_spd_diag(buf[j], n, j)?;
+            // SAFETY: exclusive borrow of column `j` (`j < n`, `|cs| >= n`); no read slices live.
+            let col_j =
+                unsafe { core::slice::from_raw_parts_mut(base.offset((j as isize) * cs), n) };
+            col_j[j] = T::from_real(ljj);
+
+            if j + 1 < n {
+                let inv_ljj = safe_inv_real(ljj);
+                let src_tail = &buf[j + 1..n];
+                let dst_tail = &mut col_j[j + 1..n];
+
+                if T::IS_REAL && inv_ljj != T::Real::ZERO {
+                    let mut bad = false;
+
+                    for (out, &v) in dst_tail.iter_mut().zip(src_tail) {
+                        let scaled = v.scale(inv_ljj);
+                        bad |= !v.is_finite()
+                            || !scaled.is_finite()
+                            || (scaled == T::ZERO && v != T::ZERO);
+                        *out = scaled;
+                    }
+
+                    if bad {
+                        for (out, &v) in dst_tail.iter_mut().zip(src_tail) {
+                            if !v.is_finite() {
+                                return Err(SolveError::NonFinite);
+                            }
+                            *out = div_entry_scale(v, ljj)?;
+                        }
+                    }
+                } else {
+                    for (out, &v) in dst_tail.iter_mut().zip(src_tail) {
+                        if !v.is_finite() {
+                            return Err(SolveError::NonFinite);
+                        }
+                        *out = div_entry_scale(v, ljj)?;
+                    }
+                }
+            }
+        }
+
+        return Ok(());
+    }
+
+    for k in 0..n {
+        let lkk = validate_spd_diag(mat[(k, k)], n, k)?;
+        mat[(k, k)] = T::from_real(lkk);
+
+        if k + 1 == n {
+            break;
+        }
+
+        let inv_lkk = safe_inv_real(lkk);
+        let (mut left, mut right) = mat.reborrow().split_at_columns(k + 1)?;
+        let mut col_k_view = left.column_mut(k)?;
+        let col_k = col_k_view.as_mut_slice().expect("unit row stride");
+
+        if inv_lkk != T::Real::ZERO {
+            for v in &mut col_k[k + 1..n] {
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                let scaled = v.scale(inv_lkk);
+                if scaled.is_finite() && (scaled != T::ZERO || *v == T::ZERO) {
+                    *v = scaled;
+                } else {
+                    *v = div_entry_scale(*v, lkk)?;
+                }
+            }
+        } else {
+            for v in &mut col_k[k + 1..n] {
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                *v = div_entry_scale(*v, lkk)?;
+            }
+        }
+
+        let col_k_ro = left
+            .as_view()
+            .column(k)?
+            .as_slice()
+            .expect("unit row stride");
+
+        for j_rel in 0..(n - k - 1) {
+            let j = k + 1 + j_rel;
+            let l_jk = col_k_ro[j];
+
+            if l_jk == T::ZERO {
+                continue;
+            }
+
+            let mut col_j_view = right.column_mut(j_rel)?;
+            let col_j = col_j_view.as_mut_slice().expect("unit row stride");
+
+            let diag_upd = col_j[j].real() - l_jk.abs_sq();
+            if !diag_upd.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+            col_j[j] = T::from_real(diag_upd);
+
+            if j + 1 < n {
+                let neg_ljk_conj = -l_jk.conj();
+                let src = &col_k_ro[j + 1..n];
+                let dst = &mut col_j[j + 1..n];
+
+                if src.len() >= 16 {
+                    crate::panel::axpy_contiguous(neg_ljk_conj, src, dst)?;
+                } else {
+                    for (out, &v) in dst.iter_mut().zip(src) {
+                        *out = Arithmetic::mul_add(neg_ljk_conj, v, *out);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn cholesky_unblocked<T: KernelScalar>(
     mut mat: MatrixViewMut<'_, T>,
     side: Side,
 ) -> Result<(), SolveError> {
     let n = mat.nrows();
+
+    if side == Side::Lower && mat.layout().row_stride() == 1 {
+        return cholesky_unblocked_lower_col_major(mat);
+    }
+
     match side {
         Side::Lower => {
             for k in 0..n {
@@ -306,6 +589,7 @@ pub(crate) fn cholesky_unblocked<T: KernelScalar>(
 fn cholesky_blocked_lower<T: KernelScalar>(
     mut mat: MatrixViewMut<'_, T>,
     exec: Executor<'_>,
+    opts: GemmDispatchOptions,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let n = mat.nrows();
@@ -329,8 +613,8 @@ fn cholesky_blocked_lower<T: KernelScalar>(
             let (_, mut bot_cols) = bot_strip.reborrow().split_at_columns(k)?;
             let (mut l21, mut a22) = bot_cols.reborrow().split_at_columns(kb)?;
 
-            // 2. Solve L21 * L11^H = A21 (L11 already validated by cholesky_unblocked; check A21 finiteness)
-            trsm_validated(
+            // 2. Solve L21 * L11^H = A21 (L11 already validated by cholesky_unblocked)
+            trsm_validated_b_checked(
                 OpSide::Right,
                 Side::Lower,
                 Diag::NonUnit,
@@ -338,11 +622,12 @@ fn cholesky_blocked_lower<T: KernelScalar>(
                 l11,
                 l21.reborrow(),
                 exec,
+                opts,
                 stack,
             )?;
 
             // 3. Lower-triangular Hermitian rank-k update: A22 -= L21 * L21^H
-            herk(
+            herk_with_options(
                 Side::Lower,
                 HerkTrans::NoTrans,
                 l21.as_view(),
@@ -350,6 +635,7 @@ fn cholesky_blocked_lower<T: KernelScalar>(
                 Accum::Add,
                 -T::Real::ONE,
                 exec,
+                opts,
                 stack,
             )?;
         }
@@ -360,6 +646,7 @@ fn cholesky_blocked_lower<T: KernelScalar>(
 fn cholesky_blocked_upper<T: KernelScalar>(
     mut mat: MatrixViewMut<'_, T>,
     exec: Executor<'_>,
+    opts: GemmDispatchOptions,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     let n = mat.nrows();
@@ -384,7 +671,7 @@ fn cholesky_blocked_upper<T: KernelScalar>(
             let (_, mut a22) = bot_cols.reborrow().split_at_columns(kb)?;
 
             // 2. Solve U11^H * U12 = A12
-            trsm_validated(
+            trsm_validated_b_checked(
                 OpSide::Left,
                 Side::Upper,
                 Diag::NonUnit,
@@ -392,11 +679,12 @@ fn cholesky_blocked_upper<T: KernelScalar>(
                 u11,
                 u12.reborrow(),
                 exec,
+                opts,
                 stack,
             )?;
 
             // 3. Upper-triangular Hermitian rank-k update: A22 -= U12^H * U12
-            herk(
+            herk_with_options(
                 Side::Upper,
                 HerkTrans::ConjTrans,
                 u12.as_view(),
@@ -404,6 +692,7 @@ fn cholesky_blocked_upper<T: KernelScalar>(
                 Accum::Add,
                 -T::Real::ONE,
                 exec,
+                opts,
                 stack,
             )?;
         }
