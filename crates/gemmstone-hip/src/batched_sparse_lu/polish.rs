@@ -4,14 +4,13 @@
 //! [`super::HipBatchedSparseLu`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use cauldrun_hip::PinnedHostBuffer;
 use gemmstone_core::{Complex64, ConjTrans, Executor, MemBuffer, StackReq, VectorViewMut};
 use gemmstone_sparse::{
     BatchRefactorTape, CompressedPattern, CompressedView, Major, NumericLuOptions, SparseLu,
     SymbolicLu,
 };
 
-use super::pack::read_lu_lane_real_pinned;
+use super::pack::{GpuLaneSlots, read_lu_lane_real_pinned};
 use super::types::{
     BatchSliceInput, BatchSliceOutput, HipBatchedSparseLuOptions, HipBatchedSparseLuReport,
     HipBatchedSparsePrecision,
@@ -244,7 +243,6 @@ pub(super) fn compute_real_residual_and_cberr(
 }
 
 impl SparseHostState {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn verify_and_polish_gpu_lane_real(
         &mut self,
         precision: HipBatchedSparsePrecision,
@@ -252,15 +250,17 @@ impl SparseHostState {
         rhs_lane: &[f64],
         x_lane: &mut [f64],
         nrhs: usize,
-        slots_pin: Option<&PinnedHostBuffer>,
-        slot_stride: usize,
-        slot_lane: usize,
+        gpu_slots: GpuLaneSlots<'_>,
     ) -> (bool, bool, f64) {
+        let GpuLaneSlots {
+            slots_pin,
+            slot_stride,
+            slot_lane,
+        } = gpu_slots;
         let n = self.dim;
         let num_slots = self.tape.num_slots();
         let polish = self.options.polish_fp64;
         let target_berr = self.options.target_berr;
-        let min_pivot = self.options.min_pivot_abs;
 
         let mut lu_loaded = false;
         let mut lane_polished = false;
@@ -304,15 +304,8 @@ impl SparseHostState {
                     lu_loaded = true;
                 }
 
-                let (pol, final_berr) = self.ir_polish_real_tape_col(
-                    vals_lane,
-                    b_col,
-                    x_col,
-                    r_inf,
-                    berr,
-                    min_pivot,
-                    target_berr,
-                );
+                let (pol, final_berr) =
+                    self.ir_polish_real_tape_col(vals_lane, b_col, x_col, r_inf, berr);
                 lane_polished |= pol;
                 berr = final_berr;
 
@@ -327,7 +320,6 @@ impl SparseHostState {
         (true, lane_polished, lane_max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ir_polish_real_tape_col(
         &mut self,
         vals_lane: &[f64],
@@ -335,9 +327,9 @@ impl SparseHostState {
         x_col: &mut [f64],
         mut r_inf: f64,
         mut berr: f64,
-        min_pivot: f64,
-        target_berr: f64,
     ) -> (bool, f64) {
+        let min_pivot = self.options.min_pivot_abs;
+        let target_berr = self.options.target_berr;
         let row_perm = self.tape.row_perm();
         let col_perm = self.tape.col_perm();
         let mut polished = false;
@@ -473,15 +465,8 @@ impl SparseHostState {
                 }
 
                 if polish && berr > target_berr {
-                    let (pol, final_berr) = self.ir_polish_real_tape_col(
-                        vals_lane,
-                        b_col,
-                        x_col,
-                        r_inf,
-                        berr,
-                        min_pivot,
-                        target_berr,
-                    );
+                    let (pol, final_berr) =
+                        self.ir_polish_real_tape_col(vals_lane, b_col, x_col, r_inf, berr);
                     lane_polished |= pol;
                     berr = final_berr;
 
@@ -758,15 +743,8 @@ impl SparseHostState {
                     }
 
                     if polish && berr > target_berr {
-                        let (pol, final_berr) = self.ir_polish_real_tape_col(
-                            vals_lane,
-                            b_col,
-                            x_col,
-                            r_inf,
-                            berr,
-                            min_pivot,
-                            target_berr,
-                        );
+                        let (pol, final_berr) =
+                            self.ir_polish_real_tape_col(vals_lane, b_col, x_col, r_inf, berr);
                         lane_polished |= pol;
                         berr = final_berr;
 

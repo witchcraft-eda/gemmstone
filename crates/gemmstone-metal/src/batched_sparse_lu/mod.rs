@@ -31,6 +31,7 @@ mod shaders_ds;
 
 #[cfg(doc)]
 use cauldrun_metal::MetalFlight;
+use cauldrun_metal::SharedMetalBuffer;
 use gemmstone_core::{
     Complex, Executor, KernelScalar, MemBuffer, SolveError, StackReq, StructureError,
 };
@@ -42,8 +43,10 @@ use gemmstone_sparse::{
 use crate::batched_dense_lu::{Complex32Pod, DsComplex2};
 use crate::batched_harness::{check_exact_len, checked_batch_rhs_len, validate_chunk_size};
 
+use pack::{LuLaneLayout, PackLayout};
 use schedule::{
-    CsrResidualMap, DsFloat2Pod, MetalSparseGpuState, convert_pattern_to_u32, try_init_gpu_state,
+    CsrResidualMap, DsFloat2Pod, MetalChunkSlot, MetalSparseGpuState, convert_pattern_to_u32,
+    try_init_gpu_state,
 };
 
 /// GPU numeric precision selected for [`MetalBatchedSparseLu`] sweeps.
@@ -324,6 +327,60 @@ enum VramLaneState {
     CpuTapeFactored,
     CpuSparseLuFactored,
     Singular,
+}
+
+#[derive(Clone, Copy)]
+struct StreamChunkDesc {
+    precision: BatchedSparsePrecision,
+    slots_available: bool,
+    start: usize,
+    len: usize,
+    nrhs: usize,
+    slot_stride: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VramChunkDesc {
+    precision: BatchedSparsePrecision,
+    start: usize,
+    len: usize,
+    nrhs: usize,
+    vram_stride: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VramChunkBuffers<'a> {
+    vram_slots: &'a SharedMetalBuffer,
+    slot: &'a MetalChunkSlot,
+}
+
+#[derive(Clone, Copy)]
+struct GpuLuLane<'a> {
+    precision: BatchedSparsePrecision,
+    slots_buf: Option<&'a SharedMetalBuffer>,
+    stride: usize,
+    lane: usize,
+}
+
+impl GpuLuLane<'_> {
+    #[inline]
+    fn lane_layout(self, use_coop_sram: bool, num_slots: usize) -> LuLaneLayout {
+        LuLaneLayout {
+            pack: PackLayout {
+                precision: self.precision,
+                use_coop_sram,
+            },
+            num_slots,
+            stride: self.stride,
+            lane: self.lane,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LaneValues<'a, T> {
+    Slice(&'a [T]),
+    VramRange { start: usize, end: usize },
 }
 
 struct HostPolishScratch {

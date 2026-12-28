@@ -13,44 +13,82 @@ use super::{BatchSliceInput, BatchedSparsePrecision, OutputChunkMut, VramLaneSta
 /// Minimum lane count at which host SoA packing/unpacking fans out across [`Executor`] lanes.
 pub(super) const PARALLEL_PACK_MIN_LANES: usize = 64;
 
-#[allow(clippy::too_many_arguments)]
-fn parallel_for_chunks<T, F>(
-    exec: Executor<'_>,
-    stack: &mut MemStack,
-    dst: &mut [T],
+#[derive(Clone, Copy)]
+pub(super) struct PackLayout {
+    pub(super) precision: BatchedSparsePrecision,
+    pub(super) use_coop_sram: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChunkWindow {
+    pub(super) start: usize,
+    pub(super) len: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChunkPackSpec {
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) nnz: usize,
+    pub(super) nr: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RhsUnpackLayout {
+    pub(super) pack: PackLayout,
+    pub(super) chunk_len: usize,
+    pub(super) stride: usize,
+    pub(super) nr: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LuLaneLayout {
+    pub(super) pack: PackLayout,
+    pub(super) num_slots: usize,
+    pub(super) stride: usize,
+    pub(super) lane: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkSplit {
     start_idx: usize,
     count: usize,
     stride_elems: usize,
     min_count: usize,
+}
+
+fn parallel_for_chunks<T, F>(
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+    dst: &mut [T],
+    split: ChunkSplit,
     f: &F,
 ) where
     T: Send,
     F: Fn(usize, usize, &mut [T]) + Sync,
 {
-    if exec.lanes() > 1 && count >= min_count {
-        let mid = count / 2;
-        let (lo, hi) = dst.split_at_mut(mid * stride_elems);
+    if exec.lanes() > 1 && split.count >= split.min_count {
+        let mid = split.count / 2;
+        let (lo, hi) = dst.split_at_mut(mid * split.stride_elems);
+        let lo_split = ChunkSplit {
+            count: mid,
+            ..split
+        };
+        let hi_split = ChunkSplit {
+            start_idx: split.start_idx + mid,
+            count: split.count - mid,
+            ..split
+        };
 
         exec.join(
             stack,
-            |e, s| parallel_for_chunks(e, s, lo, start_idx, mid, stride_elems, min_count, f),
-            |e, s| {
-                parallel_for_chunks(
-                    e,
-                    s,
-                    hi,
-                    start_idx + mid,
-                    count - mid,
-                    stride_elems,
-                    min_count,
-                    f,
-                );
-            },
+            |e, s| parallel_for_chunks(e, s, lo, lo_split, f),
+            |e, s| parallel_for_chunks(e, s, hi, hi_split, f),
         );
         return;
     }
 
-    f(start_idx, count, dst);
+    f(split.start_idx, split.count, dst);
 }
 
 fn dispatch_lane_chunks<T, F>(
@@ -65,16 +103,14 @@ fn dispatch_lane_chunks<T, F>(
 {
     if exec.lanes() > 1 && count >= PARALLEL_PACK_MIN_LANES {
         let min_leaf = (count / (exec.lanes() * 2)).clamp(16, PARALLEL_PACK_MIN_LANES / 2);
-        parallel_for_chunks(
-            exec,
-            MemStack::new(&mut []),
-            dst,
-            0,
+        let split = ChunkSplit {
+            start_idx: 0,
             count,
             stride_elems,
-            min_leaf.max(2),
-            &f,
-        );
+            min_count: min_leaf.max(2),
+        };
+
+        parallel_for_chunks(exec, MemStack::new(&mut []), dst, split, &f);
     } else {
         f(0, count, dst);
     }
@@ -94,33 +130,37 @@ fn dispatch_soa_groups<T, F>(
 
     if exec.lanes() > 1 && lane_count >= PARALLEL_PACK_MIN_LANES && num_groups >= 2 {
         let min_groups = (num_groups / (exec.lanes() * 2)).max(2);
-        parallel_for_chunks(
-            exec,
-            MemStack::new(&mut []),
-            dst,
-            0,
-            num_groups,
-            elems_per_lane * 32,
-            min_groups,
-            &f,
-        );
+        let split = ChunkSplit {
+            start_idx: 0,
+            count: num_groups,
+            stride_elems: elems_per_lane * 32,
+            min_count: min_groups,
+        };
+
+        parallel_for_chunks(exec, MemStack::new(&mut []), dst, split, &f);
     } else {
         f(0, num_groups, dst);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_chunk_real<I: BatchSliceInput<f64>>(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     input: &I,
-    chunk_start: usize,
-    chunk_len: usize,
-    nnz: usize,
-    nr: usize,
+    spec: ChunkPackSpec,
     slot: &mut MetalChunkSlot,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+    let ChunkPackSpec {
+        start: chunk_start,
+        len: chunk_len,
+        nnz,
+        nr,
+    } = spec;
+
     if use_coop_sram {
         let total_vals = chunk_len * nnz;
         let total_rhs = chunk_len * nr;
@@ -282,16 +322,19 @@ pub(super) fn pack_chunk_real<I: BatchSliceInput<f64>>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_vals_real_contiguous(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     values_batch: &[f64],
     batch_size: usize,
     nnz: usize,
     dst_buf: &mut SharedMetalBuffer,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+
     if use_coop_sram {
         let total = batch_size * nnz;
         if total == 0 {
@@ -374,17 +417,23 @@ pub(super) fn pack_vals_real_contiguous(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_rhs_real_contiguous(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     rhs_batch: &[f64],
-    chunk_start: usize,
-    chunk_len: usize,
+    chunk: ChunkWindow,
     nr: usize,
     dst_buf: &mut SharedMetalBuffer,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+    let ChunkWindow {
+        start: chunk_start,
+        len: chunk_len,
+    } = chunk;
+
     if use_coop_sram {
         let total = chunk_len * nr;
         if total == 0 {
@@ -470,16 +519,19 @@ pub(super) fn pack_rhs_real_contiguous(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_rhs_io_real(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     rhs_io: &SharedMetalBuffer,
     local: usize,
     stride: usize,
     nr: usize,
     dst: &mut [f64],
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+
     if nr == 0 {
         return;
     }
@@ -539,19 +591,24 @@ fn lane_ready_for_unpack(
     status[local] >= 1 && lane_states.is_none_or(|s| s[local] == VramLaneState::GpuFactored)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_rhs_chunk_real(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    rhs_layout: RhsUnpackLayout,
     rhs_io: &SharedMetalBuffer,
     status: &[u32],
     lane_states: Option<&[VramLaneState]>,
-    chunk_len: usize,
-    stride: usize,
-    nr: usize,
     out: OutputChunkMut<'_, f64>,
     exec: Executor<'_>,
 ) {
+    let RhsUnpackLayout {
+        pack: PackLayout {
+            precision,
+            use_coop_sram,
+        },
+        chunk_len,
+        stride,
+        nr,
+    } = rhs_layout;
+
     if chunk_len == 0 || nr == 0 {
         return;
     }
@@ -643,17 +700,22 @@ pub(super) fn unpack_rhs_chunk_real(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_lu_lane_real(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    lu_layout: LuLaneLayout,
     slots_buf: &SharedMetalBuffer,
-    num_slots: usize,
-    stride: usize,
-    lane: usize,
     diag_slots: &[u32],
     dst: &mut [f64],
 ) {
+    let LuLaneLayout {
+        pack: PackLayout {
+            precision,
+            use_coop_sram,
+        },
+        num_slots,
+        stride,
+        lane,
+    } = lu_layout;
+
     if use_coop_sram {
         let total = (lane + 1) * num_slots;
         let base = lane * num_slots;
@@ -706,18 +768,24 @@ pub(super) fn read_lu_lane_real(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_chunk_complex<I: BatchSliceInput<Complex<f64>>>(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     input: &I,
-    chunk_start: usize,
-    chunk_len: usize,
-    nnz: usize,
-    nr: usize,
+    spec: ChunkPackSpec,
     slot: &mut MetalChunkSlot,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+    let ChunkPackSpec {
+        start: chunk_start,
+        len: chunk_len,
+        nnz,
+        nr,
+    } = spec;
+
     if use_coop_sram {
         let total_vals = chunk_len * nnz;
         let total_rhs = chunk_len * nr;
@@ -881,16 +949,19 @@ pub(super) fn pack_chunk_complex<I: BatchSliceInput<Complex<f64>>>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_vals_complex_contiguous(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     values_batch: &[Complex<f64>],
     batch_size: usize,
     nnz: usize,
     dst_buf: &mut SharedMetalBuffer,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+
     if use_coop_sram {
         let total = batch_size * nnz;
         if total == 0 {
@@ -975,17 +1046,23 @@ pub(super) fn pack_vals_complex_contiguous(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_rhs_complex_contiguous(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     rhs_batch: &[Complex<f64>],
-    chunk_start: usize,
-    chunk_len: usize,
+    chunk: ChunkWindow,
     nr: usize,
     dst_buf: &mut SharedMetalBuffer,
     exec: Executor<'_>,
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+    let ChunkWindow {
+        start: chunk_start,
+        len: chunk_len,
+    } = chunk;
+
     if use_coop_sram {
         let total = chunk_len * nr;
         if total == 0 {
@@ -1072,16 +1149,19 @@ pub(super) fn pack_rhs_complex_contiguous(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_rhs_io_complex(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    layout: PackLayout,
     rhs_io: &SharedMetalBuffer,
     local: usize,
     stride: usize,
     nr: usize,
     dst: &mut [Complex<f64>],
 ) {
+    let PackLayout {
+        precision,
+        use_coop_sram,
+    } = layout;
+
     if nr == 0 {
         return;
     }
@@ -1132,19 +1212,24 @@ pub(super) fn read_rhs_io_complex(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_rhs_chunk_complex(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    rhs_layout: RhsUnpackLayout,
     rhs_io: &SharedMetalBuffer,
     status: &[u32],
     lane_states: Option<&[VramLaneState]>,
-    chunk_len: usize,
-    stride: usize,
-    nr: usize,
     out: OutputChunkMut<'_, Complex<f64>>,
     exec: Executor<'_>,
 ) {
+    let RhsUnpackLayout {
+        pack: PackLayout {
+            precision,
+            use_coop_sram,
+        },
+        chunk_len,
+        stride,
+        nr,
+    } = rhs_layout;
+
     if chunk_len == 0 || nr == 0 {
         return;
     }
@@ -1236,18 +1321,23 @@ pub(super) fn unpack_rhs_chunk_complex(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_lu_lane_complex(
-    precision: BatchedSparsePrecision,
-    use_coop_sram: bool,
+    lu_layout: LuLaneLayout,
     slots_buf: &SharedMetalBuffer,
-    num_slots: usize,
-    stride: usize,
-    lane: usize,
     diag_slots: &[u32],
     dst_re: &mut [f64],
     dst_im: &mut [f64],
 ) {
+    let LuLaneLayout {
+        pack: PackLayout {
+            precision,
+            use_coop_sram,
+        },
+        num_slots,
+        stride,
+        lane,
+    } = lu_layout;
+
     if use_coop_sram {
         let total = (lane + 1) * num_slots;
         let base = lane * num_slots;

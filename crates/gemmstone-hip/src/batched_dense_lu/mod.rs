@@ -1,0 +1,968 @@
+//! Batched dense partial-pivoted LU factorization and solve ([`HipBatchedDenseLu`]) for real
+//! (`f64`) and complex (`Complex64`) systems on AMD HIP GPUs (`Fp32`, ~48-bit `DoubleSingle`,
+//! or native `Fp64`), using 100% coalesced `wave32` SoA layout, [`cauldrun_hip::HipArena`]
+//! zero-allocation pooling, 3-stream triple-buffered `HipFlight` pipelining overlapped with
+//! Zen 5 `FP64` iterative-refinement polish, reusable VRAM-resident [`HipBatchedDenseWorkspace`],
+//! and transparent CPU fallback when HIP is unavailable or `CAULDRUN_DISABLE_HIP=1`.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::sync::{Arc, OnceLock};
+
+use cauldrun_hip::{
+    DS_FLOAT2_HIP_HEADER, Dim3, HipBuffer, HipCompileOptions, HipContext, HipError, HipFlight,
+    HipGraphExec, HipKernelArgs, HipPipeline, HipPod, PinnedHostBuffer, c64_to_dsc, ds_to_f64,
+    dsc_to_c64, f64_to_ds, hip_disabled_by_env,
+};
+use gemmstone_core::{Complex64, SolveError};
+
+use crate::kernels::{
+    HipGpuPrecision, PooledFlight, PooledTripleStreams, hip_alloc_guard, hip_graph_capture_guard,
+    lease_arena_device_bytes, lease_arena_pinned_bytes,
+};
+
+/// Default chunk size for 3-stream triple-buffered GPU/CPU overlap (fills 16 wave32s while
+/// keeping every GPU dispatch `< 5 ms`).
+const DEFAULT_CHUNK_SIZE: usize = 512;
+
+mod complex_hip;
+mod cpu_polish;
+mod shaders;
+mod workspace;
+
+use cpu_polish::{
+    PolishParams, PolishScratch, PolishSystem, complex_backward_error_fast, cpu_lu_solve_complex,
+    cpu_lu_solve_real, polish_complex_f64_scratch, polish_real_f64_scratch, real_backward_error,
+};
+use shaders::{BatchedDenseLuParams, DenseLuPipelines, dense_elem_bytes, dense_lu_pipelines};
+pub use workspace::{HipBatchedDenseLuReport, HipBatchedDenseWorkspace};
+
+/// Batched dense partial-pivoted LU solver (`A_i x_i = b_i`, row-major `n x n`) executing on
+/// AMD HIP GPU (`Fp32`, `DoubleSingle`, or `Fp64`) in coalesced `wave32` SoA layout, overlapped
+/// with Zen 5 `FP64` iterative-refinement polish across 3-stream triple-buffered
+/// [`cauldrun_hip::HipFlight`] chunks and [`cauldrun_hip::HipArena`] zero-allocation pooling.
+pub struct HipBatchedDenseLu {
+    precision: HipGpuPrecision,
+    chunk_size: usize,
+    polish_steps: usize,
+    min_pivot: f64,
+}
+
+impl Default for HipBatchedDenseLu {
+    fn default() -> Self {
+        Self::new(HipGpuPrecision::Auto)
+    }
+}
+
+impl std::fmt::Debug for HipBatchedDenseLu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HipBatchedDenseLu")
+            .field("precision", &self.precision)
+            .field("chunk_size", &self.chunk_size)
+            .field("polish_steps", &self.polish_steps)
+            .finish()
+    }
+}
+
+impl HipBatchedDenseLu {
+    /// Create a batched dense LU solver with the given GPU [`HipGpuPrecision`], chunk size `512`,
+    /// and `3` Zen 5 `FP64` iterative-refinement polish steps.
+    #[must_use]
+    pub const fn new(precision: HipGpuPrecision) -> Self {
+        Self {
+            precision,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            polish_steps: 3,
+            min_pivot: 1e-18,
+        }
+    }
+
+    /// Set the triple-buffered overlap chunk size (`>= 1`).
+    #[must_use]
+    pub const fn with_chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = if chunk_size == 0 { 1 } else { chunk_size };
+        self
+    }
+
+    /// Set the maximum Zen 5 `FP64` iterative-refinement polish steps (`0` disables polish).
+    #[must_use]
+    pub const fn with_polish_steps(mut self, steps: usize) -> Self {
+        self.polish_steps = steps;
+        self
+    }
+
+    /// Set minimum pivot magnitude threshold.
+    #[must_use]
+    pub const fn with_min_pivot(mut self, min_pivot: f64) -> Self {
+        self.min_pivot = min_pivot;
+        self
+    }
+
+    /// Return `true` when an AMD HIP GPU is active and not disabled via `CAULDRUN_DISABLE_HIP=1`.
+    #[must_use]
+    pub fn is_hip_available() -> bool {
+        !hip_disabled_by_env() && HipContext::is_available()
+    }
+
+    /// Allocate a reusable VRAM-resident real SoA workspace for up to `max_batch` `n x n` systems.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is disabled/missing, or allocation errors.
+    pub fn create_real_workspace(
+        &self,
+        n: usize,
+        max_batch: usize,
+    ) -> Result<HipBatchedDenseWorkspace, HipError> {
+        self.create_workspace_inner(n, max_batch, false)
+    }
+
+    /// Allocate a reusable VRAM-resident complex SoA workspace for up to `max_batch` `n x n` systems.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] if HIP is disabled/missing, or allocation errors.
+    pub fn create_complex_workspace(
+        &self,
+        n: usize,
+        max_batch: usize,
+    ) -> Result<HipBatchedDenseWorkspace, HipError> {
+        self.create_workspace_inner(n, max_batch, true)
+    }
+
+    fn create_workspace_inner(
+        &self,
+        n: usize,
+        max_batch: usize,
+        is_complex: bool,
+    ) -> Result<HipBatchedDenseWorkspace, HipError> {
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let pipes = dense_lu_pipelines(ctx)?;
+        let _alloc_guard = hip_alloc_guard();
+        let precision = self.precision.resolve(ctx);
+        let elem = dense_elem_bytes(precision, is_complex);
+        let stride = max_batch.max(1).next_multiple_of(32);
+        let nn = n.checked_mul(n).ok_or_else(|| HipError::InvalidArgument {
+            message: "batched dense workspace n*n overflow".into(),
+        })?;
+        let mat_bytes = nn
+            .max(1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(elem))
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "batched dense workspace mat byte overflow".into(),
+            })?;
+        let rhs_bytes = n
+            .max(1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_mul(elem))
+            .ok_or_else(|| HipError::InvalidArgument {
+                message: "batched dense workspace rhs byte overflow".into(),
+            })?;
+        Ok(HipBatchedDenseWorkspace {
+            cached_graph: None,
+            ctx,
+            pipes,
+            flight: ctx.create_flight()?,
+            n,
+            capacity_lanes: max_batch,
+            stride,
+            precision,
+            is_complex,
+            mat_dev: ctx.alloc_device_bytes(mat_bytes)?,
+            rhs_dev: ctx.alloc_device_bytes(rhs_bytes)?,
+            piv_dev: ctx.alloc_device::<u32>(n.max(1) * stride)?,
+            status_dev: ctx.alloc_device::<u32>(max_batch.max(1))?,
+            mat_pin: ctx.alloc_pinned_bytes(mat_bytes)?,
+            rhs_pin: ctx.alloc_pinned_bytes(rhs_bytes)?,
+            status_pin: ctx.alloc_pinned::<u32>(max_batch.max(1))?,
+        })
+    }
+
+    /// Enqueue batched dense partial-pivoted LU factorization and solve onto `flight` for
+    /// caller-owned VRAM-resident SoA [`HipBuffer`]s (`mat`, `rhs`, `piv_out`, `status_out`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    ///
+    /// # Safety
+    /// All four device buffers must hold SoA storage sized for `(n, batch_size, stride, precision,
+    /// is_complex)` and remain alive and race-free until `flight` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_device_buffers(
+        &self,
+        flight: &HipFlight,
+        mat: &HipBuffer,
+        rhs: &HipBuffer,
+        piv_out: &HipBuffer,
+        status_out: &HipBuffer,
+        n: usize,
+        batch_size: usize,
+        stride: usize,
+        precision: HipGpuPrecision,
+        is_complex: bool,
+    ) -> Result<(), HipError> {
+        if batch_size == 0 || n == 0 {
+            return Ok(());
+        }
+        if stride < batch_size {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedDenseLu::enqueue_device_buffers stride < batch_size".into(),
+            });
+        }
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let pipes = dense_lu_pipelines(ctx)?;
+        let prec = precision.resolve(ctx);
+        let pipe = match (prec, is_complex) {
+            (HipGpuPrecision::Fp32, false) => &pipes.real_f32,
+            (HipGpuPrecision::DoubleSingle, false) => &pipes.real_ds,
+            (HipGpuPrecision::Fp64, false) => &pipes.real_f64,
+            (HipGpuPrecision::Fp32, true) => &pipes.cplx_f32,
+            (HipGpuPrecision::DoubleSingle, true) => &pipes.cplx_ds,
+            (HipGpuPrecision::Fp64, true) => &pipes.cplx_f64,
+            (HipGpuPrecision::Auto, _) => unreachable!(),
+        };
+        let params = BatchedDenseLuParams {
+            n: n as u32,
+            batch_size: batch_size as u32,
+            stride: stride as u32,
+            min_pivot_f32: (self.min_pivot as f32).max(1e-30),
+            min_pivot_f64: self.min_pivot,
+        };
+        let mut args = HipKernelArgs::with_capacity(5);
+        args.push_buffer(mat)
+            .push_buffer(rhs)
+            .push_buffer(piv_out)
+            .push_buffer(status_out)
+            .push_pod(&params);
+        let blk = pipe.recommended_1d_block_size(batch_size);
+        // SAFETY: Caller guarantees SoA buffer sizing and lifetimes through `flight` completion.
+        unsafe {
+            flight.launch(
+                pipe,
+                Dim3::grid_1d_for(batch_size as u32, blk),
+                Dim3::new_1d(blk),
+                0,
+                &args,
+            )
+        }
+    }
+
+    /// Factor and solve `batch_size` systems entirely in VRAM on `ws` with **zero per-call
+    /// `hipMalloc` and zero PCIe transfers**, caching a [`HipGraphExec`] when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] or [`HipError::ExecutionFailed`].
+    pub fn solve_device_resident(
+        &self,
+        ws: &mut HipBatchedDenseWorkspace,
+        batch_size: usize,
+    ) -> Result<HipBatchedDenseLuReport, HipError> {
+        if batch_size > ws.capacity_lanes {
+            return Err(HipError::InvalidArgument {
+                message: "HipBatchedDenseLu::solve_device_resident batch_size exceeds capacity"
+                    .into(),
+            });
+        }
+        if batch_size == 0 || ws.n == 0 {
+            return Ok(HipBatchedDenseLuReport {
+                solved: batch_size,
+                polished: 0,
+                max_backward_error: 0.0,
+                used_hip: true,
+                precision: ws.precision,
+                gpu_ms: Some(0.0),
+            });
+        }
+
+        let pipe = match (ws.precision, ws.is_complex) {
+            (HipGpuPrecision::Fp32, false) => &ws.pipes.real_f32,
+            (HipGpuPrecision::DoubleSingle, false) => &ws.pipes.real_ds,
+            (HipGpuPrecision::Fp64, false) => &ws.pipes.real_f64,
+            (HipGpuPrecision::Fp32, true) => &ws.pipes.cplx_f32,
+            (HipGpuPrecision::DoubleSingle, true) => &ws.pipes.cplx_ds,
+            (HipGpuPrecision::Fp64, true) => &ws.pipes.cplx_f64,
+            (HipGpuPrecision::Auto, _) => unreachable!(),
+        };
+        let min_piv_bits = self.min_pivot.to_bits();
+        let params = BatchedDenseLuParams {
+            n: ws.n as u32,
+            batch_size: batch_size as u32,
+            stride: ws.stride as u32,
+            min_pivot_f32: (self.min_pivot as f32).max(1e-30),
+            min_pivot_f64: self.min_pivot,
+        };
+        let blk = pipe.recommended_1d_block_size(batch_size);
+
+        let needs_capture = ws.ctx.supports_graphs()
+            && !matches!(
+                ws.cached_graph,
+                Some((b, piv_b, _)) if b == batch_size && piv_b == min_piv_bits
+            );
+        if needs_capture {
+            ws.cached_graph = None;
+            let _cap_guard = hip_graph_capture_guard();
+            let mut args = HipKernelArgs::with_capacity(5);
+            args.push_buffer(&ws.mat_dev)
+                .push_buffer(&ws.rhs_dev)
+                .push_buffer(&ws.piv_dev)
+                .push_buffer(&ws.status_dev)
+                .push_pod(&params);
+            if let Ok(exec) = ws
+                .ctx
+                .capture_graph(|cap| {
+                    // SAFETY: All captured buffers live in `ws` and drop strictly after `cached_graph`.
+                    unsafe {
+                        cap.launch(
+                            pipe,
+                            Dim3::grid_1d_for(batch_size as u32, blk),
+                            Dim3::new_1d(blk),
+                            0,
+                            &args,
+                        )
+                    }
+                })
+                .and_then(|g| g.instantiate())
+            {
+                let _ = exec.upload(&ws.flight);
+                let _ = ws.flight.synchronize();
+                ws.cached_graph = Some((batch_size, min_piv_bits, exec));
+            }
+        }
+
+        let gpu_ms = if let Some((_, _, ref exec)) = ws.cached_graph {
+            // SAFETY: `ws` owns all captured buffers and `launch_and_sync` completes before return.
+            unsafe { exec.launch_and_sync(&ws.flight).ok() }
+        } else {
+            let mut args = HipKernelArgs::with_capacity(5);
+            args.push_buffer(&ws.mat_dev)
+                .push_buffer(&ws.rhs_dev)
+                .push_buffer(&ws.piv_dev)
+                .push_buffer(&ws.status_dev)
+                .push_pod(&params);
+            ws.flight.record_start()?;
+            // SAFETY: Buffers live in `ws` through `ws.flight.synchronize()`.
+            unsafe {
+                ws.flight.launch(
+                    pipe,
+                    Dim3::grid_1d_for(batch_size as u32, blk),
+                    Dim3::new_1d(blk),
+                    0,
+                    &args,
+                )?;
+            }
+            ws.flight.record_end()?;
+            ws.flight.synchronize()?;
+            ws.flight.elapsed_ms().ok()
+        };
+
+        Ok(HipBatchedDenseLuReport {
+            solved: batch_size,
+            polished: 0,
+            max_backward_error: 0.0,
+            used_hip: true,
+            precision: ws.precision,
+            gpu_ms,
+        })
+    }
+
+    /// Solve `batch` dense real `n x n` linear systems `A_b x_b = rhs_b` (each `A_b` row-major
+    /// `n * n` contiguous inside `matrices`, each `rhs_b` length `n` inside `rhs_out`, overwritten
+    /// in place with `x_b`).
+    ///
+    /// Uses 3-stream triple-buffered `HipFlight` pipelining + [`cauldrun_hip::HipArena`] pooling
+    /// so H2D DMA, coalesced SoA GPU LU factorization + solve, D2H DMA, and Zen 5 `FP64`
+    /// iterative-refinement polish overlap concurrently. Falls back transparently to CPU `FP64`
+    /// partial-pivoted LU when HIP is unavailable or `CAULDRUN_DISABLE_HIP=1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::OutOfRange`] on invalid sizes.
+    pub fn solve_real_batch(
+        &self,
+        n: usize,
+        matrices: &[f64],
+        rhs_out: &mut [f64],
+        ok_lanes: &mut [bool],
+    ) -> Result<HipBatchedDenseLuReport, SolveError> {
+        let batch = ok_lanes.len();
+        let nn = n.checked_mul(n).ok_or(SolveError::OutOfRange)?;
+        let expected_mat = batch.checked_mul(nn).ok_or(SolveError::OutOfRange)?;
+        let expected_rhs = batch.checked_mul(n).ok_or(SolveError::OutOfRange)?;
+        if matrices.len() != expected_mat {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected_mat, 1),
+                actual: (matrices.len(), 1),
+            });
+        }
+        if rhs_out.len() != expected_rhs {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected_rhs, 1),
+                actual: (rhs_out.len(), 1),
+            });
+        }
+        if batch == 0 || n == 0 {
+            ok_lanes.fill(true);
+            return Ok(HipBatchedDenseLuReport {
+                solved: batch,
+                polished: 0,
+                max_backward_error: 0.0,
+                used_hip: false,
+                precision: HipGpuPrecision::Fp64,
+                gpu_ms: None,
+            });
+        }
+
+        if let Some(ctx) = HipContext::global()
+            && let Ok(pipes) = dense_lu_pipelines(ctx)
+            && let Ok(rep) = self.solve_real_batch_hip(ctx, pipes, n, matrices, rhs_out, ok_lanes)
+        {
+            return Ok(rep);
+        }
+
+        Ok(self.solve_real_batch_cpu(n, matrices, rhs_out, ok_lanes))
+    }
+
+    /// Solve `batch` dense complex `n x n` linear systems `A_b x_b = rhs_b` (each `A_b` row-major
+    /// `n * n` contiguous inside `matrices`, each `rhs_b` length `n` inside `rhs_out`).
+    ///
+    /// Uses 3-stream triple-buffered `HipFlight` pipelining + [`cauldrun_hip::HipArena`] pooling
+    /// overlapped with Zen 5 `Complex64` iterative-refinement polish, with transparent CPU fallback
+    /// when HIP is unavailable or `CAULDRUN_DISABLE_HIP=1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] or [`SolveError::OutOfRange`] on invalid sizes.
+    pub fn solve_complex_batch(
+        &self,
+        n: usize,
+        matrices: &[Complex64],
+        rhs_out: &mut [Complex64],
+        ok_lanes: &mut [bool],
+    ) -> Result<HipBatchedDenseLuReport, SolveError> {
+        let batch = ok_lanes.len();
+        let nn = n.checked_mul(n).ok_or(SolveError::OutOfRange)?;
+        let expected_mat = batch.checked_mul(nn).ok_or(SolveError::OutOfRange)?;
+        let expected_rhs = batch.checked_mul(n).ok_or(SolveError::OutOfRange)?;
+        if matrices.len() != expected_mat {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected_mat, 1),
+                actual: (matrices.len(), 1),
+            });
+        }
+        if rhs_out.len() != expected_rhs {
+            return Err(SolveError::DimensionMismatch {
+                expected: (expected_rhs, 1),
+                actual: (rhs_out.len(), 1),
+            });
+        }
+        if batch == 0 || n == 0 {
+            ok_lanes.fill(true);
+            return Ok(HipBatchedDenseLuReport {
+                solved: batch,
+                polished: 0,
+                max_backward_error: 0.0,
+                used_hip: false,
+                precision: HipGpuPrecision::Fp64,
+                gpu_ms: None,
+            });
+        }
+
+        if let Some(ctx) = HipContext::global()
+            && let Ok(pipes) = dense_lu_pipelines(ctx)
+            && let Ok(rep) =
+                self.solve_complex_batch_hip(ctx, pipes, n, matrices, rhs_out, ok_lanes)
+        {
+            return Ok(rep);
+        }
+
+        Ok(self.solve_complex_batch_cpu(n, matrices, rhs_out, ok_lanes))
+    }
+
+    fn solve_real_batch_hip(
+        &self,
+        ctx: &'static HipContext,
+        pipes: &'static DenseLuPipelines,
+        n: usize,
+        matrices: &[f64],
+        rhs_out: &mut [f64],
+        ok_lanes: &mut [bool],
+    ) -> Result<HipBatchedDenseLuReport, HipError> {
+        let batch = ok_lanes.len();
+        let prec = self.precision.resolve(ctx);
+        let scalar_bytes = dense_elem_bytes(prec, false);
+        let pipe = match prec {
+            HipGpuPrecision::Fp32 => &pipes.real_f32,
+            HipGpuPrecision::DoubleSingle => &pipes.real_ds,
+            HipGpuPrecision::Fp64 => &pipes.real_f64,
+            HipGpuPrecision::Auto => unreachable!(),
+        };
+
+        let nn = n * n;
+        let max_chunk = self.chunk_size.min(batch).max(1);
+        let chunks: Vec<(usize, usize)> = (0..batch)
+            .step_by(max_chunk)
+            .map(|start| (start, (start + max_chunk).min(batch)))
+            .collect();
+        let num_slots = chunks.len().min(3);
+        let need_factors = self.polish_steps > 0;
+
+        // Lease pinned & VRAM buffers from `HipArena::global()` (28 ns slab reuse, zero hipMalloc!).
+        // Declared BEFORE `streams`/`flight` so streams synchronize and drop BEFORE leases return!
+        let mut pin_mat = Vec::with_capacity(num_slots);
+        let mut pin_rhs = Vec::with_capacity(num_slots);
+        let mut pin_piv = Vec::with_capacity(num_slots);
+        let mut pin_st = Vec::with_capacity(num_slots);
+        let mut dev_mat = Vec::with_capacity(num_slots);
+        let mut dev_rhs = Vec::with_capacity(num_slots);
+        let mut dev_piv = Vec::with_capacity(num_slots);
+        let mut dev_st = Vec::with_capacity(num_slots);
+        for _ in 0..num_slots {
+            pin_mat.push(lease_arena_pinned_bytes(
+                ctx,
+                max_chunk * nn * scalar_bytes,
+            )?);
+            pin_rhs.push(lease_arena_pinned_bytes(ctx, max_chunk * n * scalar_bytes)?);
+            pin_piv.push(lease_arena_pinned_bytes(ctx, max_chunk * n * 4)?);
+            pin_st.push(lease_arena_pinned_bytes(ctx, max_chunk * 4)?);
+            dev_mat.push(lease_arena_device_bytes(
+                ctx,
+                max_chunk * nn * scalar_bytes,
+            )?);
+            dev_rhs.push(lease_arena_device_bytes(ctx, max_chunk * n * scalar_bytes)?);
+            dev_piv.push(lease_arena_device_bytes(ctx, max_chunk * n * 4)?);
+            dev_st.push(lease_arena_device_bytes(ctx, max_chunk * 4)?);
+        }
+
+        let orig_rhs = rhs_out.to_vec();
+        let mut lu_host_buf = vec![0.0_f64; nn];
+        let mut piv_lane = vec![0u32; n];
+        let mut r_scratch = vec![0.0_f64; n];
+        let mut dx_scratch = vec![0.0_f64; n];
+        let mut x_cand_scratch = vec![0.0_f64; n];
+        let mut solved = 0usize;
+        let mut polished = 0usize;
+        let mut max_berr = 0.0_f64;
+        let mut total_gpu_ms = 0.0_f32;
+        let mut any_ms = false;
+
+        let pack_real_soa =
+            |start: usize, end: usize, pm: &mut PinnedHostBuffer, pr: &mut PinnedHostBuffer| {
+                let count = end - start;
+                match prec {
+                    HipGpuPrecision::Fp32 => {
+                        let dst_m = pm.as_mut_slice::<f32>(nn * count);
+                        for local in 0..count {
+                            let src = &matrices[(start + local) * nn..(start + local + 1) * nn];
+                            for (e, &v) in src.iter().enumerate() {
+                                dst_m[e * count + local] = v as f32;
+                            }
+                        }
+                        let dst_r = pr.as_mut_slice::<f32>(n * count);
+                        for local in 0..count {
+                            let src = &orig_rhs[(start + local) * n..(start + local + 1) * n];
+                            for (r, &v) in src.iter().enumerate() {
+                                dst_r[r * count + local] = v as f32;
+                            }
+                        }
+                    }
+                    HipGpuPrecision::DoubleSingle => {
+                        let dst_m = pm.as_mut_slice::<[f32; 2]>(nn * count);
+                        for local in 0..count {
+                            let src = &matrices[(start + local) * nn..(start + local + 1) * nn];
+                            for (e, &v) in src.iter().enumerate() {
+                                dst_m[e * count + local] = f64_to_ds(v);
+                            }
+                        }
+                        let dst_r = pr.as_mut_slice::<[f32; 2]>(n * count);
+                        for local in 0..count {
+                            let src = &orig_rhs[(start + local) * n..(start + local + 1) * n];
+                            for (r, &v) in src.iter().enumerate() {
+                                dst_r[r * count + local] = f64_to_ds(v);
+                            }
+                        }
+                    }
+                    HipGpuPrecision::Fp64 => {
+                        let dst_m = pm.as_mut_slice::<f64>(nn * count);
+                        for local in 0..count {
+                            let src = &matrices[(start + local) * nn..(start + local + 1) * nn];
+                            for (e, &v) in src.iter().enumerate() {
+                                dst_m[e * count + local] = v;
+                            }
+                        }
+                        let dst_r = pr.as_mut_slice::<f64>(n * count);
+                        for local in 0..count {
+                            let src = &orig_rhs[(start + local) * n..(start + local + 1) * n];
+                            for (r, &v) in src.iter().enumerate() {
+                                dst_r[r * count + local] = v;
+                            }
+                        }
+                    }
+                    HipGpuPrecision::Auto => unreachable!(),
+                }
+            };
+
+        let mut consume_real_chunk = |start: usize,
+                                      end: usize,
+                                      pm: &PinnedHostBuffer,
+                                      pr: &PinnedHostBuffer,
+                                      pp: &PinnedHostBuffer,
+                                      ps: &PinnedHostBuffer| {
+            let count = end - start;
+            let status_slice = ps.as_slice::<u32>(count);
+            let piv_soa = if need_factors {
+                Some(pp.as_slice::<u32>(n * count))
+            } else {
+                None
+            };
+            let target = 8.0 * (n as f64) * f64::EPSILON;
+
+            for local in 0..count {
+                let idx = start + local;
+                let ok = status_slice[local] == 1;
+                ok_lanes[idx] = ok;
+                if !ok {
+                    continue;
+                }
+                let x = &mut rhs_out[idx * n..(idx + 1) * n];
+                match prec {
+                    HipGpuPrecision::Fp32 => {
+                        let r_soa = pr.as_slice::<f32>(n * count);
+                        for (r, dst) in x.iter_mut().enumerate() {
+                            *dst = f64::from(r_soa[r * count + local]);
+                        }
+                    }
+                    HipGpuPrecision::DoubleSingle => {
+                        let r_soa = pr.as_slice::<[f32; 2]>(n * count);
+                        for (r, dst) in x.iter_mut().enumerate() {
+                            *dst = ds_to_f64(r_soa[r * count + local]);
+                        }
+                    }
+                    HipGpuPrecision::Fp64 => {
+                        let r_soa = pr.as_slice::<f64>(n * count);
+                        for (r, dst) in x.iter_mut().enumerate() {
+                            *dst = r_soa[r * count + local];
+                        }
+                    }
+                    HipGpuPrecision::Auto => unreachable!(),
+                }
+
+                let a_orig = &matrices[idx * nn..(idx + 1) * nn];
+                let b_orig = &orig_rhs[idx * n..(idx + 1) * n];
+                let mut berr = real_backward_error(n, a_orig, b_orig, x);
+                if need_factors {
+                    polished += 1;
+                    if berr > target {
+                        // Unpack factored SoA LU + pivots ONLY when refinement step is actually needed.
+                        match prec {
+                            HipGpuPrecision::Fp32 => {
+                                let m_soa = pm.as_slice::<f32>(nn * count);
+                                for (e, dst) in lu_host_buf.iter_mut().enumerate() {
+                                    *dst = f64::from(m_soa[e * count + local]);
+                                }
+                            }
+                            HipGpuPrecision::DoubleSingle => {
+                                let m_soa = pm.as_slice::<[f32; 2]>(nn * count);
+                                for (e, dst) in lu_host_buf.iter_mut().enumerate() {
+                                    *dst = ds_to_f64(m_soa[e * count + local]);
+                                }
+                            }
+                            HipGpuPrecision::Fp64 => {
+                                let m_soa = pm.as_slice::<f64>(nn * count);
+                                for (e, dst) in lu_host_buf.iter_mut().enumerate() {
+                                    *dst = m_soa[e * count + local];
+                                }
+                            }
+                            HipGpuPrecision::Auto => unreachable!(),
+                        }
+                        if let Some(p_soa) = piv_soa {
+                            for (r, dst) in piv_lane.iter_mut().enumerate() {
+                                *dst = p_soa[r * count + local];
+                            }
+                        }
+                        berr = polish_real_f64_scratch(
+                            PolishParams {
+                                n,
+                                steps: self.polish_steps,
+                                berr,
+                                target,
+                            },
+                            PolishSystem {
+                                a: a_orig,
+                                b: b_orig,
+                                lu: &lu_host_buf,
+                                piv: &piv_lane,
+                            },
+                            x,
+                            PolishScratch {
+                                r_vec: &mut r_scratch,
+                                dx: &mut dx_scratch,
+                                x_cand: &mut x_cand_scratch,
+                            },
+                        );
+                    }
+                }
+                max_berr = max_berr.max(berr);
+                solved += 1;
+            }
+        };
+
+        if chunks.len() == 1 {
+            let (start, end) = chunks[0];
+            let count = end - start;
+            let mut pf = PooledFlight::checkout(ctx)?;
+            pack_real_soa(start, end, &mut pin_mat[0], &mut pin_rhs[0]);
+
+            let mat_bytes = count * nn * scalar_bytes;
+            let rhs_bytes = count * n * scalar_bytes;
+            let piv_bytes = count * n * 4;
+            let st_bytes = count * 4;
+            let params = BatchedDenseLuParams {
+                n: n as u32,
+                batch_size: count as u32,
+                stride: count as u32,
+                min_pivot_f32: (self.min_pivot as f32).max(1e-30),
+                min_pivot_f64: self.min_pivot,
+            };
+            let mut args = HipKernelArgs::with_capacity(5);
+            args.push_buffer(&dev_mat[0])
+                .push_buffer(&dev_rhs[0])
+                .push_buffer(&dev_piv[0])
+                .push_buffer(&dev_st[0])
+                .push_pod(&params);
+            let blk = pipe.recommended_1d_block_size(count);
+            let fl = pf.flight();
+            // SAFETY: Arena leases outlive `pf` and synchronize before host readback.
+            unsafe {
+                fl.upload_async(&pin_mat[0], &mut dev_mat[0], mat_bytes)?;
+                fl.upload_async(&pin_rhs[0], &mut dev_rhs[0], rhs_bytes)?;
+                fl.record_start()?;
+                fl.launch(
+                    pipe,
+                    Dim3::grid_1d_for(count as u32, blk),
+                    Dim3::new_1d(blk),
+                    0,
+                    &args,
+                )?;
+                fl.record_end()?;
+                if need_factors {
+                    fl.download_async(&dev_mat[0], &mut pin_mat[0], mat_bytes)?;
+                    fl.download_async(&dev_piv[0], &mut pin_piv[0], piv_bytes)?;
+                }
+                fl.download_async(&dev_rhs[0], &mut pin_rhs[0], rhs_bytes)?;
+                fl.download_async(&dev_st[0], &mut pin_st[0], st_bytes)?;
+            }
+            fl.synchronize()?;
+            if let Ok(ms) = fl.elapsed_ms()
+                && ms.is_finite()
+                && ms >= 0.0
+            {
+                total_gpu_ms += ms;
+                any_ms = true;
+            }
+            pf.mark_clean();
+            consume_real_chunk(
+                start,
+                end,
+                &pin_mat[0],
+                &pin_rhs[0],
+                &pin_piv[0],
+                &pin_st[0],
+            );
+        } else {
+            // 3-stream triple-buffered pipeline overlapping H2D / Compute / D2H / Zen 5 FP64 polish!
+            let mut streams = PooledTripleStreams::checkout(ctx)?;
+            let mut in_flight: [Option<(usize, usize)>; 3] = [None, None, None];
+
+            for (ci, &(start, end)) in chunks.iter().enumerate() {
+                let slot = ci % num_slots;
+                if let Some((p_start, p_end)) = in_flight[slot].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[slot].synchronize()?;
+                    if let Ok(ms) =
+                        ring.compute_done[slot].elapsed_ms_since(&ring.compute_start[slot])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_gpu_ms += ms;
+                        any_ms = true;
+                    }
+                    consume_real_chunk(
+                        p_start,
+                        p_end,
+                        &pin_mat[slot],
+                        &pin_rhs[slot],
+                        &pin_piv[slot],
+                        &pin_st[slot],
+                    );
+                }
+
+                pack_real_soa(start, end, &mut pin_mat[slot], &mut pin_rhs[slot]);
+                let count = end - start;
+                let mat_bytes = count * nn * scalar_bytes;
+                let rhs_bytes = count * n * scalar_bytes;
+                let piv_bytes = count * n * 4;
+                let st_bytes = count * 4;
+                let params = BatchedDenseLuParams {
+                    n: n as u32,
+                    batch_size: count as u32,
+                    stride: count as u32,
+                    min_pivot_f32: (self.min_pivot as f32).max(1e-30),
+                    min_pivot_f64: self.min_pivot,
+                };
+                let mut args = HipKernelArgs::with_capacity(5);
+                args.push_buffer(&dev_mat[slot])
+                    .push_buffer(&dev_rhs[slot])
+                    .push_buffer(&dev_piv[slot])
+                    .push_buffer(&dev_st[slot])
+                    .push_pod(&params);
+                let blk = pipe.recommended_1d_block_size(count);
+                let ring = streams.ring();
+
+                // SAFETY: Slot `slot` is exclusively idle (drained above), cross-stream events
+                // enforce H2D -> Compute -> D2H ordering, and `streams` synchronizes on drop.
+                unsafe {
+                    ring.h2d
+                        .upload_async(&pin_mat[slot], &mut dev_mat[slot], mat_bytes)?;
+                    ring.h2d
+                        .upload_async(&pin_rhs[slot], &mut dev_rhs[slot], rhs_bytes)?;
+                    ring.h2d.record_event(&ring.h2d_done[slot])?;
+
+                    ring.compute.wait_event(&ring.h2d_done[slot])?;
+                    ring.compute.record_event(&ring.compute_start[slot])?;
+                    ring.compute.launch(
+                        pipe,
+                        Dim3::grid_1d_for(count as u32, blk),
+                        Dim3::new_1d(blk),
+                        0,
+                        &args,
+                    )?;
+                    ring.compute.record_event(&ring.compute_done[slot])?;
+
+                    ring.d2h.wait_event(&ring.compute_done[slot])?;
+                    if need_factors {
+                        ring.d2h
+                            .download_async(&dev_mat[slot], &mut pin_mat[slot], mat_bytes)?;
+                        ring.d2h
+                            .download_async(&dev_piv[slot], &mut pin_piv[slot], piv_bytes)?;
+                    }
+                    ring.d2h
+                        .download_async(&dev_rhs[slot], &mut pin_rhs[slot], rhs_bytes)?;
+                    ring.d2h
+                        .download_async(&dev_st[slot], &mut pin_st[slot], st_bytes)?;
+                    ring.d2h.record_event(&ring.d2h_done[slot])?;
+                }
+                in_flight[slot] = Some((start, end));
+            }
+
+            let first_tail = chunks.len().saturating_sub(num_slots);
+            for tail_ci in first_tail..chunks.len() {
+                let slot = tail_ci % num_slots;
+                if let Some((p_start, p_end)) = in_flight[slot].take() {
+                    let ring = streams.ring();
+                    ring.d2h_done[slot].synchronize()?;
+                    if let Ok(ms) =
+                        ring.compute_done[slot].elapsed_ms_since(&ring.compute_start[slot])
+                        && ms.is_finite()
+                        && ms >= 0.0
+                    {
+                        total_gpu_ms += ms;
+                        any_ms = true;
+                    }
+                    consume_real_chunk(
+                        p_start,
+                        p_end,
+                        &pin_mat[slot],
+                        &pin_rhs[slot],
+                        &pin_piv[slot],
+                        &pin_st[slot],
+                    );
+                }
+            }
+            streams.mark_clean();
+        }
+
+        Ok(HipBatchedDenseLuReport {
+            solved,
+            polished,
+            max_backward_error: max_berr,
+            used_hip: true,
+            precision: prec,
+            gpu_ms: any_ms.then_some(total_gpu_ms),
+        })
+    }
+
+    fn solve_real_batch_cpu(
+        &self,
+        n: usize,
+        matrices: &[f64],
+        rhs_out: &mut [f64],
+        ok_lanes: &mut [bool],
+    ) -> HipBatchedDenseLuReport {
+        let nn = n * n;
+        let mut work = vec![0.0_f64; nn];
+        let mut piv = vec![0u32; n];
+        let mut b_orig = vec![0.0_f64; n];
+        let mut solved = 0usize;
+        let mut max_berr = 0.0_f64;
+        for (b, ok_slot) in ok_lanes.iter_mut().enumerate() {
+            let a_orig = &matrices[b * nn..(b + 1) * nn];
+            work.copy_from_slice(a_orig);
+            let x = &mut rhs_out[b * n..(b + 1) * n];
+            b_orig.copy_from_slice(x);
+            let ok = cpu_lu_solve_real(n, &mut work, x, &mut piv, self.min_pivot);
+            *ok_slot = ok;
+            if ok {
+                let berr = real_backward_error(n, a_orig, &b_orig, x);
+                max_berr = max_berr.max(berr);
+                solved += 1;
+            }
+        }
+        HipBatchedDenseLuReport {
+            solved,
+            polished: 0,
+            max_backward_error: max_berr,
+            used_hip: false,
+            precision: HipGpuPrecision::Fp64,
+            gpu_ms: None,
+        }
+    }
+
+    fn solve_complex_batch_cpu(
+        &self,
+        n: usize,
+        matrices: &[Complex64],
+        rhs_out: &mut [Complex64],
+        ok_lanes: &mut [bool],
+    ) -> HipBatchedDenseLuReport {
+        let nn = n * n;
+        let mut work = vec![Complex64::new(0.0, 0.0); nn];
+        let mut piv = vec![0u32; n];
+        let mut b_orig = vec![Complex64::new(0.0, 0.0); n];
+        let mut x_abs = vec![0.0_f64; n];
+        let mut solved = 0usize;
+        let mut max_berr = 0.0_f64;
+        for (b, ok_slot) in ok_lanes.iter_mut().enumerate() {
+            let a_orig = &matrices[b * nn..(b + 1) * nn];
+            work.copy_from_slice(a_orig);
+            let x = &mut rhs_out[b * n..(b + 1) * n];
+            b_orig.copy_from_slice(x);
+            let ok = cpu_lu_solve_complex(n, &mut work, x, &mut piv, self.min_pivot);
+            *ok_slot = ok;
+            if ok {
+                let berr = complex_backward_error_fast(n, a_orig, &b_orig, x, &mut x_abs);
+                max_berr = max_berr.max(berr);
+                solved += 1;
+            }
+        }
+        HipBatchedDenseLuReport {
+            solved,
+            polished: 0,
+            max_backward_error: max_berr,
+            used_hip: false,
+            precision: HipGpuPrecision::Fp64,
+            gpu_ms: None,
+        }
+    }
+}

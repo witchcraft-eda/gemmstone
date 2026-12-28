@@ -1,5 +1,6 @@
 //! Split disjoint output tiles across lanes, preserving each dot product's reduction order.
 use super::{GemmBackendPolicy, GemmDispatchOptions, Product, serial::SerialKernel};
+#[cfg(feature = "std")]
 use core::cell::UnsafeCell;
 #[cfg(feature = "std")]
 use core::sync::atomic::{AtomicBool, Ordering};

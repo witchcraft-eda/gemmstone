@@ -110,6 +110,26 @@ pub(super) fn fast_tol<T: KernelScalar>(tol: T::Real) -> T::Real {
     if T::IS_REAL { tol } else { tol * tol }
 }
 
+/// Read-only symbolic and value slice bundle describing one BTF diagonal block.
+#[derive(Clone, Copy)]
+struct BlockInput<'a, T: KernelScalar, I: SparseIndex> {
+    col_ptrs: &'a [usize],
+    local_rows: &'a [I],
+    src_indices: &'a [usize],
+    source_id: u64,
+    supernodes: &'a [(usize, usize)],
+    etree_plan: &'a LuEtreeParallelPlan,
+    mat_values: &'a [T],
+}
+
+/// Pivot and refactorization stability thresholds converted to `T::Real`.
+#[derive(Clone, Copy)]
+struct RefactorTols<R> {
+    piv_tol: R,
+    refac_tol: R,
+    min_piv: R,
+}
+
 #[derive(Clone, Debug)]
 struct BlockFactor<T: KernelScalar, I: SparseIndex> {
     size: usize,
@@ -172,16 +192,9 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.etree_pivots_isolated = src.etree_pivots_isolated;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn factor_block(
         &mut self,
-        col_ptrs: &[usize],
-        local_rows: &[I],
-        src_indices: &[usize],
-        source_id: u64,
-        supernodes: &[(usize, usize)],
-        etree_plan: &LuEtreeParallelPlan,
-        mat_values: &[T],
+        input: BlockInput<'_, T, I>,
         options: NumericLuOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
@@ -190,25 +203,15 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         self.etree_pivots_isolated = false;
 
         if exec.lanes() > 1
-            && etree_plan.has_parallelism()
-            && self.try_factor_block_etree_parallel(
-                col_ptrs,
-                local_rows,
-                src_indices,
-                source_id,
-                supernodes,
-                etree_plan,
-                mat_values,
-                options,
-                exec,
-                stack,
-            )?
+            && input.etree_plan.has_parallelism()
+            && self.try_factor_block_etree_parallel(input, options, exec, stack)?
         {
             return Ok(());
         }
 
-        if !supernodes.is_empty() {
-            let pw_cap = supernodes
+        if !input.supernodes.is_empty() {
+            let pw_cap = input
+                .supernodes
                 .iter()
                 .map(|&(s0, s1)| s1.saturating_sub(s0))
                 .max()
@@ -223,31 +226,13 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 .and(StackReq::new::<usize>(n))
                 .and(StackReq::new::<usize>(n))
                 .and(StackReq::new::<u64>(n));
+
             if stack.can_hold(need) {
-                return self.factor_block_supernodal(
-                    col_ptrs,
-                    local_rows,
-                    src_indices,
-                    source_id,
-                    supernodes,
-                    mat_values,
-                    options,
-                    pw_cap,
-                    exec,
-                    stack,
-                );
+                return self.factor_block_supernodal(input, options, pw_cap, exec, stack);
             }
         }
-        self.factor_block_scalar(
-            col_ptrs,
-            local_rows,
-            src_indices,
-            source_id,
-            mat_values,
-            options,
-            exec,
-            stack,
-        )
+
+        self.factor_block_scalar(input, options, exec, stack)
     }
 }
 
@@ -618,11 +603,20 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         Some(BoundBlockSlots::Block(slots)) => slots,
                         _ => src_indices,
                     };
-                    bf.factor_block(
-                        col_ptrs, local_rows, active_src, source_id, supernodes, etree_plan, vals,
-                        options, block_exec, s,
-                    )
-                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))?;
+                    let input = BlockInput {
+                        col_ptrs,
+                        local_rows,
+                        src_indices: active_src,
+                        source_id,
+                        supernodes,
+                        etree_plan,
+                        mat_values: vals,
+                    };
+
+                    bf.factor_block(input, options, block_exec, s)
+                        .map_err(|e| {
+                            e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize())
+                        })?;
                     Ok(false)
                 }
                 _ => Err(SolveError::NonSquare),
@@ -746,11 +740,18 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
                         Some(BoundBlockSlots::Block(slots)) => slots,
                         _ => src_indices,
                     };
-                    bf.refactor_block(
-                        col_ptrs, local_rows, active_src, source_id, supernodes, etree_plan, vals,
-                        options, block_exec, s,
-                    )
-                    .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))
+                    let input = BlockInput {
+                        col_ptrs,
+                        local_rows,
+                        src_indices: active_src,
+                        source_id,
+                        supernodes,
+                        etree_plan,
+                        mat_values: vals,
+                    };
+
+                    bf.refactor_block(input, options, block_exec, s)
+                        .map_err(|e| e.map_pivot(|k| symbolic.col_perm()[*offset + k].to_usize()))
                 }
                 _ => Err(SolveError::NonSquare),
             },

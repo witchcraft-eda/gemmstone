@@ -16,23 +16,50 @@ use super::shaders::{LuPanelCfg, LuPanelParams, PackPanelParams, WmmaGemmParams,
 use super::workspace::{HipWmmaGmresIrWorkspace, wmma_prec_slot};
 use super::{HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport, HipWmmaPrecision};
 
+struct BlockedLuBuffers<'a> {
+    dev_a: &'a HipBuffer,
+    dev_piv: &'a HipBuffer,
+    dev_swaps: &'a HipBuffer,
+    dev_ok: &'a HipBuffer,
+    dev_cfg: &'a HipBuffer,
+    dev_l21_packed: &'a HipBuffer,
+    dev_u12_packed: &'a HipBuffer,
+}
+
+#[derive(Clone, Copy)]
+struct WmmaFactorSpec {
+    n: usize,
+    nb: usize,
+    precision: HipWmmaPrecision,
+    factor_scale: f64,
+    max_abs_scaled: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HipWmmaRuntime {
+    pub(super) ctx: &'static HipContext,
+    pub(super) pipes: &'static WmmaPipelines,
+}
+
 impl HipWmmaGmresIr {
-    #[allow(clippy::too_many_arguments)]
     unsafe fn enqueue_blocked_lu_kernels(
         fl: &HipFlight,
         pipes: &'static WmmaPipelines,
-        dev_a: &HipBuffer,
-        dev_piv: &HipBuffer,
-        dev_swaps: &HipBuffer,
-        dev_ok: &HipBuffer,
-        dev_cfg: &HipBuffer,
-        dev_l21_packed: &HipBuffer,
-        dev_u12_packed: &HipBuffer,
+        bufs: BlockedLuBuffers<'_>,
         args: &mut HipKernelArgs,
         n: usize,
         nb: usize,
         precision: HipWmmaPrecision,
     ) -> Result<bool, HipError> {
+        let BlockedLuBuffers {
+            dev_a,
+            dev_piv,
+            dev_swaps,
+            dev_ok,
+            dev_cfg,
+            dev_l21_packed,
+            dev_u12_packed,
+        } = bufs;
         let (pack_panel_pipe, gemm_packed_pipe, wmma_block_threads, ld_align) = match precision {
             HipWmmaPrecision::Fp16 => (&pipes.pack_panel_f16, &pipes.gemm_f16_u16, 256u32, 8usize),
             HipWmmaPrecision::Bf16 => {
@@ -235,17 +262,19 @@ impl HipWmmaGmresIr {
         Ok(used_wmma)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn factor_gpu_f32_wmma_into(
-        ctx: &'static HipContext,
-        pipes: &'static WmmaPipelines,
+        rt: HipWmmaRuntime,
         ws: &mut HipWmmaGmresIrWorkspace,
-        n: usize,
-        nb: usize,
-        precision: HipWmmaPrecision,
-        factor_scale: f64,
-        max_abs_scaled: f64,
+        spec: WmmaFactorSpec,
     ) -> Result<Option<bool>, HipError> {
+        let HipWmmaRuntime { ctx, pipes } = rt;
+        let WmmaFactorSpec {
+            n,
+            nb,
+            precision,
+            factor_scale,
+            max_abs_scaled,
+        } = spec;
         let enable_graph_cache = ws.enable_graph_cache;
         let _ = ws.ensure_gpu_workspace(ctx, n, nb)?;
         let gpu = ws.gpu.as_mut().expect("gpu workspace initialized");
@@ -302,13 +331,15 @@ impl HipWmmaGmresIr {
                             Self::enqueue_blocked_lu_kernels(
                                 cap,
                                 pipes,
-                                &gpu.dev_a,
-                                &gpu.dev_piv,
-                                &gpu.dev_swaps,
-                                &gpu.dev_ok,
-                                &gpu.dev_cfg,
-                                &gpu.dev_l21_packed,
-                                &gpu.dev_u12_packed,
+                                BlockedLuBuffers {
+                                    dev_a: &gpu.dev_a,
+                                    dev_piv: &gpu.dev_piv,
+                                    dev_swaps: &gpu.dev_swaps,
+                                    dev_ok: &gpu.dev_ok,
+                                    dev_cfg: &gpu.dev_cfg,
+                                    dev_l21_packed: &gpu.dev_l21_packed,
+                                    dev_u12_packed: &gpu.dev_u12_packed,
+                                },
                                 &mut gpu.kernel_args,
                                 n,
                                 nb,
@@ -342,13 +373,15 @@ impl HipWmmaGmresIr {
                 Self::enqueue_blocked_lu_kernels(
                     fl,
                     pipes,
-                    &gpu.dev_a,
-                    &gpu.dev_piv,
-                    &gpu.dev_swaps,
-                    &gpu.dev_ok,
-                    &gpu.dev_cfg,
-                    &gpu.dev_l21_packed,
-                    &gpu.dev_u12_packed,
+                    BlockedLuBuffers {
+                        dev_a: &gpu.dev_a,
+                        dev_piv: &gpu.dev_piv,
+                        dev_swaps: &gpu.dev_swaps,
+                        dev_ok: &gpu.dev_ok,
+                        dev_cfg: &gpu.dev_cfg,
+                        dev_l21_packed: &gpu.dev_l21_packed,
+                        dev_u12_packed: &gpu.dev_u12_packed,
+                    },
                     &mut gpu.kernel_args,
                     n,
                     nb,
@@ -385,10 +418,8 @@ impl HipWmmaGmresIr {
         Ok(Some(used_wmma))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_wmma_gmres_ir_into(
-        ctx: &'static HipContext,
-        pipes: &'static WmmaPipelines,
+        rt: HipWmmaRuntime,
         a: MatrixView<'_, f64>,
         b: &[f64],
         x_out: &mut [f64],
@@ -418,14 +449,15 @@ impl HipWmmaGmresIr {
         // 2. GPU-resident blocked LU with Higham `theta` FP16 scaling (+ conservative backoff if
         //    element growth overflows FP16 on the first attempt).
         let mut factored = Self::factor_gpu_f32_wmma_into(
-            ctx,
-            pipes,
+            rt,
             ws,
-            n,
-            nb,
-            options.wmma_precision,
-            primary_scale,
-            max_abs * primary_scale,
+            WmmaFactorSpec {
+                n,
+                nb,
+                precision: options.wmma_precision,
+                factor_scale: primary_scale,
+                max_abs_scaled: max_abs * primary_scale,
+            },
         )?;
 
         if factored.is_none()
@@ -441,14 +473,15 @@ impl HipWmmaGmresIr {
                 && (backoff_scale - primary_scale).abs() > 1e-12 * primary_scale.abs().max(1.0)
             {
                 factored = Self::factor_gpu_f32_wmma_into(
-                    ctx,
-                    pipes,
+                    rt,
                     ws,
-                    n,
-                    nb,
-                    options.wmma_precision,
-                    backoff_scale,
-                    1.0,
+                    WmmaFactorSpec {
+                        n,
+                        nb,
+                        precision: options.wmma_precision,
+                        factor_scale: backoff_scale,
+                        max_abs_scaled: 1.0,
+                    },
                 )?;
             }
         }

@@ -220,6 +220,24 @@ pub(super) struct UploadedHipSparseSchedule {
     perm_pair: HipBuffer,
 }
 
+pub(super) struct SparseLuBuffers<'a> {
+    pub(super) vals_dev: &'a HipBuffer,
+    pub(super) slots_dev: &'a HipBuffer,
+    pub(super) rhs_io_dev: &'a HipBuffer,
+    pub(super) rhs_work_dev: &'a HipBuffer,
+    pub(super) status_dev: &'a HipBuffer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChunkCapacitySpec {
+    pub(super) n: usize,
+    pub(super) nnz: usize,
+    pub(super) num_slots: usize,
+    pub(super) need_chunk: usize,
+    pub(super) need_nrhs: usize,
+    pub(super) need_elem_bytes: usize,
+}
+
 impl UploadedHipSparseSchedule {
     fn upload(
         ctx: &'static HipContext,
@@ -274,16 +292,11 @@ impl UploadedHipSparseSchedule {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn enqueue(
         &self,
         flight: &HipFlight,
         precision: HipBatchedSparsePrecision,
-        vals_dev: &HipBuffer,
-        slots_dev: &HipBuffer,
-        rhs_io_dev: &HipBuffer,
-        rhs_work_dev: &HipBuffer,
-        status_dev: &HipBuffer,
+        bufs: SparseLuBuffers<'_>,
         params: BatchedSparseLuParams,
     ) -> Result<(), HipError> {
         let (pipe, grid_x, blk, dyn_lds_bytes) = self.pipes.select_with_lds(
@@ -307,11 +320,11 @@ impl UploadedHipSparseSchedule {
             .push_buffer(&self.back_ptr)
             .push_buffer(&self.back_ops)
             .push_buffer(&self.perm_pair)
-            .push_buffer(vals_dev)
-            .push_buffer(slots_dev)
-            .push_buffer(rhs_io_dev)
-            .push_buffer(rhs_work_dev)
-            .push_buffer(status_dev)
+            .push_buffer(bufs.vals_dev)
+            .push_buffer(bufs.slots_dev)
+            .push_buffer(bufs.rhs_io_dev)
+            .push_buffer(bufs.rhs_work_dev)
+            .push_buffer(bufs.status_dev)
             .push_pod(&params);
 
         // SAFETY: Schedule buffers were validated at upload and caller guarantees working buffer
@@ -517,17 +530,19 @@ impl HipSparseGpuState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_chunk_capacity(
         &mut self,
-        n: usize,
-        nnz: usize,
-        num_slots: usize,
-        need_chunk: usize,
-        need_nrhs: usize,
-        need_elem_bytes: usize,
+        spec: ChunkCapacitySpec,
         total_reallocs: &mut usize,
     ) -> Result<usize, HipError> {
+        let ChunkCapacitySpec {
+            n,
+            nnz,
+            num_slots,
+            need_chunk,
+            need_nrhs,
+            need_elem_bytes,
+        } = spec;
         if need_chunk <= self.chunk_cap
             && need_nrhs <= self.chunk_nrhs_cap
             && need_elem_bytes <= self.chunk_elem_cap
@@ -613,7 +628,6 @@ impl HipSparseGpuState {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn launch_stream_slot(
         &mut self,
         flight: &HipFlight,
@@ -660,11 +674,13 @@ impl HipSparseGpuState {
                             self.schedule.enqueue(
                                 cap,
                                 precision,
-                                &slot.vals_dev,
-                                &slot.slots_dev,
-                                &slot.rhs_io_dev,
-                                &slot.rhs_work_dev,
-                                &slot.status_dev,
+                                SparseLuBuffers {
+                                    vals_dev: &slot.vals_dev,
+                                    slots_dev: &slot.slots_dev,
+                                    rhs_io_dev: &slot.rhs_io_dev,
+                                    rhs_work_dev: &slot.rhs_work_dev,
+                                    status_dev: &slot.status_dev,
+                                },
                                 params,
                             )
                         }
@@ -689,17 +705,18 @@ impl HipSparseGpuState {
             self.schedule.enqueue(
                 flight,
                 precision,
-                &slot.vals_dev,
-                &slot.slots_dev,
-                &slot.rhs_io_dev,
-                &slot.rhs_work_dev,
-                &slot.status_dev,
+                SparseLuBuffers {
+                    vals_dev: &slot.vals_dev,
+                    slots_dev: &slot.slots_dev,
+                    rhs_io_dev: &slot.rhs_io_dev,
+                    rhs_work_dev: &slot.rhs_work_dev,
+                    status_dev: &slot.status_dev,
+                },
                 params,
             )
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn launch_vram_factor(
         &mut self,
         flight: &HipFlight,
@@ -738,11 +755,13 @@ impl HipSparseGpuState {
                             self.schedule.enqueue(
                                 cap,
                                 precision,
-                                &self.vram.vals_dev,
-                                &self.vram.slots_dev,
-                                &self.vram.dummy_rhs_dev,
-                                &self.vram.dummy_rhs_dev,
-                                &self.vram.status_dev,
+                                SparseLuBuffers {
+                                    vals_dev: &self.vram.vals_dev,
+                                    slots_dev: &self.vram.slots_dev,
+                                    rhs_io_dev: &self.vram.dummy_rhs_dev,
+                                    rhs_work_dev: &self.vram.dummy_rhs_dev,
+                                    status_dev: &self.vram.status_dev,
+                                },
                                 params,
                             )
                         }
@@ -766,17 +785,18 @@ impl HipSparseGpuState {
             self.schedule.enqueue(
                 flight,
                 precision,
-                &self.vram.vals_dev,
-                &self.vram.slots_dev,
-                &self.vram.dummy_rhs_dev,
-                &self.vram.dummy_rhs_dev,
-                &self.vram.status_dev,
+                SparseLuBuffers {
+                    vals_dev: &self.vram.vals_dev,
+                    slots_dev: &self.vram.slots_dev,
+                    rhs_io_dev: &self.vram.dummy_rhs_dev,
+                    rhs_work_dev: &self.vram.dummy_rhs_dev,
+                    status_dev: &self.vram.status_dev,
+                },
                 params,
             )
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn launch_vram_solve_slot(
         &mut self,
         flight: &HipFlight,
@@ -824,11 +844,13 @@ impl HipSparseGpuState {
                             self.schedule.enqueue(
                                 cap,
                                 precision,
-                                &self.vram.vals_dev,
-                                &self.vram.slots_dev,
-                                &slot.rhs_io_dev,
-                                &slot.rhs_work_dev,
-                                &slot.status_dev,
+                                SparseLuBuffers {
+                                    vals_dev: &self.vram.vals_dev,
+                                    slots_dev: &self.vram.slots_dev,
+                                    rhs_io_dev: &slot.rhs_io_dev,
+                                    rhs_work_dev: &slot.rhs_work_dev,
+                                    status_dev: &slot.status_dev,
+                                },
                                 params,
                             )
                         }
@@ -853,11 +875,13 @@ impl HipSparseGpuState {
             self.schedule.enqueue(
                 flight,
                 precision,
-                &self.vram.vals_dev,
-                &self.vram.slots_dev,
-                &slot.rhs_io_dev,
-                &slot.rhs_work_dev,
-                &slot.status_dev,
+                SparseLuBuffers {
+                    vals_dev: &self.vram.vals_dev,
+                    slots_dev: &self.vram.slots_dev,
+                    rhs_io_dev: &slot.rhs_io_dev,
+                    rhs_work_dev: &slot.rhs_work_dev,
+                    status_dev: &slot.status_dev,
+                },
                 params,
             )
         }

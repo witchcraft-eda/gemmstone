@@ -1,6 +1,10 @@
 //! Dispatch one serial product. Precision conversion happens in the packing loop.
 use super::{GemmBackendPolicy, Product, complex};
-use crate::{Accum, Conj, native::NativeScalar, portable};
+use crate::{
+    Accum,
+    native::{NativeScalar, ScalarProduct},
+    portable::{self, MultiplyOps},
+};
 use gemmstone_core::{
     Complex, KernelReal, KernelScalar, MatrixView, MatrixViewMut, MemStack, StackReq,
 };
@@ -94,17 +98,7 @@ where
         backend: GemmBackendPolicy,
         stack: &mut MemStack,
     ) {
-        complex::multiply(
-            left,
-            product.conj_left == Conj::Yes,
-            right,
-            product.conj_right == Conj::Yes,
-            output,
-            product.accum,
-            product.alpha,
-            backend,
-            stack,
-        );
+        complex::multiply(left, right, output, product, backend, stack);
     }
 }
 
@@ -136,10 +130,12 @@ pub(super) fn execute_real<A: PackInto<S>, B: PackInto<S>, S: NativeScalar>(
             left,
             right,
             output.reborrow(),
-            A::pack_into,
-            B::pack_into,
-            accum,
-            alpha,
+            ScalarProduct {
+                map_a: A::pack_into,
+                map_b: B::pack_into,
+                accum,
+                alpha,
+            },
             stack,
         )
     {
@@ -150,13 +146,15 @@ pub(super) fn execute_real<A: PackInto<S>, B: PackInto<S>, S: NativeScalar>(
         left,
         right,
         output,
-        A::pack_into,
-        B::pack_into,
-        false,
-        false,
-        accum,
-        alpha,
-        backend == GemmBackendPolicy::ForceScalar,
+        MultiplyOps {
+            map_a: A::pack_into,
+            map_b: B::pack_into,
+            conj_left: false,
+            conj_right: false,
+            accum,
+            alpha,
+            force_scalar: backend == GemmBackendPolicy::ForceScalar,
+        },
         stack,
     );
 }

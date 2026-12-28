@@ -18,13 +18,26 @@ use crate::batched_harness::{
 
 use super::{
     BatchedTapedLu, BatchedTapedMultiRhsReport, BatchedTapedPipelinedReport, BatchedTapedPrecision,
-    BatchedTapedReport, required_taped_buffer_bytes, validate_gpu_batch_args,
+    BatchedTapedReport, TapedBatchShape, TapedDispatchConfig, TapedDsBufs, TapedDsBufsAsync,
+    TapedPolishRange, TapedRealHostBatch, TapedRealPivotedBatch, TapedRefinedOpts, TapedSingleBufs,
+    TapedSingleBufsAsync, required_taped_buffer_bytes, validate_gpu_batch_args,
 };
 
 struct TapedF32Slot<'a> {
     slots: SharedBufferLease<'a>,
     rhs: SharedBufferLease<'a>,
     status: SharedBufferLease<'a>,
+}
+
+impl TapedF32Slot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> TapedSingleBufsAsync<'_> {
+        TapedSingleBufsAsync {
+            slots: &self.slots,
+            rhs: &self.rhs,
+            status: &self.status,
+        }
+    }
 }
 
 struct TapedDsSlot<'a> {
@@ -35,80 +48,65 @@ struct TapedDsSlot<'a> {
     status: SharedBufferLease<'a>,
 }
 
+impl TapedDsSlot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> TapedDsBufsAsync<'_> {
+        TapedDsBufsAsync {
+            slots_hi: &self.slots_hi,
+            slots_lo: &self.slots_lo,
+            rhs_hi: &self.rhs_hi,
+            rhs_lo: &self.rhs_lo,
+            status: &self.status,
+        }
+    }
+}
+
 impl BatchedTapedLu {
     /// Dispatch `fp32` taped LU directly on caller-owned Unified-Memory buffers (`mode`:
     /// `0` = factor + solve, `1` = factor only, `2` = solve only).
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_buffers_f32(
         &self,
-        slots_hi: &SharedMetalBuffer,
-        rhs_hi: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: TapedSingleBufs<'_>,
+        cfg: TapedDispatchConfig,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
         self.dispatch_buffers_single_slot(
             &gpu.pipes.f32_pipe,
             std::mem::size_of::<f32>(),
-            slots_hi,
-            rhs_hi,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
+            bufs,
+            cfg,
         )
     }
 
     /// Dispatch `ds_float2` (~48-bit) taped LU directly on caller-owned Unified-Memory buffers.
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_buffers_ds(
         &self,
-        slots_hi: &SharedMetalBuffer,
-        slots_lo: &SharedMetalBuffer,
-        rhs_hi: &SharedMetalBuffer,
-        rhs_lo: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: TapedDsBufs<'_>,
+        cfg: TapedDispatchConfig,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_gpu_batch_args(&self.tape, nrhs, batch_size, stride, min_pivot)?;
+        validate_gpu_batch_args(&self.tape, cfg)?;
 
-        if batch_size == 0 || self.tape.nrows() == 0 {
-            if batch_size > 0 {
-                status_out.as_mut_slice::<u32>(batch_size).fill(1);
+        if cfg.batch_size == 0 || self.tape.nrows() == 0 {
+            if cfg.batch_size > 0 {
+                bufs.status.as_mut_slice::<u32>(cfg.batch_size).fill(1);
             }
             return Ok(());
         }
 
-        let (need_slots_bytes, need_rhs_bytes, need_status_bytes) = required_taped_buffer_bytes(
-            &self.tape,
-            nrhs,
-            batch_size,
-            stride,
-            std::mem::size_of::<f32>(),
-            mode,
-        )?;
+        let (need_slots_bytes, need_rhs_bytes, need_status_bytes) =
+            required_taped_buffer_bytes(&self.tape, cfg, std::mem::size_of::<f32>())?;
         let size_err = "SharedMetalBuffer smaller than required DS SoA batch dimensions";
 
-        ensure_buffer_bytes(slots_hi, need_slots_bytes, size_err)?;
-        ensure_buffer_bytes(slots_lo, need_slots_bytes, size_err)?;
-        ensure_buffer_bytes(rhs_hi, need_rhs_bytes, size_err)?;
-        ensure_buffer_bytes(rhs_lo, need_rhs_bytes, size_err)?;
-        ensure_buffer_bytes(status_out, need_status_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.slots_hi, need_slots_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.slots_lo, need_slots_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_hi, need_rhs_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_lo, need_rhs_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status_bytes, size_err)?;
 
-        let params = self.make_params(batch_size, stride, min_pivot, mode, nrhs);
-        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let params = self.make_params(cfg);
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
             MetalBufferBinding::new(0, &gpu.diag_slots),
             MetalBufferBinding::new(1, &gpu.div_ptr),
@@ -118,11 +116,11 @@ impl BatchedTapedLu {
             MetalBufferBinding::new(5, &gpu.fwd_ops),
             MetalBufferBinding::new(6, &gpu.back_ptr),
             MetalBufferBinding::new(7, &gpu.back_ops),
-            MetalBufferBinding::new(8, slots_hi),
-            MetalBufferBinding::new(9, slots_lo),
-            MetalBufferBinding::new(10, rhs_hi),
-            MetalBufferBinding::new(11, rhs_lo),
-            MetalBufferBinding::new(12, status_out),
+            MetalBufferBinding::new(8, bufs.slots_hi),
+            MetalBufferBinding::new(9, bufs.slots_lo),
+            MetalBufferBinding::new(10, bufs.rhs_hi),
+            MetalBufferBinding::new(11, bufs.rhs_lo),
+            MetalBufferBinding::new(12, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(13, &params)];
         let dispatch = MetalDispatchSpec {
@@ -130,7 +128,7 @@ impl BatchedTapedLu {
             buffers: &buffers,
             bytes: &bytes,
             threadgroup_mem: &[],
-            grid: MtlSize::new_1d(batch_size),
+            grid: MtlSize::new_1d(cfg.batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
             memory_barrier: false,
@@ -143,69 +141,41 @@ impl BatchedTapedLu {
         unsafe { gpu.ctx.execute_batch(&[dispatch]) }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_buffers_f32_async<'a>(
         &'a self,
-        slots_hi: &'a SharedMetalBuffer,
-        rhs_hi: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: TapedSingleBufsAsync<'a>,
+        cfg: TapedDispatchConfig,
     ) -> Result<MetalFlight<'a>, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
         self.dispatch_buffers_single_slot_async(
             &gpu.pipes.f32_pipe,
             std::mem::size_of::<f32>(),
-            slots_hi,
-            rhs_hi,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
+            bufs,
+            cfg,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_buffers_ds_async<'a>(
         &'a self,
-        slots_hi: &'a SharedMetalBuffer,
-        slots_lo: &'a SharedMetalBuffer,
-        rhs_hi: &'a SharedMetalBuffer,
-        rhs_lo: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: TapedDsBufsAsync<'a>,
+        cfg: TapedDispatchConfig,
     ) -> Result<MetalFlight<'a>, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_gpu_batch_args(&self.tape, nrhs, batch_size, stride, min_pivot)?;
+        validate_gpu_batch_args(&self.tape, cfg)?;
 
-        let (need_slots_bytes, need_rhs_bytes, need_status_bytes) = required_taped_buffer_bytes(
-            &self.tape,
-            nrhs,
-            batch_size,
-            stride,
-            std::mem::size_of::<f32>(),
-            mode,
-        )?;
+        let (need_slots_bytes, need_rhs_bytes, need_status_bytes) =
+            required_taped_buffer_bytes(&self.tape, cfg, std::mem::size_of::<f32>())?;
         let size_err = "SharedMetalBuffer smaller than required DS SoA batch dimensions";
 
-        ensure_buffer_bytes(slots_hi, need_slots_bytes, size_err)?;
-        ensure_buffer_bytes(slots_lo, need_slots_bytes, size_err)?;
-        ensure_buffer_bytes(rhs_hi, need_rhs_bytes, size_err)?;
-        ensure_buffer_bytes(rhs_lo, need_rhs_bytes, size_err)?;
-        ensure_buffer_bytes(status_out, need_status_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.slots_hi, need_slots_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.slots_lo, need_slots_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_hi, need_rhs_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_lo, need_rhs_bytes, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status_bytes, size_err)?;
 
-        let params = self.make_params(batch_size, stride, min_pivot, mode, nrhs);
-        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let params = self.make_params(cfg);
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
             MetalBufferBinding::new(0, &gpu.diag_slots),
             MetalBufferBinding::new(1, &gpu.div_ptr),
@@ -215,11 +185,11 @@ impl BatchedTapedLu {
             MetalBufferBinding::new(5, &gpu.fwd_ops),
             MetalBufferBinding::new(6, &gpu.back_ptr),
             MetalBufferBinding::new(7, &gpu.back_ops),
-            MetalBufferBinding::new(8, slots_hi),
-            MetalBufferBinding::new(9, slots_lo),
-            MetalBufferBinding::new(10, rhs_hi),
-            MetalBufferBinding::new(11, rhs_lo),
-            MetalBufferBinding::new(12, status_out),
+            MetalBufferBinding::new(8, bufs.slots_hi),
+            MetalBufferBinding::new(9, bufs.slots_lo),
+            MetalBufferBinding::new(10, bufs.rhs_hi),
+            MetalBufferBinding::new(11, bufs.rhs_lo),
+            MetalBufferBinding::new(12, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(13, &params)];
 
@@ -229,7 +199,7 @@ impl BatchedTapedLu {
         // reading or reusing the slot.
         unsafe {
             gpu.ctx
-                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, batch_size, tg)
+                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, cfg.batch_size, tg)
         }
     }
 
@@ -252,14 +222,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_f32(
-            slots_hi,
-            rhs_hi,
-            status_out,
-            1,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            TapedSingleBufs::new(slots_hi, rhs_hi, status_out),
+            TapedDispatchConfig::new(1, batch_size, stride, min_pivot, MODE_FACTOR_AND_SOLVE),
         )
     }
 
@@ -282,13 +246,11 @@ impl BatchedTapedLu {
         stride: usize,
         min_pivot: f32,
     ) -> Result<(), MetalError> {
-        let mode = if nrhs == 0 {
-            MODE_FACTOR_ONLY
-        } else {
-            MODE_FACTOR_AND_SOLVE
-        };
+        let mode = mode_for_nrhs(nrhs);
+
         self.dispatch_buffers_f32(
-            slots_hi, rhs_hi, status_out, nrhs, batch_size, stride, min_pivot, mode,
+            TapedSingleBufs::new(slots_hi, rhs_hi, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, mode),
         )
     }
 
@@ -309,14 +271,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_f32(
-            slots_hi,
-            rhs_scratch,
-            status_out,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            TapedSingleBufs::new(slots_hi, rhs_scratch, status_out),
+            TapedDispatchConfig::new(0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -337,14 +293,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_f32(
-            slots_hi,
-            rhs_hi,
-            status_out,
-            1,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedSingleBufs::new(slots_hi, rhs_hi, status_out),
+            TapedDispatchConfig::new(1, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -368,14 +318,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_f32(
-            slots_hi,
-            rhs_hi,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedSingleBufs::new(slots_hi, rhs_hi, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -400,16 +344,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_ds(
-            slots_hi,
-            slots_lo,
-            rhs_hi,
-            rhs_lo,
-            status_out,
-            1,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            TapedDsBufs::new(slots_hi, slots_lo, rhs_hi, rhs_lo, status_out),
+            TapedDispatchConfig::new(1, batch_size, stride, min_pivot, MODE_FACTOR_AND_SOLVE),
         )
     }
 
@@ -435,14 +371,11 @@ impl BatchedTapedLu {
         stride: usize,
         min_pivot: f32,
     ) -> Result<(), MetalError> {
-        let mode = if nrhs == 0 {
-            MODE_FACTOR_ONLY
-        } else {
-            MODE_FACTOR_AND_SOLVE
-        };
+        let mode = mode_for_nrhs(nrhs);
+
         self.dispatch_buffers_ds(
-            slots_hi, slots_lo, rhs_hi, rhs_lo, status_out, nrhs, batch_size, stride, min_pivot,
-            mode,
+            TapedDsBufs::new(slots_hi, slots_lo, rhs_hi, rhs_lo, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, mode),
         )
     }
 
@@ -467,16 +400,14 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_ds(
-            slots_hi,
-            slots_lo,
-            rhs_hi_scratch,
-            rhs_lo_scratch,
-            status_out,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            TapedDsBufs::new(
+                slots_hi,
+                slots_lo,
+                rhs_hi_scratch,
+                rhs_lo_scratch,
+                status_out,
+            ),
+            TapedDispatchConfig::new(0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -500,16 +431,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_ds(
-            slots_hi,
-            slots_lo,
-            rhs_hi,
-            rhs_lo,
-            status_out,
-            1,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedDsBufs::new(slots_hi, slots_lo, rhs_hi, rhs_lo, status_out),
+            TapedDispatchConfig::new(1, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -535,16 +458,8 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_buffers_ds(
-            slots_hi,
-            slots_lo,
-            rhs_hi,
-            rhs_lo,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedDsBufs::new(slots_hi, slots_lo, rhs_hi, rhs_lo, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -619,25 +534,14 @@ impl BatchedTapedLu {
         if self.gpu.is_some()
             && let Some(arena) = SharedMetalArena::global()
         {
+            let batch = TapedRealPivotedBatch::new(slots, rhs_piv, ok_lanes);
             let gpu_res = match precision {
-                BatchedTapedPrecision::Fp32 => self.run_host_f32(
-                    arena,
-                    slots,
-                    rhs_piv,
-                    batch_size,
-                    stride,
-                    min_pivot as f32,
-                    ok_lanes,
-                ),
-                BatchedTapedPrecision::DoubleSingle => self.run_host_ds(
-                    arena,
-                    slots,
-                    rhs_piv,
-                    batch_size,
-                    stride,
-                    min_pivot as f32,
-                    ok_lanes,
-                ),
+                BatchedTapedPrecision::Fp32 => {
+                    self.run_host_f32(arena, batch, batch_size, stride, min_pivot as f32)
+                }
+                BatchedTapedPrecision::DoubleSingle => {
+                    self.run_host_ds(arena, batch, batch_size, stride, min_pivot as f32)
+                }
             };
             if let Ok(stable_lanes) = gpu_res {
                 return Ok(BatchedTapedReport {
@@ -687,14 +591,14 @@ impl BatchedTapedLu {
         min_pivot: f64,
         ok_lanes: &mut [bool],
     ) -> Result<BatchedTapedMultiRhsReport, SolveError> {
+        let shape = TapedBatchShape::new(batch_size, stride, nrhs);
+
         self.validate_multi_rhs_host_args(
             slots.len(),
             rhs_batch.len(),
-            batch_size,
-            stride,
-            nrhs,
-            min_pivot,
             ok_lanes.len(),
+            shape,
+            min_pivot,
         )?;
 
         let n = self.tape.nrows();
@@ -717,19 +621,15 @@ impl BatchedTapedLu {
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
         {
+            let opts = TapedRefinedOpts::new(precision, min_pivot, min_pivot_f32);
+
             if batch_size >= AUTO_PIPELINE_MIN_BATCH
                 && let Ok(piped) = self.run_pipelined_real64(
                     arena,
-                    slots,
-                    rhs_batch,
-                    batch_size,
-                    stride,
-                    nrhs,
+                    TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                    shape,
                     AUTO_PIPELINE_CHUNK_SIZE,
-                    precision,
-                    min_pivot,
-                    min_pivot_f32,
-                    ok_lanes,
+                    opts,
                 )
             {
                 return Ok(BatchedTapedMultiRhsReport {
@@ -744,22 +644,18 @@ impl BatchedTapedLu {
 
             if let Ok(report) = self.run_host_multi_rhs_real(
                 arena,
-                slots,
-                rhs_batch,
-                batch_size,
-                stride,
-                nrhs,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                shape,
+                opts,
             ) {
                 return Ok(report);
             }
         }
 
         let (stable_lanes, refined_lanes, _) = self.cpu_solve_batch_multi_rhs_real(
-            slots, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+            TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+            shape,
+            min_pivot,
         );
 
         Ok(BatchedTapedMultiRhsReport {
@@ -805,14 +701,14 @@ impl BatchedTapedLu {
     ) -> Result<BatchedTapedPipelinedReport, SolveError> {
         validate_chunk_size(chunk_size)?;
 
+        let shape = TapedBatchShape::new(batch_size, stride, nrhs);
+
         self.validate_multi_rhs_host_args(
             slots.len(),
             rhs_batch.len(),
-            batch_size,
-            stride,
-            nrhs,
-            min_pivot,
             ok_lanes.len(),
+            shape,
+            min_pivot,
         )?;
 
         let n = self.tape.nrows();
@@ -840,16 +736,10 @@ impl BatchedTapedLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(report) = self.run_pipelined_real64(
                 arena,
-                slots,
-                rhs_batch,
-                batch_size,
-                stride,
-                nrhs,
+                TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                shape,
                 chunk_size,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                TapedRefinedOpts::new(precision, min_pivot, min_pivot_f32),
             )
         {
             return Ok(report);
@@ -858,7 +748,9 @@ impl BatchedTapedLu {
         let num_chunks = batch_size.div_ceil(chunk_size);
         let (stable_lanes, refined_lanes, max_backward_error) = self
             .cpu_solve_batch_multi_rhs_real(
-                slots, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+                TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                shape,
+                min_pivot,
             );
 
         Ok(BatchedTapedPipelinedReport {
@@ -875,26 +767,41 @@ impl BatchedTapedLu {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_host_multi_rhs_real(
         &self,
         arena: &SharedMetalArena,
-        slots: &[f64],
-        rhs_batch: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
-        precision: BatchedTapedPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        batch: TapedRealHostBatch<'_>,
+        shape: TapedBatchShape,
+        opts: TapedRefinedOpts<BatchedTapedPrecision>,
     ) -> Result<BatchedTapedMultiRhsReport, MetalError> {
+        let TapedRealHostBatch {
+            slots,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
+        let TapedRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let gpu_stride = aligned_soa_stride(batch_size);
         let nr = n * nrhs;
         let row_perm = self.tape.row_perm();
-        let mode = mode_for_nrhs(nrhs);
+        let dispatch_cfg = TapedDispatchConfig::new(
+            nrhs,
+            batch_size,
+            gpu_stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
+        let polish_range = TapedPolishRange::new(0, batch_size, stride, nrhs, min_pivot);
 
         let mut status_buf = arena.lease::<u32>(batch_size)?;
 
@@ -931,14 +838,8 @@ impl BatchedTapedLu {
                 }
 
                 self.dispatch_buffers_f32(
-                    &s_buf,
-                    &r_buf,
-                    &mut status_buf,
-                    nrhs,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    TapedSingleBufs::new(&s_buf, &r_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -951,13 +852,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) = self
                     .polish_and_finalize_multi_rhs_real_range(
-                        slots,
-                        rhs_batch,
-                        0,
-                        batch_size,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                        polish_range,
                         status,
                         |lane, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -969,7 +865,6 @@ impl BatchedTapedLu {
                                 *d = f64::from(s_soa[s * gpu_stride + lane]);
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedMultiRhsReport {
@@ -1022,16 +917,8 @@ impl BatchedTapedLu {
                 }
 
                 self.dispatch_buffers_ds(
-                    &s_hi,
-                    &s_lo,
-                    &r_hi,
-                    &r_lo,
-                    &mut status_buf,
-                    nrhs,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    TapedDsBufs::new(&s_hi, &s_lo, &r_hi, &r_lo, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -1050,13 +937,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) = self
                     .polish_and_finalize_multi_rhs_real_range(
-                        slots,
-                        rhs_batch,
-                        0,
-                        batch_size,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedRealHostBatch::new(slots, rhs_batch, ok_lanes),
+                        polish_range,
                         status,
                         |lane, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1070,7 +952,6 @@ impl BatchedTapedLu {
                                 *d = ds_to_f64([s_hi_s[idx], s_lo_s[idx]]);
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedMultiRhsReport {
@@ -1085,21 +966,29 @@ impl BatchedTapedLu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_pipelined_real64(
         &self,
         arena: &SharedMetalArena,
-        slots: &[f64],
-        rhs_batch: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
+        batch: TapedRealHostBatch<'_>,
+        shape: TapedBatchShape,
         chunk_size: usize,
-        precision: BatchedTapedPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        opts: TapedRefinedOpts<BatchedTapedPrecision>,
     ) -> Result<BatchedTapedPipelinedReport, MetalError> {
+        let TapedRealHostBatch {
+            slots,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
+        let TapedRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let num_chunks = batch_size.div_ceil(chunk_size);
@@ -1109,7 +998,13 @@ impl BatchedTapedLu {
         let total_slots = num_slots * gpu_stride;
         let total_rhs = nr * gpu_stride;
         let row_perm = self.tape.row_perm();
-        let mode = mode_for_nrhs(nrhs);
+        let base_cfg = TapedDispatchConfig::new(
+            nrhs,
+            max_chunk,
+            gpu_stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
 
         let chunk_range = |c: usize| chunk_range(c, chunk_size, batch_size);
 
@@ -1177,13 +1072,8 @@ impl BatchedTapedLu {
                     };
 
                     let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_real_range(
-                        slots,
-                        rhs_mut,
-                        chunk_start,
-                        chunk_len,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedRealHostBatch::new(slots, rhs_mut, ok_mut),
+                        TapedPolishRange::new(chunk_start, chunk_len, stride, nrhs, min_pivot),
                         status,
                         |local, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1195,7 +1085,6 @@ impl BatchedTapedLu {
                                 *d = f64::from(s_soa[s * gpu_stride + local]);
                             }
                         },
-                        ok_mut,
                     );
 
                     stable_lanes += st;
@@ -1209,14 +1098,8 @@ impl BatchedTapedLu {
                 let (start0, len0) = chunk_range(0);
                 pack_f32(&mut slot0, start0, len0, rhs_batch);
                 let mut flight0 = self.dispatch_buffers_f32_async(
-                    &slot0.slots,
-                    &slot0.rhs,
-                    &slot0.status,
-                    nrhs,
-                    len0,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1229,14 +1112,8 @@ impl BatchedTapedLu {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_f32(&mut slot1, next_start, next_len, rhs_batch);
                         let flight1 = self.dispatch_buffers_f32_async(
-                            &slot1.slots,
-                            &slot1.rhs,
-                            &slot1.status,
-                            nrhs,
-                            next_len,
-                            gpu_stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1249,14 +1126,8 @@ impl BatchedTapedLu {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_f32(&mut slot0, nn_start, nn_len, rhs_batch);
                             flight0 = self.dispatch_buffers_f32_async(
-                                &slot0.slots,
-                                &slot0.rhs,
-                                &slot0.status,
-                                nrhs,
-                                nn_len,
-                                gpu_stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1347,13 +1218,8 @@ impl BatchedTapedLu {
                     };
 
                     let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_real_range(
-                        slots,
-                        rhs_mut,
-                        chunk_start,
-                        chunk_len,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedRealHostBatch::new(slots, rhs_mut, ok_mut),
+                        TapedPolishRange::new(chunk_start, chunk_len, stride, nrhs, min_pivot),
                         status,
                         |local, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1367,7 +1233,6 @@ impl BatchedTapedLu {
                                 *d = ds_to_f64([s_hi_s[idx], s_lo_s[idx]]);
                             }
                         },
-                        ok_mut,
                     );
 
                     stable_lanes += st;
@@ -1381,16 +1246,8 @@ impl BatchedTapedLu {
                 let (start0, len0) = chunk_range(0);
                 pack_ds(&mut slot0, start0, len0, rhs_batch);
                 let mut flight0 = self.dispatch_buffers_ds_async(
-                    &slot0.slots_hi,
-                    &slot0.slots_lo,
-                    &slot0.rhs_hi,
-                    &slot0.rhs_lo,
-                    &slot0.status,
-                    nrhs,
-                    len0,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1403,16 +1260,8 @@ impl BatchedTapedLu {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_ds(&mut slot1, next_start, next_len, rhs_batch);
                         let flight1 = self.dispatch_buffers_ds_async(
-                            &slot1.slots_hi,
-                            &slot1.slots_lo,
-                            &slot1.rhs_hi,
-                            &slot1.rhs_lo,
-                            &slot1.status,
-                            nrhs,
-                            next_len,
-                            gpu_stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1425,16 +1274,8 @@ impl BatchedTapedLu {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_ds(&mut slot0, nn_start, nn_len, rhs_batch);
                             flight0 = self.dispatch_buffers_ds_async(
-                                &slot0.slots_hi,
-                                &slot0.slots_lo,
-                                &slot0.rhs_hi,
-                                &slot0.rhs_lo,
-                                &slot0.status,
-                                nrhs,
-                                nn_len,
-                                gpu_stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1470,17 +1311,19 @@ impl BatchedTapedLu {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_host_f32(
         &self,
         arena: &SharedMetalArena,
-        slots: &mut [f64],
-        rhs_piv: &mut [f64],
+        batch: TapedRealPivotedBatch<'_>,
         batch_size: usize,
         stride: usize,
         min_pivot: f32,
-        ok_lanes: &mut [bool],
     ) -> Result<usize, MetalError> {
+        let TapedRealPivotedBatch {
+            slots,
+            rhs_piv,
+            ok_lanes,
+        } = batch;
         let total_slots = self.tape.num_slots() * stride;
         let total_rhs = self.tape.nrows() * stride;
         let mut s_buf = arena.lease::<f32>(total_slots.max(1))?;
@@ -1527,17 +1370,19 @@ impl BatchedTapedLu {
         Ok(stable)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_host_ds(
         &self,
         arena: &SharedMetalArena,
-        slots: &mut [f64],
-        rhs_piv: &mut [f64],
+        batch: TapedRealPivotedBatch<'_>,
         batch_size: usize,
         stride: usize,
         min_pivot: f32,
-        ok_lanes: &mut [bool],
     ) -> Result<usize, MetalError> {
+        let TapedRealPivotedBatch {
+            slots,
+            rhs_piv,
+            ok_lanes,
+        } = batch;
         let total_slots = self.tape.num_slots() * stride;
         let total_rhs = self.tape.nrows() * stride;
         let mut s_hi = arena.lease::<f32>(total_slots.max(1))?;

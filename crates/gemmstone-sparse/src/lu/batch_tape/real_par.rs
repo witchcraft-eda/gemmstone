@@ -4,10 +4,53 @@
 use gemmstone_core::{Executor, LANE_ALIGN, MemStack, Scratch, SolveError, StackReq};
 
 use super::helpers::{
-    gather_soa_to_slab, par_scatter_slabs_to_soa, pivot_ok, validate_min_pivot,
-    validate_single_vec_soa, validate_slots_soa,
+    ScatterSpec, SlabRange, SoaSrc, gather_soa_to_slab, par_scatter_slabs_to_soa, pivot_ok,
+    validate_min_pivot, validate_single_vec_soa, validate_slots_soa,
 };
 use super::{BatchRefactorTape, SOA_SLAB_WIDTH};
+
+/// Read-only flat-SoA real `(slots, rhs)` slices sharing one row stride.
+#[derive(Clone, Copy)]
+struct RealSoaPair<'a> {
+    slots: &'a [f64],
+    rhs: &'a [f64],
+    stride: usize,
+}
+
+/// Mutable L1-slab output buffers and lane status mask for fused real factor + solve.
+struct RealFusedOut<'a> {
+    slabs: &'a mut [f64],
+    rhs_slabs: &'a mut [f64],
+    ok: &'a mut [bool],
+}
+
+impl RealFusedOut<'_> {
+    #[inline]
+    fn split_at_slabs(
+        self,
+        left_slabs: usize,
+        slab_elems: usize,
+        rhs_elems: usize,
+    ) -> (Self, Self) {
+        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(self.ok.len());
+        let (slabs_l, slabs_r) = self.slabs.split_at_mut(left_slabs * slab_elems);
+        let (rhs_l, rhs_r) = self.rhs_slabs.split_at_mut(left_slabs * rhs_elems);
+        let (ok_l, ok_r) = self.ok.split_at_mut(left_lanes);
+
+        (
+            Self {
+                slabs: slabs_l,
+                rhs_slabs: rhs_l,
+                ok: ok_l,
+            },
+            Self {
+                slabs: slabs_r,
+                rhs_slabs: rhs_r,
+                ok: ok_r,
+            },
+        )
+    }
+}
 
 impl BatchRefactorTape {
     /// Scratch required for [`Self::factor_soa_with_executor`].
@@ -87,12 +130,16 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_and_factor_real(
-            slots,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
+            SoaSrc {
+                data: slots,
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
             &mut slab_buf,
             &mut ok_lanes[..batch_size],
             exec,
@@ -102,12 +149,14 @@ impl BatchRefactorTape {
         par_scatter_slabs_to_soa(
             &slab_buf,
             slots,
-            self.num_slots,
             0,
             self.num_slots,
-            batch_size,
-            stride,
-            num_slabs,
+            ScatterSpec {
+                total_rows: self.num_slots,
+                batch_size,
+                stride,
+                num_slabs,
+            },
             exec,
             sub_stack,
         );
@@ -161,13 +210,17 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_and_solve_real(
-            slots,
-            rhs_piv,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
+            RealSoaPair {
+                slots,
+                rhs: rhs_piv,
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
             &mut rhs_slabs,
             &mut ok_lanes[..batch_size],
             exec,
@@ -175,7 +228,18 @@ impl BatchRefactorTape {
         );
 
         par_scatter_slabs_to_soa(
-            &rhs_slabs, rhs_piv, self.n, 0, self.n, batch_size, stride, num_slabs, exec, sub_stack,
+            &rhs_slabs,
+            rhs_piv,
+            0,
+            self.n,
+            ScatterSpec {
+                total_rows: self.n,
+                batch_size,
+                stride,
+                num_slabs,
+            },
+            exec,
+            sub_stack,
         );
 
         Ok(ok_count)
@@ -230,16 +294,22 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_factor_and_solve_real(
-            slots,
-            rhs_piv,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
-            &mut slab_buf,
-            &mut rhs_slabs,
-            &mut ok_lanes[..batch_size],
+            RealSoaPair {
+                slots,
+                rhs: rhs_piv,
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
+            RealFusedOut {
+                slabs: &mut slab_buf,
+                rhs_slabs: &mut rhs_slabs,
+                ok: &mut ok_lanes[..batch_size],
+            },
             exec,
             sub_stack,
         );
@@ -247,17 +317,30 @@ impl BatchRefactorTape {
         par_scatter_slabs_to_soa(
             &slab_buf,
             slots,
-            self.num_slots,
             0,
             self.num_slots,
-            batch_size,
-            stride,
-            num_slabs,
+            ScatterSpec {
+                total_rows: self.num_slots,
+                batch_size,
+                stride,
+                num_slabs,
+            },
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
-            &rhs_slabs, rhs_piv, self.n, 0, self.n, batch_size, stride, num_slabs, exec, sub_stack,
+            &rhs_slabs,
+            rhs_piv,
+            0,
+            self.n,
+            ScatterSpec {
+                total_rows: self.n,
+                batch_size,
+                stride,
+                num_slabs,
+            },
+            exec,
+            sub_stack,
         );
 
         Ok(ok_count)
@@ -311,10 +394,12 @@ impl BatchRefactorTape {
         Ok(self.par_factor_slabs_in_place_real(
             &mut slabs_slots[..need_slots],
             &mut ok_lanes[..batch_size],
-            0,
-            num_slabs,
-            batch_size,
-            min_pivot,
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
             exec,
             MemStack::new(&mut []),
         ))
@@ -375,27 +460,26 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         Ok(self.par_factor_and_solve_slabs_in_place_real(
-            &mut slabs_slots[..need_slots],
-            &mut slabs_rhs[..need_rhs],
-            &mut ok_lanes[..batch_size],
-            0,
-            num_slabs,
-            batch_size,
-            min_pivot,
+            RealFusedOut {
+                slabs: &mut slabs_slots[..need_slots],
+                rhs_slabs: &mut slabs_rhs[..need_rhs],
+                ok: &mut ok_lanes[..batch_size],
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
             exec,
             MemStack::new(&mut []),
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_and_factor_real(
         &self,
-        slots_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
+        src: SoaSrc<'_>,
+        range: SlabRange,
         slabs_out: &mut [f64],
         ok_out: &mut [bool],
         exec: Executor<'_>,
@@ -403,23 +487,23 @@ impl BatchRefactorTape {
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
                 let slab = &mut slabs_out[local_s * slab_elems..(local_s + 1) * slab_elems];
 
-                gather_soa_to_slab(slots_src, slab, self.num_slots, stride, base, active);
+                gather_soa_to_slab(src.data, slab, self.num_slots, src.stride, base, active);
 
                 let chunk_ok = self.factor_tile_masked::<SOA_SLAB_WIDTH>(
                     slab,
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
@@ -432,46 +516,23 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
+        let (range_l, range_r, left_slabs) = range.split();
         let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
         let (slabs_l, slabs_r) = slabs_out.split_at_mut(left_slabs * slab_elems);
         let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_and_factor_real(
-                    slots_src, stride, batch_size, min_pivot, slab_start, left_slabs, slabs_l,
-                    ok_l, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_and_factor_real(
-                    slots_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    slabs_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_and_factor_real(src, range_l, slabs_l, ok_l, le, ls),
+            |re, rs| self.par_gather_and_factor_real(src, range_r, slabs_r, ok_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_and_solve_real(
         &self,
-        slots_src: &[f64],
-        rhs_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
+        src: RealSoaPair<'_>,
+        range: SlabRange,
         rhs_slabs_out: &mut [f64],
         ok_out: &mut [bool],
         exec: Executor<'_>,
@@ -479,27 +540,27 @@ impl BatchRefactorTape {
     ) -> usize {
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
                 let rhs_slab = &mut rhs_slabs_out[local_s * rhs_elems..(local_s + 1) * rhs_elems];
 
-                gather_soa_to_slab(rhs_src, rhs_slab, self.n, stride, base, active);
+                gather_soa_to_slab(src.rhs, rhs_slab, self.n, src.stride, base, active);
 
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 if active == SOA_SLAB_WIDTH {
                     let mut chunk_ok = [true; SOA_SLAB_WIDTH];
                     self.solve_tile_from_soa::<SOA_SLAB_WIDTH>(
-                        slots_src,
+                        src.slots,
                         rhs_slab,
-                        stride,
+                        src.stride,
                         base,
-                        min_pivot,
+                        range.min_pivot,
                         &mut chunk_ok,
                     );
 
@@ -510,12 +571,12 @@ impl BatchRefactorTape {
                 } else {
                     for j in 0..active {
                         let ok = self.solve_lane_from_soa_into_slab(
-                            slots_src,
+                            src.slots,
                             rhs_slab,
-                            stride,
+                            src.stride,
                             base + j,
                             j,
-                            min_pivot,
+                            range.min_pivot,
                         );
                         ok_out[ok_off + j] = ok;
                         ok_count += usize::from(ok);
@@ -526,38 +587,19 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
+        let (range_l, range_r, left_slabs) = range.split();
         let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
         let (rhs_l, rhs_r) = rhs_slabs_out.split_at_mut(left_slabs * rhs_elems);
         let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_and_solve_real(
-                    slots_src, rhs_src, stride, batch_size, min_pivot, slab_start, left_slabs,
-                    rhs_l, ok_l, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_and_solve_real(
-                    slots_src,
-                    rhs_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    rhs_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_and_solve_real(src, range_l, rhs_l, ok_l, le, ls),
+            |re, rs| self.par_gather_and_solve_real(src, range_r, rhs_r, ok_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_tile_from_soa<const TILE: usize>(
         &self,
         slots: &[f64],
@@ -681,44 +723,36 @@ impl BatchRefactorTape {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_factor_and_solve_real(
         &self,
-        slots_src: &[f64],
-        rhs_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
-        slabs_out: &mut [f64],
-        rhs_slabs_out: &mut [f64],
-        ok_out: &mut [bool],
+        src: RealSoaPair<'_>,
+        range: SlabRange,
+        out: RealFusedOut<'_>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let slab = &mut slabs_out[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let rhs_slab = &mut rhs_slabs_out[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let slab = &mut out.slabs[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let rhs_slab = &mut out.rhs_slabs[local_s * rhs_elems..(local_s + 1) * rhs_elems];
 
-                gather_soa_to_slab(slots_src, slab, self.num_slots, stride, base, active);
-                gather_soa_to_slab(rhs_src, rhs_slab, self.n, stride, base, active);
+                gather_soa_to_slab(src.slots, slab, self.num_slots, src.stride, base, active);
+                gather_soa_to_slab(src.rhs, rhs_slab, self.n, src.stride, base, active);
 
                 let mut chunk_ok = self.factor_tile_masked::<SOA_SLAB_WIDTH>(
                     slab,
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
 
                 if chunk_ok.iter().any(|&v| v) {
@@ -727,7 +761,7 @@ impl BatchRefactorTape {
                         rhs_slab,
                         SOA_SLAB_WIDTH,
                         0,
-                        min_pivot,
+                        range.min_pivot,
                         &mut chunk_ok,
                     );
                 }
@@ -735,7 +769,7 @@ impl BatchRefactorTape {
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 for j in 0..active {
-                    ok_out[ok_off + j] = chunk_ok[j];
+                    out.ok[ok_off + j] = chunk_ok[j];
                     ok_count += usize::from(chunk_ok[j]);
                 }
             }
@@ -743,67 +777,41 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
-        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (slabs_l, slabs_r) = slabs_out.split_at_mut(left_slabs * slab_elems);
-        let (rhs_l, rhs_r) = rhs_slabs_out.split_at_mut(left_slabs * rhs_elems);
-        let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
+        let (range_l, range_r, left_slabs) = range.split();
+        let (out_l, out_r) = out.split_at_slabs(left_slabs, slab_elems, rhs_elems);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_factor_and_solve_real(
-                    slots_src, rhs_src, stride, batch_size, min_pivot, slab_start, left_slabs,
-                    slabs_l, rhs_l, ok_l, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_factor_and_solve_real(
-                    slots_src,
-                    rhs_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    slabs_r,
-                    rhs_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_factor_and_solve_real(src, range_l, out_l, le, ls),
+            |re, rs| self.par_gather_factor_and_solve_real(src, range_r, out_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_factor_slabs_in_place_real(
         &self,
         slabs: &mut [f64],
         ok_out: &mut [bool],
-        slab_start: usize,
-        slab_count: usize,
-        batch_size: usize,
-        min_pivot: f64,
+        range: SlabRange,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
                 let slab = &mut slabs[local_s * slab_elems..(local_s + 1) * slab_elems];
                 let chunk_ok = self.factor_tile_masked::<SOA_SLAB_WIDTH>(
                     slab,
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
@@ -816,64 +824,44 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
+        let (range_l, range_r, left_slabs) = range.split();
         let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
         let (slabs_l, slabs_r) = slabs.split_at_mut(left_slabs * slab_elems);
         let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_factor_slabs_in_place_real(
-                    slabs_l, ok_l, slab_start, left_slabs, batch_size, min_pivot, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_factor_slabs_in_place_real(
-                    slabs_r,
-                    ok_r,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    batch_size,
-                    min_pivot,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_factor_slabs_in_place_real(slabs_l, ok_l, range_l, le, ls),
+            |re, rs| self.par_factor_slabs_in_place_real(slabs_r, ok_r, range_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_factor_and_solve_slabs_in_place_real(
         &self,
-        slabs: &mut [f64],
-        rhs_slabs: &mut [f64],
-        ok_out: &mut [bool],
-        slab_start: usize,
-        slab_count: usize,
-        batch_size: usize,
-        min_pivot: f64,
+        out: RealFusedOut<'_>,
+        range: SlabRange,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let slab = &mut slabs[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let rhs_slab = &mut rhs_slabs[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let slab = &mut out.slabs[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let rhs_slab = &mut out.rhs_slabs[local_s * rhs_elems..(local_s + 1) * rhs_elems];
                 let mut chunk_ok = self.factor_tile_masked::<SOA_SLAB_WIDTH>(
                     slab,
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
 
                 if chunk_ok.iter().any(|&v| v) {
@@ -882,7 +870,7 @@ impl BatchRefactorTape {
                         rhs_slab,
                         SOA_SLAB_WIDTH,
                         0,
-                        min_pivot,
+                        range.min_pivot,
                         &mut chunk_ok,
                     );
                 }
@@ -890,7 +878,7 @@ impl BatchRefactorTape {
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 for j in 0..active {
-                    ok_out[ok_off + j] = chunk_ok[j];
+                    out.ok[ok_off + j] = chunk_ok[j];
                     ok_count += usize::from(chunk_ok[j]);
                 }
             }
@@ -898,32 +886,14 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
-        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (slabs_l, slabs_r) = slabs.split_at_mut(left_slabs * slab_elems);
-        let (rhs_l, rhs_r) = rhs_slabs.split_at_mut(left_slabs * rhs_elems);
-        let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
+        let (range_l, range_r, left_slabs) = range.split();
+        let (out_l, out_r) = out.split_at_slabs(left_slabs, slab_elems, rhs_elems);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_factor_and_solve_slabs_in_place_real(
-                    slabs_l, rhs_l, ok_l, slab_start, left_slabs, batch_size, min_pivot, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_factor_and_solve_slabs_in_place_real(
-                    slabs_r,
-                    rhs_r,
-                    ok_r,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    batch_size,
-                    min_pivot,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_factor_and_solve_slabs_in_place_real(out_l, range_l, le, ls),
+            |re, rs| self.par_factor_and_solve_slabs_in_place_real(out_r, range_r, re, rs),
         );
+
         c_l + c_r
     }
 }

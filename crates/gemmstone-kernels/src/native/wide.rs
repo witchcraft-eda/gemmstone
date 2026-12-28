@@ -3,12 +3,22 @@
 //! Uses multi-panel `SourceA` packing for short depths (`k <= 128`) and a single-`smstart`
 //! L1D-resident streaming `SourceA` path (`16 * kc <= 128 KiB`) for deeper contiguous `f64`
 //! products (`k > 128`). All packing storage is carved from caller-supplied `&mut MemStack`.
-use super::{SourceA, pack_panel, sme};
+use super::{PanelWindow, ScalarProduct, SourceA, Subblock, pack_panel, sme};
 use crate::Accum;
 use core::any::TypeId;
 use gemmstone_core::{KernelReal, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
 
 const STREAM_KC_MAX: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct WideOps<F> {
+    map: F,
+    accum: Accum,
+    alpha: f64,
+    b_flags: usize,
+    kc_cap: usize,
+    mb_cap: usize,
+}
 
 fn config_for(rows: usize, depth: usize, cols: usize) -> (usize, usize) {
     if depth <= 32 {
@@ -116,12 +126,34 @@ pub(super) fn multiply<Q: KernelReal, T: KernelReal>(
             }
 
             return run_stream(
-                left, right, output, map, accum, alpha, b_flags, small_kc, stack,
+                left,
+                right,
+                output,
+                WideOps {
+                    map,
+                    accum,
+                    alpha,
+                    b_flags,
+                    kc_cap: small_kc,
+                    mb_cap: 1,
+                },
+                stack,
             );
         }
 
         return run_stream(
-            left, right, output, map, accum, alpha, b_flags, kc_cap, stack,
+            left,
+            right,
+            output,
+            WideOps {
+                map,
+                accum,
+                alpha,
+                b_flags,
+                kc_cap,
+                mb_cap: 1,
+            },
+            stack,
         );
     }
 
@@ -137,29 +169,46 @@ pub(super) fn multiply<Q: KernelReal, T: KernelReal>(
         }
 
         return run(
-            left, right, output, map, accum, alpha, b_flags, 32, 1, stack,
+            left,
+            right,
+            output,
+            WideOps {
+                map,
+                accum,
+                alpha,
+                b_flags,
+                kc_cap: 32,
+                mb_cap: 1,
+            },
+            stack,
         );
     }
 
     run(
-        left, right, output, map, accum, alpha, b_flags, kc, mb, stack,
+        left,
+        right,
+        output,
+        WideOps {
+            map,
+            accum,
+            alpha,
+            b_flags,
+            kc_cap: kc,
+            mb_cap: mb,
+        },
+        stack,
     )
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn run_stream<Q: KernelReal, T: KernelReal>(
     left: MatrixView<'_, Q>,
     right: MatrixView<'_, T>,
     mut output: MatrixViewMut<'_, f64>,
-    map: impl Fn(Q) -> f64 + Copy,
-    accum: Accum,
-    alpha: f64,
-    b_flags: usize,
-    kc_cap: usize,
+    ops: WideOps<impl Fn(Q) -> f64 + Copy>,
     stack: &mut MemStack,
 ) -> bool {
-    let (scratch, _) = stack.make_aligned_uninit::<[f64; 16]>(kc_cap, LANE_ALIGN);
+    let (scratch, _) = stack.make_aligned_uninit::<[f64; 16]>(ops.kc_cap, LANE_ALIGN);
     let ars = left.strides().0 as usize;
     let brs = right.strides().0 as usize;
     let crs = output.strides().0 as usize;
@@ -173,9 +222,9 @@ fn run_stream<Q: KernelReal, T: KernelReal>(
     let n = right.ncols();
     let mut wrote_output = false;
 
-    for pc in (0..k).step_by(kc_cap) {
-        let kc = kc_cap.min(k - pc);
-        let block_accum = if accum == Accum::Add || pc != 0 {
+    for pc in (0..k).step_by(ops.kc_cap) {
+        let kc = ops.kc_cap.min(k - pc);
+        let block_accum = if ops.accum == Accum::Add || pc != 0 {
             Accum::Add
         } else {
             Accum::Replace
@@ -189,7 +238,7 @@ fn run_stream<Q: KernelReal, T: KernelReal>(
             packed: scratch.as_mut_ptr().cast(),
             rows: m,
             column_stride: 1,
-            alpha,
+            alpha: ops.alpha,
         };
 
         // SAFETY: `Q == T == f64`, all strides are non-negative with `acs == bcs == ccs == 1`,
@@ -204,7 +253,7 @@ fn run_stream<Q: KernelReal, T: KernelReal>(
                 n,
                 c_row_bytes,
                 m,
-                8 | 64 | b_flags | acc_flag,
+                8 | 64 | ops.b_flags | acc_flag,
             )
         };
 
@@ -217,16 +266,20 @@ fn run_stream<Q: KernelReal, T: KernelReal>(
                 left,
                 right,
                 output.reborrow(),
-                map,
-                |x: T| x.to_f64(),
-                0,
-                0,
-                pc,
-                m,
-                n,
-                kc,
-                block_accum,
-                alpha,
+                Subblock {
+                    ic: 0,
+                    jc: 0,
+                    pc,
+                    mc: m,
+                    nc: n,
+                    kc,
+                },
+                ScalarProduct {
+                    map_a: ops.map,
+                    map_b: |x: T| x.to_f64(),
+                    accum: block_accum,
+                    alpha: ops.alpha,
+                },
             );
         } else {
             wrote_output = true;
@@ -237,20 +290,14 @@ fn run_stream<Q: KernelReal, T: KernelReal>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn run<Q: KernelReal, T: KernelReal>(
     left: MatrixView<'_, Q>,
     right: MatrixView<'_, T>,
     mut output: MatrixViewMut<'_, f64>,
-    map: impl Fn(Q) -> f64 + Copy,
-    accum: Accum,
-    alpha: f64,
-    b_flags: usize,
-    kc_cap: usize,
-    mb_cap: usize,
+    ops: WideOps<impl Fn(Q) -> f64 + Copy>,
     stack: &mut MemStack,
 ) -> bool {
-    let (scratch, _) = stack.make_aligned_uninit::<[f64; 16]>(mb_cap * kc_cap, LANE_ALIGN);
+    let (scratch, _) = stack.make_aligned_uninit::<[f64; 16]>(ops.mb_cap * ops.kc_cap, LANE_ALIGN);
     let ars = left.strides().0 as usize;
     let acs = left.strides().1 as usize;
     let brs = right.strides().0 as usize;
@@ -261,18 +308,22 @@ fn run<Q: KernelReal, T: KernelReal>(
     let a_row_bytes = ars.checked_mul(8);
     let source_a =
         a_row_bytes.is_some() && matches!(acs, 1 | 3) && TypeId::of::<Q>() == TypeId::of::<f64>();
+    let map = ops.map;
+    let alpha = ops.alpha;
     let scaled_map = move |x: Q| alpha * map(x);
     let mut wrote_output = false;
-    for pc in (0..left.ncols()).step_by(kc_cap) {
-        let kc = kc_cap.min(left.ncols() - pc);
-        let block_accum = if accum == Accum::Add || pc != 0 {
+
+    for pc in (0..left.ncols()).step_by(ops.kc_cap) {
+        let kc = ops.kc_cap.min(left.ncols() - pc);
+        let block_accum = if ops.accum == Accum::Add || pc != 0 {
             Accum::Add
         } else {
             Accum::Replace
         };
         let acc_flag = usize::from(block_accum == Accum::Add);
-        for ic in (0..left.nrows()).step_by(mb_cap * 16) {
-            let mc = (mb_cap * 16).min(left.nrows() - ic);
+
+        for ic in (0..left.nrows()).step_by(ops.mb_cap * 16) {
+            let mc = (ops.mb_cap * 16).min(left.nrows() - ic);
             let descriptor = SourceA {
                 // SAFETY: ic/pc select a logical source cell; only matching
                 // scalar representations use this pointer for scalar loads.
@@ -290,10 +341,12 @@ fn run<Q: KernelReal, T: KernelReal>(
                     let start = i / 16 * kc;
                     pack_panel(
                         left,
-                        ic + i,
-                        pc,
-                        16.min(mc - i),
-                        kc,
+                        PanelWindow {
+                            row: ic + i,
+                            depth: pc,
+                            rows: 16.min(mc - i),
+                            inner: kc,
+                        },
                         &mut scratch[start..start + kc],
                         scaled_map,
                         Some(alpha),
@@ -301,6 +354,7 @@ fn run<Q: KernelReal, T: KernelReal>(
                 }
                 (scratch.as_ptr().cast(), 0)
             };
+
             // SAFETY: matching primitive B/C precision and logical contiguous rows.
             // A is initialized 16-lane packing, or a descriptor whose private
             // scratch is large enough for full panels plus its compact tail.
@@ -313,32 +367,39 @@ fn run<Q: KernelReal, T: KernelReal>(
                     right.ncols(),
                     c_row_bytes,
                     mc,
-                    flags | b_flags | acc_flag,
+                    flags | ops.b_flags | acc_flag,
                 )
             };
+
             if ok == 0 {
                 if !wrote_output {
                     return false;
                 }
+
                 super::fallback_subblock(
                     left,
                     right,
                     output.reborrow(),
-                    map,
-                    |x: T| x.to_f64(),
-                    ic,
-                    0,
-                    pc,
-                    mc,
-                    right.ncols(),
-                    kc,
-                    block_accum,
-                    alpha,
+                    Subblock {
+                        ic,
+                        jc: 0,
+                        pc,
+                        mc,
+                        nc: right.ncols(),
+                        kc,
+                    },
+                    ScalarProduct {
+                        map_a: ops.map,
+                        map_b: |x: T| x.to_f64(),
+                        accum: block_accum,
+                        alpha,
+                    },
                 );
             } else {
                 wrote_output = true;
             }
         }
     }
+
     true
 }

@@ -2,13 +2,39 @@
 //! complex fallback for [`super::HipBatchedTapedLu`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use cauldrun_hip::PinnedHostBuffer;
 use gemmstone_core::Complex64;
 use gemmstone_sparse::BatchRefactorTape;
 
-use crate::kernels::HipGpuPrecision;
-
 use super::pack::unpack_complex_slots_into;
+use super::polish::{LazyUnpackCtx, LuChunkMut, LuLaneMut, StridedLaneRef};
+
+pub(super) struct ComplexTileScratch<'a> {
+    pub(super) x: &'a mut [[Complex64; 4]],
+    pub(super) res: &'a mut [[Complex64; 4]],
+    pub(super) res_cand: &'a mut [[Complex64; 4]],
+    pub(super) dx: &'a mut [[Complex64; 4]],
+    pub(super) x_cand: &'a mut [[Complex64; 4]],
+    pub(super) x_abs: &'a mut [[f64; 4]],
+}
+
+pub(super) struct ComplexLaneScratch<'a> {
+    pub(super) x: &'a mut [Complex64],
+    pub(super) dx: &'a mut [Complex64],
+    pub(super) x_cand: &'a mut [Complex64],
+    pub(super) x_abs: &'a mut [f64],
+}
+
+pub(super) struct CpuComplexScratch<'a> {
+    pub(super) inv_diag: &'a mut [Complex64],
+    pub(super) use_inv_diag: &'a mut [bool],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CpuTapedBatch {
+    pub(super) batch_size: usize,
+    pub(super) stride: usize,
+    pub(super) min_pivot: f64,
+}
 
 #[inline]
 pub(super) fn cabs_fast(z: Complex64) -> f64 {
@@ -72,29 +98,40 @@ pub(super) fn restore_complex_diag_pivots_lane(
 /// Fuses residual computation (`r = b - A*x`) and componentwise backward-error evaluation into a
 /// single branchless vectorized `SpMV` pass per step (with exact `hypot` fallback on extreme
 /// exponents), cutting complex `SpMV` work in half.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_taped_complex_tile4(
     tape: &BatchRefactorTape,
-    orig_slots: &[Complex64],
-    orig_rhs: &[Complex64],
-    orig_stride: usize,
-    orig_base: usize,
-    lu_slots: &mut [Complex64],
-    lu_unpacked: &mut bool,
-    prec: HipGpuPrecision,
-    ps: &PinnedHostBuffer,
-    chunk_count: usize,
-    x_slots: &mut [Complex64],
-    lu_stride: usize,
-    lu_base: usize,
+    orig: StridedLaneRef<'_, Complex64>,
+    lu: LuChunkMut<'_, Complex64>,
+    unpack: LazyUnpackCtx<'_>,
     steps: usize,
-    x: &mut [[Complex64; 4]],
-    res: &mut [[Complex64; 4]],
-    res_cand: &mut [[Complex64; 4]],
-    dx: &mut [[Complex64; 4]],
-    x_cand: &mut [[Complex64; 4]],
-    x_abs: &mut [[f64; 4]],
+    scratch: ComplexTileScratch<'_>,
 ) -> f64 {
+    let StridedLaneRef {
+        slots: orig_slots,
+        rhs: orig_rhs,
+        stride: orig_stride,
+        base: orig_base,
+    } = orig;
+    let LuChunkMut {
+        lu_slots,
+        x_slots,
+        stride: lu_stride,
+        base: lu_base,
+    } = lu;
+    let LazyUnpackCtx {
+        lu_unpacked,
+        prec,
+        ps,
+        chunk_count,
+    } = unpack;
+    let ComplexTileScratch {
+        x,
+        res,
+        res_cand,
+        dx,
+        x_cand,
+        x_abs,
+    } = scratch;
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
     let col_idx = tape.slot_col_idx();
@@ -324,23 +361,31 @@ pub(super) fn polish_taped_complex_tile4(
 
 /// Overlapped host `Complex64` iterative-refinement polish for a single complex lane supporting
 /// distinct `(orig_stride, orig_lane)` and `(lu_stride, lu_lane)` addressing.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_taped_complex_lane_strided(
     tape: &BatchRefactorTape,
-    orig_slots: &[Complex64],
-    orig_rhs: &[Complex64],
-    orig_stride: usize,
-    orig_lane: usize,
-    lu_slots: &[Complex64],
-    x_slots: &mut [Complex64],
-    lu_stride: usize,
-    lu_lane: usize,
+    orig: StridedLaneRef<'_, Complex64>,
+    lu: LuLaneMut<'_, Complex64>,
     steps: usize,
-    x: &mut [Complex64],
-    dx: &mut [Complex64],
-    x_cand: &mut [Complex64],
-    x_abs: &mut [f64],
+    scratch: ComplexLaneScratch<'_>,
 ) -> f64 {
+    let StridedLaneRef {
+        slots: orig_slots,
+        rhs: orig_rhs,
+        stride: orig_stride,
+        base: orig_lane,
+    } = orig;
+    let LuLaneMut {
+        lu_slots,
+        x_slots,
+        stride: lu_stride,
+        lane: lu_lane,
+    } = lu;
+    let ComplexLaneScratch {
+        x,
+        dx,
+        x_cand,
+        x_abs,
+    } = scratch;
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
     let col_idx = tape.slot_col_idx();
@@ -466,18 +511,23 @@ pub(super) fn polish_taped_complex_lane_strided(
     berr
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn cpu_taped_complex_with_scratch(
     tape: &BatchRefactorTape,
     slots: &mut [Complex64],
     rhs_piv: &mut [Complex64],
-    batch_size: usize,
-    stride: usize,
-    min_pivot: f64,
+    batch: CpuTapedBatch,
     ok_lanes: &mut [bool],
-    inv_diag: &mut [Complex64],
-    use_inv_diag: &mut [bool],
+    scratch: CpuComplexScratch<'_>,
 ) -> usize {
+    let CpuTapedBatch {
+        batch_size,
+        stride,
+        min_pivot,
+    } = batch;
+    let CpuComplexScratch {
+        inv_diag,
+        use_inv_diag,
+    } = scratch;
     let n = tape.nrows();
     let diag = tape.diag_slots();
     let div_ptr = tape.div_ptr();
@@ -595,11 +645,15 @@ pub(super) fn cpu_taped_complex(
         tape,
         slots,
         rhs_piv,
-        batch_size,
-        stride,
-        min_pivot,
+        CpuTapedBatch {
+            batch_size,
+            stride,
+            min_pivot,
+        },
         ok_lanes,
-        &mut inv_diag,
-        &mut use_inv_diag,
+        CpuComplexScratch {
+            inv_diag: &mut inv_diag,
+            use_inv_diag: &mut use_inv_diag,
+        },
     )
 }

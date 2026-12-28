@@ -3,9 +3,12 @@ use gemmstone_sparse::{BatchRefactorTape, CompressedMat, Coo};
 
 use crate::kernels::HipGpuPrecision;
 
-use super::polish::{polish_taped_real_lane_strided, restore_real_diag_pivots_lane};
+use super::polish::{
+    LuLaneMut, RealLaneScratch, StridedLaneRef, polish_taped_real_lane_strided,
+    restore_real_diag_pivots_lane,
+};
 use super::polish_complex::{
-    cabs_fast, cpu_taped_complex, polish_taped_complex_lane_strided,
+    ComplexLaneScratch, cabs_fast, cpu_taped_complex, polish_taped_complex_lane_strided,
     restore_complex_diag_pivots_lane,
 };
 use super::schedule::{build_doolittle_dots, build_fwd_grouped};
@@ -202,18 +205,24 @@ fn left_looking_doolittle_inv_piv_solve_polish_and_diag_restore_parity() {
 
     let berr = polish_taped_real_lane_strided(
         &tape,
-        &orig_slots,
-        &orig_rhs,
-        1,
-        0,
-        &fp32_slots,
-        &mut fp32_rhs,
-        1,
-        0,
+        StridedLaneRef {
+            slots: &orig_slots,
+            rhs: &orig_rhs,
+            stride: 1,
+            base: 0,
+        },
+        LuLaneMut {
+            lu_slots: &fp32_slots,
+            x_slots: &mut fp32_rhs,
+            stride: 1,
+            lane: 0,
+        },
         4,
-        &mut x_s,
-        &mut dx_s,
-        &mut xc_s,
+        RealLaneScratch {
+            x: &mut x_s,
+            dx: &mut dx_s,
+            x_cand: &mut xc_s,
+        },
     );
     assert!(berr < 1e-14, "real inv_piv polish berr={berr:.3e}");
 
@@ -299,19 +308,25 @@ fn left_looking_doolittle_inv_piv_solve_polish_and_diag_restore_parity() {
 
     let c_berr = polish_taped_complex_lane_strided(
         &tape,
-        &orig_c_slots,
-        &orig_c_rhs,
-        1,
-        0,
-        &c32_slots,
-        &mut c32_rhs,
-        1,
-        0,
+        StridedLaneRef {
+            slots: &orig_c_slots,
+            rhs: &orig_c_rhs,
+            stride: 1,
+            base: 0,
+        },
+        LuLaneMut {
+            lu_slots: &c32_slots,
+            x_slots: &mut c32_rhs,
+            stride: 1,
+            lane: 0,
+        },
         4,
-        &mut cx_s,
-        &mut cdx_s,
-        &mut cxc_s,
-        &mut cabs_s,
+        ComplexLaneScratch {
+            x: &mut cx_s,
+            dx: &mut cdx_s,
+            x_cand: &mut cxc_s,
+            x_abs: &mut cabs_s,
+        },
     );
     assert!(c_berr < 1e-14, "complex inv_piv polish berr={c_berr:.3e}");
 

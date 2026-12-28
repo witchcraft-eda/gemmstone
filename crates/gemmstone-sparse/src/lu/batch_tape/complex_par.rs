@@ -4,10 +4,61 @@
 use gemmstone_core::{Executor, LANE_ALIGN, MemStack, Scratch, SolveError, StackReq};
 
 use super::helpers::{
-    complex_div_checked, gather_soa_to_slab, par_scatter_slabs_to_soa, validate_min_pivot,
-    validate_single_vec_soa, validate_slots_soa,
+    PlanarSlice, PlanarSliceMut, ScatterSpec, SlabRange, SoaTileCursor, complex_div_checked,
+    gather_soa_to_slab, par_scatter_slabs_to_soa, validate_min_pivot, validate_single_vec_soa,
+    validate_slots_soa,
 };
 use super::{BatchRefactorTape, SOA_SLAB_WIDTH};
+
+/// Read-only planar-SoA complex slot slices paired with their row stride.
+#[derive(Clone, Copy)]
+struct ComplexSoaSlots<'a> {
+    slots: PlanarSlice<'a>,
+    stride: usize,
+}
+
+/// Read-only planar-SoA complex `(slots, rhs)` slices sharing one row stride.
+#[derive(Clone, Copy)]
+struct ComplexSoaPair<'a> {
+    slots: PlanarSlice<'a>,
+    rhs: PlanarSlice<'a>,
+    stride: usize,
+}
+
+/// Mutable planar L1-slab outputs and lane status mask for fused complex factor + solve.
+struct ComplexFusedOut<'a> {
+    slabs: PlanarSliceMut<'a>,
+    rhs_slabs: PlanarSliceMut<'a>,
+    ok: &'a mut [bool],
+}
+
+impl ComplexFusedOut<'_> {
+    #[inline]
+    fn split_at_slabs(
+        self,
+        left_slabs: usize,
+        slab_elems: usize,
+        rhs_elems: usize,
+    ) -> (Self, Self) {
+        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(self.ok.len());
+        let (slabs_l, slabs_r) = self.slabs.split_at_mut(left_slabs * slab_elems);
+        let (rhs_l, rhs_r) = self.rhs_slabs.split_at_mut(left_slabs * rhs_elems);
+        let (ok_l, ok_r) = self.ok.split_at_mut(left_lanes);
+
+        (
+            Self {
+                slabs: slabs_l,
+                rhs_slabs: rhs_l,
+                ok: ok_l,
+            },
+            Self {
+                slabs: slabs_r,
+                rhs_slabs: rhs_r,
+                ok: ok_r,
+            },
+        )
+    }
+}
 
 impl BatchRefactorTape {
     /// Scratch required for [`Self::factor_soa_complex_with_executor`].
@@ -82,41 +133,49 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_and_factor_complex(
-            slots_re,
-            slots_im,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
-            &mut slab_re,
-            &mut slab_im,
+            ComplexSoaSlots {
+                slots: PlanarSlice {
+                    re: slots_re,
+                    im: slots_im,
+                },
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
+            PlanarSliceMut {
+                re: &mut slab_re,
+                im: &mut slab_im,
+            },
             &mut ok_lanes[..batch_size],
             exec,
             sub_stack,
         );
 
-        par_scatter_slabs_to_soa(
-            &slab_re,
-            slots_re,
-            self.num_slots,
-            0,
-            self.num_slots,
+        let scatter_slots = ScatterSpec {
+            total_rows: self.num_slots,
             batch_size,
             stride,
             num_slabs,
+        };
+        par_scatter_slabs_to_soa(
+            &slab_re,
+            slots_re,
+            0,
+            self.num_slots,
+            scatter_slots,
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
             &slab_im,
             slots_im,
-            self.num_slots,
             0,
             self.num_slots,
-            batch_size,
-            stride,
-            num_slabs,
+            scatter_slots,
             exec,
             sub_stack,
         );
@@ -175,43 +234,53 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_and_solve_complex(
-            slots_re,
-            slots_im,
-            rhs_re,
-            rhs_im,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
-            &mut rhs_slabs_re,
-            &mut rhs_slabs_im,
+            ComplexSoaPair {
+                slots: PlanarSlice {
+                    re: slots_re,
+                    im: slots_im,
+                },
+                rhs: PlanarSlice {
+                    re: rhs_re,
+                    im: rhs_im,
+                },
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
+            PlanarSliceMut {
+                re: &mut rhs_slabs_re,
+                im: &mut rhs_slabs_im,
+            },
             &mut ok_lanes[..batch_size],
             exec,
             sub_stack,
         );
 
-        par_scatter_slabs_to_soa(
-            &rhs_slabs_re,
-            rhs_re,
-            self.n,
-            0,
-            self.n,
+        let scatter_rhs = ScatterSpec {
+            total_rows: self.n,
             batch_size,
             stride,
             num_slabs,
+        };
+        par_scatter_slabs_to_soa(
+            &rhs_slabs_re,
+            rhs_re,
+            0,
+            self.n,
+            scatter_rhs,
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
             &rhs_slabs_im,
             rhs_im,
-            self.n,
             0,
             self.n,
-            batch_size,
-            stride,
-            num_slabs,
+            scatter_rhs,
             exec,
             sub_stack,
         );
@@ -273,69 +342,83 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         let ok_count = self.par_gather_factor_and_solve_complex(
-            slots_re,
-            slots_im,
-            rhs_re,
-            rhs_im,
-            stride,
-            batch_size,
-            min_pivot,
-            0,
-            num_slabs,
-            &mut slab_re,
-            &mut slab_im,
-            &mut rhs_slabs_re,
-            &mut rhs_slabs_im,
-            &mut ok_lanes[..batch_size],
+            ComplexSoaPair {
+                slots: PlanarSlice {
+                    re: slots_re,
+                    im: slots_im,
+                },
+                rhs: PlanarSlice {
+                    re: rhs_re,
+                    im: rhs_im,
+                },
+                stride,
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
+            ComplexFusedOut {
+                slabs: PlanarSliceMut {
+                    re: &mut slab_re,
+                    im: &mut slab_im,
+                },
+                rhs_slabs: PlanarSliceMut {
+                    re: &mut rhs_slabs_re,
+                    im: &mut rhs_slabs_im,
+                },
+                ok: &mut ok_lanes[..batch_size],
+            },
             exec,
             sub_stack,
         );
 
-        par_scatter_slabs_to_soa(
-            &slab_re,
-            slots_re,
-            self.num_slots,
-            0,
-            self.num_slots,
+        let scatter_slots = ScatterSpec {
+            total_rows: self.num_slots,
             batch_size,
             stride,
             num_slabs,
+        };
+        let scatter_rhs = ScatterSpec {
+            total_rows: self.n,
+            batch_size,
+            stride,
+            num_slabs,
+        };
+        par_scatter_slabs_to_soa(
+            &slab_re,
+            slots_re,
+            0,
+            self.num_slots,
+            scatter_slots,
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
             &slab_im,
             slots_im,
-            self.num_slots,
             0,
             self.num_slots,
-            batch_size,
-            stride,
-            num_slabs,
+            scatter_slots,
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
             &rhs_slabs_re,
             rhs_re,
-            self.n,
             0,
             self.n,
-            batch_size,
-            stride,
-            num_slabs,
+            scatter_rhs,
             exec,
             sub_stack,
         );
         par_scatter_slabs_to_soa(
             &rhs_slabs_im,
             rhs_im,
-            self.n,
             0,
             self.n,
-            batch_size,
-            stride,
-            num_slabs,
+            scatter_rhs,
             exec,
             sub_stack,
         );
@@ -401,50 +484,51 @@ impl BatchRefactorTape {
 
         let num_slabs = batch_size.div_ceil(SOA_SLAB_WIDTH);
         Ok(self.par_factor_and_solve_slabs_in_place_complex(
-            &mut slabs_slots_re[..need_slots],
-            &mut slabs_slots_im[..need_slots],
-            &mut slabs_rhs_re[..need_rhs],
-            &mut slabs_rhs_im[..need_rhs],
-            &mut ok_lanes[..batch_size],
-            0,
-            num_slabs,
-            batch_size,
-            min_pivot,
+            ComplexFusedOut {
+                slabs: PlanarSliceMut {
+                    re: &mut slabs_slots_re[..need_slots],
+                    im: &mut slabs_slots_im[..need_slots],
+                },
+                rhs_slabs: PlanarSliceMut {
+                    re: &mut slabs_rhs_re[..need_rhs],
+                    im: &mut slabs_rhs_im[..need_rhs],
+                },
+                ok: &mut ok_lanes[..batch_size],
+            },
+            SlabRange {
+                start: 0,
+                count: num_slabs,
+                batch_size,
+                min_pivot,
+            },
             exec,
             MemStack::new(&mut []),
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_and_factor_complex(
         &self,
-        slots_re_src: &[f64],
-        slots_im_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
-        slabs_re_out: &mut [f64],
-        slabs_im_out: &mut [f64],
+        src: ComplexSoaSlots<'_>,
+        range: SlabRange,
+        slabs_out: PlanarSliceMut<'_>,
         ok_out: &mut [bool],
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let s_re = &mut slabs_re_out[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let s_im = &mut slabs_im_out[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let s_re = &mut slabs_out.re[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let s_im = &mut slabs_out.im[local_s * slab_elems..(local_s + 1) * slab_elems];
 
-                gather_soa_to_slab(slots_re_src, s_re, self.num_slots, stride, base, active);
-                gather_soa_to_slab(slots_im_src, s_im, self.num_slots, stride, base, active);
+                gather_soa_to_slab(src.slots.re, s_re, self.num_slots, src.stride, base, active);
+                gather_soa_to_slab(src.slots.im, s_im, self.num_slots, src.stride, base, active);
 
                 let chunk_ok = self.factor_tile_complex::<SOA_SLAB_WIDTH>(
                     s_re,
@@ -452,7 +536,7 @@ impl BatchRefactorTape {
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
@@ -465,94 +549,55 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
+        let (range_l, range_r, left_slabs) = range.split();
         let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (re_l, re_r) = slabs_re_out.split_at_mut(left_slabs * slab_elems);
-        let (im_l, im_r) = slabs_im_out.split_at_mut(left_slabs * slab_elems);
+        let (slabs_l, slabs_r) = slabs_out.split_at_mut(left_slabs * slab_elems);
         let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_and_factor_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start,
-                    left_slabs,
-                    re_l,
-                    im_l,
-                    ok_l,
-                    le,
-                    ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_and_factor_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    re_r,
-                    im_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_and_factor_complex(src, range_l, slabs_l, ok_l, le, ls),
+            |re, rs| self.par_gather_and_factor_complex(src, range_r, slabs_r, ok_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_and_solve_complex(
         &self,
-        slots_re_src: &[f64],
-        slots_im_src: &[f64],
-        rhs_re_src: &[f64],
-        rhs_im_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
-        rhs_slabs_re: &mut [f64],
-        rhs_slabs_im: &mut [f64],
+        src: ComplexSoaPair<'_>,
+        range: SlabRange,
+        rhs_slabs: PlanarSliceMut<'_>,
         ok_out: &mut [bool],
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let r_re = &mut rhs_slabs_re[local_s * rhs_elems..(local_s + 1) * rhs_elems];
-                let r_im = &mut rhs_slabs_im[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let r_re = &mut rhs_slabs.re[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let r_im = &mut rhs_slabs.im[local_s * rhs_elems..(local_s + 1) * rhs_elems];
 
-                gather_soa_to_slab(rhs_re_src, r_re, self.n, stride, base, active);
-                gather_soa_to_slab(rhs_im_src, r_im, self.n, stride, base, active);
+                gather_soa_to_slab(src.rhs.re, r_re, self.n, src.stride, base, active);
+                gather_soa_to_slab(src.rhs.im, r_im, self.n, src.stride, base, active);
 
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 if active == SOA_SLAB_WIDTH {
                     let mut chunk_ok = [true; SOA_SLAB_WIDTH];
                     self.solve_tile_complex_from_soa::<SOA_SLAB_WIDTH>(
-                        slots_re_src,
-                        slots_im_src,
-                        r_re,
-                        r_im,
-                        stride,
-                        base,
-                        min_pivot,
+                        src.slots,
+                        PlanarSliceMut { re: r_re, im: r_im },
+                        SoaTileCursor {
+                            stride: src.stride,
+                            base,
+                            min_pivot: range.min_pivot,
+                        },
                         &mut chunk_ok,
                     );
 
@@ -561,16 +606,19 @@ impl BatchRefactorTape {
                         ok_count += usize::from(chunk_ok[j]);
                     }
                 } else {
+                    let slot_src = ComplexSoaSlots {
+                        slots: src.slots,
+                        stride: src.stride,
+                    };
+                    let mut rhs_slab = PlanarSliceMut { re: r_re, im: r_im };
+
                     for j in 0..active {
                         let ok = self.solve_lane_complex_from_soa_into_slab(
-                            slots_re_src,
-                            slots_im_src,
-                            r_re,
-                            r_im,
-                            stride,
+                            slot_src,
+                            rhs_slab.reborrow(),
                             base + j,
                             j,
-                            min_pivot,
+                            range.min_pivot,
                         );
                         ok_out[ok_off + j] = ok;
                         ok_count += usize::from(ok);
@@ -581,65 +629,40 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
+        let (range_l, range_r, left_slabs) = range.split();
         let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (re_l, re_r) = rhs_slabs_re.split_at_mut(left_slabs * rhs_elems);
-        let (im_l, im_r) = rhs_slabs_im.split_at_mut(left_slabs * rhs_elems);
+        let (rhs_l, rhs_r) = rhs_slabs.split_at_mut(left_slabs * rhs_elems);
         let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_and_solve_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    rhs_re_src,
-                    rhs_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start,
-                    left_slabs,
-                    re_l,
-                    im_l,
-                    ok_l,
-                    le,
-                    ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_and_solve_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    rhs_re_src,
-                    rhs_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    re_r,
-                    im_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_and_solve_complex(src, range_l, rhs_l, ok_l, le, ls),
+            |re, rs| self.par_gather_and_solve_complex(src, range_r, rhs_r, ok_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_tile_complex_from_soa<const TILE: usize>(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        slots_stride: usize,
-        slots_base: usize,
-        min_pivot: f64,
+        slots: PlanarSlice<'_>,
+        rhs: PlanarSliceMut<'_>,
+        cursor: SoaTileCursor,
         ok: &mut [bool; TILE],
     ) {
+        let PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        } = slots;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+        let SoaTileCursor {
+            stride: slots_stride,
+            base: slots_base,
+            min_pivot,
+        } = cursor;
+
         for r in 1..self.n {
             let fs = self.fwd_ptr[r] as usize;
             let fe = self.fwd_ptr[r + 1] as usize;
@@ -729,18 +752,27 @@ impl BatchRefactorTape {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_lane_complex_from_soa_into_slab(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        slots_stride: usize,
+        src: ComplexSoaSlots<'_>,
+        rhs: PlanarSliceMut<'_>,
         slot_lane: usize,
         local_lane: usize,
         min_pivot: f64,
     ) -> bool {
+        let ComplexSoaSlots {
+            slots:
+                PlanarSlice {
+                    re: slots_re,
+                    im: slots_im,
+                },
+            stride: slots_stride,
+        } = src;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+
         for r in 1..self.n {
             let fs = self.fwd_ptr[r] as usize;
             let fe = self.fwd_ptr[r + 1] as usize;
@@ -805,45 +837,33 @@ impl BatchRefactorTape {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_gather_factor_and_solve_complex(
         &self,
-        slots_re_src: &[f64],
-        slots_im_src: &[f64],
-        rhs_re_src: &[f64],
-        rhs_im_src: &[f64],
-        stride: usize,
-        batch_size: usize,
-        min_pivot: f64,
-        slab_start: usize,
-        slab_count: usize,
-        slabs_re_out: &mut [f64],
-        slabs_im_out: &mut [f64],
-        rhs_slabs_re_out: &mut [f64],
-        rhs_slabs_im_out: &mut [f64],
-        ok_out: &mut [bool],
+        src: ComplexSoaPair<'_>,
+        range: SlabRange,
+        out: ComplexFusedOut<'_>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let s_re = &mut slabs_re_out[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let s_im = &mut slabs_im_out[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let r_re = &mut rhs_slabs_re_out[local_s * rhs_elems..(local_s + 1) * rhs_elems];
-                let r_im = &mut rhs_slabs_im_out[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let s_re = &mut out.slabs.re[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let s_im = &mut out.slabs.im[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let r_re = &mut out.rhs_slabs.re[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let r_im = &mut out.rhs_slabs.im[local_s * rhs_elems..(local_s + 1) * rhs_elems];
 
-                gather_soa_to_slab(slots_re_src, s_re, self.num_slots, stride, base, active);
-                gather_soa_to_slab(slots_im_src, s_im, self.num_slots, stride, base, active);
-                gather_soa_to_slab(rhs_re_src, r_re, self.n, stride, base, active);
-                gather_soa_to_slab(rhs_im_src, r_im, self.n, stride, base, active);
+                gather_soa_to_slab(src.slots.re, s_re, self.num_slots, src.stride, base, active);
+                gather_soa_to_slab(src.slots.im, s_im, self.num_slots, src.stride, base, active);
+                gather_soa_to_slab(src.rhs.re, r_re, self.n, src.stride, base, active);
+                gather_soa_to_slab(src.rhs.im, r_im, self.n, src.stride, base, active);
 
                 let mut chunk_ok = self.factor_tile_complex::<SOA_SLAB_WIDTH>(
                     s_re,
@@ -851,18 +871,18 @@ impl BatchRefactorTape {
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
 
                 if chunk_ok.iter().any(|&v| v) {
                     self.solve_tile_complex::<SOA_SLAB_WIDTH>(
-                        s_re,
-                        s_im,
-                        r_re,
-                        r_im,
-                        SOA_SLAB_WIDTH,
-                        0,
-                        min_pivot,
+                        PlanarSlice { re: s_re, im: s_im },
+                        PlanarSliceMut { re: r_re, im: r_im },
+                        SoaTileCursor {
+                            stride: SOA_SLAB_WIDTH,
+                            base: 0,
+                            min_pivot: range.min_pivot,
+                        },
                         &mut chunk_ok,
                     );
                 }
@@ -870,7 +890,7 @@ impl BatchRefactorTape {
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 for j in 0..active {
-                    ok_out[ok_off + j] = chunk_ok[j];
+                    out.ok[ok_off + j] = chunk_ok[j];
                     ok_count += usize::from(chunk_ok[j]);
                 }
             }
@@ -878,106 +898,56 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
-        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (sre_l, sre_r) = slabs_re_out.split_at_mut(left_slabs * slab_elems);
-        let (sim_l, sim_r) = slabs_im_out.split_at_mut(left_slabs * slab_elems);
-        let (rre_l, rre_r) = rhs_slabs_re_out.split_at_mut(left_slabs * rhs_elems);
-        let (rim_l, rim_r) = rhs_slabs_im_out.split_at_mut(left_slabs * rhs_elems);
-        let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
+        let (range_l, range_r, left_slabs) = range.split();
+        let (out_l, out_r) = out.split_at_slabs(left_slabs, slab_elems, rhs_elems);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_gather_factor_and_solve_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    rhs_re_src,
-                    rhs_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start,
-                    left_slabs,
-                    sre_l,
-                    sim_l,
-                    rre_l,
-                    rim_l,
-                    ok_l,
-                    le,
-                    ls,
-                )
-            },
-            |re, rs| {
-                self.par_gather_factor_and_solve_complex(
-                    slots_re_src,
-                    slots_im_src,
-                    rhs_re_src,
-                    rhs_im_src,
-                    stride,
-                    batch_size,
-                    min_pivot,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    sre_r,
-                    sim_r,
-                    rre_r,
-                    rim_r,
-                    ok_r,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_gather_factor_and_solve_complex(src, range_l, out_l, le, ls),
+            |re, rs| self.par_gather_factor_and_solve_complex(src, range_r, out_r, re, rs),
         );
+
         c_l + c_r
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn par_factor_and_solve_slabs_in_place_complex(
         &self,
-        slabs_re: &mut [f64],
-        slabs_im: &mut [f64],
-        rhs_slabs_re: &mut [f64],
-        rhs_slabs_im: &mut [f64],
-        ok_out: &mut [bool],
-        slab_start: usize,
-        slab_count: usize,
-        batch_size: usize,
-        min_pivot: f64,
+        out: ComplexFusedOut<'_>,
+        range: SlabRange,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> usize {
         let slab_elems = self.num_slots * SOA_SLAB_WIDTH;
         let rhs_elems = self.n * SOA_SLAB_WIDTH;
 
-        if exec.lanes() <= 1 || slab_count <= 1 {
+        if exec.lanes() <= 1 || range.count <= 1 {
             let mut ok_count = 0usize;
 
-            for local_s in 0..slab_count {
-                let s = slab_start + local_s;
+            for local_s in 0..range.count {
+                let s = range.start + local_s;
                 let base = s * SOA_SLAB_WIDTH;
-                let active = (batch_size - base).min(SOA_SLAB_WIDTH);
-                let s_re = &mut slabs_re[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let s_im = &mut slabs_im[local_s * slab_elems..(local_s + 1) * slab_elems];
-                let r_re = &mut rhs_slabs_re[local_s * rhs_elems..(local_s + 1) * rhs_elems];
-                let r_im = &mut rhs_slabs_im[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let active = (range.batch_size - base).min(SOA_SLAB_WIDTH);
+                let s_re = &mut out.slabs.re[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let s_im = &mut out.slabs.im[local_s * slab_elems..(local_s + 1) * slab_elems];
+                let r_re = &mut out.rhs_slabs.re[local_s * rhs_elems..(local_s + 1) * rhs_elems];
+                let r_im = &mut out.rhs_slabs.im[local_s * rhs_elems..(local_s + 1) * rhs_elems];
                 let mut chunk_ok = self.factor_tile_complex::<SOA_SLAB_WIDTH>(
                     s_re,
                     s_im,
                     SOA_SLAB_WIDTH,
                     0,
                     active,
-                    min_pivot,
+                    range.min_pivot,
                 );
 
                 if chunk_ok.iter().any(|&v| v) {
                     self.solve_tile_complex::<SOA_SLAB_WIDTH>(
-                        s_re,
-                        s_im,
-                        r_re,
-                        r_im,
-                        SOA_SLAB_WIDTH,
-                        0,
-                        min_pivot,
+                        PlanarSlice { re: s_re, im: s_im },
+                        PlanarSliceMut { re: r_re, im: r_im },
+                        SoaTileCursor {
+                            stride: SOA_SLAB_WIDTH,
+                            base: 0,
+                            min_pivot: range.min_pivot,
+                        },
                         &mut chunk_ok,
                     );
                 }
@@ -985,7 +955,7 @@ impl BatchRefactorTape {
                 let ok_off = local_s * SOA_SLAB_WIDTH;
 
                 for j in 0..active {
-                    ok_out[ok_off + j] = chunk_ok[j];
+                    out.ok[ok_off + j] = chunk_ok[j];
                     ok_count += usize::from(chunk_ok[j]);
                 }
             }
@@ -993,37 +963,14 @@ impl BatchRefactorTape {
             return ok_count;
         }
 
-        let left_slabs = slab_count / 2;
-        let left_lanes = (left_slabs * SOA_SLAB_WIDTH).min(ok_out.len());
-        let (sre_l, sre_r) = slabs_re.split_at_mut(left_slabs * slab_elems);
-        let (sim_l, sim_r) = slabs_im.split_at_mut(left_slabs * slab_elems);
-        let (rre_l, rre_r) = rhs_slabs_re.split_at_mut(left_slabs * rhs_elems);
-        let (rim_l, rim_r) = rhs_slabs_im.split_at_mut(left_slabs * rhs_elems);
-        let (ok_l, ok_r) = ok_out.split_at_mut(left_lanes);
+        let (range_l, range_r, left_slabs) = range.split();
+        let (out_l, out_r) = out.split_at_slabs(left_slabs, slab_elems, rhs_elems);
         let (c_l, c_r) = exec.join(
             stack,
-            |le, ls| {
-                self.par_factor_and_solve_slabs_in_place_complex(
-                    sre_l, sim_l, rre_l, rim_l, ok_l, slab_start, left_slabs, batch_size,
-                    min_pivot, le, ls,
-                )
-            },
-            |re, rs| {
-                self.par_factor_and_solve_slabs_in_place_complex(
-                    sre_r,
-                    sim_r,
-                    rre_r,
-                    rim_r,
-                    ok_r,
-                    slab_start + left_slabs,
-                    slab_count - left_slabs,
-                    batch_size,
-                    min_pivot,
-                    re,
-                    rs,
-                )
-            },
+            |le, ls| self.par_factor_and_solve_slabs_in_place_complex(out_l, range_l, le, ls),
+            |re, rs| self.par_factor_and_solve_slabs_in_place_complex(out_r, range_r, re, rs),
         );
+
         c_l + c_r
     }
 }

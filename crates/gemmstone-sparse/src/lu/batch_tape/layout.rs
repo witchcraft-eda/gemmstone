@@ -272,7 +272,6 @@ impl BatchRefactorTape {
     /// `lane >= stride`, or `slots_re`/`slots_im` is shorter than `self.num_slots() * stride`;
     /// [`SolveError::OutOfRange`] on size overflow; or [`SolveError`] wrapping
     /// [`StructureError::PatternMismatch`] if a slot index is out of range.
-    #[allow(clippy::too_many_arguments)]
     pub fn scatter_compressed_lane_complex(
         &self,
         pattern_slots: &[u32],
@@ -374,7 +373,6 @@ impl BatchRefactorTape {
     ///
     /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
     /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
-    #[allow(clippy::too_many_arguments)]
     pub fn permute_rhs_soa_complex(
         &self,
         rhs_orig_re: &[f64],
@@ -394,7 +392,6 @@ impl BatchRefactorTape {
     ///
     /// Returns [`SolveError::DimensionMismatch`] if `stride < batch_size` or any planar slice is
     /// shorter than `self.nrows() * stride`, or [`SolveError::OutOfRange`] on size overflow.
-    #[allow(clippy::too_many_arguments)]
     pub fn unpermute_sol_soa_complex(
         &self,
         sol_piv_re: &[f64],
@@ -520,7 +517,6 @@ impl BatchRefactorTape {
     /// `lane >= batch_size`, or `slabs_re`/`slabs_im` is shorter than
     /// `self.slab_slots_len(batch_size)`, or [`SolveError`] wrapping
     /// [`StructureError::PatternMismatch`] if a slot index is out of range.
-    #[allow(clippy::too_many_arguments)]
     pub fn scatter_compressed_slab_lane_complex(
         &self,
         pattern_slots: &[u32],

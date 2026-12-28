@@ -136,6 +136,12 @@ pub(super) struct UploadedHipTape {
     pub(super) back_ops: HipBuffer,
 }
 
+pub(super) struct TapedDeviceBuffers<'a> {
+    pub(super) slots: &'a HipBuffer,
+    pub(super) rhs: &'a HipBuffer,
+    pub(super) status: &'a HipBuffer,
+}
+
 impl UploadedHipTape {
     /// Launch the optimal left-looking Doolittle kernel onto `flight` using preallocated
     /// `args` (`0` heap allocations):
@@ -147,15 +153,12 @@ impl UploadedHipTape {
     /// # Safety
     /// Caller guarantees `self` and all three device buffers remain alive and free of data races
     /// until `flight` completes, and buffer sizes match `(num_slots, n, batch_size, stride)`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn enqueue_kernel(
         &self,
         flight: &HipFlight,
         prec: HipGpuPrecision,
         is_complex: bool,
-        slots: &HipBuffer,
-        rhs: &HipBuffer,
-        status: &HipBuffer,
+        bufs: TapedDeviceBuffers<'_>,
         params: BatchedTapedParams,
         args: &mut HipKernelArgs,
     ) -> Result<(), HipError> {
@@ -171,9 +174,9 @@ impl UploadedHipTape {
             .push_buffer(&self.fwd_ops)
             .push_buffer(&self.back_ptr)
             .push_buffer(&self.back_ops)
-            .push_buffer(slots)
-            .push_buffer(rhs)
-            .push_buffer(status)
+            .push_buffer(bufs.slots)
+            .push_buffer(bufs.rhs)
+            .push_buffer(bufs.status)
             .push_pod(&params);
 
         // Occupancy-aware cooperative wave32 Full-LDS dispatch:

@@ -4,8 +4,8 @@
 use gemmstone_core::{ConjTrans, SolveError};
 
 use super::helpers::{
-    complex_div_checked, complex_pivot_inv, validate_min_pivot, validate_single_vec_soa,
-    validate_slots_soa,
+    PlanarSlice, PlanarSliceMut, SoaBatchSpec, SoaTileCursor, complex_div_checked,
+    complex_pivot_inv, validate_min_pivot, validate_single_vec_soa, validate_slots_soa,
 };
 use super::{BatchRefactorTape, SOA_TILE, SOA_TILE_WIDE, U_ROW_CACHE_CAP};
 
@@ -19,7 +19,6 @@ impl BatchRefactorTape {
     /// Returns [`SolveError::InvalidOption`] if `min_pivot` is negative or non-finite,
     /// [`SolveError::DimensionMismatch`] if `stride < batch_size`, `slots_re`/`slots_im` is too
     /// short, or `ok_lanes.len() < batch_size`, or [`SolveError::OutOfRange`] on size overflow.
-    #[allow(clippy::too_many_arguments)]
     pub fn factor_soa_complex(
         &self,
         slots_re: &mut [f64],
@@ -129,19 +128,27 @@ impl BatchRefactorTape {
             return Ok(batch_size);
         }
 
+        let slots = PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        };
+        let mut rhs = PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        };
         let mut ok_count = 0usize;
         let mut base = 0usize;
 
         while base + SOA_TILE_WIDE <= batch_size {
             let mut chunk_ok = [true; SOA_TILE_WIDE];
             self.solve_tile_complex::<SOA_TILE_WIDE>(
-                slots_re,
-                slots_im,
-                rhs_re,
-                rhs_im,
-                stride,
-                base,
-                min_pivot,
+                slots,
+                rhs.reborrow(),
+                SoaTileCursor {
+                    stride,
+                    base,
+                    min_pivot,
+                },
                 &mut chunk_ok,
             );
 
@@ -156,13 +163,13 @@ impl BatchRefactorTape {
         while base + SOA_TILE <= batch_size {
             let mut chunk_ok = [true; SOA_TILE];
             self.solve_tile_complex::<SOA_TILE>(
-                slots_re,
-                slots_im,
-                rhs_re,
-                rhs_im,
-                stride,
-                base,
-                min_pivot,
+                slots,
+                rhs.reborrow(),
+                SoaTileCursor {
+                    stride,
+                    base,
+                    min_pivot,
+                },
                 &mut chunk_ok,
             );
 
@@ -175,9 +182,8 @@ impl BatchRefactorTape {
         }
 
         while base < batch_size {
-            let ok = self.solve_lane_strided_complex(
-                slots_re, slots_im, rhs_re, rhs_im, stride, base, min_pivot,
-            );
+            let ok =
+                self.solve_lane_strided_complex(slots, rhs.reborrow(), stride, base, min_pivot);
             ok_lanes[base] = ok;
             ok_count += usize::from(ok);
             base += 1;
@@ -214,40 +220,55 @@ impl BatchRefactorTape {
         min_pivot: f64,
         ok_lanes: &mut [bool],
     ) -> Result<usize, SolveError> {
+        let slots = PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        };
+        let rhs = PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        };
+        let spec = SoaBatchSpec {
+            batch_size,
+            stride,
+            min_pivot,
+        };
+
         match mode {
             ConjTrans::NoTrans => self.solve_pivoted_soa_complex(
-                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
+                slots.re, slots.im, rhs.re, rhs.im, batch_size, stride, min_pivot, ok_lanes,
             ),
-            ConjTrans::Trans => self.solve_pivoted_soa_complex_trans_impl::<false>(
-                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
-            ),
-            ConjTrans::ConjTrans => self.solve_pivoted_soa_complex_trans_impl::<true>(
-                slots_re, slots_im, rhs_re, rhs_im, batch_size, stride, min_pivot, ok_lanes,
-            ),
+            ConjTrans::Trans => {
+                self.solve_pivoted_soa_complex_trans_impl::<false>(slots, rhs, spec, ok_lanes)
+            }
+            ConjTrans::ConjTrans => {
+                self.solve_pivoted_soa_complex_trans_impl::<true>(slots, rhs, spec, ok_lanes)
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn solve_pivoted_soa_complex_trans_impl<const CONJ: bool>(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f64,
+        slots: PlanarSlice<'_>,
+        mut rhs: PlanarSliceMut<'_>,
+        spec: SoaBatchSpec,
         ok_lanes: &mut [bool],
     ) -> Result<usize, SolveError> {
+        let SoaBatchSpec {
+            batch_size,
+            stride,
+            min_pivot,
+        } = spec;
+
         validate_min_pivot(min_pivot)?;
         validate_slots_soa(
             self.num_slots,
             batch_size,
             stride,
-            slots_re.len().min(slots_im.len()),
+            slots.re.len().min(slots.im.len()),
             ok_lanes.len(),
         )?;
-        validate_single_vec_soa(self.n, batch_size, stride, rhs_re.len().min(rhs_im.len()))?;
+        validate_single_vec_soa(self.n, batch_size, stride, rhs.re.len().min(rhs.im.len()))?;
 
         if batch_size == 0 {
             return Ok(0);
@@ -264,13 +285,13 @@ impl BatchRefactorTape {
         while base + SOA_TILE_WIDE <= batch_size {
             let mut chunk_ok = [true; SOA_TILE_WIDE];
             self.solve_tile_complex_trans::<SOA_TILE_WIDE, CONJ>(
-                slots_re,
-                slots_im,
-                rhs_re,
-                rhs_im,
-                stride,
-                base,
-                min_pivot,
+                slots,
+                rhs.reborrow(),
+                SoaTileCursor {
+                    stride,
+                    base,
+                    min_pivot,
+                },
                 &mut chunk_ok,
             );
 
@@ -285,13 +306,13 @@ impl BatchRefactorTape {
         while base + SOA_TILE <= batch_size {
             let mut chunk_ok = [true; SOA_TILE];
             self.solve_tile_complex_trans::<SOA_TILE, CONJ>(
-                slots_re,
-                slots_im,
-                rhs_re,
-                rhs_im,
-                stride,
-                base,
-                min_pivot,
+                slots,
+                rhs.reborrow(),
+                SoaTileCursor {
+                    stride,
+                    base,
+                    min_pivot,
+                },
                 &mut chunk_ok,
             );
 
@@ -305,7 +326,11 @@ impl BatchRefactorTape {
 
         while base < batch_size {
             let ok = self.solve_lane_strided_complex_trans::<CONJ>(
-                slots_re, slots_im, rhs_re, rhs_im, stride, base, min_pivot,
+                slots,
+                rhs.reborrow(),
+                stride,
+                base,
+                min_pivot,
             );
             ok_lanes[base] = ok;
             ok_count += usize::from(ok);
@@ -353,6 +378,10 @@ impl BatchRefactorTape {
             return Ok(batch_size);
         }
 
+        let mut rhs = PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        };
         let mut ok_count = 0usize;
         let mut base = 0usize;
 
@@ -368,13 +397,16 @@ impl BatchRefactorTape {
 
             if chunk_ok.iter().any(|&v| v) {
                 self.solve_tile_complex::<SOA_TILE_WIDE>(
-                    slots_re,
-                    slots_im,
-                    rhs_re,
-                    rhs_im,
-                    stride,
-                    base,
-                    min_pivot,
+                    PlanarSlice {
+                        re: slots_re,
+                        im: slots_im,
+                    },
+                    rhs.reborrow(),
+                    SoaTileCursor {
+                        stride,
+                        base,
+                        min_pivot,
+                    },
                     &mut chunk_ok,
                 );
             }
@@ -394,13 +426,16 @@ impl BatchRefactorTape {
 
             if chunk_ok.iter().any(|&v| v) {
                 self.solve_tile_complex::<SOA_TILE>(
-                    slots_re,
-                    slots_im,
-                    rhs_re,
-                    rhs_im,
-                    stride,
-                    base,
-                    min_pivot,
+                    PlanarSlice {
+                        re: slots_re,
+                        im: slots_im,
+                    },
+                    rhs.reborrow(),
+                    SoaTileCursor {
+                        stride,
+                        base,
+                        min_pivot,
+                    },
                     &mut chunk_ok,
                 );
             }
@@ -416,7 +451,14 @@ impl BatchRefactorTape {
         while base < batch_size {
             let ok = self.factor_lane_strided_complex(slots_re, slots_im, stride, base, min_pivot)
                 && self.solve_lane_strided_complex(
-                    slots_re, slots_im, rhs_re, rhs_im, stride, base, min_pivot,
+                    PlanarSlice {
+                        re: slots_re,
+                        im: slots_im,
+                    },
+                    rhs.reborrow(),
+                    stride,
+                    base,
+                    min_pivot,
                 );
             ok_lanes[base] = ok;
             ok_count += usize::from(ok);
@@ -564,18 +606,27 @@ impl BatchRefactorTape {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn solve_tile_complex<const TILE: usize>(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        stride: usize,
-        base: usize,
-        min_pivot: f64,
+        slots: PlanarSlice<'_>,
+        rhs: PlanarSliceMut<'_>,
+        cursor: SoaTileCursor,
         ok: &mut [bool; TILE],
     ) {
+        let PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        } = slots;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+        let SoaTileCursor {
+            stride,
+            base,
+            min_pivot,
+        } = cursor;
+
         for r in 1..self.n {
             let fs = self.fwd_ptr[r] as usize;
             let fe = self.fwd_ptr[r + 1] as usize;
@@ -719,17 +770,23 @@ impl BatchRefactorTape {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn solve_lane_strided_complex(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
+        slots: PlanarSlice<'_>,
+        rhs: PlanarSliceMut<'_>,
         stride: usize,
         lane: usize,
         min_pivot: f64,
     ) -> bool {
+        let PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        } = slots;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+
         for r in 1..self.n {
             let fs = self.fwd_ptr[r] as usize;
             let fe = self.fwd_ptr[r + 1] as usize;
@@ -795,18 +852,27 @@ impl BatchRefactorTape {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn solve_tile_complex_trans<const TILE: usize, const CONJ: bool>(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        stride: usize,
-        base: usize,
-        min_pivot: f64,
+        slots: PlanarSlice<'_>,
+        rhs: PlanarSliceMut<'_>,
+        cursor: SoaTileCursor,
         ok: &mut [bool; TILE],
     ) {
+        let PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        } = slots;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+        let SoaTileCursor {
+            stride,
+            base,
+            min_pivot,
+        } = cursor;
+
         // 1. Forward solve `op(U) z = w` (`op = Trans` or `ConjTrans`).
         for k in 0..self.n {
             let k_off = k * stride + base;
@@ -926,17 +992,23 @@ impl BatchRefactorTape {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn solve_lane_strided_complex_trans<const CONJ: bool>(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
+        slots: PlanarSlice<'_>,
+        rhs: PlanarSliceMut<'_>,
         stride: usize,
         lane: usize,
         min_pivot: f64,
     ) -> bool {
+        let PlanarSlice {
+            re: slots_re,
+            im: slots_im,
+        } = slots;
+        let PlanarSliceMut {
+            re: rhs_re,
+            im: rhs_im,
+        } = rhs;
+
         for k in 0..self.n {
             let k_idx = k * stride + lane;
             let d_idx = self.diag_slots[k] as usize * stride + lane;

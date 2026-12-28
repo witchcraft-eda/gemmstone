@@ -6,6 +6,66 @@ use gemmstone_core::{Complex, ProductAccumulator};
 
 use crate::batched_harness::{FALLBACK_BERR_TOL, IR_MAX_ITERS, IR_TARGET_BERR, IR_TARGET_REL};
 
+use super::DenseHostBatch;
+
+#[derive(Clone, Copy)]
+pub(super) struct DensePolishDims {
+    pub(super) n: usize,
+    pub(super) nrhs: usize,
+    pub(super) batch_size: usize,
+    pub(super) stride: usize,
+    pub(super) min_pivot: f64,
+}
+
+impl DensePolishDims {
+    #[inline]
+    pub(super) const fn new(
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f64,
+    ) -> Self {
+        Self {
+            n,
+            nrhs,
+            batch_size,
+            stride,
+            min_pivot,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DenseGpuStatus<'a> {
+    pub(super) status: &'a [u32],
+    pub(super) piv_soa: &'a [u32],
+}
+
+struct DenseLaneScratch<T> {
+    lu: Vec<T>,
+    piv: Vec<usize>,
+    x: Vec<T>,
+    r: Vec<T>,
+    dx: Vec<T>,
+    x_cand: Vec<T>,
+    r_cand: Vec<T>,
+}
+
+impl<T: Copy> DenseLaneScratch<T> {
+    fn new(n: usize, nrhs: usize, zero: T) -> Self {
+        Self {
+            lu: vec![zero; n * n],
+            piv: vec![0usize; n],
+            x: vec![zero; n * nrhs],
+            r: vec![zero; n],
+            dx: vec![zero; n],
+            x_cand: vec![zero; n],
+            r_cand: vec![zero; n],
+        }
+    }
+}
+
 pub(super) fn cpu_batched_dense_lu_f32(
     n: usize,
     nrhs: usize,
@@ -442,22 +502,15 @@ fn cpu_dense_lu_factor_complex64(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cpu_dense_lu_lane_complex64(
     n: usize,
     nrhs: usize,
     a_orig: &[Complex<f64>],
     b_orig: &[Complex<f64>],
     min_pivot: f64,
-    lu_work: &mut [Complex<f64>],
-    piv_work: &mut [usize],
-    x_work: &mut [Complex<f64>],
-    r_vec: &mut [Complex<f64>],
-    dx_vec: &mut [Complex<f64>],
-    x_cand: &mut [Complex<f64>],
-    r_cand: &mut [Complex<f64>],
+    scratch: &mut DenseLaneScratch<Complex<f64>>,
 ) -> (bool, bool, f64) {
-    if !cpu_dense_lu_factor_complex64(n, a_orig, lu_work, piv_work, min_pivot) {
+    if !cpu_dense_lu_factor_complex64(n, a_orig, &mut scratch.lu, &mut scratch.piv, min_pivot) {
         return (false, false, 0.0);
     }
 
@@ -471,45 +524,57 @@ fn cpu_dense_lu_lane_complex64(
 
     for col in 0..nrhs {
         let b = &b_orig[col * n..(col + 1) * n];
-        let x = &mut x_work[col * n..(col + 1) * n];
+        let x = &mut scratch.x[col * n..(col + 1) * n];
         x.copy_from_slice(b);
 
-        if !solve_dense_complex_from_lu(n, lu_work, piv_work, x, min_pivot) {
+        if !solve_dense_complex_from_lu(n, &scratch.lu, &scratch.piv, x, min_pivot) {
             return (false, false, 0.0);
         }
 
         let (mut r_inf, mut berr, mut rel_res) =
-            compute_dense_complex_residual(n, a_orig, a_inf, b, x, r_vec);
+            compute_dense_complex_residual(n, a_orig, a_inf, b, x, &mut scratch.r);
         if !r_inf.is_finite() || !berr.is_finite() {
             return (false, false, 0.0);
         }
 
         if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
             for iter in 0..IR_MAX_ITERS {
-                dx_vec.copy_from_slice(r_vec);
-                if !solve_dense_complex_from_lu(n, lu_work, piv_work, dx_vec, min_pivot) {
+                scratch.dx.copy_from_slice(&scratch.r);
+                if !solve_dense_complex_from_lu(
+                    n,
+                    &scratch.lu,
+                    &scratch.piv,
+                    &mut scratch.dx,
+                    min_pivot,
+                ) {
                     break;
                 }
 
                 let mut finite = true;
                 for i in 0..n {
-                    let v = x[i] + dx_vec[i];
+                    let v = x[i] + scratch.dx[i];
                     if !v.is_finite() {
                         finite = false;
                         break;
                     }
-                    x_cand[i] = v;
+                    scratch.x_cand[i] = v;
                 }
                 if !finite {
                     break;
                 }
 
-                let (r_inf_new, berr_new, rel_res_new) =
-                    compute_dense_complex_residual(n, a_orig, a_inf, b, x_cand, r_cand);
+                let (r_inf_new, berr_new, rel_res_new) = compute_dense_complex_residual(
+                    n,
+                    a_orig,
+                    a_inf,
+                    b,
+                    &scratch.x_cand,
+                    &mut scratch.r_cand,
+                );
                 if r_inf_new < r_inf && berr_new.is_finite() {
                     let prev_r_inf = r_inf;
-                    x.copy_from_slice(x_cand);
-                    r_vec.copy_from_slice(r_cand);
+                    x.copy_from_slice(&scratch.x_cand);
+                    scratch.r.copy_from_slice(&scratch.r_cand);
                     r_inf = r_inf_new;
                     berr = berr_new;
                     rel_res = rel_res_new;
@@ -535,31 +600,30 @@ fn cpu_dense_lu_lane_complex64(
     (true, refined, lane_max_berr)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_and_finalize_complex64_batch(
-    n: usize,
-    nrhs: usize,
-    batch_size: usize,
-    stride: usize,
-    matrices_row_major: &[Complex<f64>],
-    rhs_col_major: &mut [Complex<f64>],
-    min_pivot: f64,
-    status: &[u32],
-    piv_soa: &[u32],
+    dims: DensePolishDims,
+    batch: DenseHostBatch<'_, Complex<f64>>,
+    gpu: DenseGpuStatus<'_>,
     read_rhs: impl Fn(usize, usize, &mut [Complex<f64>]),
     read_lu: impl Fn(usize, &mut [Complex<f64>]),
-    ok_lanes: &mut [bool],
 ) -> (usize, usize, usize, f64) {
+    let DensePolishDims {
+        n,
+        nrhs,
+        batch_size,
+        stride,
+        min_pivot,
+    } = dims;
+    let DenseHostBatch {
+        matrices_row_major,
+        rhs_col_major,
+        ok_lanes,
+    } = batch;
+    let DenseGpuStatus { status, piv_soa } = gpu;
     let nn = n * n;
     let nr = n * nrhs;
 
-    let mut lu_lane = vec![Complex::<f64>::ZERO; nn];
-    let mut piv_lane = vec![0usize; n];
-    let mut x_lane = vec![Complex::<f64>::ZERO; nr];
-    let mut r_vec = vec![Complex::<f64>::ZERO; n];
-    let mut dx_vec = vec![Complex::<f64>::ZERO; n];
-    let mut x_cand = vec![Complex::<f64>::ZERO; n];
-    let mut r_cand = vec![Complex::<f64>::ZERO; n];
+    let mut scratch = DenseLaneScratch::new(n, nrhs, Complex::<f64>::ZERO);
 
     let mut stable_lanes = 0usize;
     let mut refined_lanes = 0usize;
@@ -585,7 +649,7 @@ pub(super) fn polish_and_finalize_complex64_batch(
 
             for col in 0..nrhs {
                 let b = &b_orig[col * n..(col + 1) * n];
-                let x = &mut x_lane[col * n..(col + 1) * n];
+                let x = &mut scratch.x[col * n..(col + 1) * n];
                 read_rhs(t, col, x);
 
                 if !x.iter().all(Complex::is_finite) {
@@ -594,7 +658,7 @@ pub(super) fn polish_and_finalize_complex64_batch(
                 }
 
                 let (mut r_inf, mut berr, mut rel_res) =
-                    compute_dense_complex_residual(n, a_orig, a_inf, b, x, &mut r_vec);
+                    compute_dense_complex_residual(n, a_orig, a_inf, b, x, &mut scratch.r);
                 if !r_inf.is_finite() || !berr.is_finite() {
                     lane_ok = false;
                     break;
@@ -602,20 +666,20 @@ pub(super) fn polish_and_finalize_complex64_batch(
 
                 if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                     if !lu_loaded {
-                        read_lu(t, &mut lu_lane);
-                        for (k, slot) in piv_lane.iter_mut().enumerate() {
+                        read_lu(t, &mut scratch.lu);
+                        for (k, slot) in scratch.piv.iter_mut().enumerate() {
                             *slot = piv_soa[k * stride + t] as usize;
                         }
                         lu_loaded = true;
                     }
 
                     for iter in 0..IR_MAX_ITERS {
-                        dx_vec.copy_from_slice(&r_vec);
+                        scratch.dx.copy_from_slice(&scratch.r);
                         if !solve_dense_complex_from_lu(
                             n,
-                            &lu_lane,
-                            &piv_lane,
-                            &mut dx_vec,
+                            &scratch.lu,
+                            &scratch.piv,
+                            &mut scratch.dx,
                             min_pivot,
                         ) {
                             break;
@@ -623,12 +687,12 @@ pub(super) fn polish_and_finalize_complex64_batch(
 
                         let mut finite = true;
                         for i in 0..n {
-                            let v = x[i] + dx_vec[i];
+                            let v = x[i] + scratch.dx[i];
                             if !v.is_finite() {
                                 finite = false;
                                 break;
                             }
-                            x_cand[i] = v;
+                            scratch.x_cand[i] = v;
                         }
                         if !finite {
                             break;
@@ -639,13 +703,13 @@ pub(super) fn polish_and_finalize_complex64_batch(
                             a_orig,
                             a_inf,
                             b,
-                            &x_cand,
-                            &mut r_cand,
+                            &scratch.x_cand,
+                            &mut scratch.r_cand,
                         );
                         if r_inf_new < r_inf && berr_new.is_finite() {
                             let prev_r_inf = r_inf;
-                            x.copy_from_slice(&x_cand);
-                            r_vec.copy_from_slice(&r_cand);
+                            x.copy_from_slice(&scratch.x_cand);
+                            scratch.r.copy_from_slice(&scratch.r_cand);
                             r_inf = r_inf_new;
                             berr = berr_new;
                             rel_res = rel_res_new;
@@ -682,25 +746,13 @@ pub(super) fn polish_and_finalize_complex64_batch(
                 if lane_berr > max_berr {
                     max_berr = lane_berr;
                 }
-                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
                 continue;
             }
         }
 
-        let (cpu_ok, cpu_refined, cpu_berr) = cpu_dense_lu_lane_complex64(
-            n,
-            nrhs,
-            a_orig,
-            b_orig,
-            min_pivot,
-            &mut lu_lane,
-            &mut piv_lane,
-            &mut x_lane,
-            &mut r_vec,
-            &mut dx_vec,
-            &mut x_cand,
-            &mut r_cand,
-        );
+        let (cpu_ok, cpu_refined, cpu_berr) =
+            cpu_dense_lu_lane_complex64(n, nrhs, a_orig, b_orig, min_pivot, &mut scratch);
 
         *ok_slot = cpu_ok;
         if cpu_ok {
@@ -713,7 +765,7 @@ pub(super) fn polish_and_finalize_complex64_batch(
                 max_berr = cpu_berr;
             }
             if nr > 0 {
-                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
             }
         }
     }
@@ -923,22 +975,15 @@ fn cpu_dense_lu_factor_real64(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cpu_dense_lu_lane_real64(
     n: usize,
     nrhs: usize,
     a_orig: &[f64],
     b_orig: &[f64],
     min_pivot: f64,
-    lu_work: &mut [f64],
-    piv_work: &mut [usize],
-    x_work: &mut [f64],
-    r_vec: &mut [f64],
-    dx_vec: &mut [f64],
-    x_cand: &mut [f64],
-    r_cand: &mut [f64],
+    scratch: &mut DenseLaneScratch<f64>,
 ) -> (bool, bool, f64) {
-    if !cpu_dense_lu_factor_real64(n, a_orig, lu_work, piv_work, min_pivot) {
+    if !cpu_dense_lu_factor_real64(n, a_orig, &mut scratch.lu, &mut scratch.piv, min_pivot) {
         return (false, false, 0.0);
     }
 
@@ -952,45 +997,57 @@ fn cpu_dense_lu_lane_real64(
 
     for col in 0..nrhs {
         let b = &b_orig[col * n..(col + 1) * n];
-        let x = &mut x_work[col * n..(col + 1) * n];
+        let x = &mut scratch.x[col * n..(col + 1) * n];
         x.copy_from_slice(b);
 
-        if !solve_dense_real_from_lu(n, lu_work, piv_work, x, min_pivot) {
+        if !solve_dense_real_from_lu(n, &scratch.lu, &scratch.piv, x, min_pivot) {
             return (false, false, 0.0);
         }
 
         let (mut r_inf, mut berr, mut rel_res) =
-            compute_dense_real_residual(n, a_orig, a_inf, b, x, r_vec);
+            compute_dense_real_residual(n, a_orig, a_inf, b, x, &mut scratch.r);
         if !r_inf.is_finite() || !berr.is_finite() {
             return (false, false, 0.0);
         }
 
         if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
             for iter in 0..IR_MAX_ITERS {
-                dx_vec.copy_from_slice(r_vec);
-                if !solve_dense_real_from_lu(n, lu_work, piv_work, dx_vec, min_pivot) {
+                scratch.dx.copy_from_slice(&scratch.r);
+                if !solve_dense_real_from_lu(
+                    n,
+                    &scratch.lu,
+                    &scratch.piv,
+                    &mut scratch.dx,
+                    min_pivot,
+                ) {
                     break;
                 }
 
                 let mut finite = true;
                 for i in 0..n {
-                    let v = x[i] + dx_vec[i];
+                    let v = x[i] + scratch.dx[i];
                     if !v.is_finite() {
                         finite = false;
                         break;
                     }
-                    x_cand[i] = v;
+                    scratch.x_cand[i] = v;
                 }
                 if !finite {
                     break;
                 }
 
-                let (r_inf_new, berr_new, rel_res_new) =
-                    compute_dense_real_residual(n, a_orig, a_inf, b, x_cand, r_cand);
+                let (r_inf_new, berr_new, rel_res_new) = compute_dense_real_residual(
+                    n,
+                    a_orig,
+                    a_inf,
+                    b,
+                    &scratch.x_cand,
+                    &mut scratch.r_cand,
+                );
                 if r_inf_new < r_inf && berr_new.is_finite() {
                     let prev_r_inf = r_inf;
-                    x.copy_from_slice(x_cand);
-                    r_vec.copy_from_slice(r_cand);
+                    x.copy_from_slice(&scratch.x_cand);
+                    scratch.r.copy_from_slice(&scratch.r_cand);
                     r_inf = r_inf_new;
                     berr = berr_new;
                     rel_res = rel_res_new;
@@ -1016,31 +1073,30 @@ fn cpu_dense_lu_lane_real64(
     (true, refined, lane_max_berr)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_and_finalize_real64_batch(
-    n: usize,
-    nrhs: usize,
-    batch_size: usize,
-    stride: usize,
-    matrices_row_major: &[f64],
-    rhs_col_major: &mut [f64],
-    min_pivot: f64,
-    status: &[u32],
-    piv_soa: &[u32],
+    dims: DensePolishDims,
+    batch: DenseHostBatch<'_, f64>,
+    gpu: DenseGpuStatus<'_>,
     read_rhs: impl Fn(usize, usize, &mut [f64]),
     read_lu: impl Fn(usize, &mut [f64]),
-    ok_lanes: &mut [bool],
 ) -> (usize, usize, usize, f64) {
+    let DensePolishDims {
+        n,
+        nrhs,
+        batch_size,
+        stride,
+        min_pivot,
+    } = dims;
+    let DenseHostBatch {
+        matrices_row_major,
+        rhs_col_major,
+        ok_lanes,
+    } = batch;
+    let DenseGpuStatus { status, piv_soa } = gpu;
     let nn = n * n;
     let nr = n * nrhs;
 
-    let mut lu_lane = vec![0.0_f64; nn];
-    let mut piv_lane = vec![0usize; n];
-    let mut x_lane = vec![0.0_f64; nr];
-    let mut r_vec = vec![0.0_f64; n];
-    let mut dx_vec = vec![0.0_f64; n];
-    let mut x_cand = vec![0.0_f64; n];
-    let mut r_cand = vec![0.0_f64; n];
+    let mut scratch = DenseLaneScratch::new(n, nrhs, 0.0_f64);
 
     let mut stable_lanes = 0usize;
     let mut refined_lanes = 0usize;
@@ -1066,7 +1122,7 @@ pub(super) fn polish_and_finalize_real64_batch(
 
             for col in 0..nrhs {
                 let b = &b_orig[col * n..(col + 1) * n];
-                let x = &mut x_lane[col * n..(col + 1) * n];
+                let x = &mut scratch.x[col * n..(col + 1) * n];
                 read_rhs(t, col, x);
 
                 if !x.iter().all(|v| v.is_finite()) {
@@ -1075,7 +1131,7 @@ pub(super) fn polish_and_finalize_real64_batch(
                 }
 
                 let (mut r_inf, mut berr, mut rel_res) =
-                    compute_dense_real_residual(n, a_orig, a_inf, b, x, &mut r_vec);
+                    compute_dense_real_residual(n, a_orig, a_inf, b, x, &mut scratch.r);
                 if !r_inf.is_finite() || !berr.is_finite() {
                     lane_ok = false;
                     break;
@@ -1083,39 +1139,50 @@ pub(super) fn polish_and_finalize_real64_batch(
 
                 if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                     if !lu_loaded {
-                        read_lu(t, &mut lu_lane);
-                        for (k, slot) in piv_lane.iter_mut().enumerate() {
+                        read_lu(t, &mut scratch.lu);
+                        for (k, slot) in scratch.piv.iter_mut().enumerate() {
                             *slot = piv_soa[k * stride + t] as usize;
                         }
                         lu_loaded = true;
                     }
 
                     for iter in 0..IR_MAX_ITERS {
-                        dx_vec.copy_from_slice(&r_vec);
-                        if !solve_dense_real_from_lu(n, &lu_lane, &piv_lane, &mut dx_vec, min_pivot)
-                        {
+                        scratch.dx.copy_from_slice(&scratch.r);
+                        if !solve_dense_real_from_lu(
+                            n,
+                            &scratch.lu,
+                            &scratch.piv,
+                            &mut scratch.dx,
+                            min_pivot,
+                        ) {
                             break;
                         }
 
                         let mut finite = true;
                         for i in 0..n {
-                            let v = x[i] + dx_vec[i];
+                            let v = x[i] + scratch.dx[i];
                             if !v.is_finite() {
                                 finite = false;
                                 break;
                             }
-                            x_cand[i] = v;
+                            scratch.x_cand[i] = v;
                         }
                         if !finite {
                             break;
                         }
 
-                        let (r_inf_new, berr_new, rel_res_new) =
-                            compute_dense_real_residual(n, a_orig, a_inf, b, &x_cand, &mut r_cand);
+                        let (r_inf_new, berr_new, rel_res_new) = compute_dense_real_residual(
+                            n,
+                            a_orig,
+                            a_inf,
+                            b,
+                            &scratch.x_cand,
+                            &mut scratch.r_cand,
+                        );
                         if r_inf_new < r_inf && berr_new.is_finite() {
                             let prev_r_inf = r_inf;
-                            x.copy_from_slice(&x_cand);
-                            r_vec.copy_from_slice(&r_cand);
+                            x.copy_from_slice(&scratch.x_cand);
+                            scratch.r.copy_from_slice(&scratch.r_cand);
                             r_inf = r_inf_new;
                             berr = berr_new;
                             rel_res = rel_res_new;
@@ -1152,25 +1219,13 @@ pub(super) fn polish_and_finalize_real64_batch(
                 if lane_berr > max_berr {
                     max_berr = lane_berr;
                 }
-                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
                 continue;
             }
         }
 
-        let (cpu_ok, cpu_refined, cpu_berr) = cpu_dense_lu_lane_real64(
-            n,
-            nrhs,
-            a_orig,
-            b_orig,
-            min_pivot,
-            &mut lu_lane,
-            &mut piv_lane,
-            &mut x_lane,
-            &mut r_vec,
-            &mut dx_vec,
-            &mut x_cand,
-            &mut r_cand,
-        );
+        let (cpu_ok, cpu_refined, cpu_berr) =
+            cpu_dense_lu_lane_real64(n, nrhs, a_orig, b_orig, min_pivot, &mut scratch);
 
         *ok_slot = cpu_ok;
         if cpu_ok {
@@ -1183,7 +1238,7 @@ pub(super) fn polish_and_finalize_real64_batch(
                 max_berr = cpu_berr;
             }
             if nr > 0 {
-                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&x_lane);
+                rhs_col_major[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
             }
         }
     }
@@ -1202,14 +1257,7 @@ pub(super) fn cpu_batched_dense_lu_f64_refined(
 ) -> (usize, usize, f64) {
     let nn = n * n;
     let nr = n * nrhs;
-
-    let mut lu_work = vec![0.0_f64; nn];
-    let mut piv_work = vec![0usize; n];
-    let mut x_work = vec![0.0_f64; nr];
-    let mut r_vec = vec![0.0_f64; n];
-    let mut dx_vec = vec![0.0_f64; n];
-    let mut x_cand = vec![0.0_f64; n];
-    let mut r_cand = vec![0.0_f64; n];
+    let mut scratch = DenseLaneScratch::new(n, nrhs, 0.0_f64);
 
     let mut stable = 0usize;
     let mut refined = 0usize;
@@ -1219,20 +1267,8 @@ pub(super) fn cpu_batched_dense_lu_f64_refined(
         let a_orig = &matrices[t * nn..(t + 1) * nn];
         let b_orig = &rhs[t * nr..(t + 1) * nr];
 
-        let (ok, lane_refined, lane_berr) = cpu_dense_lu_lane_real64(
-            n,
-            nrhs,
-            a_orig,
-            b_orig,
-            min_pivot,
-            &mut lu_work,
-            &mut piv_work,
-            &mut x_work,
-            &mut r_vec,
-            &mut dx_vec,
-            &mut x_cand,
-            &mut r_cand,
-        );
+        let (ok, lane_refined, lane_berr) =
+            cpu_dense_lu_lane_real64(n, nrhs, a_orig, b_orig, min_pivot, &mut scratch);
 
         *ok_slot = ok;
         if ok {
@@ -1244,7 +1280,7 @@ pub(super) fn cpu_batched_dense_lu_f64_refined(
                 max_berr = lane_berr;
             }
             if nr > 0 {
-                rhs[t * nr..(t + 1) * nr].copy_from_slice(&x_work);
+                rhs[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
             }
         }
     }
@@ -1418,14 +1454,7 @@ pub(super) fn cpu_batched_dense_lu_complex64_with_berr(
 ) -> (usize, usize, f64) {
     let nn = n * n;
     let nr = n * nrhs;
-
-    let mut lu_work = vec![Complex::<f64>::ZERO; nn];
-    let mut piv_work = vec![0usize; n];
-    let mut x_work = vec![Complex::<f64>::ZERO; nr];
-    let mut r_vec = vec![Complex::<f64>::ZERO; n];
-    let mut dx_vec = vec![Complex::<f64>::ZERO; n];
-    let mut x_cand = vec![Complex::<f64>::ZERO; n];
-    let mut r_cand = vec![Complex::<f64>::ZERO; n];
+    let mut scratch = DenseLaneScratch::new(n, nrhs, Complex::<f64>::ZERO);
 
     let mut stable = 0usize;
     let mut refined = 0usize;
@@ -1435,20 +1464,8 @@ pub(super) fn cpu_batched_dense_lu_complex64_with_berr(
         let a_orig = &matrices[t * nn..(t + 1) * nn];
         let b_orig = &rhs[t * nr..(t + 1) * nr];
 
-        let (ok, lane_refined, lane_berr) = cpu_dense_lu_lane_complex64(
-            n,
-            nrhs,
-            a_orig,
-            b_orig,
-            min_pivot,
-            &mut lu_work,
-            &mut piv_work,
-            &mut x_work,
-            &mut r_vec,
-            &mut dx_vec,
-            &mut x_cand,
-            &mut r_cand,
-        );
+        let (ok, lane_refined, lane_berr) =
+            cpu_dense_lu_lane_complex64(n, nrhs, a_orig, b_orig, min_pivot, &mut scratch);
 
         *ok_slot = ok;
         if ok {
@@ -1460,7 +1477,7 @@ pub(super) fn cpu_batched_dense_lu_complex64_with_berr(
                 max_berr = lane_berr;
             }
             if nr > 0 {
-                rhs[t * nr..(t + 1) * nr].copy_from_slice(&x_work);
+                rhs[t * nr..(t + 1) * nr].copy_from_slice(&scratch.x);
             }
         }
     }

@@ -16,7 +16,7 @@ fn memstack_panel_bases_have_cache_line_alignment() {
 ))]
 #[test]
 fn large_f32_panels_preserve_tails_and_padding_with_limited_scratch() {
-    use super::{NativeScalar, sme};
+    use super::{NativeScalar, ScalarProduct, sme};
     use crate::Accum;
     use gemmstone_core::{LANE_ALIGN, MatrixView, MatrixViewMut, MemBuffer, MemStack, StackReq};
 
@@ -53,10 +53,12 @@ fn large_f32_panels_preserve_tails_and_padding_with_limited_scratch() {
                     left,
                     right,
                     out,
-                    |v| v,
-                    |v| v,
-                    accum,
-                    -0.75,
+                    ScalarProduct {
+                        map_a: |v| v,
+                        map_b: |v| v,
+                        accum,
+                        alpha: -0.75,
+                    },
                     MemStack::new(&mut work),
                 ));
                 for (i, values) in c.chunks_exact(n + 1).enumerate() {
@@ -86,8 +88,18 @@ fn batched_row_panels_expose_only_initialized_prefixes() {
             for inner in [0, 1, 4, 13] {
                 let stack = MemStack::new(&mut buf);
                 let (scratch, _) = stack.make_aligned_uninit::<[f64; 32]>(4 * 17, LANE_ALIGN);
-                let actual =
-                    super::pack_native_rows(source, 2, 3, rows, inner, scratch, |x| x, Some(1.0));
+                let actual = super::pack_native_rows(
+                    source,
+                    super::PanelWindow {
+                        row: 2,
+                        depth: 3,
+                        rows,
+                        inner,
+                    },
+                    scratch,
+                    |x| x,
+                    Some(1.0),
+                );
                 assert_eq!(actual.len(), rows.div_ceil(32) * inner);
                 for panel in 0..rows.div_ceil(32) {
                     for k in 0..inner {

@@ -8,12 +8,15 @@ use gemmstone_core::{Executor, SolveError};
 
 use crate::batched_harness::{MODE_FACTOR_AND_SOLVE, MODE_FACTOR_ONLY, MODE_SOLVE_ONLY};
 
-use super::pack::{pack_chunk_real, pack_rhs_real_contiguous, pack_vals_real_contiguous};
-use super::schedule::{BatchedSparseLuParams, MetalChunkSlot, SlotBindings};
+use super::pack::{
+    ChunkPackSpec, ChunkWindow, PackLayout, pack_chunk_real, pack_rhs_real_contiguous,
+    pack_vals_real_contiguous,
+};
+use super::schedule::{BatchedSparseLuParams, DispatchBuffers, MetalChunkSlot, SlotBindings};
 use super::{
     BatchSliceInput, BatchSliceOutput, BatchedSparseLuReport, BatchedSparsePrecision,
     ContiguousInput, ContiguousOutput, MetalBatchedSparseLu, PerCircuitInput, PerCircuitOutput,
-    SparseHostState, VramLaneState,
+    SparseHostState, StreamChunkDesc, VramChunkBuffers, VramChunkDesc, VramLaneState,
 };
 
 impl MetalBatchedSparseLu {
@@ -297,8 +300,10 @@ impl MetalBatchedSparseLu {
                 self.host.options.precision
             };
             pack_vals_real_contiguous(
-                io_precision,
-                gpu.schedule.use_coop_sram,
+                PackLayout {
+                    precision: io_precision,
+                    use_coop_sram: gpu.schedule.use_coop_sram,
+                },
                 values_batch,
                 batch_size,
                 nnz,
@@ -325,14 +330,10 @@ impl MetalBatchedSparseLu {
                 _pad2: 0,
             };
 
-            if let Ok(gpu_us) = gpu.schedule.dispatch_timed(
-                &gpu.vram.vals_in,
-                &gpu.vram.slots,
-                &gpu.vram.dummy_rhs,
-                &gpu.vram.dummy_rhs,
-                &gpu.vram.status,
-                params,
-            ) {
+            if let Ok(gpu_us) = gpu
+                .schedule
+                .dispatch_timed(DispatchBuffers::from_vram_factor(&gpu.vram), params)
+            {
                 let status = gpu.vram.status.as_slice::<u32>(batch_size);
                 let mut converged = 0usize;
                 let mut fallback = 0usize;
@@ -573,14 +574,16 @@ impl MetalBatchedSparseLu {
                 _pad2: 0,
             };
 
+            let io_layout = PackLayout {
+                precision: io_precision,
+                use_coop_sram,
+            };
             let pack_chunk =
                 |slot: &mut MetalChunkSlot, gpu_status: &[u32], start: usize, len: usize| {
                     pack_rhs_real_contiguous(
-                        io_precision,
-                        use_coop_sram,
+                        io_layout,
                         rhs_batch,
-                        start,
-                        len,
+                        ChunkWindow { start, len },
                         n * nrhs,
                         &mut slot.rhs_io,
                         exec,
@@ -595,18 +598,17 @@ impl MetalBatchedSparseLu {
                                     start: usize,
                                     len: usize,
                                     x_dst: &mut [f64]| {
-                let status = slot.status.as_slice::<u32>(len);
                 let stats = host.polish_vram_chunk_real(
-                    precision,
-                    start,
-                    len,
-                    nrhs,
-                    vram_stride,
+                    VramChunkDesc {
+                        precision,
+                        start,
+                        len,
+                        nrhs,
+                        vram_stride,
+                    },
                     rhs_batch,
                     x_dst,
-                    status,
-                    vram_slots,
-                    &slot.rhs_io,
+                    VramChunkBuffers { vram_slots, slot },
                     &mut singular_lanes,
                     exec,
                 );
@@ -626,11 +628,7 @@ impl MetalBatchedSparseLu {
             let mut b0: Option<SlotBindings<'_>> = None;
             let mut b1: Option<SlotBindings<'_>> = None;
             let b0_ref = b0.insert(schedule.bind_buffers(
-                vram_dummy_vals,
-                vram_slots,
-                &slot0.rhs_io,
-                &slot0.rhs_work,
-                &slot0.status,
+                DispatchBuffers::from_vram_solve(vram_dummy_vals, vram_slots, slot0),
                 &slot0.params,
             ));
 
@@ -651,11 +649,7 @@ impl MetalBatchedSparseLu {
                         pack_chunk(slot1, &host.vram_gpu_status, next_start, next_len);
                         slot1.set_params(make_params(next_start, next_len));
                         let b1_ref = b1.insert(schedule.bind_buffers(
-                            vram_dummy_vals,
-                            vram_slots,
-                            &slot1.rhs_io,
-                            &slot1.rhs_work,
-                            &slot1.status,
+                            DispatchBuffers::from_vram_solve(vram_dummy_vals, vram_slots, slot1),
                             &slot1.params,
                         ));
 
@@ -684,11 +678,11 @@ impl MetalBatchedSparseLu {
                             pack_chunk(slot0, &host.vram_gpu_status, nn_start, nn_len);
                             slot0.set_params(make_params(nn_start, nn_len));
                             let b0_ref = b0.insert(schedule.bind_buffers(
-                                vram_dummy_vals,
-                                vram_slots,
-                                &slot0.rhs_io,
-                                &slot0.rhs_work,
-                                &slot0.status,
+                                DispatchBuffers::from_vram_solve(
+                                    vram_dummy_vals,
+                                    vram_slots,
+                                    slot0,
+                                ),
                                 &slot0.params,
                             ));
 
@@ -896,15 +890,20 @@ impl MetalBatchedSparseLu {
                 _pad2: 0,
             };
 
+            let io_layout = PackLayout {
+                precision: io_precision,
+                use_coop_sram,
+            };
             let pack_chunk = |slot: &mut MetalChunkSlot, start: usize, len: usize| {
                 pack_chunk_real(
-                    io_precision,
-                    use_coop_sram,
+                    io_layout,
                     input,
-                    start,
-                    len,
-                    nnz,
-                    n * nrhs,
+                    ChunkPackSpec {
+                        start,
+                        len,
+                        nnz,
+                        nr: n * nrhs,
+                    },
                     slot,
                     exec,
                 );
@@ -913,12 +912,14 @@ impl MetalBatchedSparseLu {
             let mut finish_chunk =
                 |slot: &MetalChunkSlot, start: usize, len: usize, out: &mut O| {
                     let stats = host.polish_stream_chunk_real(
-                        precision,
-                        write_slots,
-                        start,
-                        len,
-                        nrhs,
-                        chunk_stride,
+                        StreamChunkDesc {
+                            precision,
+                            slots_available: write_slots,
+                            start,
+                            len,
+                            nrhs,
+                            slot_stride: chunk_stride,
+                        },
                         input,
                         out,
                         slot,
@@ -940,14 +941,9 @@ impl MetalBatchedSparseLu {
 
             let mut b0: Option<SlotBindings<'_>> = None;
             let mut b1: Option<SlotBindings<'_>> = None;
-            let b0_ref = b0.insert(schedule.bind_buffers(
-                &slot0.vals_in,
-                &slot0.slots,
-                &slot0.rhs_io,
-                &slot0.rhs_work,
-                &slot0.status,
-                &slot0.params,
-            ));
+            let b0_ref = b0.insert(
+                schedule.bind_buffers(DispatchBuffers::from_chunk_slot(slot0), &slot0.params),
+            );
 
             'gpu_dispatch: {
                 let Ok(mut flight0) = schedule.dispatch_bound_async(b0_ref, len0, false) else {
@@ -965,14 +961,11 @@ impl MetalBatchedSparseLu {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_chunk(slot1, next_start, next_len);
                         slot1.set_params(make_params(next_len));
-                        let b1_ref = b1.insert(schedule.bind_buffers(
-                            &slot1.vals_in,
-                            &slot1.slots,
-                            &slot1.rhs_io,
-                            &slot1.rhs_work,
-                            &slot1.status,
-                            &slot1.params,
-                        ));
+                        let b1_ref =
+                            b1.insert(schedule.bind_buffers(
+                                DispatchBuffers::from_chunk_slot(slot1),
+                                &slot1.params,
+                            ));
 
                         let Ok(flight1) = schedule.dispatch_bound_async(b1_ref, next_len, false)
                         else {
@@ -999,11 +992,7 @@ impl MetalBatchedSparseLu {
                             pack_chunk(slot0, nn_start, nn_len);
                             slot0.set_params(make_params(nn_len));
                             let b0_ref = b0.insert(schedule.bind_buffers(
-                                &slot0.vals_in,
-                                &slot0.slots,
-                                &slot0.rhs_io,
-                                &slot0.rhs_work,
-                                &slot0.status,
+                                DispatchBuffers::from_chunk_slot(slot0),
                                 &slot0.params,
                             ));
 

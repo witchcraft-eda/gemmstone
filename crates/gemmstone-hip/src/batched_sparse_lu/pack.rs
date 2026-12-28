@@ -9,6 +9,13 @@ use gemmstone_core::{Complex64, Executor};
 use super::polish::{SparseHostState, VramLaneState};
 use super::types::{BatchSliceInput, HipBatchedSparsePrecision};
 
+#[derive(Clone, Copy)]
+pub(super) struct GpuLaneSlots<'a> {
+    pub(super) slots_pin: Option<&'a PinnedHostBuffer>,
+    pub(super) slot_stride: usize,
+    pub(super) slot_lane: usize,
+}
+
 /// Internal scalar adapter unifying real (`f64`) and complex (`Complex64`) GPU pipelines without
 /// duplicating triple-stream `HipFlight` or `HipGraphExec` orchestration logic.
 pub(super) trait GpuBatchScalar: Copy {
@@ -44,7 +51,6 @@ pub(super) trait GpuBatchScalar: Copy {
         dst: &mut [Self],
     );
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_and_polish_gpu_lane(
         host: &mut SparseHostState,
         precision: HipBatchedSparsePrecision,
@@ -52,9 +58,7 @@ pub(super) trait GpuBatchScalar: Copy {
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         nrhs: usize,
-        slots_pin: Option<&PinnedHostBuffer>,
-        slot_stride: usize,
-        slot_lane: usize,
+        gpu_slots: GpuLaneSlots<'_>,
     ) -> (bool, bool, f64);
 
     fn cpu_solve_lane(
@@ -150,19 +154,10 @@ impl GpuBatchScalar for f64 {
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         nrhs: usize,
-        slots_pin: Option<&PinnedHostBuffer>,
-        slot_stride: usize,
-        slot_lane: usize,
+        gpu_slots: GpuLaneSlots<'_>,
     ) -> (bool, bool, f64) {
         host.verify_and_polish_gpu_lane_real(
-            precision,
-            vals_lane,
-            rhs_lane,
-            x_lane,
-            nrhs,
-            slots_pin,
-            slot_stride,
-            slot_lane,
+            precision, vals_lane, rhs_lane, x_lane, nrhs, gpu_slots,
         )
     }
 
@@ -269,19 +264,10 @@ impl GpuBatchScalar for Complex64 {
         rhs_lane: &[Self],
         x_lane: &mut [Self],
         nrhs: usize,
-        slots_pin: Option<&PinnedHostBuffer>,
-        slot_stride: usize,
-        slot_lane: usize,
+        gpu_slots: GpuLaneSlots<'_>,
     ) -> (bool, bool, f64) {
         host.verify_and_polish_gpu_lane_complex(
-            precision,
-            vals_lane,
-            rhs_lane,
-            x_lane,
-            nrhs,
-            slots_pin,
-            slot_stride,
-            slot_lane,
+            precision, vals_lane, rhs_lane, x_lane, nrhs, gpu_slots,
         )
     }
 
@@ -642,7 +628,6 @@ pub(super) fn unpack_lane_rhs_complex(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_lu_lane_complex_pinned(
     precision: HipBatchedSparsePrecision,
     slots_pin: &PinnedHostBuffer,
@@ -650,9 +635,9 @@ pub(super) fn read_lu_lane_complex_pinned(
     slot_stride: usize,
     slot_lane: usize,
     diag_slots: &[u32],
-    lu_re_out: &mut [f64],
-    lu_im_out: &mut [f64],
+    lu_out: (&mut [f64], &mut [f64]),
 ) {
+    let (lu_re_out, lu_im_out) = lu_out;
     match precision {
         HipBatchedSparsePrecision::Complex32 => {
             let src = slots_pin.as_slice::<[f32; 2]>(num_slots * slot_stride);

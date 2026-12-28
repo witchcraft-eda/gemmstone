@@ -2,9 +2,10 @@
 //! and double-buffered [`MetalFlight`] pipelining for [`super::BatchedTapedLu`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(doc)]
+use cauldrun_metal::MetalFlight;
 use cauldrun_metal::{
-    MetalError, MetalFlight, MetalPipeline, SharedBufferLease, SharedMetalArena, SharedMetalBuffer,
-    f64_to_ds,
+    MetalError, MetalPipeline, SharedBufferLease, SharedMetalArena, SharedMetalBuffer, f64_to_ds,
 };
 use gemmstone_core::{Complex, SolveError};
 #[cfg(doc)]
@@ -18,7 +19,9 @@ use crate::batched_harness::{
 
 use super::{
     BatchedTapedComplexPrecision, BatchedTapedComplexReport, BatchedTapedLu,
-    BatchedTapedPipelinedReport,
+    BatchedTapedPipelinedReport, TapedBatchShape, TapedComplexHostBatch, TapedComplexPivotedBatch,
+    TapedDispatchConfig, TapedPivotedPolish, TapedPolishRange, TapedRefinedOpts, TapedSingleBufs,
+    TapedSingleBufsAsync,
 };
 
 struct TapedComplexSlot<'a> {
@@ -27,47 +30,18 @@ struct TapedComplexSlot<'a> {
     status: SharedBufferLease<'a>,
 }
 
+impl TapedComplexSlot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> TapedSingleBufsAsync<'_> {
+        TapedSingleBufsAsync {
+            slots: &self.slots,
+            rhs: &self.rhs,
+            status: &self.status,
+        }
+    }
+}
+
 impl BatchedTapedLu {
-    /// Dispatch complex (`Complex32Pod` or `DsComplex2`) taped LU directly on Unified-Memory
-    /// buffers.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_buffers_complex(
-        &self,
-        pipe: &MetalPipeline,
-        elem_size: usize,
-        slots: &SharedMetalBuffer,
-        rhs: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
-    ) -> Result<(), MetalError> {
-        self.dispatch_buffers_single_slot(
-            pipe, elem_size, slots, rhs, status_out, nrhs, batch_size, stride, min_pivot, mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_buffers_complex_async<'a>(
-        &'a self,
-        pipe: &'static MetalPipeline,
-        elem_size: usize,
-        slots: &'a SharedMetalBuffer,
-        rhs: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
-    ) -> Result<MetalFlight<'a>, MetalError> {
-        self.dispatch_buffers_single_slot_async(
-            pipe, elem_size, slots, rhs, status_out, nrhs, batch_size, stride, min_pivot, mode,
-        )
-    }
-
     /// Factor `batch_size` sparse systems in place inside caller-owned [`Complex32Pod`] (`float2`)
     /// Unified-Memory SoA buffers (`slots[slot * stride + lane]`).
     ///
@@ -87,17 +61,11 @@ impl BatchedTapedLu {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared::<Complex32Pod>(1)?;
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            slots,
-            &dummy_rhs,
-            status_out,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            TapedSingleBufs::new(slots, &dummy_rhs, status_out),
+            TapedDispatchConfig::new(0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -122,17 +90,11 @@ impl BatchedTapedLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            slots,
-            rhs,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedSingleBufs::new(slots, rhs, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -156,23 +118,13 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        let mode = if nrhs == 0 {
-            MODE_FACTOR_ONLY
-        } else {
-            MODE_FACTOR_AND_SOLVE
-        };
+        let mode = mode_for_nrhs(nrhs);
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            slots,
-            rhs,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
+            TapedSingleBufs::new(slots, rhs, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, mode),
         )
     }
 
@@ -195,17 +147,11 @@ impl BatchedTapedLu {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared::<DsComplex2>(1)?;
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            slots,
-            &dummy_rhs,
-            status_out,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            TapedSingleBufs::new(slots, &dummy_rhs, status_out),
+            TapedDispatchConfig::new(0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -230,17 +176,11 @@ impl BatchedTapedLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            slots,
-            rhs,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            TapedSingleBufs::new(slots, rhs, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -264,23 +204,13 @@ impl BatchedTapedLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        let mode = if nrhs == 0 {
-            MODE_FACTOR_ONLY
-        } else {
-            MODE_FACTOR_AND_SOLVE
-        };
+        let mode = mode_for_nrhs(nrhs);
 
-        self.dispatch_buffers_complex(
+        self.dispatch_buffers_single_slot(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            slots,
-            rhs,
-            status_out,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
+            TapedSingleBufs::new(slots, rhs, status_out),
+            TapedDispatchConfig::new(nrhs, batch_size, stride, min_pivot, mode),
         )
     }
 
@@ -348,14 +278,14 @@ impl BatchedTapedLu {
         min_pivot: f64,
         ok_lanes: &mut [bool],
     ) -> Result<BatchedTapedComplexReport, SolveError> {
+        let shape = TapedBatchShape::new(batch_size, stride, nrhs);
+
         self.validate_multi_rhs_host_args(
             slots_re.len().min(slots_im.len()),
             rhs_batch.len(),
-            batch_size,
-            stride,
-            nrhs,
-            min_pivot,
             ok_lanes.len(),
+            shape,
+            min_pivot,
         )?;
 
         let n = self.tape.nrows();
@@ -378,20 +308,15 @@ impl BatchedTapedLu {
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
         {
+            let opts = TapedRefinedOpts::new(precision, min_pivot, min_pivot_f32);
+
             if batch_size >= AUTO_PIPELINE_MIN_BATCH
                 && let Ok(piped) = self.run_pipelined_complex64(
                     arena,
-                    slots_re,
-                    slots_im,
-                    rhs_batch,
-                    batch_size,
-                    stride,
-                    nrhs,
+                    TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                    shape,
                     AUTO_PIPELINE_CHUNK_SIZE,
-                    precision,
-                    min_pivot,
-                    min_pivot_f32,
-                    ok_lanes,
+                    opts,
                 )
             {
                 return Ok(BatchedTapedComplexReport {
@@ -406,23 +331,18 @@ impl BatchedTapedLu {
 
             if let Ok(report) = self.run_host_multi_rhs_complex(
                 arena,
-                slots_re,
-                slots_im,
-                rhs_batch,
-                batch_size,
-                stride,
-                nrhs,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                shape,
+                opts,
             ) {
                 return Ok(report);
             }
         }
 
         let (stable_lanes, refined_lanes, _) = self.cpu_solve_batch_multi_rhs_complex(
-            slots_re, slots_im, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+            TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+            shape,
+            min_pivot,
         );
 
         Ok(BatchedTapedComplexReport {
@@ -469,14 +389,14 @@ impl BatchedTapedLu {
     ) -> Result<BatchedTapedPipelinedReport, SolveError> {
         validate_chunk_size(chunk_size)?;
 
+        let shape = TapedBatchShape::new(batch_size, stride, nrhs);
+
         self.validate_multi_rhs_host_args(
             slots_re.len().min(slots_im.len()),
             rhs_batch.len(),
-            batch_size,
-            stride,
-            nrhs,
-            min_pivot,
             ok_lanes.len(),
+            shape,
+            min_pivot,
         )?;
 
         let n = self.tape.nrows();
@@ -504,17 +424,10 @@ impl BatchedTapedLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(report) = self.run_pipelined_complex64(
                 arena,
-                slots_re,
-                slots_im,
-                rhs_batch,
-                batch_size,
-                stride,
-                nrhs,
+                TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                shape,
                 chunk_size,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                TapedRefinedOpts::new(precision, min_pivot, min_pivot_f32),
             )
         {
             return Ok(report);
@@ -523,7 +436,9 @@ impl BatchedTapedLu {
         let num_chunks = batch_size.div_ceil(chunk_size);
         let (stable_lanes, refined_lanes, max_backward_error) = self
             .cpu_solve_batch_multi_rhs_complex(
-                slots_re, slots_im, rhs_batch, batch_size, stride, nrhs, min_pivot, ok_lanes,
+                TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                shape,
+                min_pivot,
             );
 
         Ok(BatchedTapedPipelinedReport {
@@ -622,16 +537,10 @@ impl BatchedTapedLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(report) = self.run_host_pivoted_complex(
                 arena,
-                slots_re,
-                slots_im,
-                rhs_re,
-                rhs_im,
+                TapedComplexPivotedBatch::new(slots_re, slots_im, rhs_re, rhs_im, ok_lanes),
                 batch_size,
                 stride,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                TapedRefinedOpts::new(precision, min_pivot, min_pivot_f32),
             )
         {
             return Ok(report);
@@ -651,28 +560,43 @@ impl BatchedTapedLu {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_host_multi_rhs_complex(
         &self,
         arena: &SharedMetalArena,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_batch: &mut [Complex<f64>],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
-        precision: BatchedTapedComplexPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        batch: TapedComplexHostBatch<'_>,
+        shape: TapedBatchShape,
+        opts: TapedRefinedOpts<BatchedTapedComplexPrecision>,
     ) -> Result<BatchedTapedComplexReport, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let TapedComplexHostBatch {
+            slots_re,
+            slots_im,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
+        let TapedRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let gpu_stride = aligned_soa_stride(batch_size);
         let nr = n * nrhs;
         let row_perm = self.tape.row_perm();
-        let mode = mode_for_nrhs(nrhs);
+        let dispatch_cfg = TapedDispatchConfig::new(
+            nrhs,
+            batch_size,
+            gpu_stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
+        let polish_range = TapedPolishRange::new(0, batch_size, stride, nrhs, min_pivot);
 
         let mut status_buf = arena.lease::<u32>(batch_size)?;
 
@@ -710,17 +634,11 @@ impl BatchedTapedLu {
                     }
                 }
 
-                self.dispatch_buffers_complex(
+                self.dispatch_buffers_single_slot(
                     &gpu.pipes.c32_pipe,
                     std::mem::size_of::<Complex32Pod>(),
-                    &s_buf,
-                    &r_buf,
-                    &mut status_buf,
-                    nrhs,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    TapedSingleBufs::new(&s_buf, &r_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -733,14 +651,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) = self
                     .polish_and_finalize_multi_rhs_complex_range(
-                        slots_re,
-                        slots_im,
-                        rhs_batch,
-                        0,
-                        batch_size,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                        polish_range,
                         status,
                         |lane, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -754,7 +666,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedComplexReport {
@@ -799,17 +710,11 @@ impl BatchedTapedLu {
                     }
                 }
 
-                self.dispatch_buffers_complex(
+                self.dispatch_buffers_single_slot(
                     &gpu.pipes.dsc_pipe,
                     std::mem::size_of::<DsComplex2>(),
-                    &s_buf,
-                    &r_buf,
-                    &mut status_buf,
-                    nrhs,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    TapedSingleBufs::new(&s_buf, &r_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -822,14 +727,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) = self
                     .polish_and_finalize_multi_rhs_complex_range(
-                        slots_re,
-                        slots_im,
-                        rhs_batch,
-                        0,
-                        batch_size,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedComplexHostBatch::new(slots_re, slots_im, rhs_batch, ok_lanes),
+                        polish_range,
                         status,
                         |lane, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -843,7 +742,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedComplexReport {
@@ -858,27 +756,40 @@ impl BatchedTapedLu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_host_pivoted_complex(
         &self,
         arena: &SharedMetalArena,
-        slots_re: &mut [f64],
-        slots_im: &mut [f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
+        batch: TapedComplexPivotedBatch<'_>,
         batch_size: usize,
         stride: usize,
-        precision: BatchedTapedComplexPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        opts: TapedRefinedOpts<BatchedTapedComplexPrecision>,
     ) -> Result<BatchedTapedComplexReport, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let TapedComplexPivotedBatch {
+            slots_re,
+            slots_im,
+            rhs_re,
+            rhs_im,
+            ok_lanes,
+        } = batch;
+        let TapedRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let gpu_stride = aligned_soa_stride(batch_size);
         let total_slots = num_slots * gpu_stride;
         let total_rhs = n * gpu_stride;
+        let dispatch_cfg = TapedDispatchConfig::new(
+            1,
+            batch_size,
+            gpu_stride,
+            min_pivot_f32,
+            MODE_FACTOR_AND_SOLVE,
+        );
+        let polish_cfg = TapedPivotedPolish::new(batch_size, stride, min_pivot);
 
         let mut status_buf = arena.lease::<u32>(batch_size)?;
 
@@ -910,17 +821,11 @@ impl BatchedTapedLu {
                     }
                 }
 
-                self.dispatch_buffers_complex(
+                self.dispatch_buffers_single_slot(
                     &gpu.pipes.c32_pipe,
                     std::mem::size_of::<Complex32Pod>(),
-                    &s_buf,
-                    &r_buf,
-                    &mut status_buf,
-                    1,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    MODE_FACTOR_AND_SOLVE,
+                    TapedSingleBufs::new(&s_buf, &r_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -929,13 +834,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes) = self
                     .polish_and_finalize_pivoted_complex(
-                        slots_re,
-                        slots_im,
-                        rhs_re,
-                        rhs_im,
-                        batch_size,
-                        stride,
-                        min_pivot,
+                        TapedComplexPivotedBatch::new(slots_re, slots_im, rhs_re, rhs_im, ok_lanes),
+                        polish_cfg,
                         status,
                         |lane, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -949,7 +849,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedComplexReport {
@@ -990,17 +889,11 @@ impl BatchedTapedLu {
                     }
                 }
 
-                self.dispatch_buffers_complex(
+                self.dispatch_buffers_single_slot(
                     &gpu.pipes.dsc_pipe,
                     std::mem::size_of::<DsComplex2>(),
-                    &s_buf,
-                    &r_buf,
-                    &mut status_buf,
-                    1,
-                    batch_size,
-                    gpu_stride,
-                    min_pivot_f32,
-                    MODE_FACTOR_AND_SOLVE,
+                    TapedSingleBufs::new(&s_buf, &r_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -1009,13 +902,8 @@ impl BatchedTapedLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes) = self
                     .polish_and_finalize_pivoted_complex(
-                        slots_re,
-                        slots_im,
-                        rhs_re,
-                        rhs_im,
-                        batch_size,
-                        stride,
-                        min_pivot,
+                        TapedComplexPivotedBatch::new(slots_re, slots_im, rhs_re, rhs_im, ok_lanes),
+                        polish_cfg,
                         status,
                         |lane, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1029,7 +917,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedTapedComplexReport {
@@ -1044,23 +931,31 @@ impl BatchedTapedLu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_pipelined_complex64(
         &self,
         arena: &SharedMetalArena,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        rhs_batch: &mut [Complex<f64>],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
+        batch: TapedComplexHostBatch<'_>,
+        shape: TapedBatchShape,
         chunk_size: usize,
-        precision: BatchedTapedComplexPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        opts: TapedRefinedOpts<BatchedTapedComplexPrecision>,
     ) -> Result<BatchedTapedPipelinedReport, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let TapedComplexHostBatch {
+            slots_re,
+            slots_im,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
+        let TapedRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let num_chunks = batch_size.div_ceil(chunk_size);
@@ -1070,7 +965,13 @@ impl BatchedTapedLu {
         let total_slots = num_slots * gpu_stride;
         let total_rhs = nr * gpu_stride;
         let row_perm = self.tape.row_perm();
-        let mode = mode_for_nrhs(nrhs);
+        let base_cfg = TapedDispatchConfig::new(
+            nrhs,
+            max_chunk,
+            gpu_stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
 
         let chunk_range = |c: usize| chunk_range(c, chunk_size, batch_size);
 
@@ -1144,14 +1045,8 @@ impl BatchedTapedLu {
                     };
 
                     let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_complex_range(
-                        slots_re,
-                        slots_im,
-                        rhs_mut,
-                        chunk_start,
-                        chunk_len,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedComplexHostBatch::new(slots_re, slots_im, rhs_mut, ok_mut),
+                        TapedPolishRange::new(chunk_start, chunk_len, stride, nrhs, min_pivot),
                         status,
                         |local, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1165,7 +1060,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_mut,
                     );
 
                     stable_lanes += st;
@@ -1178,17 +1072,11 @@ impl BatchedTapedLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_c32(&mut slot0, start0, len0, rhs_batch);
-                let mut flight0 = self.dispatch_buffers_complex_async(
+                let mut flight0 = self.dispatch_buffers_single_slot_async(
                     pipe,
                     elem_size,
-                    &slot0.slots,
-                    &slot0.rhs,
-                    &slot0.status,
-                    nrhs,
-                    len0,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1200,17 +1088,11 @@ impl BatchedTapedLu {
                     if next_chunk < num_chunks {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_c32(&mut slot1, next_start, next_len, rhs_batch);
-                        let flight1 = self.dispatch_buffers_complex_async(
+                        let flight1 = self.dispatch_buffers_single_slot_async(
                             pipe,
                             elem_size,
-                            &slot1.slots,
-                            &slot1.rhs,
-                            &slot1.status,
-                            nrhs,
-                            next_len,
-                            gpu_stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1222,17 +1104,11 @@ impl BatchedTapedLu {
                         if next_next < num_chunks {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_c32(&mut slot0, nn_start, nn_len, rhs_batch);
-                            flight0 = self.dispatch_buffers_complex_async(
+                            flight0 = self.dispatch_buffers_single_slot_async(
                                 pipe,
                                 elem_size,
-                                &slot0.slots,
-                                &slot0.rhs,
-                                &slot0.status,
-                                nrhs,
-                                nn_len,
-                                gpu_stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1314,14 +1190,8 @@ impl BatchedTapedLu {
                     };
 
                     let (st, rf, fb, berr) = self.polish_and_finalize_multi_rhs_complex_range(
-                        slots_re,
-                        slots_im,
-                        rhs_mut,
-                        chunk_start,
-                        chunk_len,
-                        stride,
-                        nrhs,
-                        min_pivot,
+                        TapedComplexHostBatch::new(slots_re, slots_im, rhs_mut, ok_mut),
+                        TapedPolishRange::new(chunk_start, chunk_len, stride, nrhs, min_pivot),
                         status,
                         |local, col, dst| {
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1335,7 +1205,6 @@ impl BatchedTapedLu {
                                 dst_im[s] = v.im;
                             }
                         },
-                        ok_mut,
                     );
 
                     stable_lanes += st;
@@ -1348,17 +1217,11 @@ impl BatchedTapedLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_dsc(&mut slot0, start0, len0, rhs_batch);
-                let mut flight0 = self.dispatch_buffers_complex_async(
+                let mut flight0 = self.dispatch_buffers_single_slot_async(
                     pipe,
                     elem_size,
-                    &slot0.slots,
-                    &slot0.rhs,
-                    &slot0.status,
-                    nrhs,
-                    len0,
-                    gpu_stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1370,17 +1233,11 @@ impl BatchedTapedLu {
                     if next_chunk < num_chunks {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_dsc(&mut slot1, next_start, next_len, rhs_batch);
-                        let flight1 = self.dispatch_buffers_complex_async(
+                        let flight1 = self.dispatch_buffers_single_slot_async(
                             pipe,
                             elem_size,
-                            &slot1.slots,
-                            &slot1.rhs,
-                            &slot1.status,
-                            nrhs,
-                            next_len,
-                            gpu_stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1392,17 +1249,11 @@ impl BatchedTapedLu {
                         if next_next < num_chunks {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_dsc(&mut slot0, nn_start, nn_len, rhs_batch);
-                            flight0 = self.dispatch_buffers_complex_async(
+                            flight0 = self.dispatch_buffers_single_slot_async(
                                 pipe,
                                 elem_size,
-                                &slot0.slots,
-                                &slot0.rhs,
-                                &slot0.status,
-                                nrhs,
-                                nn_len,
-                                gpu_stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 

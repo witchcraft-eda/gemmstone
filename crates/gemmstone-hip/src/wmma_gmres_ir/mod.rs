@@ -290,8 +290,10 @@ impl HipWmmaGmresIr {
         if n >= 16
             && let Some((ctx, pipes)) = ws.resolve_hip_runtime()
         {
+            let rt = gpu_lu::HipWmmaRuntime { ctx, pipes };
+
             if let Ok(Some(report)) =
-                Self::try_wmma_gmres_ir_into(ctx, pipes, a, b, x_out, ws, options, target_tol)
+                Self::try_wmma_gmres_ir_into(rt, a, b, x_out, ws, options, target_tol)
             {
                 return Ok(report);
             }
@@ -305,7 +307,7 @@ impl HipWmmaGmresIr {
                 };
 
                 if let Ok(Some(report)) =
-                    Self::try_wmma_gmres_ir_into(ctx, pipes, a, b, x_out, ws, fp16_opts, target_tol)
+                    Self::try_wmma_gmres_ir_into(rt, a, b, x_out, ws, fp16_opts, target_tol)
                 {
                     return Ok(report);
                 }

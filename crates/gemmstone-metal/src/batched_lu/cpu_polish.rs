@@ -6,37 +6,106 @@ use gemmstone_core::{Complex, ProductAccumulator};
 
 use crate::batched_harness::{FALLBACK_BERR_TOL, IR_MAX_ITERS, IR_TARGET_BERR, IR_TARGET_REL};
 
-use super::BatchedTapedLu;
+use super::{
+    BatchedTapedLu, TapedBatchShape, TapedComplexHostBatch, TapedComplexPivotedBatch,
+    TapedPivotedPolish, TapedPolishRange, TapedRealHostBatch,
+};
+
+#[derive(Clone, Copy)]
+struct TapedRealLane<'a> {
+    slots: &'a [f64],
+    stride: usize,
+    lane: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TapedComplexLane<'a> {
+    slots_re: &'a [f64],
+    slots_im: &'a [f64],
+    stride: usize,
+    lane: usize,
+}
+
+struct TapedRealScratch {
+    lu_lane: Vec<f64>,
+    z_lane: Vec<f64>,
+    b_piv: Vec<f64>,
+    r_vec: Vec<f64>,
+    dx_vec: Vec<f64>,
+    z_cand: Vec<f64>,
+    r_cand: Vec<f64>,
+}
+
+impl TapedRealScratch {
+    fn new(n: usize, num_slots: usize, nrhs: usize) -> Self {
+        Self {
+            lu_lane: vec![0.0_f64; num_slots],
+            z_lane: vec![0.0_f64; n * nrhs],
+            b_piv: vec![0.0_f64; n],
+            r_vec: vec![0.0_f64; n],
+            dx_vec: vec![0.0_f64; n],
+            z_cand: vec![0.0_f64; n],
+            r_cand: vec![0.0_f64; n],
+        }
+    }
+}
+
+struct TapedComplexScratch {
+    lu_re: Vec<f64>,
+    lu_im: Vec<f64>,
+    z_lane: Vec<Complex<f64>>,
+    b_piv: Vec<Complex<f64>>,
+    r_vec: Vec<Complex<f64>>,
+    dx_re: Vec<f64>,
+    dx_im: Vec<f64>,
+    z_cand: Vec<Complex<f64>>,
+    r_cand: Vec<Complex<f64>>,
+}
+
+impl TapedComplexScratch {
+    fn new(n: usize, num_slots: usize, nrhs: usize) -> Self {
+        Self {
+            lu_re: vec![0.0_f64; num_slots],
+            lu_im: vec![0.0_f64; num_slots],
+            z_lane: vec![Complex::<f64>::ZERO; n * nrhs],
+            b_piv: vec![Complex::<f64>::ZERO; n],
+            r_vec: vec![Complex::<f64>::ZERO; n],
+            dx_re: vec![0.0_f64; n],
+            dx_im: vec![0.0_f64; n],
+            z_cand: vec![Complex::<f64>::ZERO; n],
+            r_cand: vec![Complex::<f64>::ZERO; n],
+        }
+    }
+}
 
 impl BatchedTapedLu {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn polish_and_finalize_multi_rhs_real_range(
         &self,
-        slots_orig: &[f64],
-        rhs_batch: &mut [f64],
-        lane_offset: usize,
-        chunk_len: usize,
-        stride: usize,
-        nrhs: usize,
-        min_pivot: f64,
+        batch: TapedRealHostBatch<'_>,
+        range: TapedPolishRange,
         status: &[u32],
         read_rhs: impl Fn(usize, usize, &mut [f64]),
         read_lu: impl Fn(usize, &mut [f64]),
-        ok_lanes: &mut [bool],
     ) -> (usize, usize, usize, f64) {
+        let TapedRealHostBatch {
+            slots: slots_orig,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedPolishRange {
+            lane_offset,
+            chunk_len,
+            stride,
+            nrhs,
+            min_pivot,
+        } = range;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
         let row_perm = self.tape.row_perm();
         let col_perm = self.tape.col_perm();
 
-        let mut lu_lane = vec![0.0_f64; num_slots];
-        let mut z_lane = vec![0.0_f64; nr];
-        let mut b_piv = vec![0.0_f64; n];
-        let mut r_vec = vec![0.0_f64; n];
-        let mut dx_vec = vec![0.0_f64; n];
-        let mut z_cand = vec![0.0_f64; n];
-        let mut r_cand = vec![0.0_f64; n];
+        let mut scratch = TapedRealScratch::new(n, num_slots, nrhs);
 
         let mut stable_lanes = 0usize;
         let mut refined_lanes = 0usize;
@@ -45,6 +114,11 @@ impl BatchedTapedLu {
 
         for (local, &st) in status.iter().enumerate().take(chunk_len) {
             let lane = lane_offset + local;
+            let src = TapedRealLane {
+                slots: slots_orig,
+                stride,
+                lane,
+            };
             let ok_slot = &mut ok_lanes[lane];
 
             if st == 1 {
@@ -54,7 +128,7 @@ impl BatchedTapedLu {
                     continue;
                 }
 
-                let m_inf = self.taped_real_norm_inf(slots_orig, stride, lane);
+                let m_inf = self.taped_real_norm_inf(src);
                 let mut lu_loaded = false;
                 let mut lane_refined = false;
                 let mut lane_ok = true;
@@ -63,10 +137,10 @@ impl BatchedTapedLu {
                 for col in 0..nrhs {
                     let col_b = &rhs_batch[lane * nr + col * n..lane * nr + (col + 1) * n];
                     for (piv_r, &orig_r) in row_perm.iter().enumerate() {
-                        b_piv[piv_r] = col_b[orig_r as usize];
+                        scratch.b_piv[piv_r] = col_b[orig_r as usize];
                     }
 
-                    let z = &mut z_lane[col * n..(col + 1) * n];
+                    let z = &mut scratch.z_lane[col * n..(col + 1) * n];
                     read_rhs(local, col, z);
 
                     if !z.iter().all(|v| v.is_finite()) {
@@ -75,7 +149,11 @@ impl BatchedTapedLu {
                     }
 
                     let (mut r_inf, mut berr, mut rel_res) = self.compute_taped_real_residual(
-                        slots_orig, stride, lane, m_inf, &b_piv, z, &mut r_vec,
+                        src,
+                        m_inf,
+                        &scratch.b_piv,
+                        z,
+                        &mut scratch.r_vec,
                     );
                     if !r_inf.is_finite() || !berr.is_finite() {
                         lane_ok = false;
@@ -84,15 +162,19 @@ impl BatchedTapedLu {
 
                     if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                         if !lu_loaded {
-                            read_lu(local, &mut lu_lane);
+                            read_lu(local, &mut scratch.lu_lane);
                             lu_loaded = true;
                         }
 
                         for iter in 0..IR_MAX_ITERS {
-                            dx_vec.copy_from_slice(&r_vec);
+                            scratch.dx_vec.copy_from_slice(&scratch.r_vec);
                             if !self
                                 .tape
-                                .solve_pivoted_single(&lu_lane, &mut dx_vec, min_pivot)
+                                .solve_pivoted_single(
+                                    &scratch.lu_lane,
+                                    &mut scratch.dx_vec,
+                                    min_pivot,
+                                )
                                 .unwrap_or(false)
                             {
                                 break;
@@ -100,12 +182,12 @@ impl BatchedTapedLu {
 
                             let mut finite = true;
                             for i in 0..n {
-                                let v = z[i] + dx_vec[i];
+                                let v = z[i] + scratch.dx_vec[i];
                                 if !v.is_finite() {
                                     finite = false;
                                     break;
                                 }
-                                z_cand[i] = v;
+                                scratch.z_cand[i] = v;
                             }
                             if !finite {
                                 break;
@@ -113,18 +195,16 @@ impl BatchedTapedLu {
 
                             let (r_inf_new, berr_new, rel_res_new) = self
                                 .compute_taped_real_residual(
-                                    slots_orig,
-                                    stride,
-                                    lane,
+                                    src,
                                     m_inf,
-                                    &b_piv,
-                                    &z_cand,
-                                    &mut r_cand,
+                                    &scratch.b_piv,
+                                    &scratch.z_cand,
+                                    &mut scratch.r_cand,
                                 );
                             if r_inf_new < r_inf && berr_new.is_finite() {
                                 let prev_r_inf = r_inf;
-                                z.copy_from_slice(&z_cand);
-                                r_vec.copy_from_slice(&r_cand);
+                                z.copy_from_slice(&scratch.z_cand);
+                                scratch.r_vec.copy_from_slice(&scratch.r_cand);
                                 r_inf = r_inf_new;
                                 berr = berr_new;
                                 rel_res = rel_res_new;
@@ -163,7 +243,7 @@ impl BatchedTapedLu {
                     }
                     let dst_lane = &mut rhs_batch[lane * nr..(lane + 1) * nr];
                     for col in 0..nrhs {
-                        let z = &z_lane[col * n..(col + 1) * n];
+                        let z = &scratch.z_lane[col * n..(col + 1) * n];
                         let dst_col = &mut dst_lane[col * n..(col + 1) * n];
                         for (piv_c, &orig_c) in col_perm.iter().enumerate() {
                             dst_col[orig_c as usize] = z[piv_c];
@@ -174,19 +254,11 @@ impl BatchedTapedLu {
             }
 
             let (cpu_ok, cpu_refined, cpu_berr) = self.cpu_solve_lane_multi_rhs_real(
-                slots_orig,
-                stride,
-                lane,
+                src,
                 nrhs,
                 &mut rhs_batch[lane * nr..(lane + 1) * nr],
                 min_pivot,
-                &mut lu_lane,
-                &mut z_lane,
-                &mut b_piv,
-                &mut r_vec,
-                &mut dx_vec,
-                &mut z_cand,
-                &mut r_cand,
+                &mut scratch,
             );
 
             *ok_slot = cpu_ok;
@@ -205,33 +277,28 @@ impl BatchedTapedLu {
         (stable_lanes, refined_lanes, fallback_lanes, max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cpu_solve_lane_multi_rhs_real(
         &self,
-        slots_orig: &[f64],
-        stride: usize,
-        lane: usize,
+        src: TapedRealLane<'_>,
         nrhs: usize,
         lane_rhs: &mut [f64],
         min_pivot: f64,
-        lu_lane: &mut [f64],
-        z_lane: &mut [f64],
-        b_piv: &mut [f64],
-        r_vec: &mut [f64],
-        dx_vec: &mut [f64],
-        z_cand: &mut [f64],
-        r_cand: &mut [f64],
+        scratch: &mut TapedRealScratch,
     ) -> (bool, bool, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let row_perm = self.tape.row_perm();
         let col_perm = self.tape.col_perm();
 
-        for (s, dst) in lu_lane.iter_mut().enumerate().take(num_slots) {
-            *dst = slots_orig[s * stride + lane];
+        for (s, dst) in scratch.lu_lane.iter_mut().enumerate().take(num_slots) {
+            *dst = src.slots[s * src.stride + src.lane];
         }
 
-        if !self.tape.factor_single(lu_lane, min_pivot).unwrap_or(false) {
+        if !self
+            .tape
+            .factor_single(&mut scratch.lu_lane, min_pivot)
+            .unwrap_or(false)
+        {
             return (false, false, 0.0);
         }
 
@@ -239,39 +306,39 @@ impl BatchedTapedLu {
             return (true, false, 0.0);
         }
 
-        let m_inf = self.taped_real_norm_inf(slots_orig, stride, lane);
+        let m_inf = self.taped_real_norm_inf(src);
         let mut refined = false;
         let mut lane_max_berr = 0.0_f64;
 
         for col in 0..nrhs {
             let col_b = &lane_rhs[col * n..(col + 1) * n];
             for (piv_r, &orig_r) in row_perm.iter().enumerate() {
-                b_piv[piv_r] = col_b[orig_r as usize];
+                scratch.b_piv[piv_r] = col_b[orig_r as usize];
             }
 
-            let z = &mut z_lane[col * n..(col + 1) * n];
-            z.copy_from_slice(b_piv);
+            let z = &mut scratch.z_lane[col * n..(col + 1) * n];
+            z.copy_from_slice(&scratch.b_piv);
 
             if !self
                 .tape
-                .solve_pivoted_single(lu_lane, z, min_pivot)
+                .solve_pivoted_single(&scratch.lu_lane, z, min_pivot)
                 .unwrap_or(false)
             {
                 return (false, false, 0.0);
             }
 
             let (mut r_inf, mut berr, mut rel_res) =
-                self.compute_taped_real_residual(slots_orig, stride, lane, m_inf, b_piv, z, r_vec);
+                self.compute_taped_real_residual(src, m_inf, &scratch.b_piv, z, &mut scratch.r_vec);
             if !r_inf.is_finite() || !berr.is_finite() {
                 return (false, false, 0.0);
             }
 
             if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                 for iter in 0..IR_MAX_ITERS {
-                    dx_vec.copy_from_slice(r_vec);
+                    scratch.dx_vec.copy_from_slice(&scratch.r_vec);
                     if !self
                         .tape
-                        .solve_pivoted_single(lu_lane, dx_vec, min_pivot)
+                        .solve_pivoted_single(&scratch.lu_lane, &mut scratch.dx_vec, min_pivot)
                         .unwrap_or(false)
                     {
                         break;
@@ -279,24 +346,28 @@ impl BatchedTapedLu {
 
                     let mut finite = true;
                     for i in 0..n {
-                        let v = z[i] + dx_vec[i];
+                        let v = z[i] + scratch.dx_vec[i];
                         if !v.is_finite() {
                             finite = false;
                             break;
                         }
-                        z_cand[i] = v;
+                        scratch.z_cand[i] = v;
                     }
                     if !finite {
                         break;
                     }
 
                     let (r_inf_new, berr_new, rel_res_new) = self.compute_taped_real_residual(
-                        slots_orig, stride, lane, m_inf, b_piv, z_cand, r_cand,
+                        src,
+                        m_inf,
+                        &scratch.b_piv,
+                        &scratch.z_cand,
+                        &mut scratch.r_cand,
                     );
                     if r_inf_new < r_inf && berr_new.is_finite() {
                         let prev_r_inf = r_inf;
-                        z.copy_from_slice(z_cand);
-                        r_vec.copy_from_slice(r_cand);
+                        z.copy_from_slice(&scratch.z_cand);
+                        scratch.r_vec.copy_from_slice(&scratch.r_cand);
                         r_inf = r_inf_new;
                         berr = berr_new;
                         rel_res = rel_res_new;
@@ -320,7 +391,7 @@ impl BatchedTapedLu {
         }
 
         for col in 0..nrhs {
-            let z = &z_lane[col * n..(col + 1) * n];
+            let z = &scratch.z_lane[col * n..(col + 1) * n];
             let dst_col = &mut lane_rhs[col * n..(col + 1) * n];
             for (piv_c, &orig_c) in col_perm.iter().enumerate() {
                 dst_col[orig_c as usize] = z[piv_c];
@@ -330,48 +401,44 @@ impl BatchedTapedLu {
         (true, refined, lane_max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn cpu_solve_batch_multi_rhs_real(
         &self,
-        slots_orig: &[f64],
-        rhs_batch: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
+        batch: TapedRealHostBatch<'_>,
+        shape: TapedBatchShape,
         min_pivot: f64,
-        ok_lanes: &mut [bool],
     ) -> (usize, usize, f64) {
+        let TapedRealHostBatch {
+            slots: slots_orig,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
 
-        let mut lu_lane = vec![0.0_f64; num_slots];
-        let mut z_lane = vec![0.0_f64; nr];
-        let mut b_piv = vec![0.0_f64; n];
-        let mut r_vec = vec![0.0_f64; n];
-        let mut dx_vec = vec![0.0_f64; n];
-        let mut z_cand = vec![0.0_f64; n];
-        let mut r_cand = vec![0.0_f64; n];
+        let mut scratch = TapedRealScratch::new(n, num_slots, nrhs);
 
         let mut stable = 0usize;
         let mut refined = 0usize;
         let mut max_berr = 0.0_f64;
 
         for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_real(
-                slots_orig,
+            let src = TapedRealLane {
+                slots: slots_orig,
                 stride,
                 lane,
+            };
+            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_real(
+                src,
                 nrhs,
                 &mut rhs_batch[lane * nr..(lane + 1) * nr],
                 min_pivot,
-                &mut lu_lane,
-                &mut z_lane,
-                &mut b_piv,
-                &mut r_vec,
-                &mut dx_vec,
-                &mut z_cand,
-                &mut r_cand,
+                &mut scratch,
             );
 
             *ok_slot = ok;
@@ -389,37 +456,34 @@ impl BatchedTapedLu {
         (stable, refined, max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn polish_and_finalize_multi_rhs_complex_range(
         &self,
-        slots_re_orig: &[f64],
-        slots_im_orig: &[f64],
-        rhs_batch: &mut [Complex<f64>],
-        lane_offset: usize,
-        chunk_len: usize,
-        stride: usize,
-        nrhs: usize,
-        min_pivot: f64,
+        batch: TapedComplexHostBatch<'_>,
+        range: TapedPolishRange,
         status: &[u32],
         read_rhs: impl Fn(usize, usize, &mut [Complex<f64>]),
         read_lu: impl Fn(usize, &mut [f64], &mut [f64]),
-        ok_lanes: &mut [bool],
     ) -> (usize, usize, usize, f64) {
+        let TapedComplexHostBatch {
+            slots_re: slots_re_orig,
+            slots_im: slots_im_orig,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedPolishRange {
+            lane_offset,
+            chunk_len,
+            stride,
+            nrhs,
+            min_pivot,
+        } = range;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
         let row_perm = self.tape.row_perm();
         let col_perm = self.tape.col_perm();
 
-        let mut lu_re = vec![0.0_f64; num_slots];
-        let mut lu_im = vec![0.0_f64; num_slots];
-        let mut z_lane = vec![Complex::<f64>::ZERO; nr];
-        let mut b_piv = vec![Complex::<f64>::ZERO; n];
-        let mut r_vec = vec![Complex::<f64>::ZERO; n];
-        let mut dx_re = vec![0.0_f64; n];
-        let mut dx_im = vec![0.0_f64; n];
-        let mut z_cand = vec![Complex::<f64>::ZERO; n];
-        let mut r_cand = vec![Complex::<f64>::ZERO; n];
+        let mut scratch = TapedComplexScratch::new(n, num_slots, nrhs);
 
         let mut stable_lanes = 0usize;
         let mut refined_lanes = 0usize;
@@ -428,6 +492,12 @@ impl BatchedTapedLu {
 
         for (local, &st) in status.iter().enumerate().take(chunk_len) {
             let lane = lane_offset + local;
+            let src = TapedComplexLane {
+                slots_re: slots_re_orig,
+                slots_im: slots_im_orig,
+                stride,
+                lane,
+            };
             let ok_slot = &mut ok_lanes[lane];
 
             if st == 1 {
@@ -437,7 +507,7 @@ impl BatchedTapedLu {
                     continue;
                 }
 
-                let m_inf = self.taped_complex_norm_inf(slots_re_orig, slots_im_orig, stride, lane);
+                let m_inf = self.taped_complex_norm_inf(src);
                 let mut lu_loaded = false;
                 let mut lane_refined = false;
                 let mut lane_ok = true;
@@ -446,10 +516,10 @@ impl BatchedTapedLu {
                 for col in 0..nrhs {
                     let col_b = &rhs_batch[lane * nr + col * n..lane * nr + (col + 1) * n];
                     for (piv_r, &orig_r) in row_perm.iter().enumerate() {
-                        b_piv[piv_r] = col_b[orig_r as usize];
+                        scratch.b_piv[piv_r] = col_b[orig_r as usize];
                     }
 
-                    let z = &mut z_lane[col * n..(col + 1) * n];
+                    let z = &mut scratch.z_lane[col * n..(col + 1) * n];
                     read_rhs(local, col, z);
 
                     if !z.iter().all(Complex::is_finite) {
@@ -458,14 +528,11 @@ impl BatchedTapedLu {
                     }
 
                     let (mut r_inf, mut berr, mut rel_res) = self.compute_taped_complex_residual(
-                        slots_re_orig,
-                        slots_im_orig,
-                        stride,
-                        lane,
+                        src,
                         m_inf,
-                        &b_piv,
+                        &scratch.b_piv,
                         z,
-                        &mut r_vec,
+                        &mut scratch.r_vec,
                     );
                     if !r_inf.is_finite() || !berr.is_finite() {
                         lane_ok = false;
@@ -474,23 +541,23 @@ impl BatchedTapedLu {
 
                     if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                         if !lu_loaded {
-                            read_lu(local, &mut lu_re, &mut lu_im);
+                            read_lu(local, &mut scratch.lu_re, &mut scratch.lu_im);
                             lu_loaded = true;
                         }
 
                         for iter in 0..IR_MAX_ITERS {
                             for i in 0..n {
-                                dx_re[i] = r_vec[i].re;
-                                dx_im[i] = r_vec[i].im;
+                                scratch.dx_re[i] = scratch.r_vec[i].re;
+                                scratch.dx_im[i] = scratch.r_vec[i].im;
                             }
                             let mut solve_ok = [false; 1];
                             let ok_cnt = self
                                 .tape
                                 .solve_pivoted_soa_complex(
-                                    &lu_re,
-                                    &lu_im,
-                                    &mut dx_re,
-                                    &mut dx_im,
+                                    &scratch.lu_re,
+                                    &scratch.lu_im,
+                                    &mut scratch.dx_re,
+                                    &mut scratch.dx_im,
                                     1,
                                     1,
                                     min_pivot,
@@ -503,12 +570,15 @@ impl BatchedTapedLu {
 
                             let mut finite = true;
                             for i in 0..n {
-                                let v = Complex::new(z[i].re + dx_re[i], z[i].im + dx_im[i]);
+                                let v = Complex::new(
+                                    z[i].re + scratch.dx_re[i],
+                                    z[i].im + scratch.dx_im[i],
+                                );
                                 if !v.is_finite() {
                                     finite = false;
                                     break;
                                 }
-                                z_cand[i] = v;
+                                scratch.z_cand[i] = v;
                             }
                             if !finite {
                                 break;
@@ -516,19 +586,16 @@ impl BatchedTapedLu {
 
                             let (r_inf_new, berr_new, rel_res_new) = self
                                 .compute_taped_complex_residual(
-                                    slots_re_orig,
-                                    slots_im_orig,
-                                    stride,
-                                    lane,
+                                    src,
                                     m_inf,
-                                    &b_piv,
-                                    &z_cand,
-                                    &mut r_cand,
+                                    &scratch.b_piv,
+                                    &scratch.z_cand,
+                                    &mut scratch.r_cand,
                                 );
                             if r_inf_new < r_inf && berr_new.is_finite() {
                                 let prev_r_inf = r_inf;
-                                z.copy_from_slice(&z_cand);
-                                r_vec.copy_from_slice(&r_cand);
+                                z.copy_from_slice(&scratch.z_cand);
+                                scratch.r_vec.copy_from_slice(&scratch.r_cand);
                                 r_inf = r_inf_new;
                                 berr = berr_new;
                                 rel_res = rel_res_new;
@@ -567,7 +634,7 @@ impl BatchedTapedLu {
                     }
                     let dst_lane = &mut rhs_batch[lane * nr..(lane + 1) * nr];
                     for col in 0..nrhs {
-                        let z = &z_lane[col * n..(col + 1) * n];
+                        let z = &scratch.z_lane[col * n..(col + 1) * n];
                         let dst_col = &mut dst_lane[col * n..(col + 1) * n];
                         for (piv_c, &orig_c) in col_perm.iter().enumerate() {
                             dst_col[orig_c as usize] = z[piv_c];
@@ -578,22 +645,11 @@ impl BatchedTapedLu {
             }
 
             let (cpu_ok, cpu_refined, cpu_berr) = self.cpu_solve_lane_multi_rhs_complex(
-                slots_re_orig,
-                slots_im_orig,
-                stride,
-                lane,
+                src,
                 nrhs,
                 &mut rhs_batch[lane * nr..(lane + 1) * nr],
                 min_pivot,
-                &mut lu_re,
-                &mut lu_im,
-                &mut z_lane,
-                &mut b_piv,
-                &mut r_vec,
-                &mut dx_re,
-                &mut dx_im,
-                &mut z_cand,
-                &mut r_cand,
+                &mut scratch,
             );
 
             *ok_slot = cpu_ok;
@@ -612,25 +668,13 @@ impl BatchedTapedLu {
         (stable_lanes, refined_lanes, fallback_lanes, max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cpu_solve_lane_multi_rhs_complex(
         &self,
-        slots_re_orig: &[f64],
-        slots_im_orig: &[f64],
-        stride: usize,
-        lane: usize,
+        src: TapedComplexLane<'_>,
         nrhs: usize,
         lane_rhs: &mut [Complex<f64>],
         min_pivot: f64,
-        lu_re: &mut [f64],
-        lu_im: &mut [f64],
-        z_lane: &mut [Complex<f64>],
-        b_piv: &mut [Complex<f64>],
-        r_vec: &mut [Complex<f64>],
-        dx_re: &mut [f64],
-        dx_im: &mut [f64],
-        z_cand: &mut [Complex<f64>],
-        r_cand: &mut [Complex<f64>],
+        scratch: &mut TapedComplexScratch,
     ) -> (bool, bool, f64) {
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
@@ -638,14 +682,22 @@ impl BatchedTapedLu {
         let col_perm = self.tape.col_perm();
 
         for s in 0..num_slots {
-            lu_re[s] = slots_re_orig[s * stride + lane];
-            lu_im[s] = slots_im_orig[s * stride + lane];
+            let idx = s * src.stride + src.lane;
+            scratch.lu_re[s] = src.slots_re[idx];
+            scratch.lu_im[s] = src.slots_im[idx];
         }
 
         let mut fac_ok = [false; 1];
         let fac_cnt = self
             .tape
-            .factor_soa_complex(lu_re, lu_im, 1, 1, min_pivot, &mut fac_ok)
+            .factor_soa_complex(
+                &mut scratch.lu_re,
+                &mut scratch.lu_im,
+                1,
+                1,
+                min_pivot,
+                &mut fac_ok,
+            )
             .unwrap_or(0);
         if fac_cnt != 1 || !fac_ok[0] {
             return (false, false, 0.0);
@@ -655,7 +707,7 @@ impl BatchedTapedLu {
             return (true, false, 0.0);
         }
 
-        let m_inf = self.taped_complex_norm_inf(slots_re_orig, slots_im_orig, stride, lane);
+        let m_inf = self.taped_complex_norm_inf(src);
         let mut refined = false;
         let mut lane_max_berr = 0.0_f64;
 
@@ -663,19 +715,19 @@ impl BatchedTapedLu {
             let col_b = &lane_rhs[col * n..(col + 1) * n];
             for (piv_r, &orig_r) in row_perm.iter().enumerate() {
                 let v = col_b[orig_r as usize];
-                b_piv[piv_r] = v;
-                dx_re[piv_r] = v.re;
-                dx_im[piv_r] = v.im;
+                scratch.b_piv[piv_r] = v;
+                scratch.dx_re[piv_r] = v.re;
+                scratch.dx_im[piv_r] = v.im;
             }
 
             let mut solve_ok = [false; 1];
             let solve_cnt = self
                 .tape
                 .solve_pivoted_soa_complex(
-                    lu_re,
-                    lu_im,
-                    dx_re,
-                    dx_im,
+                    &scratch.lu_re,
+                    &scratch.lu_im,
+                    &mut scratch.dx_re,
+                    &mut scratch.dx_im,
                     1,
                     1,
                     min_pivot,
@@ -686,20 +738,17 @@ impl BatchedTapedLu {
                 return (false, false, 0.0);
             }
 
-            let z = &mut z_lane[col * n..(col + 1) * n];
+            let z = &mut scratch.z_lane[col * n..(col + 1) * n];
             for i in 0..n {
-                z[i] = Complex::new(dx_re[i], dx_im[i]);
+                z[i] = Complex::new(scratch.dx_re[i], scratch.dx_im[i]);
             }
 
             let (mut r_inf, mut berr, mut rel_res) = self.compute_taped_complex_residual(
-                slots_re_orig,
-                slots_im_orig,
-                stride,
-                lane,
+                src,
                 m_inf,
-                b_piv,
+                &scratch.b_piv,
                 z,
-                r_vec,
+                &mut scratch.r_vec,
             );
             if !r_inf.is_finite() || !berr.is_finite() {
                 return (false, false, 0.0);
@@ -708,14 +757,21 @@ impl BatchedTapedLu {
             if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                 for iter in 0..IR_MAX_ITERS {
                     for i in 0..n {
-                        dx_re[i] = r_vec[i].re;
-                        dx_im[i] = r_vec[i].im;
+                        scratch.dx_re[i] = scratch.r_vec[i].re;
+                        scratch.dx_im[i] = scratch.r_vec[i].im;
                     }
                     let mut ir_ok = [false; 1];
                     let ir_cnt = self
                         .tape
                         .solve_pivoted_soa_complex(
-                            lu_re, lu_im, dx_re, dx_im, 1, 1, min_pivot, &mut ir_ok,
+                            &scratch.lu_re,
+                            &scratch.lu_im,
+                            &mut scratch.dx_re,
+                            &mut scratch.dx_im,
+                            1,
+                            1,
+                            min_pivot,
+                            &mut ir_ok,
                         )
                         .unwrap_or(0);
                     if ir_cnt != 1 || !ir_ok[0] {
@@ -724,31 +780,29 @@ impl BatchedTapedLu {
 
                     let mut finite = true;
                     for i in 0..n {
-                        let v = Complex::new(z[i].re + dx_re[i], z[i].im + dx_im[i]);
+                        let v =
+                            Complex::new(z[i].re + scratch.dx_re[i], z[i].im + scratch.dx_im[i]);
                         if !v.is_finite() {
                             finite = false;
                             break;
                         }
-                        z_cand[i] = v;
+                        scratch.z_cand[i] = v;
                     }
                     if !finite {
                         break;
                     }
 
                     let (r_inf_new, berr_new, rel_res_new) = self.compute_taped_complex_residual(
-                        slots_re_orig,
-                        slots_im_orig,
-                        stride,
-                        lane,
+                        src,
                         m_inf,
-                        b_piv,
-                        z_cand,
-                        r_cand,
+                        &scratch.b_piv,
+                        &scratch.z_cand,
+                        &mut scratch.r_cand,
                     );
                     if r_inf_new < r_inf && berr_new.is_finite() {
                         let prev_r_inf = r_inf;
-                        z.copy_from_slice(z_cand);
-                        r_vec.copy_from_slice(r_cand);
+                        z.copy_from_slice(&scratch.z_cand);
+                        scratch.r_vec.copy_from_slice(&scratch.r_cand);
                         r_inf = r_inf_new;
                         berr = berr_new;
                         rel_res = rel_res_new;
@@ -772,7 +826,7 @@ impl BatchedTapedLu {
         }
 
         for col in 0..nrhs {
-            let z = &z_lane[col * n..(col + 1) * n];
+            let z = &scratch.z_lane[col * n..(col + 1) * n];
             let dst_col = &mut lane_rhs[col * n..(col + 1) * n];
             for (piv_c, &orig_c) in col_perm.iter().enumerate() {
                 dst_col[orig_c as usize] = z[piv_c];
@@ -782,54 +836,46 @@ impl BatchedTapedLu {
         (true, refined, lane_max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn cpu_solve_batch_multi_rhs_complex(
         &self,
-        slots_re_orig: &[f64],
-        slots_im_orig: &[f64],
-        rhs_batch: &mut [Complex<f64>],
-        batch_size: usize,
-        stride: usize,
-        nrhs: usize,
+        batch: TapedComplexHostBatch<'_>,
+        shape: TapedBatchShape,
         min_pivot: f64,
-        ok_lanes: &mut [bool],
     ) -> (usize, usize, f64) {
+        let TapedComplexHostBatch {
+            slots_re: slots_re_orig,
+            slots_im: slots_im_orig,
+            rhs_batch,
+            ok_lanes,
+        } = batch;
+        let TapedBatchShape {
+            batch_size,
+            stride,
+            nrhs,
+        } = shape;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
         let nr = n * nrhs;
 
-        let mut lu_re = vec![0.0_f64; num_slots];
-        let mut lu_im = vec![0.0_f64; num_slots];
-        let mut z_lane = vec![Complex::<f64>::ZERO; nr];
-        let mut b_piv = vec![Complex::<f64>::ZERO; n];
-        let mut r_vec = vec![Complex::<f64>::ZERO; n];
-        let mut dx_re = vec![0.0_f64; n];
-        let mut dx_im = vec![0.0_f64; n];
-        let mut z_cand = vec![Complex::<f64>::ZERO; n];
-        let mut r_cand = vec![Complex::<f64>::ZERO; n];
+        let mut scratch = TapedComplexScratch::new(n, num_slots, nrhs);
 
         let mut stable = 0usize;
         let mut refined = 0usize;
         let mut max_berr = 0.0_f64;
 
         for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_complex(
-                slots_re_orig,
-                slots_im_orig,
+            let src = TapedComplexLane {
+                slots_re: slots_re_orig,
+                slots_im: slots_im_orig,
                 stride,
                 lane,
+            };
+            let (ok, lane_refined, lane_berr) = self.cpu_solve_lane_multi_rhs_complex(
+                src,
                 nrhs,
                 &mut rhs_batch[lane * nr..(lane + 1) * nr],
                 min_pivot,
-                &mut lu_re,
-                &mut lu_im,
-                &mut z_lane,
-                &mut b_piv,
-                &mut r_vec,
-                &mut dx_re,
-                &mut dx_im,
-                &mut z_cand,
-                &mut r_cand,
+                &mut scratch,
             );
 
             *ok_slot = ok;
@@ -847,55 +893,62 @@ impl BatchedTapedLu {
         (stable, refined, max_berr)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn polish_and_finalize_pivoted_complex(
         &self,
-        slots_re: &mut [f64],
-        slots_im: &mut [f64],
-        rhs_re: &mut [f64],
-        rhs_im: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f64,
+        batch: TapedComplexPivotedBatch<'_>,
+        cfg: TapedPivotedPolish,
         status: &[u32],
         read_rhs: impl Fn(usize, &mut [Complex<f64>]),
         read_lu: impl Fn(usize, &mut [f64], &mut [f64]),
-        ok_lanes: &mut [bool],
     ) -> (usize, usize, usize) {
+        let TapedComplexPivotedBatch {
+            slots_re,
+            slots_im,
+            rhs_re,
+            rhs_im,
+            ok_lanes,
+        } = batch;
+        let TapedPivotedPolish {
+            batch_size,
+            stride,
+            min_pivot,
+        } = cfg;
         let n = self.tape.nrows();
         let num_slots = self.tape.num_slots();
 
-        let mut lu_re = vec![0.0_f64; num_slots];
-        let mut lu_im = vec![0.0_f64; num_slots];
-        let mut z = vec![Complex::<f64>::ZERO; n];
-        let mut b_piv = vec![Complex::<f64>::ZERO; n];
-        let mut r_vec = vec![Complex::<f64>::ZERO; n];
-        let mut dx_re = vec![0.0_f64; n];
-        let mut dx_im = vec![0.0_f64; n];
-        let mut z_cand = vec![Complex::<f64>::ZERO; n];
-        let mut r_cand = vec![Complex::<f64>::ZERO; n];
+        let mut scratch = TapedComplexScratch::new(n, num_slots, 1);
 
         let mut stable_lanes = 0usize;
         let mut refined_lanes = 0usize;
         let mut fallback_lanes = 0usize;
 
         for (lane, ok_slot) in ok_lanes.iter_mut().enumerate().take(batch_size) {
-            for (r, b_entry) in b_piv.iter_mut().enumerate().take(n) {
+            for (r, b_entry) in scratch.b_piv.iter_mut().enumerate().take(n) {
                 let idx = r * stride + lane;
                 *b_entry = Complex::new(rhs_re[idx], rhs_im[idx]);
             }
 
             if status[lane] == 1 {
-                read_rhs(lane, &mut z);
-                read_lu(lane, &mut lu_re, &mut lu_im);
+                read_rhs(lane, &mut scratch.z_lane);
+                read_lu(lane, &mut scratch.lu_re, &mut scratch.lu_im);
 
-                let m_inf = self.taped_complex_norm_inf(slots_re, slots_im, stride, lane);
+                let src = TapedComplexLane {
+                    slots_re,
+                    slots_im,
+                    stride,
+                    lane,
+                };
+                let m_inf = self.taped_complex_norm_inf(src);
                 let mut lane_refined = false;
-                let mut lane_ok = z.iter().all(Complex::is_finite);
+                let mut lane_ok = scratch.z_lane.iter().all(Complex::is_finite);
 
                 if lane_ok {
                     let (mut r_inf, mut berr, mut rel_res) = self.compute_taped_complex_residual(
-                        slots_re, slots_im, stride, lane, m_inf, &b_piv, &z, &mut r_vec,
+                        src,
+                        m_inf,
+                        &scratch.b_piv,
+                        &scratch.z_lane,
+                        &mut scratch.r_vec,
                     );
                     if !r_inf.is_finite() || !berr.is_finite() {
                         lane_ok = false;
@@ -903,17 +956,17 @@ impl BatchedTapedLu {
                         if berr > IR_TARGET_BERR || rel_res > IR_TARGET_REL {
                             for iter in 0..IR_MAX_ITERS {
                                 for i in 0..n {
-                                    dx_re[i] = r_vec[i].re;
-                                    dx_im[i] = r_vec[i].im;
+                                    scratch.dx_re[i] = scratch.r_vec[i].re;
+                                    scratch.dx_im[i] = scratch.r_vec[i].im;
                                 }
                                 let mut solve_ok = [false; 1];
                                 let cnt = self
                                     .tape
                                     .solve_pivoted_soa_complex(
-                                        &lu_re,
-                                        &lu_im,
-                                        &mut dx_re,
-                                        &mut dx_im,
+                                        &scratch.lu_re,
+                                        &scratch.lu_im,
+                                        &mut scratch.dx_re,
+                                        &mut scratch.dx_im,
                                         1,
                                         1,
                                         min_pivot,
@@ -926,12 +979,15 @@ impl BatchedTapedLu {
 
                                 let mut finite = true;
                                 for i in 0..n {
-                                    let v = Complex::new(z[i].re + dx_re[i], z[i].im + dx_im[i]);
+                                    let v = Complex::new(
+                                        scratch.z_lane[i].re + scratch.dx_re[i],
+                                        scratch.z_lane[i].im + scratch.dx_im[i],
+                                    );
                                     if !v.is_finite() {
                                         finite = false;
                                         break;
                                     }
-                                    z_cand[i] = v;
+                                    scratch.z_cand[i] = v;
                                 }
                                 if !finite {
                                     break;
@@ -939,19 +995,16 @@ impl BatchedTapedLu {
 
                                 let (r_inf_new, berr_new, rel_res_new) = self
                                     .compute_taped_complex_residual(
-                                        slots_re,
-                                        slots_im,
-                                        stride,
-                                        lane,
+                                        src,
                                         m_inf,
-                                        &b_piv,
-                                        &z_cand,
-                                        &mut r_cand,
+                                        &scratch.b_piv,
+                                        &scratch.z_cand,
+                                        &mut scratch.r_cand,
                                     );
                                 if r_inf_new < r_inf && berr_new.is_finite() {
                                     let prev_r_inf = r_inf;
-                                    z.copy_from_slice(&z_cand);
-                                    r_vec.copy_from_slice(&r_cand);
+                                    scratch.z_lane.copy_from_slice(&scratch.z_cand);
+                                    scratch.r_vec.copy_from_slice(&scratch.r_cand);
                                     r_inf = r_inf_new;
                                     berr = berr_new;
                                     rel_res = rel_res_new;
@@ -978,10 +1031,10 @@ impl BatchedTapedLu {
                 if lane_ok {
                     for s in 0..num_slots {
                         let idx = s * stride + lane;
-                        slots_re[idx] = lu_re[s];
-                        slots_im[idx] = lu_im[s];
+                        slots_re[idx] = scratch.lu_re[s];
+                        slots_im[idx] = scratch.lu_im[s];
                     }
-                    for (r, &zr) in z.iter().enumerate().take(n) {
+                    for (r, &zr) in scratch.z_lane.iter().enumerate().take(n) {
                         let idx = r * stride + lane;
                         rhs_re[idx] = zr.re;
                         rhs_im[idx] = zr.im;
@@ -998,21 +1051,21 @@ impl BatchedTapedLu {
             // CPU Complex<f64> fallback for failed or ill-conditioned lane.
             for s in 0..num_slots {
                 let idx = s * stride + lane;
-                lu_re[s] = slots_re[idx];
-                lu_im[s] = slots_im[idx];
+                scratch.lu_re[s] = slots_re[idx];
+                scratch.lu_im[s] = slots_im[idx];
             }
             for r in 0..n {
-                dx_re[r] = b_piv[r].re;
-                dx_im[r] = b_piv[r].im;
+                scratch.dx_re[r] = scratch.b_piv[r].re;
+                scratch.dx_im[r] = scratch.b_piv[r].im;
             }
             let mut cpu_ok = [false; 1];
             let cnt = self
                 .tape
                 .factor_and_solve_pivoted_soa_complex(
-                    &mut lu_re,
-                    &mut lu_im,
-                    &mut dx_re,
-                    &mut dx_im,
+                    &mut scratch.lu_re,
+                    &mut scratch.lu_im,
+                    &mut scratch.dx_re,
+                    &mut scratch.dx_im,
                     1,
                     1,
                     min_pivot,
@@ -1025,13 +1078,13 @@ impl BatchedTapedLu {
             if ok {
                 for s in 0..num_slots {
                     let idx = s * stride + lane;
-                    slots_re[idx] = lu_re[s];
-                    slots_im[idx] = lu_im[s];
+                    slots_re[idx] = scratch.lu_re[s];
+                    slots_im[idx] = scratch.lu_im[s];
                 }
                 for r in 0..n {
                     let idx = r * stride + lane;
-                    rhs_re[idx] = dx_re[r];
-                    rhs_im[idx] = dx_im[r];
+                    rhs_re[idx] = scratch.dx_re[r];
+                    rhs_im[idx] = scratch.dx_im[r];
                 }
                 stable_lanes += 1;
                 fallback_lanes += 1;
@@ -1041,7 +1094,7 @@ impl BatchedTapedLu {
         (stable_lanes, refined_lanes, fallback_lanes)
     }
 
-    fn taped_real_norm_inf(&self, slots: &[f64], stride: usize, lane: usize) -> f64 {
+    fn taped_real_norm_inf(&self, src: TapedRealLane<'_>) -> f64 {
         let n = self.tape.nrows();
         let mut norm = 0.0_f64;
 
@@ -1049,7 +1102,7 @@ impl BatchedTapedLu {
             let mut row_sum = 0.0_f64;
             for &slot in &self.piv_slot_idx[self.piv_row_ptr[r]..self.piv_row_ptr[r + 1]] {
                 let s = slot as usize;
-                row_sum += slots[s * stride + lane].abs();
+                row_sum += src.slots[s * src.stride + src.lane].abs();
             }
             if row_sum > norm {
                 norm = row_sum;
@@ -1059,12 +1112,9 @@ impl BatchedTapedLu {
         norm
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compute_taped_real_residual(
         &self,
-        slots: &[f64],
-        stride: usize,
-        lane: usize,
+        src: TapedRealLane<'_>,
         m_inf: f64,
         b_piv: &[f64],
         z: &[f64],
@@ -1095,7 +1145,7 @@ impl BatchedTapedLu {
             for pos in self.piv_row_ptr[r]..self.piv_row_ptr[r + 1] {
                 let c = self.piv_col_idx[pos] as usize;
                 let s = self.piv_slot_idx[pos] as usize;
-                acc.sub_product(slots[s * stride + lane], z[c]);
+                acc.sub_product(src.slots[s * src.stride + src.lane], z[c]);
             }
 
             let ri = acc.rounded();
@@ -1125,13 +1175,7 @@ impl BatchedTapedLu {
         (r_inf, berr, rel_res)
     }
 
-    fn taped_complex_norm_inf(
-        &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        stride: usize,
-        lane: usize,
-    ) -> f64 {
+    fn taped_complex_norm_inf(&self, src: TapedComplexLane<'_>) -> f64 {
         let n = self.tape.nrows();
         let mut norm = 0.0_f64;
 
@@ -1139,8 +1183,8 @@ impl BatchedTapedLu {
             let mut row_sum = 0.0_f64;
             for &slot in &self.piv_slot_idx[self.piv_row_ptr[r]..self.piv_row_ptr[r + 1]] {
                 let s = slot as usize;
-                let idx = s * stride + lane;
-                row_sum += slots_re[idx].hypot(slots_im[idx]);
+                let idx = s * src.stride + src.lane;
+                row_sum += src.slots_re[idx].hypot(src.slots_im[idx]);
             }
             if row_sum > norm {
                 norm = row_sum;
@@ -1150,13 +1194,9 @@ impl BatchedTapedLu {
         norm
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compute_taped_complex_residual(
         &self,
-        slots_re: &[f64],
-        slots_im: &[f64],
-        stride: usize,
-        lane: usize,
+        src: TapedComplexLane<'_>,
         m_inf: f64,
         b_piv: &[Complex<f64>],
         z: &[Complex<f64>],
@@ -1187,8 +1227,8 @@ impl BatchedTapedLu {
             for pos in self.piv_row_ptr[r]..self.piv_row_ptr[r + 1] {
                 let c = self.piv_col_idx[pos] as usize;
                 let s = self.piv_slot_idx[pos] as usize;
-                let idx = s * stride + lane;
-                acc.sub_product(Complex::new(slots_re[idx], slots_im[idx]), z[c]);
+                let idx = s * src.stride + src.lane;
+                acc.sub_product(Complex::new(src.slots_re[idx], src.slots_im[idx]), z[c]);
             }
 
             let ri = acc.rounded();

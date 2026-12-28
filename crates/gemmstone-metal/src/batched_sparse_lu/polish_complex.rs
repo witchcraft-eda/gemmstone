@@ -2,32 +2,26 @@
 //! polish, and CPU `SparseLu` fallback routines for [`super::MetalBatchedSparseLu`].
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use cauldrun_metal::SharedMetalBuffer;
 use gemmstone_core::{Complex, ConjTrans, Executor, VectorViewMut};
 use gemmstone_sparse::{CompressedView, NumericLuOptions, SparseLu};
 
 use crate::batched_harness::IR_MAX_ITERS;
 
 use super::pack::{
-    PARALLEL_PACK_MIN_LANES, read_lu_lane_complex, read_rhs_io_complex, unpack_rhs_chunk_complex,
+    PARALLEL_PACK_MIN_LANES, PackLayout, RhsUnpackLayout, read_lu_lane_complex,
+    read_rhs_io_complex, unpack_rhs_chunk_complex,
 };
 use super::polish::ChunkPolishStats;
 use super::schedule::{CsrResidualMap, MetalChunkSlot};
 use super::{
-    BatchSliceInput, BatchSliceOutput, BatchedSparsePrecision, OutputChunkMut, SparseHostState,
-    VramLaneState,
+    BatchSliceInput, BatchSliceOutput, GpuLuLane, LaneValues, OutputChunkMut, SparseHostState,
+    StreamChunkDesc, VramChunkBuffers, VramChunkDesc, VramLaneState,
 };
 
 impl SparseHostState {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn polish_stream_chunk_complex<I, O>(
         &mut self,
-        precision: BatchedSparsePrecision,
-        slots_available: bool,
-        chunk_start: usize,
-        chunk_len: usize,
-        nrhs: usize,
-        slot_stride: usize,
+        desc: StreamChunkDesc,
         input: &I,
         output: &mut O,
         slot: &MetalChunkSlot,
@@ -38,14 +32,26 @@ impl SparseHostState {
         I: BatchSliceInput<Complex<f64>>,
         O: BatchSliceOutput<Complex<f64>>,
     {
+        let StreamChunkDesc {
+            precision,
+            slots_available,
+            start: chunk_start,
+            len: chunk_len,
+            nrhs,
+            slot_stride,
+        } = desc;
+
         let status = slot.status.as_slice::<u32>(chunk_len);
         let n = self.dim;
         let nr = n * nrhs;
-        let use_coop_sram = self.use_coop_sram;
         let io_precision = if self.use_gpu_ir {
             precision.to_ds_domain()
         } else {
             precision
+        };
+        let io_layout = PackLayout {
+            precision: io_precision,
+            use_coop_sram: self.use_coop_sram,
         };
         let polish = self.options.polish_fp64;
         let target_berr = self.options.target_berr;
@@ -53,14 +59,15 @@ impl SparseHostState {
         let pre_unpacked = nrhs > 0 && exec.lanes() > 1 && chunk_len >= PARALLEL_PACK_MIN_LANES;
         if pre_unpacked {
             unpack_rhs_chunk_complex(
-                io_precision,
-                use_coop_sram,
+                RhsUnpackLayout {
+                    pack: io_layout,
+                    chunk_len,
+                    stride: slot_stride,
+                    nr,
+                },
                 &slot.rhs_io,
                 status,
                 None,
-                chunk_len,
-                slot_stride,
-                nr,
                 output.chunk_mut(chunk_start, chunk_len),
                 exec,
             );
@@ -87,8 +94,7 @@ impl SparseHostState {
                 if !pre_unpacked {
                     for k in 0..4 {
                         read_rhs_io_complex(
-                            io_precision,
-                            use_coop_sram,
+                            io_layout,
                             &slot.rhs_io,
                             local + k,
                             slot_stride,
@@ -139,15 +145,16 @@ impl SparseHostState {
                     let x_lane = output.lane_mut(lane);
 
                     let (ok, lane_pol, lane_berr) = self.verify_and_polish_lane_complex(
-                        precision,
-                        slots_available,
-                        vals_lane,
+                        LaneValues::Slice(vals_lane),
                         rhs_lane,
                         x_lane,
                         1,
-                        &slot.slots,
-                        slot_stride,
-                        local + k,
+                        GpuLuLane {
+                            precision,
+                            slots_buf: slots_available.then_some(&slot.slots),
+                            stride: slot_stride,
+                            lane: local + k,
+                        },
                     );
 
                     if ok {
@@ -197,27 +204,20 @@ impl SparseHostState {
                 }
 
                 if !pre_unpacked {
-                    read_rhs_io_complex(
-                        io_precision,
-                        use_coop_sram,
-                        &slot.rhs_io,
-                        local,
-                        slot_stride,
-                        nr,
-                        x_lane,
-                    );
+                    read_rhs_io_complex(io_layout, &slot.rhs_io, local, slot_stride, nr, x_lane);
                 }
 
                 let (ok, lane_pol, lane_berr) = self.verify_and_polish_lane_complex(
-                    precision,
-                    slots_available,
-                    vals_lane,
+                    LaneValues::Slice(vals_lane),
                     rhs_lane,
                     x_lane,
                     nrhs,
-                    &slot.slots,
-                    slot_stride,
-                    local,
+                    GpuLuLane {
+                        precision,
+                        slots_buf: slots_available.then_some(&slot.slots),
+                        stride: slot_stride,
+                        lane: local,
+                    },
                 );
 
                 if ok {
@@ -256,30 +256,37 @@ impl SparseHostState {
         stats
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn polish_vram_chunk_complex(
         &mut self,
-        precision: BatchedSparsePrecision,
-        chunk_start: usize,
-        chunk_len: usize,
-        nrhs: usize,
-        vram_stride: usize,
+        desc: VramChunkDesc,
         rhs_batch: &[Complex<f64>],
         x_out: &mut [Complex<f64>],
-        status: &[u32],
-        vram_slots: &SharedMetalBuffer,
-        rhs_io: &SharedMetalBuffer,
+        bufs: VramChunkBuffers<'_>,
         singular_lanes: &mut Vec<usize>,
         exec: Executor<'_>,
     ) -> ChunkPolishStats {
+        let VramChunkDesc {
+            precision,
+            start: chunk_start,
+            len: chunk_len,
+            nrhs,
+            vram_stride,
+        } = desc;
+        let vram_slots = bufs.vram_slots;
+        let rhs_io = &bufs.slot.rhs_io;
+        let status = bufs.slot.status.as_slice::<u32>(chunk_len);
+
         let n = self.dim;
         let nnz = self.nnz_pattern;
         let nr = n * nrhs;
-        let use_coop_sram = self.use_coop_sram;
         let io_precision = if self.use_gpu_ir {
             precision.to_ds_domain()
         } else {
             precision
+        };
+        let io_layout = PackLayout {
+            precision: io_precision,
+            use_coop_sram: self.use_coop_sram,
         };
         let io_stride = chunk_len.next_multiple_of(32);
         let polish = self.options.polish_fp64;
@@ -288,14 +295,15 @@ impl SparseHostState {
         let pre_unpacked = nrhs > 0 && exec.lanes() > 1 && chunk_len >= PARALLEL_PACK_MIN_LANES;
         if pre_unpacked {
             unpack_rhs_chunk_complex(
-                io_precision,
-                use_coop_sram,
+                RhsUnpackLayout {
+                    pack: io_layout,
+                    chunk_len,
+                    stride: io_stride,
+                    nr,
+                },
                 rhs_io,
                 status,
                 Some(&self.vram_lane_state[chunk_start..chunk_start + chunk_len]),
-                chunk_len,
-                io_stride,
-                nr,
                 OutputChunkMut::Contiguous {
                     slice: &mut x_out[chunk_start * nr..(chunk_start + chunk_len) * nr],
                     nr,
@@ -331,8 +339,7 @@ impl SparseHostState {
                     for k in 0..4 {
                         let lane = l0 + k;
                         read_rhs_io_complex(
-                            io_precision,
-                            use_coop_sram,
+                            io_layout,
                             rhs_io,
                             local + k,
                             io_stride,
@@ -383,15 +390,20 @@ impl SparseHostState {
                     let vals_start = lane * nnz;
                     let vals_end = vals_start + nnz;
 
-                    let (ok, lane_pol, lane_berr) = self.verify_and_polish_vram_lane_complex(
-                        precision,
-                        vals_start..vals_end,
+                    let (ok, lane_pol, lane_berr) = self.verify_and_polish_lane_complex(
+                        LaneValues::VramRange {
+                            start: vals_start,
+                            end: vals_end,
+                        },
                         rhs_lane,
                         x_lane,
                         1,
-                        vram_slots,
-                        vram_stride,
-                        lane,
+                        GpuLuLane {
+                            precision,
+                            slots_buf: Some(vram_slots),
+                            stride: vram_stride,
+                            lane,
+                        },
                     );
 
                     if ok {
@@ -442,28 +454,25 @@ impl SparseHostState {
 
             if self.vram_lane_state[lane] == VramLaneState::GpuFactored && st >= 1 {
                 if !pre_unpacked {
-                    read_rhs_io_complex(
-                        io_precision,
-                        use_coop_sram,
-                        rhs_io,
-                        local,
-                        io_stride,
-                        nr,
-                        x_lane,
-                    );
+                    read_rhs_io_complex(io_layout, rhs_io, local, io_stride, nr, x_lane);
                 }
 
                 let vals_start = lane * nnz;
                 let vals_end = vals_start + nnz;
-                let (ok, lane_pol, lane_berr) = self.verify_and_polish_vram_lane_complex(
-                    precision,
-                    vals_start..vals_end,
+                let (ok, lane_pol, lane_berr) = self.verify_and_polish_lane_complex(
+                    LaneValues::VramRange {
+                        start: vals_start,
+                        end: vals_end,
+                    },
                     rhs_lane,
                     x_lane,
                     nrhs,
-                    vram_slots,
-                    vram_stride,
-                    lane,
+                    GpuLuLane {
+                        precision,
+                        slots_buf: Some(vram_slots),
+                        stride: vram_stride,
+                        lane,
+                    },
                 );
 
                 if ok {
@@ -509,168 +518,13 @@ impl SparseHostState {
         stats
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn verify_and_polish_vram_lane_complex(
-        &mut self,
-        precision: BatchedSparsePrecision,
-        vals_range: std::ops::Range<usize>,
-        rhs_lane: &[Complex<f64>],
-        x_lane: &mut [Complex<f64>],
-        nrhs: usize,
-        slots_buf: &SharedMetalBuffer,
-        slot_stride: usize,
-        slot_lane: usize,
-    ) -> (bool, bool, f64) {
-        let n = self.dim;
-        let num_slots = self.tape.num_slots();
-        let polish = self.options.polish_fp64;
-        let target_berr = self.options.target_berr;
-        let min_pivot = self.options.min_pivot_abs;
-
-        let mut lu_loaded = false;
-        let mut lane_polished = false;
-        let mut lane_max_berr = 0.0_f64;
-
-        for col in 0..nrhs {
-            let b_col = &rhs_lane[col * n..(col + 1) * n];
-            let x_col = &mut x_lane[col * n..(col + 1) * n];
-
-            if !x_col.iter().all(Complex::is_finite) {
-                return (false, false, f64::INFINITY);
-            }
-
-            let vals_lane = &self.vram_values_c64[vals_range.clone()];
-            let (mut r_inf, mut berr) = compute_complex_residual_and_cberr(
-                &self.csr_map,
-                vals_lane,
-                b_col,
-                x_col,
-                &mut self.scratch.r_cplx,
-            );
-
-            if !r_inf.is_finite() || !berr.is_finite() {
-                return (false, false, f64::INFINITY);
-            }
-
-            if polish && berr > target_berr {
-                if !lu_loaded {
-                    read_lu_lane_complex(
-                        precision,
-                        self.use_coop_sram,
-                        slots_buf,
-                        num_slots,
-                        slot_stride,
-                        slot_lane,
-                        self.tape.diag_slots(),
-                        &mut self.scratch.lu_re,
-                        &mut self.scratch.lu_im,
-                    );
-                    lu_loaded = true;
-                }
-
-                let row_perm = self.tape.row_perm();
-                let col_perm = self.tape.col_perm();
-
-                for iter in 0..IR_MAX_ITERS {
-                    for (piv_r, &orig_r) in row_perm.iter().enumerate() {
-                        let rv = self.scratch.r_cplx[orig_r as usize];
-                        self.scratch.dx_re[piv_r] = rv.re;
-                        self.scratch.dx_im[piv_r] = rv.im;
-                    }
-
-                    let mut ok_flag = [false; 1];
-                    let ok_cnt = self
-                        .tape
-                        .solve_pivoted_soa_complex(
-                            &self.scratch.lu_re,
-                            &self.scratch.lu_im,
-                            &mut self.scratch.dx_re,
-                            &mut self.scratch.dx_im,
-                            1,
-                            1,
-                            min_pivot,
-                            &mut ok_flag,
-                        )
-                        .unwrap_or(0);
-
-                    if ok_cnt != 1 || !ok_flag[0] {
-                        break;
-                    }
-
-                    let mut finite = true;
-                    for (piv_c, &orig_c) in col_perm.iter().enumerate() {
-                        let oc = orig_c as usize;
-                        let v = Complex::new(
-                            x_col[oc].re + self.scratch.dx_re[piv_c],
-                            x_col[oc].im + self.scratch.dx_im[piv_c],
-                        );
-                        if !v.is_finite() {
-                            finite = false;
-                            break;
-                        }
-                        self.scratch.x_cand_cplx[oc] = v;
-                    }
-
-                    if !finite {
-                        break;
-                    }
-
-                    let vals_lane = &self.vram_values_c64[vals_range.clone()];
-                    let (r_inf_new, berr_new) = compute_complex_residual_and_cberr(
-                        &self.csr_map,
-                        vals_lane,
-                        b_col,
-                        &self.scratch.x_cand_cplx,
-                        &mut self.scratch.r_cand_cplx,
-                    );
-
-                    if berr_new.is_finite() && (berr_new < berr || r_inf_new < r_inf) {
-                        let prev_r_inf = r_inf;
-                        x_col.copy_from_slice(&self.scratch.x_cand_cplx);
-                        self.scratch
-                            .r_cplx
-                            .copy_from_slice(&self.scratch.r_cand_cplx);
-                        r_inf = r_inf_new;
-                        berr = berr_new;
-                        lane_polished = true;
-
-                        if berr <= target_berr {
-                            break;
-                        }
-
-                        if iter >= 2 && r_inf > 0.5 * prev_r_inf {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-
-                if berr > target_berr {
-                    return (false, lane_polished, berr);
-                }
-            }
-
-            if berr > lane_max_berr {
-                lane_max_berr = berr;
-            }
-        }
-
-        (true, lane_polished, lane_max_berr)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn verify_and_polish_lane_complex(
         &mut self,
-        precision: BatchedSparsePrecision,
-        slots_available: bool,
-        vals_lane: &[Complex<f64>],
+        vals: LaneValues<'_, Complex<f64>>,
         rhs_lane: &[Complex<f64>],
         x_lane: &mut [Complex<f64>],
         nrhs: usize,
-        slots_buf: &SharedMetalBuffer,
-        slot_stride: usize,
-        slot_lane: usize,
+        gpu_lu: GpuLuLane<'_>,
     ) -> (bool, bool, f64) {
         let n = self.dim;
         let num_slots = self.tape.num_slots();
@@ -690,6 +544,10 @@ impl SparseHostState {
                 return (false, false, f64::INFINITY);
             }
 
+            let vals_lane = match vals {
+                LaneValues::Slice(slice) => slice,
+                LaneValues::VramRange { start, end } => &self.vram_values_c64[start..end],
+            };
             let (mut r_inf, mut berr) = compute_complex_residual_and_cberr(
                 &self.csr_map,
                 vals_lane,
@@ -703,18 +561,14 @@ impl SparseHostState {
             }
 
             if polish && berr > target_berr {
-                if !slots_available {
+                let Some(slots_buf) = gpu_lu.slots_buf else {
                     return (false, false, berr);
-                }
+                };
 
                 if !lu_loaded {
                     read_lu_lane_complex(
-                        precision,
-                        self.use_coop_sram,
+                        gpu_lu.lane_layout(self.use_coop_sram, num_slots),
                         slots_buf,
-                        num_slots,
-                        slot_stride,
-                        slot_lane,
                         self.tape.diag_slots(),
                         &mut self.scratch.lu_re,
                         &mut self.scratch.lu_im,
@@ -769,6 +623,10 @@ impl SparseHostState {
                         break;
                     }
 
+                    let vals_lane = match vals {
+                        LaneValues::Slice(slice) => slice,
+                        LaneValues::VramRange { start, end } => &self.vram_values_c64[start..end],
+                    };
                     let (r_inf_new, berr_new) = compute_complex_residual_and_cberr(
                         &self.csr_map,
                         vals_lane,

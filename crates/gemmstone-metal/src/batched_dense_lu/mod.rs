@@ -189,6 +189,167 @@ const _: () = {
 // SAFETY: `BatchedDenseLuParams` is `#[repr(C)]` composed solely of `u32`/`f32` words with explicit padding.
 unsafe impl MetalPod for BatchedDenseLuParams {}
 
+#[derive(Clone, Copy)]
+struct DenseDispatchConfig {
+    n: usize,
+    nrhs: usize,
+    batch_size: usize,
+    stride: usize,
+    min_pivot: f32,
+    mode: u32,
+}
+
+impl DenseDispatchConfig {
+    #[inline]
+    const fn new(
+        n: usize,
+        nrhs: usize,
+        batch_size: usize,
+        stride: usize,
+        min_pivot: f32,
+        mode: u32,
+    ) -> Self {
+        Self {
+            n,
+            nrhs,
+            batch_size,
+            stride,
+            min_pivot,
+            mode,
+        }
+    }
+
+    #[inline]
+    const fn with_batch_size(self, batch_size: usize) -> Self {
+        Self { batch_size, ..self }
+    }
+
+    #[inline]
+    const fn to_params(self) -> BatchedDenseLuParams {
+        BatchedDenseLuParams {
+            n: self.n as u32,
+            nrhs: self.nrhs as u32,
+            batch_size: self.batch_size as u32,
+            stride: self.stride as u32,
+            min_pivot_f32: self.min_pivot,
+            mode: self.mode,
+            _pad0: 0,
+            _pad1: 0,
+        }
+    }
+}
+
+struct DenseFourBufs<'a> {
+    a: &'a SharedMetalBuffer,
+    piv: &'a SharedMetalBuffer,
+    rhs: &'a SharedMetalBuffer,
+    status: &'a mut SharedMetalBuffer,
+}
+
+impl<'a> DenseFourBufs<'a> {
+    #[inline]
+    fn new(
+        a: &'a SharedMetalBuffer,
+        piv: &'a SharedMetalBuffer,
+        rhs: &'a SharedMetalBuffer,
+        status: &'a mut SharedMetalBuffer,
+    ) -> Self {
+        Self {
+            a,
+            piv,
+            rhs,
+            status,
+        }
+    }
+}
+
+struct DenseDsBufs<'a> {
+    a_hi: &'a SharedMetalBuffer,
+    a_lo: &'a SharedMetalBuffer,
+    piv: &'a SharedMetalBuffer,
+    rhs_hi: &'a SharedMetalBuffer,
+    rhs_lo: &'a SharedMetalBuffer,
+    status: &'a mut SharedMetalBuffer,
+}
+
+impl<'a> DenseDsBufs<'a> {
+    #[inline]
+    fn new(
+        a_hi: &'a SharedMetalBuffer,
+        a_lo: &'a SharedMetalBuffer,
+        piv: &'a SharedMetalBuffer,
+        rhs_hi: &'a SharedMetalBuffer,
+        rhs_lo: &'a SharedMetalBuffer,
+        status: &'a mut SharedMetalBuffer,
+    ) -> Self {
+        Self {
+            a_hi,
+            a_lo,
+            piv,
+            rhs_hi,
+            rhs_lo,
+            status,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DenseBatchShape {
+    n: usize,
+    nrhs: usize,
+    batch_size: usize,
+}
+
+impl DenseBatchShape {
+    #[inline]
+    const fn new(n: usize, nrhs: usize, batch_size: usize) -> Self {
+        Self {
+            n,
+            nrhs,
+            batch_size,
+        }
+    }
+}
+
+struct DenseHostBatch<'a, T> {
+    matrices_row_major: &'a [T],
+    rhs_col_major: &'a mut [T],
+    ok_lanes: &'a mut [bool],
+}
+
+impl<'a, T> DenseHostBatch<'a, T> {
+    #[inline]
+    fn new(
+        matrices_row_major: &'a [T],
+        rhs_col_major: &'a mut [T],
+        ok_lanes: &'a mut [bool],
+    ) -> Self {
+        Self {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DenseRefinedOpts<P> {
+    precision: P,
+    min_pivot: f64,
+    min_pivot_f32: f32,
+}
+
+impl<P> DenseRefinedOpts<P> {
+    #[inline]
+    const fn new(precision: P, min_pivot: f64, min_pivot_f32: f32) -> Self {
+        Self {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        }
+    }
+}
+
 /// GPU numeric precision selected for real [`MetalBatchedDenseLu`] solves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchedDensePrecision {
@@ -346,17 +507,10 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared_bytes(4)?;
+
         self.dispatch_f32_raw(
-            a,
-            piv,
-            &dummy_rhs,
-            status,
-            n,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            DenseFourBufs::new(a, piv, &dummy_rhs, status),
+            DenseDispatchConfig::new(n, 0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -382,16 +536,8 @@ impl MetalBatchedDenseLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_f32_raw(
-            lu,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            DenseFourBufs::new(lu, piv, rhs, status),
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -417,19 +563,10 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared_bytes(4)?;
+
         self.dispatch_ds_raw(
-            a_hi,
-            a_lo,
-            piv,
-            &dummy_rhs,
-            &dummy_rhs,
-            status,
-            n,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            DenseDsBufs::new(a_hi, a_lo, piv, &dummy_rhs, &dummy_rhs, status),
+            DenseDispatchConfig::new(n, 0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -457,18 +594,8 @@ impl MetalBatchedDenseLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_ds_raw(
-            lu_hi,
-            lu_lo,
-            piv,
-            rhs_hi,
-            rhs_lo,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            DenseDsBufs::new(lu_hi, lu_lo, piv, rhs_hi, rhs_lo, status),
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -494,16 +621,15 @@ impl MetalBatchedDenseLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_f32_raw(
-            a,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseFourBufs::new(a, piv, rhs, status),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )
     }
 
@@ -531,18 +657,15 @@ impl MetalBatchedDenseLu {
         min_pivot: f32,
     ) -> Result<(), MetalError> {
         self.dispatch_ds_raw(
-            a_hi,
-            a_lo,
-            piv,
-            rhs_hi,
-            rhs_lo,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseDsBufs::new(a_hi, a_lo, piv, rhs_hi, rhs_lo, status),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )
     }
 
@@ -593,13 +716,9 @@ impl MetalBatchedDenseLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(stable_lanes) = self.run_host_f32(
                 arena,
-                n,
-                nrhs,
-                batch_size,
-                matrices_row_major,
-                rhs_col_major,
+                DenseBatchShape::new(n, nrhs, batch_size),
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
                 min_pivot,
-                ok_lanes,
             )
         {
             return Ok(BatchedDenseLuReport {
@@ -694,13 +813,9 @@ impl MetalBatchedDenseLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(stable_lanes) = self.run_host_ds(
                 arena,
-                n,
-                nrhs,
-                batch_size,
-                matrices_row_major,
-                rhs_col_major,
+                DenseBatchShape::new(n, nrhs, batch_size),
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
                 min_pivot as f32,
-                ok_lanes,
             )
         {
             return Ok(BatchedDenseLuReport {
@@ -750,19 +865,11 @@ impl MetalBatchedDenseLu {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared::<Complex32Pod>(1)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            a,
-            piv,
-            &dummy_rhs,
-            status,
-            n,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            DenseFourBufs::new(a, piv, &dummy_rhs, status),
+            DenseDispatchConfig::new(n, 0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -789,19 +896,11 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            lu,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            DenseFourBufs::new(lu, piv, rhs, status),
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -828,19 +927,18 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            a,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseFourBufs::new(a, piv, rhs, status),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )
     }
 
@@ -866,19 +964,11 @@ impl MetalBatchedDenseLu {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let dummy_rhs = gpu.ctx.alloc_shared::<DsComplex2>(1)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            a,
-            piv,
-            &dummy_rhs,
-            status,
-            n,
-            0,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_ONLY,
+            DenseFourBufs::new(a, piv, &dummy_rhs, status),
+            DenseDispatchConfig::new(n, 0, batch_size, stride, min_pivot, MODE_FACTOR_ONLY),
         )
     }
 
@@ -905,19 +995,11 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            lu,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_SOLVE_ONLY,
+            DenseFourBufs::new(lu, piv, rhs, status),
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot, MODE_SOLVE_ONLY),
         )
     }
 
@@ -944,19 +1026,18 @@ impl MetalBatchedDenseLu {
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.dsc_pipe,
             std::mem::size_of::<DsComplex2>(),
-            a,
-            piv,
-            rhs,
-            status,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseFourBufs::new(a, piv, rhs, status),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )
     }
 
@@ -1010,13 +1091,9 @@ impl MetalBatchedDenseLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(stable_lanes) = self.run_host_complex32(
                 arena,
-                n,
-                nrhs,
-                batch_size,
-                matrices_row_major,
-                rhs_col_major,
+                DenseBatchShape::new(n, nrhs, batch_size),
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
                 min_pivot,
-                ok_lanes,
             )
         {
             return Ok(BatchedDenseComplexLuReport {
@@ -1140,19 +1217,16 @@ impl MetalBatchedDenseLu {
             && min_pivot_f32.is_finite()
             && let Some(arena) = SharedMetalArena::global()
         {
+            let shape = DenseBatchShape::new(n, nrhs, batch_size);
+            let opts = DenseRefinedOpts::new(precision, min_pivot, min_pivot_f32);
+
             if batch_size >= AUTO_PIPELINE_MIN_BATCH
                 && let Ok(piped) = self.run_pipelined_complex64(
                     arena,
-                    n,
-                    nrhs,
-                    batch_size,
+                    shape,
                     AUTO_PIPELINE_CHUNK_SIZE,
-                    matrices_row_major,
-                    rhs_col_major,
-                    precision,
-                    min_pivot,
-                    min_pivot_f32,
-                    ok_lanes,
+                    DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                    opts,
                 )
             {
                 return Ok(BatchedDenseComplexLuReport {
@@ -1166,15 +1240,9 @@ impl MetalBatchedDenseLu {
 
             if let Ok(report) = self.run_host_complex64(
                 arena,
-                n,
-                nrhs,
-                batch_size,
-                matrices_row_major,
-                rhs_col_major,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                shape,
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                opts,
             ) {
                 return Ok(report);
             }
@@ -1262,16 +1330,10 @@ impl MetalBatchedDenseLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(report) = self.run_pipelined_f64(
                 arena,
-                n,
-                nrhs,
-                batch_size,
+                DenseBatchShape::new(n, nrhs, batch_size),
                 chunk_size,
-                matrices_row_major,
-                rhs_col_major,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                DenseRefinedOpts::new(precision, min_pivot, min_pivot_f32),
             )
         {
             return Ok(report);
@@ -1365,16 +1427,10 @@ impl MetalBatchedDenseLu {
             && let Some(arena) = SharedMetalArena::global()
             && let Ok(report) = self.run_pipelined_complex64(
                 arena,
-                n,
-                nrhs,
-                batch_size,
+                DenseBatchShape::new(n, nrhs, batch_size),
                 chunk_size,
-                matrices_row_major,
-                rhs_col_major,
-                precision,
-                min_pivot,
-                min_pivot_f32,
-                ok_lanes,
+                DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                DenseRefinedOpts::new(precision, min_pivot, min_pivot_f32),
             )
         {
             return Ok(report);

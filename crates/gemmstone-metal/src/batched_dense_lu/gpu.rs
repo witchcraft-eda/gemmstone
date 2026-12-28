@@ -15,19 +15,52 @@ use crate::batched_harness::{
     mode_for_nrhs, validate_gpu_stride_and_pivot,
 };
 
-use super::cpu::{polish_and_finalize_complex64_batch, polish_and_finalize_real64_batch};
+use super::cpu::{
+    DenseGpuStatus, DensePolishDims, polish_and_finalize_complex64_batch,
+    polish_and_finalize_real64_batch,
+};
 use super::shaders::BatchedDenseLuPipelines;
 use super::{
-    BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuParams,
-    BatchedDensePipelinedReport, BatchedDensePrecision, Complex32Pod, DsComplex2,
-    MetalBatchedDenseLu,
+    BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDensePipelinedReport,
+    BatchedDensePrecision, Complex32Pod, DenseBatchShape, DenseDispatchConfig, DenseDsBufs,
+    DenseFourBufs, DenseHostBatch, DenseRefinedOpts, DsComplex2, MetalBatchedDenseLu,
 };
+
+#[derive(Clone, Copy)]
+struct DenseFourBufsAsync<'a> {
+    a: &'a SharedMetalBuffer,
+    piv: &'a SharedMetalBuffer,
+    rhs: &'a SharedMetalBuffer,
+    status: &'a SharedMetalBuffer,
+}
+
+#[derive(Clone, Copy)]
+struct DenseDsBufsAsync<'a> {
+    a_hi: &'a SharedMetalBuffer,
+    a_lo: &'a SharedMetalBuffer,
+    piv: &'a SharedMetalBuffer,
+    rhs_hi: &'a SharedMetalBuffer,
+    rhs_lo: &'a SharedMetalBuffer,
+    status: &'a SharedMetalBuffer,
+}
 
 struct DenseF32Slot<'a> {
     a: SharedBufferLease<'a>,
     piv: SharedBufferLease<'a>,
     rhs: SharedBufferLease<'a>,
     status: SharedBufferLease<'a>,
+}
+
+impl DenseF32Slot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> DenseFourBufsAsync<'_> {
+        DenseFourBufsAsync {
+            a: &self.a,
+            piv: &self.piv,
+            rhs: &self.rhs,
+            status: &self.status,
+        }
+    }
 }
 
 struct DenseDsSlot<'a> {
@@ -39,6 +72,20 @@ struct DenseDsSlot<'a> {
     status: SharedBufferLease<'a>,
 }
 
+impl DenseDsSlot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> DenseDsBufsAsync<'_> {
+        DenseDsBufsAsync {
+            a_hi: &self.a_hi,
+            a_lo: &self.a_lo,
+            piv: &self.piv,
+            rhs_hi: &self.rhs_hi,
+            rhs_lo: &self.rhs_lo,
+            status: &self.status,
+        }
+    }
+}
+
 struct DenseComplexSlot<'a> {
     a: SharedBufferLease<'a>,
     piv: SharedBufferLease<'a>,
@@ -46,98 +93,88 @@ struct DenseComplexSlot<'a> {
     status: SharedBufferLease<'a>,
 }
 
+impl DenseComplexSlot<'_> {
+    #[inline]
+    fn as_async_bufs(&self) -> DenseFourBufsAsync<'_> {
+        DenseFourBufsAsync {
+            a: &self.a,
+            piv: &self.piv,
+            rhs: &self.rhs,
+            status: &self.status,
+        }
+    }
+}
+
 pub(super) struct UploadedDenseGpu {
     pub(super) ctx: &'static MetalContext,
     pub(super) pipes: &'static BatchedDenseLuPipelines,
 }
 
-fn validate_dense_gpu_args(
-    n: usize,
-    nrhs: usize,
-    batch_size: usize,
-    stride: usize,
-    min_pivot: f32,
-) -> Result<(), MetalError> {
-    validate_gpu_stride_and_pivot(batch_size, stride, min_pivot)?;
+fn validate_dense_gpu_args(cfg: DenseDispatchConfig) -> Result<(), MetalError> {
+    validate_gpu_stride_and_pivot(cfg.batch_size, cfg.stride, cfg.min_pivot)?;
     ensure_u32_dims(
-        &[n, nrhs, batch_size, stride],
+        &[cfg.n, cfg.nrhs, cfg.batch_size, cfg.stride],
         "batched dense LU dimensions exceed u32 GPU kernel limits",
     )
 }
 
 fn required_dense_buffer_bytes(
-    n: usize,
-    nrhs: usize,
-    batch_size: usize,
-    stride: usize,
+    cfg: DenseDispatchConfig,
     elem_size: usize,
-    mode: u32,
 ) -> Result<(usize, usize, usize, usize), MetalError> {
-    let nn = checked_mul2(n, n, "n * n overflow")?;
-    let need_a = checked_soa_bytes(nn, stride, elem_size)?;
-    let need_piv = checked_soa_bytes(n, stride, std::mem::size_of::<u32>())?;
-    let need_rhs = if mode == MODE_FACTOR_ONLY || nrhs == 0 {
+    let nn = checked_mul2(cfg.n, cfg.n, "n * n overflow")?;
+    let need_a = checked_soa_bytes(nn, cfg.stride, elem_size)?;
+    let need_piv = checked_soa_bytes(cfg.n, cfg.stride, std::mem::size_of::<u32>())?;
+    let need_rhs = if cfg.mode == MODE_FACTOR_ONLY || cfg.nrhs == 0 {
         0
     } else {
-        checked_mul4(n, nrhs, stride, elem_size, "n * nrhs SoA buffer overflow")?
+        checked_mul4(
+            cfg.n,
+            cfg.nrhs,
+            cfg.stride,
+            elem_size,
+            "n * nrhs SoA buffer overflow",
+        )?
     };
-    let need_status = checked_status_bytes(batch_size)?;
+    let need_status = checked_status_bytes(cfg.batch_size)?;
 
     Ok((need_a, need_piv, need_rhs, need_status))
 }
 
 impl MetalBatchedDenseLu {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_4buf_raw(
         &self,
         pipe: &MetalPipeline,
         elem_size: usize,
-        a: &SharedMetalBuffer,
-        piv: &SharedMetalBuffer,
-        rhs: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseFourBufs<'_>,
+        cfg: DenseDispatchConfig,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot)?;
+        validate_dense_gpu_args(cfg)?;
 
-        if batch_size == 0 || n == 0 {
-            if batch_size > 0 {
-                status_out.as_mut_slice::<u32>(batch_size).fill(1);
+        if cfg.batch_size == 0 || cfg.n == 0 {
+            if cfg.batch_size > 0 {
+                bufs.status.as_mut_slice::<u32>(cfg.batch_size).fill(1);
             }
             return Ok(());
         }
 
         let (need_a, need_piv, need_rhs, need_status) =
-            required_dense_buffer_bytes(n, nrhs, batch_size, stride, elem_size, mode)?;
+            required_dense_buffer_bytes(cfg, elem_size)?;
         let size_err = "SharedMetalBuffer smaller than required dense LU SoA dimensions";
 
-        ensure_buffer_bytes(a, need_a, size_err)?;
-        ensure_buffer_bytes(piv, need_piv, size_err)?;
-        ensure_buffer_bytes(rhs, need_rhs, size_err)?;
-        ensure_buffer_bytes(status_out, need_status, size_err)?;
+        ensure_buffer_bytes(bufs.a, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.piv, need_piv, size_err)?;
+        ensure_buffer_bytes(bufs.rhs, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status, size_err)?;
 
-        let params = BatchedDenseLuParams {
-            n: n as u32,
-            nrhs: nrhs as u32,
-            batch_size: batch_size as u32,
-            stride: stride as u32,
-            min_pivot_f32: min_pivot,
-            mode,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let tg = pipe.recommended_1d_threadgroup(batch_size);
+        let params = cfg.to_params();
+        let tg = pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
-            MetalBufferBinding::new(0, a),
-            MetalBufferBinding::new(1, piv),
-            MetalBufferBinding::new(2, rhs),
-            MetalBufferBinding::new(3, status_out),
+            MetalBufferBinding::new(0, bufs.a),
+            MetalBufferBinding::new(1, bufs.piv),
+            MetalBufferBinding::new(2, bufs.rhs),
+            MetalBufferBinding::new(3, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(4, &params)];
         let dispatch = MetalDispatchSpec {
@@ -145,7 +182,7 @@ impl MetalBatchedDenseLu {
             buffers: &buffers,
             bytes: &bytes,
             threadgroup_mem: &[],
-            grid: MtlSize::new_1d(batch_size),
+            grid: MtlSize::new_1d(cfg.batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
             memory_barrier: false,
@@ -157,120 +194,51 @@ impl MetalBatchedDenseLu {
         unsafe { gpu.ctx.execute_batch(&[dispatch]) }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_f32_raw(
         &self,
-        a: &SharedMetalBuffer,
-        piv: &SharedMetalBuffer,
-        rhs: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseFourBufs<'_>,
+        cfg: DenseDispatchConfig,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_4buf_raw(
-            &gpu.pipes.f32_pipe,
-            std::mem::size_of::<f32>(),
-            a,
-            piv,
-            rhs,
-            status_out,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
-        )
+        self.dispatch_4buf_raw(&gpu.pipes.f32_pipe, std::mem::size_of::<f32>(), bufs, cfg)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn dispatch_complex_raw(
-        &self,
-        pipe: &MetalPipeline,
-        elem_size: usize,
-        a: &SharedMetalBuffer,
-        piv: &SharedMetalBuffer,
-        rhs: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
-    ) -> Result<(), MetalError> {
-        self.dispatch_4buf_raw(
-            pipe, elem_size, a, piv, rhs, status_out, n, nrhs, batch_size, stride, min_pivot, mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_ds_raw(
         &self,
-        a_hi: &SharedMetalBuffer,
-        a_lo: &SharedMetalBuffer,
-        piv: &SharedMetalBuffer,
-        rhs_hi: &SharedMetalBuffer,
-        rhs_lo: &SharedMetalBuffer,
-        status_out: &mut SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseDsBufs<'_>,
+        cfg: DenseDispatchConfig,
     ) -> Result<(), MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot)?;
+        validate_dense_gpu_args(cfg)?;
 
-        if batch_size == 0 || n == 0 {
-            if batch_size > 0 {
-                status_out.as_mut_slice::<u32>(batch_size).fill(1);
+        if cfg.batch_size == 0 || cfg.n == 0 {
+            if cfg.batch_size > 0 {
+                bufs.status.as_mut_slice::<u32>(cfg.batch_size).fill(1);
             }
             return Ok(());
         }
 
-        let (need_a, need_piv, need_rhs, need_status) = required_dense_buffer_bytes(
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            std::mem::size_of::<f32>(),
-            mode,
-        )?;
+        let (need_a, need_piv, need_rhs, need_status) =
+            required_dense_buffer_bytes(cfg, std::mem::size_of::<f32>())?;
         let size_err = "SharedMetalBuffer smaller than required dense LU DS SoA dimensions";
 
-        ensure_buffer_bytes(a_hi, need_a, size_err)?;
-        ensure_buffer_bytes(a_lo, need_a, size_err)?;
-        ensure_buffer_bytes(piv, need_piv, size_err)?;
-        ensure_buffer_bytes(rhs_hi, need_rhs, size_err)?;
-        ensure_buffer_bytes(rhs_lo, need_rhs, size_err)?;
-        ensure_buffer_bytes(status_out, need_status, size_err)?;
+        ensure_buffer_bytes(bufs.a_hi, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.a_lo, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.piv, need_piv, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_hi, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_lo, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status, size_err)?;
 
-        let params = BatchedDenseLuParams {
-            n: n as u32,
-            nrhs: nrhs as u32,
-            batch_size: batch_size as u32,
-            stride: stride as u32,
-            min_pivot_f32: min_pivot,
-            mode,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let params = cfg.to_params();
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
-            MetalBufferBinding::new(0, a_hi),
-            MetalBufferBinding::new(1, a_lo),
-            MetalBufferBinding::new(2, piv),
-            MetalBufferBinding::new(3, rhs_hi),
-            MetalBufferBinding::new(4, rhs_lo),
-            MetalBufferBinding::new(5, status_out),
+            MetalBufferBinding::new(0, bufs.a_hi),
+            MetalBufferBinding::new(1, bufs.a_lo),
+            MetalBufferBinding::new(2, bufs.piv),
+            MetalBufferBinding::new(3, bufs.rhs_hi),
+            MetalBufferBinding::new(4, bufs.rhs_lo),
+            MetalBufferBinding::new(5, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(6, &params)];
         let dispatch = MetalDispatchSpec {
@@ -278,7 +246,7 @@ impl MetalBatchedDenseLu {
             buffers: &buffers,
             bytes: &bytes,
             threadgroup_mem: &[],
-            grid: MtlSize::new_1d(batch_size),
+            grid: MtlSize::new_1d(cfg.batch_size),
             threadgroup: MtlSize::new_1d(tg),
             dispatch_by_threadgroups: false,
             memory_barrier: false,
@@ -289,50 +257,32 @@ impl MetalBatchedDenseLu {
         unsafe { gpu.ctx.execute_batch(&[dispatch]) }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_4buf_async<'a>(
         &self,
         pipe: &'static MetalPipeline,
         elem_size: usize,
-        a: &'a SharedMetalBuffer,
-        piv: &'a SharedMetalBuffer,
-        rhs: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseFourBufsAsync<'a>,
+        cfg: DenseDispatchConfig,
     ) -> Result<MetalFlight<'a>, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot)?;
+        validate_dense_gpu_args(cfg)?;
 
         let (need_a, need_piv, need_rhs, need_status) =
-            required_dense_buffer_bytes(n, nrhs, batch_size, stride, elem_size, mode)?;
+            required_dense_buffer_bytes(cfg, elem_size)?;
         let size_err = "SharedMetalBuffer smaller than required dense LU SoA dimensions";
 
-        ensure_buffer_bytes(a, need_a, size_err)?;
-        ensure_buffer_bytes(piv, need_piv, size_err)?;
-        ensure_buffer_bytes(rhs, need_rhs, size_err)?;
-        ensure_buffer_bytes(status_out, need_status, size_err)?;
+        ensure_buffer_bytes(bufs.a, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.piv, need_piv, size_err)?;
+        ensure_buffer_bytes(bufs.rhs, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status, size_err)?;
 
-        let params = BatchedDenseLuParams {
-            n: n as u32,
-            nrhs: nrhs as u32,
-            batch_size: batch_size as u32,
-            stride: stride as u32,
-            min_pivot_f32: min_pivot,
-            mode,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let tg = pipe.recommended_1d_threadgroup(batch_size);
+        let params = cfg.to_params();
+        let tg = pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
-            MetalBufferBinding::new(0, a),
-            MetalBufferBinding::new(1, piv),
-            MetalBufferBinding::new(2, rhs),
-            MetalBufferBinding::new(3, status_out),
+            MetalBufferBinding::new(0, bufs.a),
+            MetalBufferBinding::new(1, bufs.piv),
+            MetalBufferBinding::new(2, bufs.rhs),
+            MetalBufferBinding::new(3, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(4, &params)];
 
@@ -341,117 +291,48 @@ impl MetalBatchedDenseLu {
         // them until the returned `MetalFlight<'a>` completes via `wait()`.
         unsafe {
             gpu.ctx
-                .dispatch_1d_async(pipe, &buffers, &bytes, batch_size, tg)
+                .dispatch_1d_async(pipe, &buffers, &bytes, cfg.batch_size, tg)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_f32_async<'a>(
         &self,
-        a: &'a SharedMetalBuffer,
-        piv: &'a SharedMetalBuffer,
-        rhs: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseFourBufsAsync<'a>,
+        cfg: DenseDispatchConfig,
     ) -> Result<MetalFlight<'a>, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
 
-        self.dispatch_4buf_async(
-            &gpu.pipes.f32_pipe,
-            std::mem::size_of::<f32>(),
-            a,
-            piv,
-            rhs,
-            status_out,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
-        )
+        self.dispatch_4buf_async(&gpu.pipes.f32_pipe, std::mem::size_of::<f32>(), bufs, cfg)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_complex_async<'a>(
-        &self,
-        pipe: &'static MetalPipeline,
-        elem_size: usize,
-        a: &'a SharedMetalBuffer,
-        piv: &'a SharedMetalBuffer,
-        rhs: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
-    ) -> Result<MetalFlight<'a>, MetalError> {
-        self.dispatch_4buf_async(
-            pipe, elem_size, a, piv, rhs, status_out, n, nrhs, batch_size, stride, min_pivot, mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_ds_async<'a>(
         &self,
-        a_hi: &'a SharedMetalBuffer,
-        a_lo: &'a SharedMetalBuffer,
-        piv: &'a SharedMetalBuffer,
-        rhs_hi: &'a SharedMetalBuffer,
-        rhs_lo: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        stride: usize,
-        min_pivot: f32,
-        mode: u32,
+        bufs: DenseDsBufsAsync<'a>,
+        cfg: DenseDispatchConfig,
     ) -> Result<MetalFlight<'a>, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
-        validate_dense_gpu_args(n, nrhs, batch_size, stride, min_pivot)?;
+        validate_dense_gpu_args(cfg)?;
 
-        let (need_a, need_piv, need_rhs, need_status) = required_dense_buffer_bytes(
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            std::mem::size_of::<f32>(),
-            mode,
-        )?;
+        let (need_a, need_piv, need_rhs, need_status) =
+            required_dense_buffer_bytes(cfg, std::mem::size_of::<f32>())?;
         let size_err = "SharedMetalBuffer smaller than required dense LU DS SoA dimensions";
 
-        ensure_buffer_bytes(a_hi, need_a, size_err)?;
-        ensure_buffer_bytes(a_lo, need_a, size_err)?;
-        ensure_buffer_bytes(piv, need_piv, size_err)?;
-        ensure_buffer_bytes(rhs_hi, need_rhs, size_err)?;
-        ensure_buffer_bytes(rhs_lo, need_rhs, size_err)?;
-        ensure_buffer_bytes(status_out, need_status, size_err)?;
+        ensure_buffer_bytes(bufs.a_hi, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.a_lo, need_a, size_err)?;
+        ensure_buffer_bytes(bufs.piv, need_piv, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_hi, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.rhs_lo, need_rhs, size_err)?;
+        ensure_buffer_bytes(bufs.status, need_status, size_err)?;
 
-        let params = BatchedDenseLuParams {
-            n: n as u32,
-            nrhs: nrhs as u32,
-            batch_size: batch_size as u32,
-            stride: stride as u32,
-            min_pivot_f32: min_pivot,
-            mode,
-            _pad0: 0,
-            _pad1: 0,
-        };
-        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(batch_size);
+        let params = cfg.to_params();
+        let tg = gpu.pipes.ds_pipe.recommended_1d_threadgroup(cfg.batch_size);
         let buffers = [
-            MetalBufferBinding::new(0, a_hi),
-            MetalBufferBinding::new(1, a_lo),
-            MetalBufferBinding::new(2, piv),
-            MetalBufferBinding::new(3, rhs_hi),
-            MetalBufferBinding::new(4, rhs_lo),
-            MetalBufferBinding::new(5, status_out),
+            MetalBufferBinding::new(0, bufs.a_hi),
+            MetalBufferBinding::new(1, bufs.a_lo),
+            MetalBufferBinding::new(2, bufs.piv),
+            MetalBufferBinding::new(3, bufs.rhs_hi),
+            MetalBufferBinding::new(4, bufs.rhs_lo),
+            MetalBufferBinding::new(5, bufs.status),
         ];
         let bytes = [MetalBytesBinding::from_pod(6, &params)];
 
@@ -460,22 +341,27 @@ impl MetalBatchedDenseLu {
         // them until the returned `MetalFlight<'a>` completes via `wait()`.
         unsafe {
             gpu.ctx
-                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, batch_size, tg)
+                .dispatch_1d_async(&gpu.pipes.ds_pipe, &buffers, &bytes, cfg.batch_size, tg)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_host_f32(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        matrices_row_major: &[f32],
-        rhs_col_major: &mut [f32],
+        shape: DenseBatchShape,
+        batch: DenseHostBatch<'_, f32>,
         min_pivot: f32,
-        ok_lanes: &mut [bool],
     ) -> Result<usize, MetalError> {
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
         let stride = batch_size.next_multiple_of(32);
         let nn = n * n;
         let nr = n * nrhs;
@@ -505,16 +391,15 @@ impl MetalBatchedDenseLu {
         }
 
         self.dispatch_f32_raw(
-            &a_buf,
-            &piv_buf,
-            &rhs_buf,
-            &mut status_buf,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseFourBufs::new(&a_buf, &piv_buf, &rhs_buf, &mut status_buf),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )?;
 
         let status = status_buf.as_slice::<u32>(batch_size);
@@ -536,18 +421,23 @@ impl MetalBatchedDenseLu {
         Ok(stable_lanes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_host_ds(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        matrices_row_major: &[f64],
-        rhs_col_major: &mut [f64],
+        shape: DenseBatchShape,
+        batch: DenseHostBatch<'_, f64>,
         min_pivot: f32,
-        ok_lanes: &mut [bool],
     ) -> Result<usize, MetalError> {
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
         let stride = batch_size.next_multiple_of(32);
         let nn = n * n;
         let nr = n * nrhs;
@@ -585,18 +475,22 @@ impl MetalBatchedDenseLu {
         }
 
         self.dispatch_ds_raw(
-            &a_hi_buf,
-            &a_lo_buf,
-            &piv_buf,
-            &rhs_hi_buf,
-            &rhs_lo_buf,
-            &mut status_buf,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            MODE_FACTOR_AND_SOLVE,
+            DenseDsBufs::new(
+                &a_hi_buf,
+                &a_lo_buf,
+                &piv_buf,
+                &rhs_hi_buf,
+                &rhs_lo_buf,
+                &mut status_buf,
+            ),
+            DenseDispatchConfig::new(
+                n,
+                nrhs,
+                batch_size,
+                stride,
+                min_pivot,
+                MODE_FACTOR_AND_SOLVE,
+            ),
         )?;
 
         let status = status_buf.as_slice::<u32>(batch_size);
@@ -619,19 +513,24 @@ impl MetalBatchedDenseLu {
         Ok(stable_lanes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_host_complex32(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        matrices_row_major: &[Complex<f32>],
-        rhs_col_major: &mut [Complex<f32>],
+        shape: DenseBatchShape,
+        batch: DenseHostBatch<'_, Complex<f32>>,
         min_pivot: f32,
-        ok_lanes: &mut [bool],
     ) -> Result<usize, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
         let stride = batch_size.next_multiple_of(32);
         let nn = n * n;
         let nr = n * nrhs;
@@ -663,19 +562,11 @@ impl MetalBatchedDenseLu {
 
         let mode = mode_for_nrhs(nrhs);
 
-        self.dispatch_complex_raw(
+        self.dispatch_4buf_raw(
             &gpu.pipes.c32_pipe,
             std::mem::size_of::<Complex32Pod>(),
-            &a_buf,
-            &piv_buf,
-            &rhs_buf,
-            &mut status_buf,
-            n,
-            nrhs,
-            batch_size,
-            stride,
-            min_pivot,
-            mode,
+            DenseFourBufs::new(&a_buf, &piv_buf, &rhs_buf, &mut status_buf),
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot, mode),
         )?;
 
         let status = status_buf.as_slice::<u32>(batch_size);
@@ -703,25 +594,36 @@ impl MetalBatchedDenseLu {
         Ok(stable_lanes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_host_complex64(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
-        matrices_row_major: &[Complex<f64>],
-        rhs_col_major: &mut [Complex<f64>],
-        precision: BatchedDenseComplexPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        shape: DenseBatchShape,
+        batch: DenseHostBatch<'_, Complex<f64>>,
+        opts: DenseRefinedOpts<BatchedDenseComplexPrecision>,
     ) -> Result<BatchedDenseComplexLuReport, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
+        let DenseRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let stride = batch_size.next_multiple_of(32);
         let nn = n * n;
         let nr = n * nrhs;
         let mode = mode_for_nrhs(nrhs);
+        let dispatch_cfg =
+            DenseDispatchConfig::new(n, nrhs, batch_size, stride, min_pivot_f32, mode);
+        let polish_dims = DensePolishDims::new(n, nrhs, batch_size, stride, min_pivot);
 
         let piv_buf = arena.lease::<u32>(n * stride)?;
         let mut status_buf = arena.lease::<u32>(batch_size)?;
@@ -751,19 +653,11 @@ impl MetalBatchedDenseLu {
                     }
                 }
 
-                self.dispatch_complex_raw(
+                self.dispatch_4buf_raw(
                     &gpu.pipes.c32_pipe,
                     std::mem::size_of::<Complex32Pod>(),
-                    &a_buf,
-                    &piv_buf,
-                    &rhs_buf,
-                    &mut status_buf,
-                    n,
-                    nrhs,
-                    batch_size,
-                    stride,
-                    min_pivot_f32,
-                    mode,
+                    DenseFourBufs::new(&a_buf, &piv_buf, &rhs_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -777,15 +671,9 @@ impl MetalBatchedDenseLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) =
                     polish_and_finalize_complex64_batch(
-                        n,
-                        nrhs,
-                        batch_size,
-                        stride,
-                        matrices_row_major,
-                        rhs_col_major,
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        polish_dims,
+                        DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, slot) in dst.iter_mut().enumerate() {
@@ -797,7 +685,6 @@ impl MetalBatchedDenseLu {
                                 *slot = a_soa[idx * stride + t].to_complex64();
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedDenseComplexLuReport {
@@ -832,19 +719,11 @@ impl MetalBatchedDenseLu {
                     }
                 }
 
-                self.dispatch_complex_raw(
+                self.dispatch_4buf_raw(
                     &gpu.pipes.dsc_pipe,
                     std::mem::size_of::<DsComplex2>(),
-                    &a_buf,
-                    &piv_buf,
-                    &rhs_buf,
-                    &mut status_buf,
-                    n,
-                    nrhs,
-                    batch_size,
-                    stride,
-                    min_pivot_f32,
-                    mode,
+                    DenseFourBufs::new(&a_buf, &piv_buf, &rhs_buf, &mut status_buf),
+                    dispatch_cfg,
                 )?;
 
                 let status = status_buf.as_slice::<u32>(batch_size);
@@ -858,15 +737,9 @@ impl MetalBatchedDenseLu {
 
                 let (stable_lanes, refined_lanes, fallback_lanes, _) =
                     polish_and_finalize_complex64_batch(
-                        n,
-                        nrhs,
-                        batch_size,
-                        stride,
-                        matrices_row_major,
-                        rhs_col_major,
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        polish_dims,
+                        DenseHostBatch::new(matrices_row_major, rhs_col_major, ok_lanes),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, slot) in dst.iter_mut().enumerate() {
@@ -878,7 +751,6 @@ impl MetalBatchedDenseLu {
                                 *slot = a_soa[idx * stride + t].to_complex64();
                             }
                         },
-                        ok_lanes,
                     );
 
                 Ok(BatchedDenseComplexLuReport {
@@ -892,27 +764,42 @@ impl MetalBatchedDenseLu {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_pipelined_f64(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
+        shape: DenseBatchShape,
         chunk_size: usize,
-        matrices_row_major: &[f64],
-        rhs_col_major: &mut [f64],
-        precision: BatchedDensePrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        batch: DenseHostBatch<'_, f64>,
+        opts: DenseRefinedOpts<BatchedDensePrecision>,
     ) -> Result<BatchedDensePipelinedReport, MetalError> {
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
+        let DenseRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let num_chunks = batch_size.div_ceil(chunk_size);
         let max_chunk = chunk_size.min(batch_size);
         let stride = aligned_soa_stride(max_chunk);
         let nn = n * n;
         let nr = n * nrhs;
-        let mode = mode_for_nrhs(nrhs);
+        let base_cfg = DenseDispatchConfig::new(
+            n,
+            nrhs,
+            max_chunk,
+            stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
 
         let chunk_range = |c: usize| chunk_range(c, chunk_size, batch_size);
 
@@ -977,15 +864,13 @@ impl MetalBatchedDenseLu {
                     };
 
                     let (st, rf, fb, berr) = polish_and_finalize_real64_batch(
-                        n,
-                        nrhs,
-                        chunk_len,
-                        stride,
-                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
-                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        DensePolishDims::new(n, nrhs, chunk_len, stride, min_pivot),
+                        DenseHostBatch::new(
+                            &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                            &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                            &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                        ),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -997,7 +882,6 @@ impl MetalBatchedDenseLu {
                                 *d = f64::from(a_soa[idx * stride + t]);
                             }
                         },
-                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
                     );
 
                     stable_lanes += st;
@@ -1010,18 +894,8 @@ impl MetalBatchedDenseLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_f32(&mut slot0, start0, len0, rhs_col_major);
-                let mut flight0 = self.dispatch_f32_async(
-                    &slot0.a,
-                    &slot0.piv,
-                    &slot0.rhs,
-                    &slot0.status,
-                    n,
-                    nrhs,
-                    len0,
-                    stride,
-                    min_pivot_f32,
-                    mode,
-                )?;
+                let mut flight0 =
+                    self.dispatch_f32_async(slot0.as_async_bufs(), base_cfg.with_batch_size(len0))?;
                 gpu_flights_submitted += 1;
 
                 let mut cur_chunk = 0usize;
@@ -1033,16 +907,8 @@ impl MetalBatchedDenseLu {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_f32(&mut slot1, next_start, next_len, rhs_col_major);
                         let flight1 = self.dispatch_f32_async(
-                            &slot1.a,
-                            &slot1.piv,
-                            &slot1.rhs,
-                            &slot1.status,
-                            n,
-                            nrhs,
-                            next_len,
-                            stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1055,16 +921,8 @@ impl MetalBatchedDenseLu {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_f32(&mut slot0, nn_start, nn_len, rhs_col_major);
                             flight0 = self.dispatch_f32_async(
-                                &slot0.a,
-                                &slot0.piv,
-                                &slot0.rhs,
-                                &slot0.status,
-                                n,
-                                nrhs,
-                                nn_len,
-                                stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1151,15 +1009,13 @@ impl MetalBatchedDenseLu {
                     };
 
                     let (st, rf, fb, berr) = polish_and_finalize_real64_batch(
-                        n,
-                        nrhs,
-                        chunk_len,
-                        stride,
-                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
-                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        DensePolishDims::new(n, nrhs, chunk_len, stride, min_pivot),
+                        DenseHostBatch::new(
+                            &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                            &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                            &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                        ),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1173,7 +1029,6 @@ impl MetalBatchedDenseLu {
                                 *d = ds_to_f64([a_hi[off], a_lo[off]]);
                             }
                         },
-                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
                     );
 
                     stable_lanes += st;
@@ -1186,20 +1041,8 @@ impl MetalBatchedDenseLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_ds(&mut slot0, start0, len0, rhs_col_major);
-                let mut flight0 = self.dispatch_ds_async(
-                    &slot0.a_hi,
-                    &slot0.a_lo,
-                    &slot0.piv,
-                    &slot0.rhs_hi,
-                    &slot0.rhs_lo,
-                    &slot0.status,
-                    n,
-                    nrhs,
-                    len0,
-                    stride,
-                    min_pivot_f32,
-                    mode,
-                )?;
+                let mut flight0 =
+                    self.dispatch_ds_async(slot0.as_async_bufs(), base_cfg.with_batch_size(len0))?;
                 gpu_flights_submitted += 1;
 
                 let mut cur_chunk = 0usize;
@@ -1211,18 +1054,8 @@ impl MetalBatchedDenseLu {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_ds(&mut slot1, next_start, next_len, rhs_col_major);
                         let flight1 = self.dispatch_ds_async(
-                            &slot1.a_hi,
-                            &slot1.a_lo,
-                            &slot1.piv,
-                            &slot1.rhs_hi,
-                            &slot1.rhs_lo,
-                            &slot1.status,
-                            n,
-                            nrhs,
-                            next_len,
-                            stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1235,18 +1068,8 @@ impl MetalBatchedDenseLu {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_ds(&mut slot0, nn_start, nn_len, rhs_col_major);
                             flight0 = self.dispatch_ds_async(
-                                &slot0.a_hi,
-                                &slot0.a_lo,
-                                &slot0.piv,
-                                &slot0.rhs_hi,
-                                &slot0.rhs_lo,
-                                &slot0.status,
-                                n,
-                                nrhs,
-                                nn_len,
-                                stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1281,28 +1104,43 @@ impl MetalBatchedDenseLu {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_pipelined_complex64(
         &self,
         arena: &SharedMetalArena,
-        n: usize,
-        nrhs: usize,
-        batch_size: usize,
+        shape: DenseBatchShape,
         chunk_size: usize,
-        matrices_row_major: &[Complex<f64>],
-        rhs_col_major: &mut [Complex<f64>],
-        precision: BatchedDenseComplexPrecision,
-        min_pivot: f64,
-        min_pivot_f32: f32,
-        ok_lanes: &mut [bool],
+        batch: DenseHostBatch<'_, Complex<f64>>,
+        opts: DenseRefinedOpts<BatchedDenseComplexPrecision>,
     ) -> Result<BatchedDensePipelinedReport, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
+        let DenseBatchShape {
+            n,
+            nrhs,
+            batch_size,
+        } = shape;
+        let DenseHostBatch {
+            matrices_row_major,
+            rhs_col_major,
+            ok_lanes,
+        } = batch;
+        let DenseRefinedOpts {
+            precision,
+            min_pivot,
+            min_pivot_f32,
+        } = opts;
         let num_chunks = batch_size.div_ceil(chunk_size);
         let max_chunk = chunk_size.min(batch_size);
         let stride = aligned_soa_stride(max_chunk);
         let nn = n * n;
         let nr = n * nrhs;
-        let mode = mode_for_nrhs(nrhs);
+        let base_cfg = DenseDispatchConfig::new(
+            n,
+            nrhs,
+            max_chunk,
+            stride,
+            min_pivot_f32,
+            mode_for_nrhs(nrhs),
+        );
 
         let chunk_range = |c: usize| chunk_range(c, chunk_size, batch_size);
 
@@ -1370,15 +1208,13 @@ impl MetalBatchedDenseLu {
                     };
 
                     let (st, rf, fb, berr) = polish_and_finalize_complex64_batch(
-                        n,
-                        nrhs,
-                        chunk_len,
-                        stride,
-                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
-                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        DensePolishDims::new(n, nrhs, chunk_len, stride, min_pivot),
+                        DenseHostBatch::new(
+                            &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                            &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                            &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                        ),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1390,7 +1226,6 @@ impl MetalBatchedDenseLu {
                                 *d = a_soa[idx * stride + t].to_complex64();
                             }
                         },
-                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
                     );
 
                     stable_lanes += st;
@@ -1403,19 +1238,11 @@ impl MetalBatchedDenseLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_c32(&mut slot0, start0, len0, rhs_col_major);
-                let mut flight0 = self.dispatch_complex_async(
+                let mut flight0 = self.dispatch_4buf_async(
                     pipe,
                     elem_size,
-                    &slot0.a,
-                    &slot0.piv,
-                    &slot0.rhs,
-                    &slot0.status,
-                    n,
-                    nrhs,
-                    len0,
-                    stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1427,19 +1254,11 @@ impl MetalBatchedDenseLu {
                     if next_chunk < num_chunks {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_c32(&mut slot1, next_start, next_len, rhs_col_major);
-                        let flight1 = self.dispatch_complex_async(
+                        let flight1 = self.dispatch_4buf_async(
                             pipe,
                             elem_size,
-                            &slot1.a,
-                            &slot1.piv,
-                            &slot1.rhs,
-                            &slot1.status,
-                            n,
-                            nrhs,
-                            next_len,
-                            stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1451,19 +1270,11 @@ impl MetalBatchedDenseLu {
                         if next_next < num_chunks {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_c32(&mut slot0, nn_start, nn_len, rhs_col_major);
-                            flight0 = self.dispatch_complex_async(
+                            flight0 = self.dispatch_4buf_async(
                                 pipe,
                                 elem_size,
-                                &slot0.a,
-                                &slot0.piv,
-                                &slot0.rhs,
-                                &slot0.status,
-                                n,
-                                nrhs,
-                                nn_len,
-                                stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 
@@ -1539,15 +1350,13 @@ impl MetalBatchedDenseLu {
                     };
 
                     let (st, rf, fb, berr) = polish_and_finalize_complex64_batch(
-                        n,
-                        nrhs,
-                        chunk_len,
-                        stride,
-                        &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
-                        &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
-                        min_pivot,
-                        status,
-                        piv_soa,
+                        DensePolishDims::new(n, nrhs, chunk_len, stride, min_pivot),
+                        DenseHostBatch::new(
+                            &matrices_row_major[chunk_start * nn..(chunk_start + chunk_len) * nn],
+                            &mut rhs_mut[chunk_start * nr..(chunk_start + chunk_len) * nr],
+                            &mut ok_mut[chunk_start..chunk_start + chunk_len],
+                        ),
+                        DenseGpuStatus { status, piv_soa },
                         |t, col, dst| {
                             let base = col * n;
                             for (r, d) in dst.iter_mut().enumerate() {
@@ -1559,7 +1368,6 @@ impl MetalBatchedDenseLu {
                                 *d = a_soa[idx * stride + t].to_complex64();
                             }
                         },
-                        &mut ok_mut[chunk_start..chunk_start + chunk_len],
                     );
 
                     stable_lanes += st;
@@ -1572,19 +1380,11 @@ impl MetalBatchedDenseLu {
 
                 let (start0, len0) = chunk_range(0);
                 pack_dsc(&mut slot0, start0, len0, rhs_col_major);
-                let mut flight0 = self.dispatch_complex_async(
+                let mut flight0 = self.dispatch_4buf_async(
                     pipe,
                     elem_size,
-                    &slot0.a,
-                    &slot0.piv,
-                    &slot0.rhs,
-                    &slot0.status,
-                    n,
-                    nrhs,
-                    len0,
-                    stride,
-                    min_pivot_f32,
-                    mode,
+                    slot0.as_async_bufs(),
+                    base_cfg.with_batch_size(len0),
                 )?;
                 gpu_flights_submitted += 1;
 
@@ -1596,19 +1396,11 @@ impl MetalBatchedDenseLu {
                     if next_chunk < num_chunks {
                         let (next_start, next_len) = chunk_range(next_chunk);
                         pack_dsc(&mut slot1, next_start, next_len, rhs_col_major);
-                        let flight1 = self.dispatch_complex_async(
+                        let flight1 = self.dispatch_4buf_async(
                             pipe,
                             elem_size,
-                            &slot1.a,
-                            &slot1.piv,
-                            &slot1.rhs,
-                            &slot1.status,
-                            n,
-                            nrhs,
-                            next_len,
-                            stride,
-                            min_pivot_f32,
-                            mode,
+                            slot1.as_async_bufs(),
+                            base_cfg.with_batch_size(next_len),
                         )?;
                         gpu_flights_submitted += 1;
 
@@ -1620,19 +1412,11 @@ impl MetalBatchedDenseLu {
                         if next_next < num_chunks {
                             let (nn_start, nn_len) = chunk_range(next_next);
                             pack_dsc(&mut slot0, nn_start, nn_len, rhs_col_major);
-                            flight0 = self.dispatch_complex_async(
+                            flight0 = self.dispatch_4buf_async(
                                 pipe,
                                 elem_size,
-                                &slot0.a,
-                                &slot0.piv,
-                                &slot0.rhs,
-                                &slot0.status,
-                                n,
-                                nrhs,
-                                nn_len,
-                                stride,
-                                min_pivot_f32,
-                                mode,
+                                slot0.as_async_bufs(),
+                                base_cfg.with_batch_size(nn_len),
                             )?;
                             gpu_flights_submitted += 1;
 

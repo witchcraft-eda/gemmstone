@@ -215,6 +215,54 @@ pub(super) struct SlotBindings<'a> {
     len: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DispatchBuffers<'a> {
+    pub(super) vals_in: &'a SharedMetalBuffer,
+    pub(super) slots: &'a SharedMetalBuffer,
+    pub(super) rhs_io: &'a SharedMetalBuffer,
+    pub(super) rhs_work: &'a SharedMetalBuffer,
+    pub(super) status_out: &'a SharedMetalBuffer,
+}
+
+impl<'a> DispatchBuffers<'a> {
+    #[inline]
+    pub(super) fn from_chunk_slot(slot: &'a MetalChunkSlot) -> Self {
+        Self {
+            vals_in: &slot.vals_in,
+            slots: &slot.slots,
+            rhs_io: &slot.rhs_io,
+            rhs_work: &slot.rhs_work,
+            status_out: &slot.status,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vram_solve(
+        vram_vals: &'a SharedMetalBuffer,
+        vram_slots: &'a SharedMetalBuffer,
+        slot: &'a MetalChunkSlot,
+    ) -> Self {
+        Self {
+            vals_in: vram_vals,
+            slots: vram_slots,
+            rhs_io: &slot.rhs_io,
+            rhs_work: &slot.rhs_work,
+            status_out: &slot.status,
+        }
+    }
+
+    #[inline]
+    pub(super) fn from_vram_factor(vram: &'a MetalVramFactorSlot) -> Self {
+        Self {
+            vals_in: &vram.vals_in,
+            slots: &vram.slots,
+            rhs_io: &vram.dummy_rhs,
+            rhs_work: &vram.dummy_rhs,
+            status_out: &vram.status,
+        }
+    }
+}
+
 impl UploadedSparseSchedule {
     #[inline]
     fn simd_threadgroup_width(&self) -> usize {
@@ -222,16 +270,19 @@ impl UploadedSparseSchedule {
         simd.min(self.pipeline.max_threads_per_threadgroup()).max(1)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_buffers<'a>(
         &'a self,
-        vals_in: &'a SharedMetalBuffer,
-        slots: &'a SharedMetalBuffer,
-        rhs_io: &'a SharedMetalBuffer,
-        rhs_work: &'a SharedMetalBuffer,
-        status_out: &'a SharedMetalBuffer,
+        bufs: DispatchBuffers<'a>,
         params_buf: &'a SharedMetalBuffer,
     ) -> SlotBindings<'a> {
+        let DispatchBuffers {
+            vals_in,
+            slots,
+            rhs_io,
+            rhs_work,
+            status_out,
+        } = bufs;
+
         let dummy = MetalBufferBinding::new(0, params_buf);
 
         match &self.bufs {
@@ -402,16 +453,19 @@ impl UploadedSparseSchedule {
         unsafe { self.ctx.dispatch_batch_async(&[spec]) }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_timed(
         &self,
-        vals_in: &SharedMetalBuffer,
-        slots: &SharedMetalBuffer,
-        rhs_io: &SharedMetalBuffer,
-        rhs_work: &SharedMetalBuffer,
-        status_out: &SharedMetalBuffer,
+        bufs: DispatchBuffers<'_>,
         params: BatchedSparseLuParams,
     ) -> Result<u64, MetalError> {
+        let DispatchBuffers {
+            vals_in,
+            slots,
+            rhs_io,
+            rhs_work,
+            status_out,
+        } = bufs;
+
         let batch_size = params.batch_size as usize;
 
         match &self.bufs {
@@ -567,6 +621,17 @@ impl UploadedSparseSchedule {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChunkSlotAllocSpec {
+    io_elem_size: usize,
+    slot_elem_size: usize,
+    n: usize,
+    nnz: usize,
+    num_slots: usize,
+    chunk_cap: usize,
+    nrhs_cap: usize,
+}
+
 pub(super) struct MetalChunkSlot {
     pub(super) vals_in: SharedMetalBuffer,
     pub(super) slots: SharedMetalBuffer,
@@ -577,17 +642,17 @@ pub(super) struct MetalChunkSlot {
 }
 
 impl MetalChunkSlot {
-    #[allow(clippy::too_many_arguments)]
-    fn alloc(
-        ctx: &MetalContext,
-        io_elem_size: usize,
-        slot_elem_size: usize,
-        n: usize,
-        nnz: usize,
-        num_slots: usize,
-        chunk_cap: usize,
-        nrhs_cap: usize,
-    ) -> Result<Self, MetalError> {
+    fn alloc(ctx: &MetalContext, spec: ChunkSlotAllocSpec) -> Result<Self, MetalError> {
+        let ChunkSlotAllocSpec {
+            io_elem_size,
+            slot_elem_size,
+            n,
+            nnz,
+            num_slots,
+            chunk_cap,
+            nrhs_cap,
+        } = spec;
+
         let stride = aligned_soa_stride(chunk_cap);
         let overflow = "VRAM buffer byte length overflow";
         let vals_bytes = checked_mul3(stride, nnz.max(1), io_elem_size, overflow)?;
@@ -672,30 +737,19 @@ impl MetalSparseGpuState {
         let new_chunk = req_chunk.max(self.ping_pong_chunk_cap);
         let new_nrhs = req_nrhs.max(self.ping_pong_nrhs_cap);
         let ctx = self.schedule.ctx;
-        let io_elem_size = self.schedule.io_elem_size;
-        let slot_elem_size = self.schedule.slot_elem_size;
+        let spec = ChunkSlotAllocSpec {
+            io_elem_size: self.schedule.io_elem_size,
+            slot_elem_size: self.schedule.slot_elem_size,
+            n,
+            nnz,
+            num_slots,
+            chunk_cap: new_chunk,
+            nrhs_cap: new_nrhs,
+        };
 
         self.ping_pong = [
-            MetalChunkSlot::alloc(
-                ctx,
-                io_elem_size,
-                slot_elem_size,
-                n,
-                nnz,
-                num_slots,
-                new_chunk,
-                new_nrhs,
-            )?,
-            MetalChunkSlot::alloc(
-                ctx,
-                io_elem_size,
-                slot_elem_size,
-                n,
-                nnz,
-                num_slots,
-                new_chunk,
-                new_nrhs,
-            )?,
+            MetalChunkSlot::alloc(ctx, spec)?,
+            MetalChunkSlot::alloc(ctx, spec)?,
         ];
         self.ping_pong_chunk_cap = new_chunk;
         self.ping_pong_nrhs_cap = new_nrhs;
@@ -1013,27 +1067,19 @@ pub(super) fn try_init_gpu_state(
     let ping_pong_nrhs_cap = options.max_nrhs.max(1);
     let vram_batch_cap = options.max_batch_size.max(1);
 
+    let chunk_spec = ChunkSlotAllocSpec {
+        io_elem_size,
+        slot_elem_size,
+        n,
+        nnz,
+        num_slots,
+        chunk_cap: ping_pong_chunk_cap,
+        nrhs_cap: ping_pong_nrhs_cap,
+    };
+
     let ping_pong = [
-        MetalChunkSlot::alloc(
-            ctx,
-            io_elem_size,
-            slot_elem_size,
-            n,
-            nnz,
-            num_slots,
-            ping_pong_chunk_cap,
-            ping_pong_nrhs_cap,
-        )?,
-        MetalChunkSlot::alloc(
-            ctx,
-            io_elem_size,
-            slot_elem_size,
-            n,
-            nnz,
-            num_slots,
-            ping_pong_chunk_cap,
-            ping_pong_nrhs_cap,
-        )?,
+        MetalChunkSlot::alloc(ctx, chunk_spec)?,
+        MetalChunkSlot::alloc(ctx, chunk_spec)?,
     ];
     let vram = MetalVramFactorSlot::alloc(
         ctx,

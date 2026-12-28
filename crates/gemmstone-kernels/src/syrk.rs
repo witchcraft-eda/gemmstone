@@ -15,6 +15,34 @@ use gemmstone_core::{
     Side, StackReq, Zero, check_shape,
 };
 
+#[derive(Clone, Copy)]
+struct RkParams<T: KernelScalar> {
+    side: Side,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    accum: Accum,
+    alpha_t: T,
+    alpha_real: T::Real,
+}
+
+#[derive(Clone, Copy)]
+struct R2kParams<T: KernelScalar> {
+    side: Side,
+    conj_row: Conj,
+    conj_col: Conj,
+    hermitian_diag: bool,
+    accum: Accum,
+    alpha_first: T,
+    alpha_second: T,
+}
+
+#[derive(Clone, Copy)]
+struct ExecBudget {
+    lane_cap: usize,
+    opts: GemmDispatchOptions,
+}
+
 /// Base-case threshold (`n <= 8`) computed directly in L1/registers without recursion or `MemStack`.
 const SYRK_BASE: usize = 8;
 
@@ -229,18 +257,22 @@ pub fn syrk_with_options<T: KernelScalar>(
     }
     let cap = opts.lanes(exec);
     rk_recursive(
-        side,
         b,
-        Conj::No,
-        Conj::No,
-        false,
         c,
-        accum,
-        alpha,
-        <T::Real as Zero>::ZERO,
+        RkParams {
+            side,
+            conj_row: Conj::No,
+            conj_col: Conj::No,
+            hermitian_diag: false,
+            accum,
+            alpha_t: alpha,
+            alpha_real: <T::Real as Zero>::ZERO,
+        },
         exec,
-        cap,
-        opts,
+        ExecBudget {
+            lane_cap: cap,
+            opts,
+        },
         stack,
     );
     Ok(())
@@ -319,18 +351,22 @@ pub fn herk_with_options<T: KernelScalar>(
     }
     let cap = opts.lanes(exec);
     rk_recursive(
-        side,
         b,
-        conj_row,
-        conj_col,
-        true,
         c,
-        accum,
-        T::from_real(alpha),
-        alpha,
+        RkParams {
+            side,
+            conj_row,
+            conj_col,
+            hermitian_diag: true,
+            accum,
+            alpha_t: T::from_real(alpha),
+            alpha_real: alpha,
+        },
         exec,
-        cap,
-        opts,
+        ExecBudget {
+            lane_cap: cap,
+            opts,
+        },
         stack,
     );
     Ok(())
@@ -412,19 +448,23 @@ pub fn syr2k_with_options<T: KernelScalar>(
     }
     let cap = opts.lanes(exec);
     r2k_recursive(
-        side,
         u,
         v,
-        Conj::No,
-        Conj::No,
-        false,
         c,
-        accum,
-        alpha,
-        alpha,
+        R2kParams {
+            side,
+            conj_row: Conj::No,
+            conj_col: Conj::No,
+            hermitian_diag: false,
+            accum,
+            alpha_first: alpha,
+            alpha_second: alpha,
+        },
         exec,
-        cap,
-        opts,
+        ExecBudget {
+            lane_cap: cap,
+            opts,
+        },
         stack,
     );
     Ok(())
@@ -516,55 +556,41 @@ pub fn her2k_with_options<T: KernelScalar>(
     }
     let cap = opts.lanes(exec);
     r2k_recursive(
-        side,
         u,
         v,
-        conj_row,
-        conj_col,
-        true,
         c,
-        accum,
-        alpha_first,
-        alpha_second,
+        R2kParams {
+            side,
+            conj_row,
+            conj_col,
+            hermitian_diag: true,
+            accum,
+            alpha_first,
+            alpha_second,
+        },
         exec,
-        cap,
-        opts,
+        ExecBudget {
+            lane_cap: cap,
+            opts,
+        },
         stack,
     );
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn r2k_recursive<T: KernelScalar>(
-    side: Side,
     u: MatrixView<'_, T>,
     v: MatrixView<'_, T>,
-    conj_row: Conj,
-    conj_col: Conj,
-    hermitian_diag: bool,
     c: MatrixViewMut<'_, T>,
-    accum: Accum,
-    alpha_first: T,
-    alpha_second: T,
+    params: R2kParams<T>,
     exec: Executor<'_>,
-    lane_cap: usize,
-    opts: GemmDispatchOptions,
+    budget: ExecBudget,
     stack: &mut MemStack,
 ) {
     let n = u.nrows();
+
     if n <= SYRK_BASE {
-        r2k_base(
-            side,
-            u,
-            v,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c,
-            accum,
-            alpha_first,
-            alpha_second,
-        );
+        r2k_base(u, v, c, params);
         return;
     }
 
@@ -582,22 +608,22 @@ fn r2k_recursive<T: KernelScalar>(
         .split_at_columns(mid)
         .expect("valid r2k bottom col split");
 
-    let total_lanes = exec.lanes().min(lane_cap).max(1);
-    let mut sub_opts = opts;
+    let total_lanes = exec.lanes().min(budget.lane_cap).max(1);
+    let mut sub_opts = budget.opts;
     sub_opts.max_parallel_lanes = Some(total_lanes);
 
-    match side {
+    match params.side {
         Side::Lower => {
             let _ = c01;
             let mut c10 = c10;
             gemm_conj_with_options(
                 u1,
-                conj_row,
+                params.conj_row,
                 v0.transpose(),
-                conj_col,
+                params.conj_col,
                 c10.reborrow(),
-                accum,
-                alpha_first,
+                params.accum,
+                params.alpha_first,
                 exec,
                 sub_opts,
                 stack,
@@ -605,12 +631,12 @@ fn r2k_recursive<T: KernelScalar>(
             .expect("validated off-diagonal lower r2k GEMM 1");
             gemm_conj_with_options(
                 v1,
-                conj_row,
+                params.conj_row,
                 u0.transpose(),
-                conj_col,
+                params.conj_col,
                 c10,
                 Accum::Add,
-                alpha_second,
+                params.alpha_second,
                 exec,
                 sub_opts,
                 stack,
@@ -622,12 +648,12 @@ fn r2k_recursive<T: KernelScalar>(
             let mut c01 = c01;
             gemm_conj_with_options(
                 u0,
-                conj_row,
+                params.conj_row,
                 v1.transpose(),
-                conj_col,
+                params.conj_col,
                 c01.reborrow(),
-                accum,
-                alpha_first,
+                params.accum,
+                params.alpha_first,
                 exec,
                 sub_opts,
                 stack,
@@ -635,12 +661,12 @@ fn r2k_recursive<T: KernelScalar>(
             .expect("validated off-diagonal upper r2k GEMM 1");
             gemm_conj_with_options(
                 v0,
-                conj_row,
+                params.conj_row,
                 u1.transpose(),
-                conj_col,
+                params.conj_col,
                 c01,
                 Accum::Add,
-                alpha_second,
+                params.alpha_second,
                 exec,
                 sub_opts,
                 stack,
@@ -649,7 +675,8 @@ fn r2k_recursive<T: KernelScalar>(
         }
     }
 
-    if total_lanes > 1 && worth_parallelizing_diag::<T>(exec, mid, rest, k.saturating_mul(2), opts)
+    if total_lanes > 1
+        && worth_parallelizing_diag::<T>(exec, mid, rest, k.saturating_mul(2), budget.opts)
     {
         let left_lanes = (total_lanes / 2).max(1);
         let right_lanes = (total_lanes - left_lanes).max(1);
@@ -657,90 +684,58 @@ fn r2k_recursive<T: KernelScalar>(
             stack,
             |e_left, s_left| {
                 r2k_recursive(
-                    side,
                     u0,
                     v0,
-                    conj_row,
-                    conj_col,
-                    hermitian_diag,
                     c00,
-                    accum,
-                    alpha_first,
-                    alpha_second,
+                    params,
                     e_left,
-                    left_lanes,
-                    opts,
+                    ExecBudget {
+                        lane_cap: left_lanes,
+                        opts: budget.opts,
+                    },
                     s_left,
                 );
             },
             |e_right, s_right| {
                 r2k_recursive(
-                    side,
                     u1,
                     v1,
-                    conj_row,
-                    conj_col,
-                    hermitian_diag,
                     c11,
-                    accum,
-                    alpha_first,
-                    alpha_second,
+                    params,
                     e_right,
-                    right_lanes,
-                    opts,
+                    ExecBudget {
+                        lane_cap: right_lanes,
+                        opts: budget.opts,
+                    },
                     s_right,
                 );
             },
         );
     } else {
-        r2k_recursive(
-            side,
-            u0,
-            v0,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c00,
-            accum,
-            alpha_first,
-            alpha_second,
-            Executor::Seq,
-            1,
-            opts,
-            stack,
-        );
-        r2k_recursive(
-            side,
-            u1,
-            v1,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c11,
-            accum,
-            alpha_first,
-            alpha_second,
-            Executor::Seq,
-            1,
-            opts,
-            stack,
-        );
+        let seq_budget = ExecBudget {
+            lane_cap: 1,
+            opts: budget.opts,
+        };
+        r2k_recursive(u0, v0, c00, params, Executor::Seq, seq_budget, stack);
+        r2k_recursive(u1, v1, c11, params, Executor::Seq, seq_budget, stack);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn r2k_base<T: KernelScalar>(
-    side: Side,
     u: MatrixView<'_, T>,
     v: MatrixView<'_, T>,
-    conj_row: Conj,
-    conj_col: Conj,
-    hermitian_diag: bool,
     mut c: MatrixViewMut<'_, T>,
-    accum: Accum,
-    alpha_first: T,
-    alpha_second: T,
+    params: R2kParams<T>,
 ) {
+    let R2kParams {
+        side,
+        conj_row,
+        conj_col,
+        hermitian_diag,
+        accum,
+        alpha_first,
+        alpha_second,
+    } = params;
     let n = u.nrows();
     let k = u.ncols();
     let two = T::Real::from_f64(2.0);
@@ -865,35 +860,18 @@ fn worth_parallelizing_diag<T: KernelScalar>(
     work >= min_flops
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rk_recursive<T: KernelScalar>(
-    side: Side,
     b: MatrixView<'_, T>,
-    conj_row: Conj,
-    conj_col: Conj,
-    hermitian_diag: bool,
     c: MatrixViewMut<'_, T>,
-    accum: Accum,
-    alpha_t: T,
-    alpha_real: T::Real,
+    params: RkParams<T>,
     exec: Executor<'_>,
-    lane_cap: usize,
-    opts: GemmDispatchOptions,
+    budget: ExecBudget,
     stack: &mut MemStack,
 ) {
     let n = b.nrows();
+
     if n <= SYRK_BASE {
-        rk_base(
-            side,
-            b,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c,
-            accum,
-            alpha_t,
-            alpha_real,
-        );
+        rk_base(b, c, params);
         return;
     }
 
@@ -910,21 +888,21 @@ fn rk_recursive<T: KernelScalar>(
         .split_at_columns(mid)
         .expect("valid syrk bottom col split");
 
-    let total_lanes = exec.lanes().min(lane_cap).max(1);
-    let mut sub_opts = opts;
+    let total_lanes = exec.lanes().min(budget.lane_cap).max(1);
+    let mut sub_opts = budget.opts;
     sub_opts.max_parallel_lanes = Some(total_lanes);
 
-    match side {
+    match params.side {
         Side::Lower => {
             let _ = c01;
             gemm_conj_with_options(
                 b1,
-                conj_row,
+                params.conj_row,
                 b0.transpose(),
-                conj_col,
+                params.conj_col,
                 c10,
-                accum,
-                alpha_t,
+                params.accum,
+                params.alpha_t,
                 exec,
                 sub_opts,
                 stack,
@@ -935,12 +913,12 @@ fn rk_recursive<T: KernelScalar>(
             let _ = c10;
             gemm_conj_with_options(
                 b0,
-                conj_row,
+                params.conj_row,
                 b1.transpose(),
-                conj_col,
+                params.conj_col,
                 c01,
-                accum,
-                alpha_t,
+                params.accum,
+                params.alpha_t,
                 exec,
                 sub_opts,
                 stack,
@@ -949,77 +927,45 @@ fn rk_recursive<T: KernelScalar>(
         }
     }
 
-    if total_lanes > 1 && worth_parallelizing_diag::<T>(exec, mid, rest, k, opts) {
+    if total_lanes > 1 && worth_parallelizing_diag::<T>(exec, mid, rest, k, budget.opts) {
         let left_lanes = (total_lanes / 2).max(1);
         let right_lanes = (total_lanes - left_lanes).max(1);
         exec.join(
             stack,
             |e_left, s_left| {
                 rk_recursive(
-                    side,
                     b0,
-                    conj_row,
-                    conj_col,
-                    hermitian_diag,
                     c00,
-                    accum,
-                    alpha_t,
-                    alpha_real,
+                    params,
                     e_left,
-                    left_lanes,
-                    opts,
+                    ExecBudget {
+                        lane_cap: left_lanes,
+                        opts: budget.opts,
+                    },
                     s_left,
                 );
             },
             |e_right, s_right| {
                 rk_recursive(
-                    side,
                     b1,
-                    conj_row,
-                    conj_col,
-                    hermitian_diag,
                     c11,
-                    accum,
-                    alpha_t,
-                    alpha_real,
+                    params,
                     e_right,
-                    right_lanes,
-                    opts,
+                    ExecBudget {
+                        lane_cap: right_lanes,
+                        opts: budget.opts,
+                    },
                     s_right,
                 );
             },
         );
     } else {
-        rk_recursive(
-            side,
-            b0,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c00,
-            accum,
-            alpha_t,
-            alpha_real,
-            Executor::Seq,
-            1,
-            opts,
-            stack,
-        );
-        rk_recursive(
-            side,
-            b1,
-            conj_row,
-            conj_col,
-            hermitian_diag,
-            c11,
-            accum,
-            alpha_t,
-            alpha_real,
-            Executor::Seq,
-            1,
-            opts,
-            stack,
-        );
+        let seq_budget = ExecBudget {
+            lane_cap: 1,
+            opts: budget.opts,
+        };
+        rk_recursive(b0, c00, params, Executor::Seq, seq_budget, stack);
+        rk_recursive(b1, c11, params, Executor::Seq, seq_budget, stack);
     }
 }
 
@@ -1032,29 +978,26 @@ fn apply_conj<T: KernelScalar>(x: T, conj: Conj) -> T {
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn write_off_diag<T: KernelScalar>(
     c: &mut MatrixViewMut<'_, T>,
     r: usize,
     col: usize,
     sum: T,
-    hermitian_diag: bool,
-    accum: Accum,
-    alpha_t: T,
-    alpha_real: T::Real,
+    params: RkParams<T>,
 ) {
-    let scaled = if hermitian_diag {
-        if alpha_real == <T::Real as One>::ONE {
+    let scaled = if params.hermitian_diag {
+        if params.alpha_real == <T::Real as One>::ONE {
             sum
         } else {
-            sum.scale(alpha_real)
+            sum.scale(params.alpha_real)
         }
-    } else if alpha_t == T::ONE {
+    } else if params.alpha_t == T::ONE {
         sum
     } else {
-        KernelScalar::mul_fast(alpha_t, sum)
+        KernelScalar::mul_fast(params.alpha_t, sum)
     };
-    match accum {
+
+    match params.accum {
         Accum::Replace => c[(r, col)] = scaled,
         Accum::Add => c[(r, col)] += scaled,
     }
@@ -1107,18 +1050,24 @@ fn dot_slices<T: KernelScalar>(row_i: &[T], conj_row: Conj, row_j: &[T], conj_co
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rk_base<T: KernelScalar>(
-    side: Side,
     b: MatrixView<'_, T>,
-    conj_row: Conj,
-    conj_col: Conj,
-    hermitian_diag: bool,
     mut c: MatrixViewMut<'_, T>,
-    accum: Accum,
-    alpha_t: T,
-    alpha_real: T::Real,
+    params: RkParams<T>,
 ) {
+    let RkParams {
+        side,
+        conj_row,
+        conj_col,
+        hermitian_diag,
+        accum,
+        alpha_t,
+        alpha_real,
+    } = params;
+    let sym_params = RkParams {
+        hermitian_diag: false,
+        ..params
+    };
     let n = b.nrows();
     let k = b.ncols();
     debug_assert!(n <= SYRK_BASE && n == c.nrows() && n == c.ncols() && k > 0);
@@ -1140,21 +1089,13 @@ fn rk_base<T: KernelScalar>(
                         .as_slice()
                         .expect("cs == 1 guarantees contiguous row slice");
                     let sum = dot_slices(row_i, conj_row, row_j, conj_col);
-                    write_off_diag(
-                        &mut c,
-                        i,
-                        j,
-                        sum,
-                        hermitian_diag,
-                        accum,
-                        alpha_t,
-                        alpha_real,
-                    );
+                    write_off_diag(&mut c, i, j, sum, params);
                 }
             }
 
             if hermitian_diag {
                 let mut diag_sum = <T::Real as Zero>::ZERO;
+
                 if is_real {
                     for &v in row_i {
                         let vr = v.real();
@@ -1171,13 +1112,16 @@ fn rk_base<T: KernelScalar>(
                         );
                     }
                 }
+
                 write_hermitian_diag(&mut c, i, diag_sum, accum, alpha_real);
             } else {
                 let mut sum = T::ZERO;
+
                 for &v in row_i {
                     sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
                 }
-                write_off_diag(&mut c, i, i, sum, false, accum, alpha_t, alpha_real);
+
+                write_off_diag(&mut c, i, i, sum, sym_params);
             }
 
             if side == Side::Upper {
@@ -1187,19 +1131,11 @@ fn rk_base<T: KernelScalar>(
                         .as_slice()
                         .expect("cs == 1 guarantees contiguous row slice");
                     let sum = dot_slices(row_i, conj_row, row_j, conj_col);
-                    write_off_diag(
-                        &mut c,
-                        i,
-                        j,
-                        sum,
-                        hermitian_diag,
-                        accum,
-                        alpha_t,
-                        alpha_real,
-                    );
+                    write_off_diag(&mut c, i, j, sum, params);
                 }
             }
         }
+
         return;
     }
 
@@ -1238,7 +1174,7 @@ fn rk_base<T: KernelScalar>(
                     sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
                 }
 
-                write_off_diag(&mut c, 0, 0, sum, false, accum, alpha_t, alpha_real);
+                write_off_diag(&mut c, 0, 0, sum, sym_params);
             }
 
             return;
@@ -1394,12 +1330,14 @@ fn rk_base<T: KernelScalar>(
             match side {
                 Side::Lower => {
                     let diag_extra = usize::from(!hermitian_diag);
+
                     for i in 0..n {
                         let base = i * (i + 1) / 2;
                         let len = i + diag_extra;
                         let bi = apply_conj(col[i], conj_row);
                         let dst = &mut tri[base..base + len];
                         let src = &col[..len];
+
                         match conj_col {
                             Conj::No => {
                                 let _ = crate::panel::axpy_contiguous(bi, src, dst);
@@ -1413,12 +1351,14 @@ fn rk_base<T: KernelScalar>(
                 Side::Upper => {
                     let diag_skip = usize::from(hermitian_diag);
                     let mut base = 0usize;
+
                     for i in 0..n {
                         let start_j = i + diag_skip;
                         let len = n - start_j;
                         let bi = apply_conj(col[i], conj_row);
                         let dst = &mut tri[base..base + len];
                         let src = &col[start_j..n];
+
                         match conj_col {
                             Conj::No => {
                                 let _ = crate::panel::axpy_contiguous(bi, src, dst);
@@ -1437,69 +1377,38 @@ fn rk_base<T: KernelScalar>(
             Side::Lower => {
                 for i in 0..n {
                     let base = i * (i + 1) / 2;
+
                     for j in 0..i {
-                        write_off_diag(
-                            &mut c,
-                            i,
-                            j,
-                            tri[base + j],
-                            hermitian_diag,
-                            accum,
-                            alpha_t,
-                            alpha_real,
-                        );
+                        write_off_diag(&mut c, i, j, tri[base + j], params);
                     }
+
                     if hermitian_diag {
                         write_hermitian_diag(&mut c, i, diag_re[i], accum, alpha_real);
                     } else {
-                        write_off_diag(
-                            &mut c,
-                            i,
-                            i,
-                            tri[base + i],
-                            false,
-                            accum,
-                            alpha_t,
-                            alpha_real,
-                        );
+                        write_off_diag(&mut c, i, i, tri[base + i], sym_params);
                     }
                 }
             }
             Side::Upper => {
                 let mut base = 0usize;
+
                 for (i, &d_re) in diag_re[..n].iter().enumerate() {
                     if hermitian_diag {
                         write_hermitian_diag(&mut c, i, d_re, accum, alpha_real);
+
                         for (offset, j) in ((i + 1)..n).enumerate() {
-                            write_off_diag(
-                                &mut c,
-                                i,
-                                j,
-                                tri[base + offset],
-                                true,
-                                accum,
-                                alpha_t,
-                                alpha_real,
-                            );
+                            write_off_diag(&mut c, i, j, tri[base + offset], params);
                         }
                     } else {
                         for (offset, j) in (i..n).enumerate() {
-                            write_off_diag(
-                                &mut c,
-                                i,
-                                j,
-                                tri[base + offset],
-                                false,
-                                accum,
-                                alpha_t,
-                                alpha_real,
-                            );
+                            write_off_diag(&mut c, i, j, tri[base + offset], sym_params);
                         }
                     }
                     base += n - i;
                 }
             }
         }
+
         return;
     }
 
@@ -1508,26 +1417,20 @@ fn rk_base<T: KernelScalar>(
         if side == Side::Lower {
             for j in 0..i {
                 let mut sum = T::ZERO;
+
                 for p in 0..k {
                     let bi = apply_conj(b[(i, p)], conj_row);
                     let bj = apply_conj(b[(j, p)], conj_col);
                     sum = gemmstone_core::Arithmetic::mul_add(bi, bj, sum);
                 }
-                write_off_diag(
-                    &mut c,
-                    i,
-                    j,
-                    sum,
-                    hermitian_diag,
-                    accum,
-                    alpha_t,
-                    alpha_real,
-                );
+
+                write_off_diag(&mut c, i, j, sum, params);
             }
         }
 
         if hermitian_diag {
             let mut diag_sum = <T::Real as Zero>::ZERO;
+
             if is_real {
                 for p in 0..k {
                     let vr = b[(i, p)].real();
@@ -1545,34 +1448,30 @@ fn rk_base<T: KernelScalar>(
                     );
                 }
             }
+
             write_hermitian_diag(&mut c, i, diag_sum, accum, alpha_real);
         } else {
             let mut sum = T::ZERO;
+
             for p in 0..k {
                 let v = b[(i, p)];
                 sum = gemmstone_core::Arithmetic::mul_add(v, v, sum);
             }
-            write_off_diag(&mut c, i, i, sum, false, accum, alpha_t, alpha_real);
+
+            write_off_diag(&mut c, i, i, sum, sym_params);
         }
 
         if side == Side::Upper {
             for j in (i + 1)..n {
                 let mut sum = T::ZERO;
+
                 for p in 0..k {
                     let bi = apply_conj(b[(i, p)], conj_row);
                     let bj = apply_conj(b[(j, p)], conj_col);
                     sum = gemmstone_core::Arithmetic::mul_add(bi, bj, sum);
                 }
-                write_off_diag(
-                    &mut c,
-                    i,
-                    j,
-                    sum,
-                    hermitian_diag,
-                    accum,
-                    alpha_t,
-                    alpha_real,
-                );
+
+                write_off_diag(&mut c, i, j, sum, params);
             }
         }
     }

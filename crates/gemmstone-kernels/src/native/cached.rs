@@ -1,7 +1,7 @@
 //! Reuse a full-depth packed B strip across every row block. Each C cell is
 //! stored directly once, without private C tiles or sparse partial-sum traffic.
 //! All packing storage is carved from caller-supplied `&mut MemStack`.
-use super::{SourceA, sme};
+use super::{ScalarProduct, SourceA, Subblock, sme};
 use crate::Accum;
 use core::any::TypeId;
 use gemmstone_core::{KernelReal, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, StackReq};
@@ -113,16 +113,20 @@ fn run<Q: KernelReal, T: KernelReal>(
                 left,
                 right,
                 output.reborrow(),
-                |x: Q| x.to_f64(),
-                |x: T| x.to_f64(),
-                0,
-                jc,
-                0,
-                left.nrows(),
-                nc,
-                k,
-                Accum::Replace,
-                1.0,
+                Subblock {
+                    ic: 0,
+                    jc,
+                    pc: 0,
+                    mc: left.nrows(),
+                    nc,
+                    kc: k,
+                },
+                ScalarProduct {
+                    map_a: |x: Q| x.to_f64(),
+                    map_b: |x: T| x.to_f64(),
+                    accum: Accum::Replace,
+                    alpha: 1.0,
+                },
             );
             continue;
         }
@@ -159,16 +163,20 @@ fn run<Q: KernelReal, T: KernelReal>(
                     left,
                     right,
                     output.reborrow(),
-                    |x: Q| x.to_f64(),
-                    |x: T| x.to_f64(),
-                    ic,
-                    jc,
-                    0,
-                    mc,
-                    nc,
-                    k,
-                    Accum::Replace,
-                    1.0,
+                    Subblock {
+                        ic,
+                        jc,
+                        pc: 0,
+                        mc,
+                        nc,
+                        kc: k,
+                    },
+                    ScalarProduct {
+                        map_a: |x: Q| x.to_f64(),
+                        map_b: |x: T| x.to_f64(),
+                        accum: Accum::Replace,
+                        alpha: 1.0,
+                    },
                 );
             } else {
                 wrote_output = true;

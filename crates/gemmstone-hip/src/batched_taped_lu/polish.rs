@@ -53,33 +53,87 @@ pub(super) fn restore_real_diag_pivots_lane(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct StridedLaneRef<'a, T> {
+    pub(super) slots: &'a [T],
+    pub(super) rhs: &'a [T],
+    pub(super) stride: usize,
+    pub(super) base: usize,
+}
+
+pub(super) struct LuChunkMut<'a, T> {
+    pub(super) lu_slots: &'a mut [T],
+    pub(super) x_slots: &'a mut [T],
+    pub(super) stride: usize,
+    pub(super) base: usize,
+}
+
+pub(super) struct LuLaneMut<'a, T> {
+    pub(super) lu_slots: &'a [T],
+    pub(super) x_slots: &'a mut [T],
+    pub(super) stride: usize,
+    pub(super) lane: usize,
+}
+
+pub(super) struct LazyUnpackCtx<'a> {
+    pub(super) lu_unpacked: &'a mut bool,
+    pub(super) prec: HipGpuPrecision,
+    pub(super) ps: &'a PinnedHostBuffer,
+    pub(super) chunk_count: usize,
+}
+
+pub(super) struct RealTileScratch<'a> {
+    pub(super) x: &'a mut [[f64; 8]],
+    pub(super) res: &'a mut [[f64; 8]],
+    pub(super) res_cand: &'a mut [[f64; 8]],
+    pub(super) dx: &'a mut [[f64; 8]],
+    pub(super) x_cand: &'a mut [[f64; 8]],
+}
+
+pub(super) struct RealLaneScratch<'a> {
+    pub(super) x: &'a mut [f64],
+    pub(super) dx: &'a mut [f64],
+    pub(super) x_cand: &'a mut [f64],
+}
+
 /// Cache-line-tiled 8-lane Zen 5 `FP64` iterative-refinement polish for contiguous real SoA lanes.
 ///
 /// Fuses residual computation (`r = b - A*x`) and componentwise backward-error evaluation into a
 /// single `SpMV` pass per step (cutting `SpMV` count in half), with full 64-byte cache-line
 /// utilization and exact per-lane rollback guarantees.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_taped_real_tile8(
     tape: &BatchRefactorTape,
-    orig_slots: &[f64],
-    orig_rhs: &[f64],
-    orig_stride: usize,
-    orig_base: usize,
-    lu_slots: &mut [f64],
-    lu_unpacked: &mut bool,
-    prec: HipGpuPrecision,
-    ps: &PinnedHostBuffer,
-    chunk_count: usize,
-    x_slots: &mut [f64],
-    lu_stride: usize,
-    lu_base: usize,
+    orig: StridedLaneRef<'_, f64>,
+    lu: LuChunkMut<'_, f64>,
+    unpack: LazyUnpackCtx<'_>,
     steps: usize,
-    x: &mut [[f64; 8]],
-    res: &mut [[f64; 8]],
-    res_cand: &mut [[f64; 8]],
-    dx: &mut [[f64; 8]],
-    x_cand: &mut [[f64; 8]],
+    scratch: RealTileScratch<'_>,
 ) -> f64 {
+    let StridedLaneRef {
+        slots: orig_slots,
+        rhs: orig_rhs,
+        stride: orig_stride,
+        base: orig_base,
+    } = orig;
+    let LuChunkMut {
+        lu_slots,
+        x_slots,
+        stride: lu_stride,
+        base: lu_base,
+    } = lu;
+    let LazyUnpackCtx {
+        lu_unpacked,
+        prec,
+        ps,
+        chunk_count,
+    } = unpack;
+    let RealTileScratch {
+        x,
+        res,
+        res_cand,
+        dx,
+        x_cand,
+    } = scratch;
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
     let col_idx = tape.slot_col_idx();
@@ -260,22 +314,26 @@ pub(super) fn polish_taped_real_tile8(
 
 /// Overlapped host `FP64` iterative-refinement polish for a single real lane supporting distinct
 /// `(orig_stride, orig_lane)` and `(lu_stride, lu_lane)` addressing.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn polish_taped_real_lane_strided(
     tape: &BatchRefactorTape,
-    orig_slots: &[f64],
-    orig_rhs: &[f64],
-    orig_stride: usize,
-    orig_lane: usize,
-    lu_slots: &[f64],
-    x_slots: &mut [f64],
-    lu_stride: usize,
-    lu_lane: usize,
+    orig: StridedLaneRef<'_, f64>,
+    lu: LuLaneMut<'_, f64>,
     steps: usize,
-    x: &mut [f64],
-    dx: &mut [f64],
-    x_cand: &mut [f64],
+    scratch: RealLaneScratch<'_>,
 ) -> f64 {
+    let StridedLaneRef {
+        slots: orig_slots,
+        rhs: orig_rhs,
+        stride: orig_stride,
+        base: orig_lane,
+    } = orig;
+    let LuLaneMut {
+        lu_slots,
+        x_slots,
+        stride: lu_stride,
+        lane: lu_lane,
+    } = lu;
+    let RealLaneScratch { x, dx, x_cand } = scratch;
     let n = tape.nrows();
     let row_ptr = tape.slot_row_ptr();
     let col_idx = tape.slot_col_idx();

@@ -7,10 +7,10 @@ use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
 use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, Zero};
 
-use super::tape::{RefactorUpdateStep, SupernodePanel, gemm_l21_u_tile};
+use super::tape::{RefactorUpdateStep, SupernodePanel, TileDims, gemm_l21_u_tile};
 use super::{
-    BlockFactor, UNPIVOTED, div_with_inv, fast_mag, fast_mag_in_range, fast_tol,
-    safe_inv_diag_from, sort_sparse_lane,
+    BlockFactor, BlockInput, RefactorTols, UNPIVOTED, div_with_inv, fast_mag, fast_mag_in_range,
+    fast_tol, safe_inv_diag_from, sort_sparse_lane,
 };
 
 /// Solve unit-lower triangular `L_11 * U_tile = U_tile` in place (`sw × active_pw`).
@@ -65,20 +65,24 @@ fn use_frontal_gemm(h_sub: usize, sw: usize, active_pw: usize) -> bool {
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     /// Supernodal left-looking panel factorization using `SME2` `gemmstone_kernels::gemm` for frontal
     /// trailing updates, followed by pre-resolved branchless & supernodal refactor tape compilation.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn factor_block_supernodal(
         &mut self,
-        col_ptrs: &[usize],
-        local_rows: &[I],
-        src_indices: &[usize],
-        source_id: u64,
-        symbolic_supernodes: &[(usize, usize)],
-        mat_values: &[T],
+        input: BlockInput<'_, T, I>,
         options: NumericLuOptions,
         pw_cap: usize,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
+        let BlockInput {
+            col_ptrs,
+            local_rows,
+            src_indices,
+            source_id,
+            supernodes: symbolic_supernodes,
+            mat_values,
+            ..
+        } = input;
+
         let n = self.size;
         self.l_indices.clear();
         self.l_values.clear();
@@ -291,9 +295,11 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                 l21,
                                 &u_tile[..sw * active_pw],
                                 &mut t_tile[..h_sub * active_pw],
-                                h_sub,
-                                sw,
-                                active_pw,
+                                TileDims {
+                                    h_sub,
+                                    sw,
+                                    pw: active_pw,
+                                },
                                 exec,
                                 gemm_stack,
                             )
@@ -590,17 +596,20 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
     /// Supernodal `SME2` panel refactor executing pre-recorded upstream supernode updates (`ZERO` DFS)
     /// directly on `MemStack`, updating both packed `l_dense` tiles and CSC `l_values`/`u_values`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn refactor_supernodal_inner(
         &mut self,
         col_ptrs: &[usize],
         mat_values: &[T],
-        piv_tol: T::Real,
-        refac_tol: T::Real,
-        min_piv: T::Real,
+        tols: RefactorTols<T::Real>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<bool, SolveError> {
+        let RefactorTols {
+            piv_tol,
+            refac_tol,
+            min_piv,
+        } = tols;
+
         let n = self.size;
         let max_pw = self.snode_plan.max_pw;
         let max_sw = self.snode_plan.max_sw;
@@ -884,9 +893,11 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                                     l21,
                                     &u_tile[..sw * active_pw],
                                     &mut t_tile[..h_sub * active_pw],
-                                    h_sub,
-                                    sw,
-                                    active_pw,
+                                    TileDims {
+                                        h_sub,
+                                        sw,
+                                        pw: active_pw,
+                                    },
                                     exec,
                                     gemm_stack,
                                 )

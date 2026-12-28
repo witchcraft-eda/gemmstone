@@ -11,9 +11,12 @@ pub(crate) mod neon;
 ))]
 mod sme2;
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-#[allow(unused_imports)]
-use neon::{pack_native_rows, pack_panel};
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
+use neon::{PanelWindow, pack_native_rows, pack_panel};
 #[cfg(all(
     target_arch = "aarch64",
     target_os = "macos",
@@ -140,6 +143,34 @@ pub(crate) fn lowprec_gemm_sme2(
     }
 }
 
+/// Element mappers, accumulation mode, and scalar multiplier for native real GEMM dispatch.
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarProduct<FA, FB, S> {
+    pub map_a: FA,
+    pub map_b: FB,
+    pub accum: Accum,
+    pub alpha: S,
+}
+
+impl<FA: Copy, FB: Copy, S: Copy> ScalarProduct<FA, FB, S> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    #[inline(always)]
+    fn transposed(self) -> ScalarProduct<FB, FA, S> {
+        ScalarProduct {
+            map_a: self.map_b,
+            map_b: self.map_a,
+            accum: self.accum,
+            alpha: self.alpha,
+        }
+    }
+}
+
+/// Output/depth block coordinates for scalar fallback routines.
 #[cfg(any(
     test,
     all(
@@ -149,30 +180,67 @@ pub(crate) fn lowprec_gemm_sme2(
         not(miri)
     )
 ))]
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct Subblock {
+    pub ic: usize,
+    pub jc: usize,
+    pub pc: usize,
+    pub mc: usize,
+    pub nc: usize,
+    pub kc: usize,
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    feature = "std",
+    not(miri)
+))]
+#[derive(Clone, Copy)]
+struct BlockCaps {
+    kc: usize,
+    nb: usize,
+    mb: usize,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )
+))]
 pub(super) fn fallback_subblock<Q: KernelReal, T: KernelReal, S: KernelReal>(
     left: MatrixView<'_, Q>,
     right: MatrixView<'_, T>,
     mut output: MatrixViewMut<'_, S>,
-    a: impl Fn(Q) -> S + Copy,
-    b: impl Fn(T) -> S + Copy,
-    ic: usize,
-    jc: usize,
-    pc: usize,
-    mc: usize,
-    nc: usize,
-    kc: usize,
-    accum: Accum,
-    alpha: S,
+    block: Subblock,
+    product: ScalarProduct<impl Fn(Q) -> S + Copy, impl Fn(T) -> S + Copy, S>,
 ) {
+    let Subblock {
+        ic,
+        jc,
+        pc,
+        mc,
+        nc,
+        kc,
+    } = block;
+    let a = product.map_a;
+    let b = product.map_b;
+
     for i in 0..mc {
         for j in 0..nc {
             let mut sum = S::ZERO;
+
             for p in 0..kc {
                 sum = a(left[(ic + i, pc + p)]).mul_add(b(right[(pc + p, jc + j)]), sum);
             }
-            let prod = alpha * sum;
-            match accum {
+
+            let prod = product.alpha * sum;
+
+            match product.accum {
                 Accum::Replace => output[(ic + i, jc + j)] = prod,
                 Accum::Add => output[(ic + i, jc + j)] += prod,
             }
@@ -189,27 +257,31 @@ pub(super) fn fallback_subblock<Q: KernelReal, T: KernelReal, S: KernelReal>(
         not(miri)
     )
 ))]
-#[allow(clippy::too_many_arguments)]
 fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal, S: KernelReal>(
     left: MatrixView<'_, Q>,
     right: MatrixView<'_, T>,
     tiles: &mut [core::mem::MaybeUninit<[[S; NR]; MR]>],
-    a: impl Fn(Q) -> S + Copy,
-    b: impl Fn(T) -> S + Copy,
-    ic: usize,
-    jc: usize,
-    pc: usize,
-    mc: usize,
-    nc: usize,
-    kc: usize,
-    retain: bool,
-    alpha: S,
+    block: Subblock,
+    product: ScalarProduct<impl Fn(Q) -> S + Copy, impl Fn(T) -> S + Copy, S>,
 ) {
+    let Subblock {
+        ic,
+        jc,
+        pc,
+        mc,
+        nc,
+        kc,
+    } = block;
+    let a = product.map_a;
+    let b = product.map_b;
+    let retain = product.accum == Accum::Add;
     let count = nc.div_ceil(NR);
     let row_panels = mc.div_ceil(MR);
+
     for rp in 0..row_panels {
         let i0 = rp * MR;
         let mr = MR.min(mc - i0);
+
         for cp in 0..count {
             let j0 = cp * NR;
             let nr = NR.min(nc - j0);
@@ -221,14 +293,18 @@ fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal
             } else {
                 tiles[panel].write([[S::ZERO; NR]; MR])
             };
+
             for i in 0..mr {
                 for j in 0..nr {
                     let mut sum = S::ZERO;
+
                     for p in 0..kc {
                         sum = a(left[(ic + i0 + i, pc + p)])
                             .mul_add(b(right[(pc + p, jc + j0 + j)]), sum);
                     }
-                    let prod = alpha * sum;
+
+                    let prod = product.alpha * sum;
+
                     if retain {
                         tile[i][j] += prod;
                     } else {
@@ -242,7 +318,11 @@ fn fallback_tiles<const MR: usize, const NR: usize, Q: KernelReal, T: KernelReal
 
 /// Connects each supported primitive representation (`f32`, `f64`) to its packers and microkernels.
 pub(crate) trait NativeScalar: KernelReal {
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(miri),
+        any(test, all(target_os = "macos", feature = "std"))
+    ))]
     /// # Safety
     /// See the checked caller in `neon::pack_panel` and the panel contract in `pack_neon`.
     unsafe fn pack<const MR: usize>(
@@ -254,7 +334,11 @@ pub(crate) trait NativeScalar: KernelReal {
         out: *mut Self,
     );
 
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(miri),
+        any(test, all(target_os = "macos", feature = "std"))
+    ))]
     /// # Safety
     /// `ptr` must point to `len` initialized writable elements where `len` is a multiple of 4.
     unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self);
@@ -293,15 +377,11 @@ pub(crate) trait NativeScalar: KernelReal {
 
     fn scratch_req(rows: usize, depth: usize, cols: usize) -> StackReq;
 
-    #[allow(clippy::too_many_arguments)]
     fn compute<Q: KernelReal, T: KernelReal>(
         left: MatrixView<'_, Q>,
         right: MatrixView<'_, T>,
         output: MatrixViewMut<'_, Self>,
-        a: impl Fn(Q) -> Self + Copy,
-        b: impl Fn(T) -> Self + Copy,
-        accum: Accum,
-        alpha: Self,
+        product: ScalarProduct<impl Fn(Q) -> Self + Copy, impl Fn(T) -> Self + Copy, Self>,
         stack: &mut MemStack,
     ) -> bool;
 }
@@ -310,7 +390,11 @@ macro_rules! scalar {
     ($ty:ty, $mr:literal, $nr:literal, $kernel:ident, $packer:ident, $scaler:ident, $scatter:ident, $double:literal; $($extra:item)*) => {
         impl NativeScalar for $ty {
             $($extra)*
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                not(miri),
+                any(test, all(target_os = "macos", feature = "std"))
+            ))]
             #[inline]
             unsafe fn pack<const MR: usize>(
                 source: *const Self,
@@ -326,7 +410,11 @@ macro_rules! scalar {
                 }
             }
 
-            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                not(miri),
+                any(test, all(target_os = "macos", feature = "std"))
+            ))]
             #[inline]
             unsafe fn scale_packed(ptr: *mut Self, len: usize, alpha: Self) {
                 // SAFETY: caller guarantees `len` initialized writable elements in multiples of 4.
@@ -395,50 +483,61 @@ macro_rules! scalar {
                 left: MatrixView<'_, Q>,
                 right: MatrixView<'_, T>,
                 output: MatrixViewMut<'_, $ty>,
-                a: impl Fn(Q) -> Self + Copy,
-                b: impl Fn(T) -> Self + Copy,
-                accum: Accum,
-                alpha: Self,
+                product: ScalarProduct<impl Fn(Q) -> Self + Copy, impl Fn(T) -> Self + Copy, Self>,
                 stack: &mut MemStack,
             ) -> bool {
                 #[cfg(not(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri))))]
                 {
-                    let _ = (left, right, output, a, b, accum, alpha, stack);
+                    let ScalarProduct {
+                        map_a,
+                        map_b,
+                        accum,
+                        alpha,
+                    } = product;
+                    let _ = (left, right, output, map_a, map_b, accum, alpha, stack);
                     false
                 }
                 #[cfg(all(target_arch = "aarch64", target_os = "macos", feature = "std", not(miri)))]
                 {
-                    fn run_req(kc: usize, nb: usize, mb: usize) -> StackReq {
-                        StackReq::new_aligned::<[$ty; $mr]>(kc * mb, LANE_ALIGN)
-                            .and(StackReq::new_aligned::<[$ty; $nr]>(kc * nb, LANE_ALIGN))
+                    fn run_req(caps: BlockCaps) -> StackReq {
+                        StackReq::new_aligned::<[$ty; $mr]>(caps.kc * caps.mb, LANE_ALIGN)
+                            .and(StackReq::new_aligned::<[$ty; $nr]>(caps.kc * caps.nb, LANE_ALIGN))
                             .and(StackReq::new_aligned::<[[$ty; $nr]; $mr]>(
-                                mb * nb,
+                                caps.mb * caps.nb,
                                 LANE_ALIGN,
                             ))
                     }
 
                     #[inline(never)]
-                    #[allow(clippy::too_many_arguments)]
                     fn run<Q: KernelReal, T: KernelReal>(
                         left: MatrixView<'_, Q>,
                         right: MatrixView<'_, T>,
                         mut output: MatrixViewMut<'_, $ty>,
-                        a: impl Fn(Q) -> $ty + Copy,
-                        b: impl Fn(T) -> $ty + Copy,
-                        accum: Accum,
-                        alpha: $ty,
-                        kc_cap: usize,
-                        nb_cap: usize,
-                        mb_cap: usize,
+                        product: ScalarProduct<
+                            impl Fn(Q) -> $ty + Copy,
+                            impl Fn(T) -> $ty + Copy,
+                            $ty,
+                        >,
+                        caps: BlockCaps,
                         stack: &mut MemStack,
                     ) -> bool {
-                        let (kc_cap, nb_cap, mb_cap) = if stack.can_hold(run_req(kc_cap, nb_cap, mb_cap)) {
-                            (kc_cap, nb_cap, mb_cap)
-                        } else if stack.can_hold(run_req(32, 32 / $nr, 1)) {
-                            (32, 32 / $nr, 1)
+                        let min_caps = BlockCaps {
+                            kc: 32,
+                            nb: 32 / $nr,
+                            mb: 1,
+                        };
+                        let BlockCaps {
+                            kc: kc_cap,
+                            nb: nb_cap,
+                            mb: mb_cap,
+                        } = if stack.can_hold(run_req(caps)) {
+                            caps
+                        } else if stack.can_hold(run_req(min_caps)) {
+                            min_caps
                         } else {
                             return false;
                         };
+
                         let (pa, stack) =
                             stack.make_aligned_uninit::<[$ty; $mr]>(kc_cap * mb_cap, LANE_ALIGN);
                         let (pb, stack) =
@@ -446,6 +545,10 @@ macro_rules! scalar {
                         let (tiles, _) = stack
                             .make_aligned_uninit::<[[$ty; $nr]; $mr]>(mb_cap * nb_cap, LANE_ALIGN);
 
+                        let a = product.map_a;
+                        let b = product.map_b;
+                        let accum = product.accum;
+                        let alpha = product.alpha;
                         let scaled_a = move |x: Q| alpha * a(x);
                         let brs = right.strides().0 as usize;
                         let bcs = right.strides().1 as usize;
@@ -488,6 +591,7 @@ macro_rules! scalar {
                             .checked_mul(depth_blocks)
                             .expect("bounded block count");
                         let mut wrote_output = false;
+
                         for jc in (0..right.ncols()).step_by(nb_cap * $nr) {
                             let nc = (nb_cap * $nr).min(right.ncols() - jc);
                             let count = nc.div_ceil($nr);
@@ -506,6 +610,7 @@ macro_rules! scalar {
                                 direct_b,
                             });
                             let mut packed_pc = usize::MAX;
+
                             for block in 0..blocks {
                                 let (ib, pb_index) = if retain_c {
                                     (block / depth_blocks, block % depth_blocks)
@@ -542,10 +647,12 @@ macro_rules! scalar {
                                             let start = j / $nr * kc;
                                             pack_panel(
                                                 right.transpose(),
-                                                jc + j,
-                                                pc,
-                                                $nr.min(nc - j),
-                                                kc,
+                                                PanelWindow {
+                                                    row: jc + j,
+                                                    depth: pc,
+                                                    rows: $nr.min(nc - j),
+                                                    inner: kc,
+                                                },
                                                 &mut pb[start..start + kc],
                                                 b,
                                                 Some(1.0),
@@ -570,10 +677,22 @@ macro_rules! scalar {
                                     call_flags |= 8;
                                     (&a_descriptor as *const SourceA<$ty>).cast::<$ty>()
                                 } else {
-                                    pack_native_rows(left, ic, pc, mc, kc, pa, scaled_a, Some(alpha))
-                                        .as_ptr()
-                                        .cast()
+                                    pack_native_rows(
+                                        left,
+                                        PanelWindow {
+                                            row: ic,
+                                            depth: pc,
+                                            rows: mc,
+                                            inner: kc,
+                                        },
+                                        pa,
+                                        scaled_a,
+                                        Some(alpha),
+                                    )
+                                    .as_ptr()
+                                    .cast()
                                 };
+
                                 // SAFETY: bounded initialized panels or checked descriptors and
                                 // 128-byte-aligned private scratch carved from MemStack.
                                 let ok = unsafe {
@@ -597,54 +716,64 @@ macro_rules! scalar {
                                             | usize::from(retain_c && pc != 0),
                                     )
                                 };
+
                                 if ok == 0 {
                                     if used_source_b {
                                         packed_pc = usize::MAX;
                                     }
+
                                     if !wrote_output && (!retain_c || pb_index == 0) {
                                         return false;
                                     }
-                                    if direct_c {
-                                        fallback_subblock(
-                                            left,
-                                            right,
-                                            output.reborrow(),
-                                            a,
-                                            b,
-                                            ic,
-                                            jc,
-                                            pc,
-                                            mc,
-                                            nc,
-                                            kc,
-                                            Accum::Replace,
-                                            alpha,
-                                        );
-                                        wrote_output = true;
-                                        continue;
-                                    }
-                                    fallback_tiles::<$mr, $nr, _, _, _>(
-                                        left,
-                                        right,
-                                        tiles,
-                                        a,
-                                        b,
+
+                                    let subblock = Subblock {
                                         ic,
                                         jc,
                                         pc,
                                         mc,
                                         nc,
                                         kc,
-                                        retain_c && pc != 0,
-                                        alpha,
+                                    };
+
+                                    if direct_c {
+                                        fallback_subblock(
+                                            left,
+                                            right,
+                                            output.reborrow(),
+                                            subblock,
+                                            ScalarProduct {
+                                                accum: Accum::Replace,
+                                                ..product
+                                            },
+                                        );
+                                        wrote_output = true;
+                                        continue;
+                                    }
+
+                                    fallback_tiles::<$mr, $nr, _, _, _>(
+                                        left,
+                                        right,
+                                        tiles,
+                                        subblock,
+                                        ScalarProduct {
+                                            accum: if retain_c && pc != 0 {
+                                                Accum::Add
+                                            } else {
+                                                Accum::Replace
+                                            },
+                                            ..product
+                                        },
                                     );
                                 }
+
                                 if direct_c {
                                     wrote_output = true;
                                     continue;
                                 }
+
                                 if !retain_c || pb_index + 1 == depth_blocks {
                                     let add_to_c = accum == Accum::Add || (!retain_c && pc != 0);
+
                                     if stream_scatter {
                                         // SAFETY: successful SME or fallback computation wrote complete dense tiles.
                                         let ok = unsafe {
@@ -661,11 +790,13 @@ macro_rules! scalar {
                                                 usize::from(add_to_c),
                                             )
                                         };
+
                                         if ok != 0 {
                                             wrote_output = true;
                                             continue;
                                         }
                                     }
+
                                     // SAFETY: successful call initialized this dense prefix of tiles.
                                     let initialized = unsafe {
                                         core::slice::from_raw_parts(
@@ -673,6 +804,7 @@ macro_rules! scalar {
                                             count * row_panels,
                                         )
                                     };
+
                                     for (panel, tile) in initialized.iter().enumerate() {
                                         let i = panel / count * $mr;
                                         let j = panel % count * $nr;
@@ -690,19 +822,20 @@ macro_rules! scalar {
                                 }
                             }
                         }
+
                         true
                     }
 
                     #[inline(never)]
-                    #[allow(clippy::too_many_arguments)]
                     fn run_direct<Q: KernelReal, T: KernelReal>(
                         left: MatrixView<'_, Q>,
                         right: MatrixView<'_, T>,
                         mut output: MatrixViewMut<'_, $ty>,
-                        a: impl Fn(Q) -> $ty + Copy,
-                        b: impl Fn(T) -> $ty + Copy,
-                        accum: Accum,
-                        alpha: $ty,
+                        product: ScalarProduct<
+                            impl Fn(Q) -> $ty + Copy,
+                            impl Fn(T) -> $ty + Copy,
+                            $ty,
+                        >,
                         b_flags: usize,
                         stack: &mut MemStack,
                     ) -> bool {
@@ -730,12 +863,16 @@ macro_rules! scalar {
                         };
                         let ars = left.strides().0 as usize;
                         let acs = left.strides().1 as usize;
+                        let a = product.map_a;
+                        let accum = product.accum;
+                        let alpha = product.alpha;
                         let scaled_a = move |x: Q| alpha * a(x);
                         let source_row_bytes = ars.checked_mul(core::mem::size_of::<$ty>());
                         let source_a = matches!(acs, 1 | 3)
                             && source_row_bytes.is_some()
                             && core::any::TypeId::of::<Q>() == core::any::TypeId::of::<$ty>();
                         let mut wrote_output = false;
+
                         for pc in (0..left.ncols()).step_by(kc_cap) {
                             let kc = kc_cap.min(left.ncols() - pc);
                             let block_accum = if accum == Accum::Add || pc != 0 {
@@ -744,6 +881,7 @@ macro_rules! scalar {
                                 Accum::Replace
                             };
                             let acc_flag = usize::from(block_accum == Accum::Add);
+
                             for jc in (0..right.ncols()).step_by(nc_cap) {
                                 let nc = nc_cap.min(right.ncols() - jc);
                                 let b_descriptor = SourceB {
@@ -757,6 +895,7 @@ macro_rules! scalar {
                                     column_stride: 1,
                                 };
                                 let mut b_packed = false;
+
                                 for ic in (0..left.nrows()).step_by(mc_cap) {
                                     let mc = mc_cap.min(left.nrows() - ic);
                                     let descriptor = SourceA {
@@ -775,7 +914,16 @@ macro_rules! scalar {
                                     } else {
                                         (
                                             pack_native_rows(
-                                                left, ic, pc, mc, kc, scratch, scaled_a, Some(alpha),
+                                                left,
+                                                PanelWindow {
+                                                    row: ic,
+                                                    depth: pc,
+                                                    rows: mc,
+                                                    inner: kc,
+                                                },
+                                                scratch,
+                                                scaled_a,
+                                                Some(alpha),
                                             )
                                             .as_ptr()
                                             .cast(),
@@ -799,6 +947,7 @@ macro_rules! scalar {
                                     } else {
                                         (b_descriptor.packed.cast_const(), sme2_load_flag)
                                     };
+
                                     // SAFETY: A and B have disjoint panel storage, rounded up to
                                     // whole 32-lane panels. Direct B and C have unit column stride.
                                     let ok = unsafe {
@@ -813,24 +962,28 @@ macro_rules! scalar {
                                             acc_flag | flags | a_flags,
                                         )
                                     };
+
                                     if ok == 0 {
                                         if !wrote_output {
                                             return false;
                                         }
+
                                         fallback_subblock(
                                             left,
                                             right,
                                             output.reborrow(),
-                                            a,
-                                            b,
-                                            ic,
-                                            jc,
-                                            pc,
-                                            mc,
-                                            nc,
-                                            kc,
-                                            block_accum,
-                                            alpha,
+                                            Subblock {
+                                                ic,
+                                                jc,
+                                                pc,
+                                                mc,
+                                                nc,
+                                                kc,
+                                            },
+                                            ScalarProduct {
+                                                accum: block_accum,
+                                                ..product
+                                            },
                                         );
                                     } else {
                                         wrote_output = true;
@@ -841,31 +994,33 @@ macro_rules! scalar {
                                 }
                             }
                         }
+
                         true
                     }
 
-                    #[allow(clippy::too_many_arguments)]
                     fn execute<Q: KernelReal, T: KernelReal>(
                         left: MatrixView<'_, Q>,
                         right: MatrixView<'_, T>,
                         mut output: MatrixViewMut<'_, $ty>,
-                        a: impl Fn(Q) -> $ty + Copy,
-                        b: impl Fn(T) -> $ty + Copy,
-                        accum: Accum,
-                        alpha: $ty,
+                        product: ScalarProduct<
+                            impl Fn(Q) -> $ty + Copy,
+                            impl Fn(T) -> $ty + Copy,
+                            $ty,
+                        >,
                         stack: &mut MemStack,
                     ) -> bool {
                         if <$ty as NativeScalar>::wide_product(
                             left,
                             right,
                             output.reborrow(),
-                            a,
-                            accum,
-                            alpha,
+                            product.map_a,
+                            product.accum,
+                            product.alpha,
                             stack,
                         ) {
                             return true;
                         }
+
                         if output.strides().1 == 1
                             && right.strides().1 == 1
                             && core::any::TypeId::of::<T>() == core::any::TypeId::of::<$ty>()
@@ -876,10 +1031,9 @@ macro_rules! scalar {
                             let flags = encoded
                                 | 4
                                 | if $double && sme::sme2_available() { 64 } else { 0 };
-                            return run_direct(
-                                left, right, output, a, b, accum, alpha, flags, stack,
-                            );
+                            return run_direct(left, right, output, product, flags, stack);
                         }
+
                         let (kc, nb, mb) = if left.ncols() <= 32 && right.ncols() <= 32 {
                             (32, 32 / $nr, 1)
                         } else if left.ncols() <= 32 && right.ncols() <= 64 {
@@ -903,13 +1057,14 @@ macro_rules! scalar {
                         } else {
                             (128, 256 / $nr, 8)
                         };
-                        run(left, right, output, a, b, accum, alpha, kc, nb, mb, stack)
+
+                        run(left, right, output, product, BlockCaps { kc, nb, mb }, stack)
                     }
 
                     if !left.layout().is_non_negative_strides()
                         || !right.layout().is_non_negative_strides()
                         || !output.layout().is_non_negative_strides()
-                        || !alpha.is_finite()
+                        || !product.alpha.is_finite()
                         || left.nrows() < $mr / 2
                         || right.ncols() < $nr / 2
                         || left.ncols() < 16
@@ -923,14 +1078,11 @@ macro_rules! scalar {
                             right.transpose(),
                             left.transpose(),
                             output.into_transpose(),
-                            b,
-                            a,
-                            accum,
-                            alpha,
+                            product.transposed(),
                             stack,
                         )
                     } else {
-                        execute(left, right, output, a, b, accum, alpha, stack)
+                        execute(left, right, output, product, stack)
                     }
                 }
             }
@@ -1007,43 +1159,49 @@ mod fallback_tests {
         let alpha = 1.5_f64;
 
         // Tile 0 (rows 0..2, cols 0..4) and Tile 1 (rows 2..4, cols 0..4).
+        let prod_add = ScalarProduct {
+            map_a: |x| x,
+            map_b: |x| x,
+            accum: Accum::Add,
+            alpha,
+        };
         fallback_subblock(
             a,
             b,
             c.reborrow(),
-            |x| x,
-            |x| x,
-            0,
-            0,
-            0,
-            2,
-            n,
-            k,
-            Accum::Add,
-            alpha,
+            Subblock {
+                ic: 0,
+                jc: 0,
+                pc: 0,
+                mc: 2,
+                nc: n,
+                kc: k,
+            },
+            prod_add,
         );
         fallback_subblock(
             a,
             b,
             c.reborrow(),
-            |x| x,
-            |x| x,
-            2,
-            0,
-            0,
-            2,
-            n,
-            k,
-            Accum::Add,
-            alpha,
+            Subblock {
+                ic: 2,
+                jc: 0,
+                pc: 0,
+                mc: 2,
+                nc: n,
+                kc: k,
+            },
+            prod_add,
         );
 
         for i in 0..m {
             for j in 0..n {
                 let mut sum = 0.0;
+
                 for p in 0..k {
                     sum += a[(i, p)] * b[(p, j)];
                 }
+
                 expected[i * n + j] += alpha * sum;
                 assert!(
                     (c_data[i * n + j] - expected[i * n + j]).abs() < 1e-12,
@@ -1058,31 +1216,32 @@ mod fallback_tests {
             a,
             b,
             &mut tiles,
-            |x| x,
-            |x| x,
-            0,
-            0,
-            0,
-            m,
-            n,
-            2,
-            false,
-            alpha,
+            Subblock {
+                ic: 0,
+                jc: 0,
+                pc: 0,
+                mc: m,
+                nc: n,
+                kc: 2,
+            },
+            ScalarProduct {
+                accum: Accum::Replace,
+                ..prod_add
+            },
         );
         fallback_tiles::<4, 4, _, _, _>(
             a,
             b,
             &mut tiles,
-            |x| x,
-            |x| x,
-            0,
-            0,
-            2,
-            m,
-            n,
-            1,
-            true,
-            alpha,
+            Subblock {
+                ic: 0,
+                jc: 0,
+                pc: 2,
+                mc: m,
+                nc: n,
+                kc: 1,
+            },
+            prod_add,
         );
         // SAFETY: initialized by `fallback_tiles` with `retain = false` above.
         let tile = unsafe { tiles[0].assume_init() };

@@ -107,7 +107,6 @@ fn apply_precond_blocked_f64(
 ///
 /// Writes projections into `h[i * m_sub + j]` for `i in 0..count` and `h_next` into
 /// `h[count * m_sub + j]`, normalizing `w` in place into `v_{j + 1}` when `h_next > 0`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dgks_orthogonalize_column(
     v_prev: &[f64],
     n: usize,
@@ -217,24 +216,47 @@ pub(super) fn dgks_orthogonalize_column(
     Some(h_next)
 }
 
+#[derive(Clone, Copy)]
+struct ScaledSystemRef<'a> {
+    a_orig: MatrixView<'a, f64>,
+    b_orig: &'a [f64],
+    col_scales: &'a [f64],
+    a_hat_rm: &'a [f64],
+    abs_a_hat_rm: &'a [f64],
+    b_hat: &'a [f64],
+    abs_b_hat: &'a [f64],
+}
+
+struct ScaledBerrScratch<'a> {
+    x_out: &'a mut [f64],
+    ax_hat: &'a mut [f64],
+    abs_x_hat: &'a mut [f64],
+    abs_ax_hat: &'a mut [f64],
+}
+
 /// Fast `AVX-512F` componentwise backward error using the exact power-of-two Ruiz scaling
 /// identity `|b_i - (A x)_i| / (|A| |x| + |b|)_i == |b_hat_i - (A_hat x_hat)_i| / (|A_hat| |x_hat| + |b_hat|)_i`,
 /// also outputting `ax_hat = A_hat * x_hat` for immediate residual reuse (`r_hat = b_hat - ax_hat`).
-#[allow(clippy::too_many_arguments)]
 fn fast_scaled_berr_f64(
-    a_orig: MatrixView<'_, f64>,
-    b_orig: &[f64],
-    col_scales: &[f64],
-    a_hat_rm: &[f64],
-    abs_a_hat_rm: &[f64],
-    b_hat: &[f64],
-    abs_b_hat: &[f64],
+    sys: ScaledSystemRef<'_>,
     x_hat: &[f64],
-    x_out: &mut [f64],
-    ax_hat: &mut [f64],
-    abs_x_hat: &mut [f64],
-    abs_ax_hat: &mut [f64],
+    scratch: ScaledBerrScratch<'_>,
 ) -> f64 {
+    let ScaledSystemRef {
+        a_orig,
+        b_orig,
+        col_scales,
+        a_hat_rm,
+        abs_a_hat_rm,
+        b_hat,
+        abs_b_hat,
+    } = sys;
+    let ScaledBerrScratch {
+        x_out,
+        ax_hat,
+        abs_x_hat,
+        abs_ax_hat,
+    } = scratch;
     let n = b_hat.len();
 
     for i in 0..n {
@@ -388,7 +410,6 @@ pub(super) fn fast_componentwise_berr_f64(
 /// Zero-allocation equilibrated `FP64` iterative refinement + preallocated `V`/`Z` two-pass DGKS
 /// right-preconditioned GMRES-IR with `x_hat = 0` overshoot reset, writing the certified solution
 /// directly into `x_out` and reusing all workspace slices in `ws`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn refine_equilibrated_gmres_ir_into(
     a: MatrixView<'_, f64>,
     b: &[f64],
@@ -439,20 +460,26 @@ pub(super) fn refine_equilibrated_gmres_ir_into(
     let mut berr: f64;
     let mut r_best_norm: f64;
 
+    let scaled_sys = ScaledSystemRef {
+        a_orig: a,
+        b_orig: b,
+        col_scales,
+        a_hat_rm,
+        abs_a_hat_rm,
+        b_hat,
+        abs_b_hat,
+    };
+
     if apply_precond_blocked_f64(lu64, piv, inv_diag, n, b_hat, x_hat) {
         berr = fast_scaled_berr_f64(
-            a,
-            b,
-            col_scales,
-            a_hat_rm,
-            abs_a_hat_rm,
-            b_hat,
-            abs_b_hat,
+            scaled_sys,
             x_hat,
-            x_out,
-            ax_buf,
-            abs_x_buf,
-            abs_ax_buf,
+            ScaledBerrScratch {
+                x_out,
+                ax_hat: ax_buf,
+                abs_x_hat: abs_x_buf,
+                abs_ax_hat: abs_ax_buf,
+            },
         );
         r_best_norm = residual_norm_f64_into(b_hat, ax_buf, r_hat);
 
@@ -511,18 +538,14 @@ pub(super) fn refine_equilibrated_gmres_ir_into(
             }
 
             let cand_berr = fast_scaled_berr_f64(
-                a,
-                b,
-                col_scales,
-                a_hat_rm,
-                abs_a_hat_rm,
-                b_hat,
-                abs_b_hat,
+                scaled_sys,
                 x_cand,
-                x_out,
-                cand_ax_buf,
-                abs_x_buf,
-                abs_ax_buf,
+                ScaledBerrScratch {
+                    x_out,
+                    ax_hat: cand_ax_buf,
+                    abs_x_hat: abs_x_buf,
+                    abs_ax_hat: abs_ax_buf,
+                },
             );
             let cand_r_norm = residual_norm_f64_into(b_hat, cand_ax_buf, r_hat);
             ir_iters = step + 1;
@@ -699,18 +722,14 @@ pub(super) fn refine_equilibrated_gmres_ir_into(
         );
 
         let cand_berr = fast_scaled_berr_f64(
-            a,
-            b,
-            col_scales,
-            a_hat_rm,
-            abs_a_hat_rm,
-            b_hat,
-            abs_b_hat,
+            scaled_sys,
             x_cand,
-            x_out,
-            cand_ax_buf,
-            abs_x_buf,
-            abs_ax_buf,
+            ScaledBerrScratch {
+                x_out,
+                ax_hat: cand_ax_buf,
+                abs_x_hat: abs_x_buf,
+                abs_ax_hat: abs_ax_buf,
+            },
         );
         let cand_r_norm = residual_norm_f64_into(b_hat, cand_ax_buf, r_hat);
 

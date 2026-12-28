@@ -7,20 +7,26 @@ use gemmstone_kernels::{Accum, gemm_field_scratch_req, gemm_field_slice};
 
 use super::{BlockFactor, UNPIVOTED};
 
+/// Dimensions `(h_sub, sw, pw)` of a dense supernode GEMM tile `T = L21 * U`.
+#[derive(Clone, Copy)]
+pub(super) struct TileDims {
+    pub(super) h_sub: usize,
+    pub(super) sw: usize,
+    pub(super) pw: usize,
+}
+
 /// Safe `SME2`-accelerated dense tile multiplication `T(h_sub × pw) = L21(h_sub × sw) * U(sw × pw)`
 /// delegating to `gemmstone_kernels::gemm_field_slice` under `#![forbid(unsafe_code)]`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn gemm_l21_u_tile<T: KernelScalar>(
     l21: &[T],
     u_tile: &[T],
     t_tile: &mut [T],
-    h_sub: usize,
-    sw: usize,
-    pw: usize,
+    dims: TileDims,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) -> bool {
+    let TileDims { h_sub, sw, pw } = dims;
     let req = gemm_field_scratch_req::<T>(h_sub, sw, pw, exec);
     if !stack.can_hold(req) {
         return false;

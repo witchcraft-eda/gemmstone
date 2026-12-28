@@ -5,7 +5,7 @@
 use gemmstone_core::div_entry_scale;
 use gemmstone_core::{ConjTrans, Diag, OpSide, Side, SolveError};
 
-use crate::trsm::{trsm, trsm_scratch_req, trsm_validated_b_checked};
+use crate::trsm::{TrsmSpec, trsm, trsm_scratch_req, trsm_validated_b_checked};
 use crate::{Accum, GemmDispatchOptions, HerkTrans, herk_scratch_req, herk_with_options};
 use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
@@ -615,10 +615,12 @@ fn cholesky_blocked_lower<T: KernelScalar>(
 
             // 2. Solve L21 * L11^H = A21 (L11 already validated by cholesky_unblocked)
             trsm_validated_b_checked(
-                OpSide::Right,
-                Side::Lower,
-                Diag::NonUnit,
-                ConjTrans::ConjTrans,
+                TrsmSpec {
+                    op_side: OpSide::Right,
+                    side: Side::Lower,
+                    diag: Diag::NonUnit,
+                    trans: ConjTrans::ConjTrans,
+                },
                 l11,
                 l21.reborrow(),
                 exec,
@@ -672,10 +674,12 @@ fn cholesky_blocked_upper<T: KernelScalar>(
 
             // 2. Solve U11^H * U12 = A12
             trsm_validated_b_checked(
-                OpSide::Left,
-                Side::Upper,
-                Diag::NonUnit,
-                ConjTrans::ConjTrans,
+                TrsmSpec {
+                    op_side: OpSide::Left,
+                    side: Side::Upper,
+                    diag: Diag::NonUnit,
+                    trans: ConjTrans::ConjTrans,
+                },
                 u11,
                 u12.reborrow(),
                 exec,

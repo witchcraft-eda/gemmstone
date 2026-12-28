@@ -3,21 +3,48 @@
 //! Enabled across all `aarch64` targets (macOS and Linux) whenever `not(miri)`.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
 use super::NativeScalar;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
 use crate::pack_numeric;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-use gemmstone_core::KernelReal;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-use gemmstone_core::MatrixView;
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
+use gemmstone_core::{KernelReal, MatrixView};
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod pack_neon;
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-#[allow(dead_code)]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
 pub(in crate::native) use pack_neon::{scale_f32, scale_f64};
+
+/// Logical source rectangle `(row..row+rows, depth..depth+inner)` for NEON micro-panel packing.
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
+#[derive(Clone, Copy)]
+pub(in crate::native) struct PanelWindow {
+    pub row: usize,
+    pub depth: usize,
+    pub rows: usize,
+    pub inner: usize,
+}
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline(always)]
@@ -47,19 +74,26 @@ pub(crate) unsafe fn pack_f64<const MR: usize>(
     unsafe { pack_neon::pack_f64::<MR>(source, rs, cs, rows, inner, out) };
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
 #[inline]
-#[allow(clippy::too_many_arguments, dead_code)]
 pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR: usize>(
     source: MatrixView<'_, Q>,
-    row: usize,
-    depth: usize,
-    rows: usize,
-    inner: usize,
+    window: PanelWindow,
     scratch: &'a mut [core::mem::MaybeUninit<[S; MR]>],
     map: impl Fn(Q) -> S + Copy,
     neon_alpha: Option<S>,
 ) -> &'a mut [[S; MR]] {
+    let PanelWindow {
+        row,
+        depth,
+        rows,
+        inner,
+    } = window;
+
     let Some(alpha) = neon_alpha else {
         return pack_numeric::left(source, row, depth, rows, inner, scratch, map);
     };
@@ -75,6 +109,7 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
     assert!(depth <= source.ncols() && inner <= source.ncols() - depth);
 
     let scratch = &mut scratch[..inner];
+
     if inner == 0 {
         return &mut [];
     }
@@ -95,26 +130,36 @@ pub(in crate::native) fn pack_panel<'a, Q: KernelReal, S: NativeScalar, const MR
             inner,
             scratch.as_mut_ptr().cast(),
         );
+
         if alpha != S::ONE {
             S::scale_packed(scratch.as_mut_ptr().cast(), inner * MR, alpha);
         }
+
         core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast(), inner)
     }
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(miri),
+    any(test, all(target_os = "macos", feature = "std"))
+))]
 pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
     source: MatrixView<'_, Q>,
-    row: usize,
-    depth: usize,
-    rows: usize,
-    inner: usize,
+    window: PanelWindow,
     scratch: &'a mut [core::mem::MaybeUninit<[S; 32]>],
     map: impl Fn(Q) -> S + Copy,
     neon_alpha: Option<S>,
 ) -> &'a mut [[S; 32]] {
+    let PanelWindow {
+        row,
+        depth,
+        rows,
+        inner,
+    } = window;
+
     assert!(row <= source.nrows() && rows <= source.nrows() - row);
+
     let count = rows
         .div_ceil(32)
         .checked_mul(inner)
@@ -125,10 +170,12 @@ pub(in crate::native) fn pack_native_rows<'a, Q: KernelReal, S: NativeScalar>(
         let start = r / 32 * inner;
         pack_panel(
             source,
-            row + r,
-            depth,
-            32.min(rows - r),
-            inner,
+            PanelWindow {
+                row: row + r,
+                depth,
+                rows: 32.min(rows - r),
+                inner,
+            },
             &mut scratch[start..start + inner],
             map,
             neon_alpha,

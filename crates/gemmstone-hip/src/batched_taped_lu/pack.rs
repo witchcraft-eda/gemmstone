@@ -9,27 +9,53 @@ use gemmstone_sparse::BatchRefactorTape;
 use crate::kernels::HipGpuPrecision;
 
 use super::polish::{
+    LazyUnpackCtx, LuChunkMut, LuLaneMut, RealLaneScratch, RealTileScratch, StridedLaneRef,
     polish_taped_real_lane_strided, polish_taped_real_tile8, restore_real_diag_pivots_chunk,
 };
 use super::polish_complex::{
-    polish_taped_complex_lane_strided, polish_taped_complex_tile4,
-    restore_complex_diag_pivots_chunk,
+    ComplexLaneScratch, ComplexTileScratch, polish_taped_complex_lane_strided,
+    polish_taped_complex_tile4, restore_complex_diag_pivots_chunk,
 };
 use super::schedule::{TapedHostScratch, padded_chunk_stride};
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct TapedChunkSpec {
+    pub(super) prec: HipGpuPrecision,
+    pub(super) num_slots: usize,
+    pub(super) n: usize,
+    pub(super) stride: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TapedPinnedChunk<'a> {
+    pub(super) ps: &'a PinnedHostBuffer,
+    pub(super) pr: &'a PinnedHostBuffer,
+    pub(super) pst: &'a PinnedHostBuffer,
+}
+
+pub(super) struct TapedChunkOutput<'a, T> {
+    pub(super) slots: &'a mut [T],
+    pub(super) rhs: &'a mut [T],
+    pub(super) ok_lanes: &'a mut [bool],
+}
+
 pub(super) fn pack_real_chunk(
-    prec: HipGpuPrecision,
-    num_slots: usize,
-    n: usize,
-    stride: usize,
-    start: usize,
-    end: usize,
+    spec: TapedChunkSpec,
     slots_in: &[f64],
     rhs_in: &[f64],
     ps: &mut PinnedHostBuffer,
     pr: &mut PinnedHostBuffer,
 ) {
+    let TapedChunkSpec {
+        prec,
+        num_slots,
+        n,
+        stride,
+        start,
+        end,
+    } = spec;
     let count = end - start;
     match prec {
         HipGpuPrecision::Fp32 => {
@@ -84,7 +110,6 @@ pub(super) fn pack_real_chunk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_real_slots_into(
     prec: HipGpuPrecision,
     num_slots: usize,
@@ -129,7 +154,6 @@ pub(super) fn unpack_real_slots_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_real_rhs_into(
     prec: HipGpuPrecision,
     n: usize,
@@ -174,24 +198,28 @@ pub(super) fn unpack_real_rhs_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn consume_real_chunk(
     tape: &BatchRefactorTape,
-    prec: HipGpuPrecision,
-    stride: usize,
-    start: usize,
-    end: usize,
+    spec: TapedChunkSpec,
     polish_steps: usize,
-    ps: &PinnedHostBuffer,
-    pr: &PinnedHostBuffer,
-    pst: &PinnedHostBuffer,
-    slots_out: &mut [f64],
-    rhs_out: &mut [f64],
-    ok_lanes: &mut [bool],
+    pinned: TapedPinnedChunk<'_>,
+    out: TapedChunkOutput<'_, f64>,
     scratch: &mut TapedHostScratch,
 ) -> (usize, f64) {
-    let n = tape.nrows();
-    let num_slots = tape.num_slots();
+    let TapedChunkSpec {
+        prec,
+        num_slots,
+        n,
+        stride,
+        start,
+        end,
+    } = spec;
+    let TapedPinnedChunk { ps, pr, pst } = pinned;
+    let TapedChunkOutput {
+        slots: slots_out,
+        rhs: rhs_out,
+        ok_lanes,
+    } = out;
     let count = end - start;
     let st = pst.as_slice::<u32>(count);
     let mut stable = 0usize;
@@ -239,24 +267,32 @@ pub(super) fn consume_real_chunk(
         if st[local..local + 8].iter().all(|&v| v == 1) {
             let tile_berr = polish_taped_real_tile8(
                 tape,
-                slots_out,
-                rhs_out,
-                stride,
-                start + local,
-                chunk_lu_f64,
-                &mut lu_unpacked,
-                prec,
-                ps,
-                count,
-                chunk_x_f64,
-                lu_stride,
-                local,
+                StridedLaneRef {
+                    slots: slots_out,
+                    rhs: rhs_out,
+                    stride,
+                    base: start + local,
+                },
+                LuChunkMut {
+                    lu_slots: chunk_lu_f64,
+                    x_slots: chunk_x_f64,
+                    stride: lu_stride,
+                    base: local,
+                },
+                LazyUnpackCtx {
+                    lu_unpacked: &mut lu_unpacked,
+                    prec,
+                    ps,
+                    chunk_count: count,
+                },
                 polish_steps,
-                &mut x_tile_f64[..n],
-                &mut res_tile_f64[..n],
-                &mut res_cand_tile_f64[..n],
-                &mut dx_tile_f64[..n],
-                &mut xc_tile_f64[..n],
+                RealTileScratch {
+                    x: &mut x_tile_f64[..n],
+                    res: &mut res_tile_f64[..n],
+                    res_cand: &mut res_cand_tile_f64[..n],
+                    dx: &mut dx_tile_f64[..n],
+                    x_cand: &mut xc_tile_f64[..n],
+                },
             );
             max_berr = max_berr.max(tile_berr);
         } else {
@@ -269,18 +305,24 @@ pub(super) fn consume_real_chunk(
                 if st[loc] == 1 {
                     let berr = polish_taped_real_lane_strided(
                         tape,
-                        slots_out,
-                        rhs_out,
-                        stride,
-                        start + loc,
-                        chunk_lu_f64,
-                        chunk_x_f64,
-                        lu_stride,
-                        loc,
+                        StridedLaneRef {
+                            slots: slots_out,
+                            rhs: rhs_out,
+                            stride,
+                            base: start + loc,
+                        },
+                        LuLaneMut {
+                            lu_slots: chunk_lu_f64,
+                            x_slots: chunk_x_f64,
+                            stride: lu_stride,
+                            lane: loc,
+                        },
                         polish_steps,
-                        &mut x_s_f64[..n],
-                        &mut dx_s_f64[..n],
-                        &mut xc_s_f64[..n],
+                        RealLaneScratch {
+                            x: &mut x_s_f64[..n],
+                            dx: &mut dx_s_f64[..n],
+                            x_cand: &mut xc_s_f64[..n],
+                        },
                     );
                     max_berr = max_berr.max(berr);
                 }
@@ -298,18 +340,24 @@ pub(super) fn consume_real_chunk(
             if st_val == 1 {
                 let berr = polish_taped_real_lane_strided(
                     tape,
-                    slots_out,
-                    rhs_out,
-                    stride,
-                    start + loc,
-                    chunk_lu_f64,
-                    chunk_x_f64,
-                    lu_stride,
-                    loc,
+                    StridedLaneRef {
+                        slots: slots_out,
+                        rhs: rhs_out,
+                        stride,
+                        base: start + loc,
+                    },
+                    LuLaneMut {
+                        lu_slots: chunk_lu_f64,
+                        x_slots: chunk_x_f64,
+                        stride: lu_stride,
+                        lane: loc,
+                    },
                     polish_steps,
-                    &mut x_s_f64[..n],
-                    &mut dx_s_f64[..n],
-                    &mut xc_s_f64[..n],
+                    RealLaneScratch {
+                        x: &mut x_s_f64[..n],
+                        dx: &mut dx_s_f64[..n],
+                        x_cand: &mut xc_s_f64[..n],
+                    },
                 );
                 max_berr = max_berr.max(berr);
             }
@@ -335,19 +383,21 @@ pub(super) fn consume_real_chunk(
     (stable, max_berr)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pack_complex_chunk(
-    prec: HipGpuPrecision,
-    num_slots: usize,
-    n: usize,
-    stride: usize,
-    start: usize,
-    end: usize,
+    spec: TapedChunkSpec,
     slots_in: &[Complex64],
     rhs_in: &[Complex64],
     ps: &mut PinnedHostBuffer,
     pr: &mut PinnedHostBuffer,
 ) {
+    let TapedChunkSpec {
+        prec,
+        num_slots,
+        n,
+        stride,
+        start,
+        end,
+    } = spec;
     let count = end - start;
     match prec {
         HipGpuPrecision::Fp32 => {
@@ -408,7 +458,6 @@ pub(super) fn pack_complex_chunk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_complex_slots_into(
     prec: HipGpuPrecision,
     num_slots: usize,
@@ -458,7 +507,6 @@ pub(super) fn unpack_complex_slots_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn unpack_complex_rhs_into(
     prec: HipGpuPrecision,
     n: usize,
@@ -508,24 +556,28 @@ pub(super) fn unpack_complex_rhs_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn consume_complex_chunk(
     tape: &BatchRefactorTape,
-    prec: HipGpuPrecision,
-    stride: usize,
-    start: usize,
-    end: usize,
+    spec: TapedChunkSpec,
     polish_steps: usize,
-    ps: &PinnedHostBuffer,
-    pr: &PinnedHostBuffer,
-    pst: &PinnedHostBuffer,
-    slots_out: &mut [Complex64],
-    rhs_out: &mut [Complex64],
-    ok_lanes: &mut [bool],
+    pinned: TapedPinnedChunk<'_>,
+    out: TapedChunkOutput<'_, Complex64>,
     scratch: &mut TapedHostScratch,
 ) -> (usize, f64) {
-    let n = tape.nrows();
-    let num_slots = tape.num_slots();
+    let TapedChunkSpec {
+        prec,
+        num_slots,
+        n,
+        stride,
+        start,
+        end,
+    } = spec;
+    let TapedPinnedChunk { ps, pr, pst } = pinned;
+    let TapedChunkOutput {
+        slots: slots_out,
+        rhs: rhs_out,
+        ok_lanes,
+    } = out;
     let count = end - start;
     let st = pst.as_slice::<u32>(count);
     let mut stable = 0usize;
@@ -570,25 +622,33 @@ pub(super) fn consume_complex_chunk(
         if st[local..local + 4].iter().all(|&v| v == 1) {
             let tile_berr = polish_taped_complex_tile4(
                 tape,
-                slots_out,
-                rhs_out,
-                stride,
-                start + local,
-                chunk_lu_c64,
-                &mut lu_unpacked,
-                prec,
-                ps,
-                count,
-                chunk_x_c64,
-                lu_stride,
-                local,
+                StridedLaneRef {
+                    slots: slots_out,
+                    rhs: rhs_out,
+                    stride,
+                    base: start + local,
+                },
+                LuChunkMut {
+                    lu_slots: chunk_lu_c64,
+                    x_slots: chunk_x_c64,
+                    stride: lu_stride,
+                    base: local,
+                },
+                LazyUnpackCtx {
+                    lu_unpacked: &mut lu_unpacked,
+                    prec,
+                    ps,
+                    chunk_count: count,
+                },
                 polish_steps,
-                &mut x_tile_c64[..n],
-                &mut res_tile_c64[..n],
-                &mut res_cand_tile_c64[..n],
-                &mut dx_tile_c64[..n],
-                &mut xc_tile_c64[..n],
-                &mut x_abs_tile_c64[..n],
+                ComplexTileScratch {
+                    x: &mut x_tile_c64[..n],
+                    res: &mut res_tile_c64[..n],
+                    res_cand: &mut res_cand_tile_c64[..n],
+                    dx: &mut dx_tile_c64[..n],
+                    x_cand: &mut xc_tile_c64[..n],
+                    x_abs: &mut x_abs_tile_c64[..n],
+                },
             );
             max_berr = max_berr.max(tile_berr);
         } else {
@@ -601,19 +661,25 @@ pub(super) fn consume_complex_chunk(
                 if st[loc] == 1 {
                     let berr = polish_taped_complex_lane_strided(
                         tape,
-                        slots_out,
-                        rhs_out,
-                        stride,
-                        start + loc,
-                        chunk_lu_c64,
-                        chunk_x_c64,
-                        lu_stride,
-                        loc,
+                        StridedLaneRef {
+                            slots: slots_out,
+                            rhs: rhs_out,
+                            stride,
+                            base: start + loc,
+                        },
+                        LuLaneMut {
+                            lu_slots: chunk_lu_c64,
+                            x_slots: chunk_x_c64,
+                            stride: lu_stride,
+                            lane: loc,
+                        },
                         polish_steps,
-                        &mut x_s_c64[..n],
-                        &mut dx_s_c64[..n],
-                        &mut xc_s_c64[..n],
-                        &mut x_abs_s_c64[..n],
+                        ComplexLaneScratch {
+                            x: &mut x_s_c64[..n],
+                            dx: &mut dx_s_c64[..n],
+                            x_cand: &mut xc_s_c64[..n],
+                            x_abs: &mut x_abs_s_c64[..n],
+                        },
                     );
                     max_berr = max_berr.max(berr);
                 }
@@ -631,19 +697,25 @@ pub(super) fn consume_complex_chunk(
             if st_val == 1 {
                 let berr = polish_taped_complex_lane_strided(
                     tape,
-                    slots_out,
-                    rhs_out,
-                    stride,
-                    start + loc,
-                    chunk_lu_c64,
-                    chunk_x_c64,
-                    lu_stride,
-                    loc,
+                    StridedLaneRef {
+                        slots: slots_out,
+                        rhs: rhs_out,
+                        stride,
+                        base: start + loc,
+                    },
+                    LuLaneMut {
+                        lu_slots: chunk_lu_c64,
+                        x_slots: chunk_x_c64,
+                        stride: lu_stride,
+                        lane: loc,
+                    },
                     polish_steps,
-                    &mut x_s_c64[..n],
-                    &mut dx_s_c64[..n],
-                    &mut xc_s_c64[..n],
-                    &mut x_abs_s_c64[..n],
+                    ComplexLaneScratch {
+                        x: &mut x_s_c64[..n],
+                        dx: &mut dx_s_c64[..n],
+                        x_cand: &mut xc_s_c64[..n],
+                        x_abs: &mut x_abs_s_c64[..n],
+                    },
                 );
                 max_berr = max_berr.max(berr);
             }

@@ -27,10 +27,12 @@ use gemmstone_sparse::BatchRefactorTape;
 
 use crate::kernels::{HipGpuPrecision, hip_alloc_guard, hip_graph_capture_guard};
 
+use gpu::TapedRunConfig;
 use pack::validate_taped_slices;
-use polish_complex::cpu_taped_complex_with_scratch;
+use polish_complex::{CpuComplexScratch, CpuTapedBatch, cpu_taped_complex_with_scratch};
 use schedule::{
-    TapedHostScratch, UploadedHipTape, build_doolittle_dots, build_fwd_grouped, upload_or_dummy,
+    TapedDeviceBuffers, TapedHostScratch, UploadedHipTape, build_doolittle_dots, build_fwd_grouped,
+    upload_or_dummy,
 };
 use shaders::{BatchedTapedParams, taped_elem_bytes, taped_lu_pipelines};
 
@@ -244,9 +246,7 @@ impl HipBatchedTapedLu {
                 flight,
                 prec,
                 is_complex,
-                slots,
-                rhs,
-                status,
+                TapedDeviceBuffers { slots, rhs, status },
                 params,
                 &mut scratch.kernel_args,
             )
@@ -319,9 +319,11 @@ impl HipBatchedTapedLu {
                             cap,
                             prec,
                             is_complex,
-                            slots_dev,
-                            rhs_dev,
-                            status_dev,
+                            TapedDeviceBuffers {
+                                slots: slots_dev,
+                                rhs: rhs_dev,
+                                status: status_dev,
+                            },
                             params,
                             kernel_args,
                         )
@@ -346,9 +348,11 @@ impl HipBatchedTapedLu {
                     &ws.flight,
                     ws.precision,
                     ws.is_complex,
-                    &ws.slots_dev,
-                    &ws.rhs_dev,
-                    &ws.status_dev,
+                    TapedDeviceBuffers {
+                        slots: &ws.slots_dev,
+                        rhs: &ws.rhs_dev,
+                        status: &ws.status_dev,
+                    },
                     params,
                     &mut ws.kernel_args,
                 )?;
@@ -459,11 +463,13 @@ impl HipBatchedTapedLu {
                 gpu,
                 slots,
                 rhs_piv,
-                batch_size,
-                stride,
-                precision,
-                min_pivot,
-                polish_steps,
+                TapedRunConfig {
+                    batch_size,
+                    stride,
+                    precision,
+                    min_pivot,
+                    polish_steps,
+                },
                 ok_lanes,
             )
         {
@@ -528,11 +534,13 @@ impl HipBatchedTapedLu {
                 gpu,
                 slots,
                 rhs_piv,
-                batch_size,
-                stride,
-                precision,
-                min_pivot,
-                polish_steps,
+                TapedRunConfig {
+                    batch_size,
+                    stride,
+                    precision,
+                    min_pivot,
+                    polish_steps,
+                },
                 ok_lanes,
             )
         {
@@ -549,12 +557,16 @@ impl HipBatchedTapedLu {
             &self.tape,
             slots,
             rhs_piv,
-            batch_size,
-            stride,
-            min_pivot,
+            CpuTapedBatch {
+                batch_size,
+                stride,
+                min_pivot,
+            },
             ok_lanes,
-            inv_diag_c64,
-            use_inv_diag_c64,
+            CpuComplexScratch {
+                inv_diag: inv_diag_c64,
+                use_inv_diag: use_inv_diag_c64,
+            },
         );
         Ok(HipBatchedTapedReport {
             stable_lanes: stable,

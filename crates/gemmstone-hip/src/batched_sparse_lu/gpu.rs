@@ -8,9 +8,9 @@ use gemmstone_core::Executor;
 
 use crate::kernels::{PooledFlight, PooledTripleStreams};
 
-use super::pack::GpuBatchScalar;
+use super::pack::{GpuBatchScalar, GpuLaneSlots};
 use super::polish::{ChunkPolishStats, SparseHostState, VramLaneState};
-use super::schedule::{HipChunkSlot, HipSparseGpuState, aligned_stride};
+use super::schedule::{ChunkCapacitySpec, HipChunkSlot, HipSparseGpuState, aligned_stride};
 use super::shaders::{
     BatchedSparseLuParams, MODE_FACTOR_AND_SOLVE, MODE_FACTOR_AND_SOLVE_NO_STORE, MODE_FACTOR_ONLY,
     MODE_SOLVE_ONLY,
@@ -20,15 +20,30 @@ use super::types::{
     HipBatchedSparsePrecision,
 };
 
-#[allow(clippy::too_many_arguments)]
-fn consume_stream_chunk<T, I, O>(
-    host: &mut SparseHostState,
+#[derive(Clone, Copy)]
+struct StreamChunkCtx {
     precision: HipBatchedSparsePrecision,
     slots_downloaded: bool,
     chunk_start: usize,
     chunk_len: usize,
     nrhs: usize,
     work_stride: usize,
+}
+
+#[derive(Clone, Copy)]
+struct VramSolveChunkCtx {
+    bi: usize,
+    precision: HipBatchedSparsePrecision,
+    chunk_start: usize,
+    chunk_len: usize,
+    nrhs: usize,
+    vram_stride: usize,
+    work_stride: usize,
+}
+
+fn consume_stream_chunk<T, I, O>(
+    host: &mut SparseHostState,
+    ctx: StreamChunkCtx,
     input: &I,
     output: &mut O,
     slot: &HipChunkSlot,
@@ -39,6 +54,14 @@ where
     I: BatchSliceInput<T>,
     O: BatchSliceOutput<T>,
 {
+    let StreamChunkCtx {
+        precision,
+        slots_downloaded,
+        chunk_start,
+        chunk_len,
+        nrhs,
+        work_stride,
+    } = ctx;
     let nr = host.dim * nrhs;
     let status = slot.status_pin.as_slice::<u32>(chunk_len);
     let slots_opt = slots_downloaded.then_some(&*slot.slots_pin);
@@ -71,9 +94,11 @@ where
                 rhs_lane,
                 x_lane,
                 nrhs,
-                slots_opt,
-                work_stride,
-                local,
+                GpuLaneSlots {
+                    slots_pin: slots_opt,
+                    slot_stride: work_stride,
+                    slot_lane: local,
+                },
             );
 
             if ok {
@@ -109,21 +134,23 @@ where
     stats
 }
 
-#[allow(clippy::too_many_arguments)]
 fn consume_vram_solve_chunk<T: GpuBatchScalar>(
     host: &mut SparseHostState,
     gpu: &mut HipSparseGpuState,
-    bi: usize,
-    precision: HipBatchedSparsePrecision,
-    chunk_start: usize,
-    chunk_len: usize,
-    nrhs: usize,
-    vram_stride: usize,
-    work_stride: usize,
+    ctx: VramSolveChunkCtx,
     batch_rhs: &[T],
     batch_x: &mut [T],
     exec: Executor<'_>,
 ) -> Result<ChunkPolishStats, HipError> {
+    let VramSolveChunkCtx {
+        bi,
+        precision,
+        chunk_start,
+        chunk_len,
+        nrhs,
+        vram_stride,
+        work_stride,
+    } = ctx;
     let nr = host.dim * nrhs;
     let nnz = host.nnz_pattern;
     let num_slots = host.tape.num_slots();
@@ -170,13 +197,15 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
                     rhs_lane,
                     x_lane,
                     nrhs,
-                    if gpu.vram_slots_synced_to_host {
-                        Some(&*gpu.vram.slots_pin)
-                    } else {
-                        None
+                    GpuLaneSlots {
+                        slots_pin: if gpu.vram_slots_synced_to_host {
+                            Some(&*gpu.vram.slots_pin)
+                        } else {
+                            None
+                        },
+                        slot_stride: vram_stride,
+                        slot_lane: lane,
                     },
-                    vram_stride,
-                    lane,
                 );
 
                 if !ok && host.options.polish_fp64 && !gpu.vram_slots_synced_to_host {
@@ -188,9 +217,11 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
                         rhs_lane,
                         x_lane,
                         nrhs,
-                        Some(&*gpu.vram.slots_pin),
-                        vram_stride,
-                        lane,
+                        GpuLaneSlots {
+                            slots_pin: Some(&*gpu.vram.slots_pin),
+                            slot_stride: vram_stride,
+                            slot_lane: lane,
+                        },
                     );
                 }
 
@@ -237,13 +268,11 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
     Ok(stats)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_gpu_batch<T, I, O>(
     host: &mut SparseHostState,
     gpu: &mut HipSparseGpuState,
     total_reallocs: &mut usize,
-    batch_size: usize,
-    nrhs: usize,
+    shape: (usize, usize),
     input: &I,
     output: &mut O,
     exec: Executor<'_>,
@@ -253,6 +282,7 @@ where
     I: BatchSliceInput<T>,
     O: BatchSliceOutput<T>,
 {
+    let (batch_size, nrhs) = shape;
     let precision = if T::IS_COMPLEX {
         gpu.resolved_complex_precision
     } else {
@@ -267,12 +297,14 @@ where
     let use_hip_graph = host.options.use_hip_graph;
 
     let reallocs = gpu.ensure_chunk_capacity(
-        n,
-        nnz,
-        num_slots,
-        chunk_size,
-        nrhs.max(1),
-        elem_bytes,
+        ChunkCapacitySpec {
+            n,
+            nnz,
+            num_slots,
+            need_chunk: chunk_size,
+            need_nrhs: nrhs.max(1),
+            need_elem_bytes: elem_bytes,
+        },
         total_reallocs,
     )?;
 
@@ -401,12 +433,14 @@ where
 
         let stats = consume_stream_chunk(
             host,
-            precision,
-            download_slots,
-            start,
-            count,
-            nrhs,
-            work_stride,
+            StreamChunkCtx {
+                precision,
+                slots_downloaded: download_slots,
+                chunk_start: start,
+                chunk_len: count,
+                nrhs,
+                work_stride,
+            },
             input,
             output,
             &gpu.chunk_slots[0],
@@ -426,12 +460,14 @@ where
                 streams.ring().d2h_done[bi].synchronize()?;
                 let stats = consume_stream_chunk(
                     host,
-                    precision,
-                    download_slots,
-                    p_start,
-                    p_len,
-                    nrhs,
-                    p_stride,
+                    StreamChunkCtx {
+                        precision,
+                        slots_downloaded: download_slots,
+                        chunk_start: p_start,
+                        chunk_len: p_len,
+                        nrhs,
+                        work_stride: p_stride,
+                    },
                     input,
                     output,
                     &gpu.chunk_slots[bi],
@@ -553,12 +589,14 @@ where
                 streams.ring().d2h_done[bi].synchronize()?;
                 let stats = consume_stream_chunk(
                     host,
-                    precision,
-                    download_slots,
-                    p_start,
-                    p_len,
-                    nrhs,
-                    p_stride,
+                    StreamChunkCtx {
+                        precision,
+                        slots_downloaded: download_slots,
+                        chunk_start: p_start,
+                        chunk_len: p_len,
+                        nrhs,
+                        work_stride: p_stride,
+                    },
                     input,
                     output,
                     &gpu.chunk_slots[bi],
@@ -708,7 +746,6 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     host: &mut SparseHostState,
     gpu: &mut HipSparseGpuState,
@@ -729,12 +766,14 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     let use_hip_graph = host.options.use_hip_graph;
 
     let reallocs = gpu.ensure_chunk_capacity(
-        n,
-        nnz,
-        num_slots,
-        chunk_size,
-        nrhs,
-        elem_bytes,
+        ChunkCapacitySpec {
+            n,
+            nnz,
+            num_slots,
+            need_chunk: chunk_size,
+            need_nrhs: nrhs,
+            need_elem_bytes: elem_bytes,
+        },
         total_reallocs,
     )?;
 
@@ -777,13 +816,15 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
             let stats = consume_vram_solve_chunk(
                 host,
                 gpu,
-                bi,
-                precision,
-                p_start,
-                p_len,
-                nrhs,
-                vram_stride,
-                p_stride,
+                VramSolveChunkCtx {
+                    bi,
+                    precision,
+                    chunk_start: p_start,
+                    chunk_len: p_len,
+                    nrhs,
+                    vram_stride,
+                    work_stride: p_stride,
+                },
                 batch_rhs,
                 batch_x,
                 exec,
@@ -880,13 +921,15 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
             let stats = consume_vram_solve_chunk(
                 host,
                 gpu,
-                bi,
-                precision,
-                p_start,
-                p_len,
-                nrhs,
-                vram_stride,
-                p_stride,
+                VramSolveChunkCtx {
+                    bi,
+                    precision,
+                    chunk_start: p_start,
+                    chunk_len: p_len,
+                    nrhs,
+                    vram_stride,
+                    work_stride: p_stride,
+                },
                 batch_rhs,
                 batch_x,
                 exec,

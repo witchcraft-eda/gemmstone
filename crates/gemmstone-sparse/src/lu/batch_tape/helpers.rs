@@ -5,6 +5,98 @@ use gemmstone_core::{Executor, MemStack, SolveError, StructureError};
 
 use super::SOA_SLAB_WIDTH;
 
+/// Shared read-only planar complex slices `(re, im)`.
+#[derive(Clone, Copy)]
+pub(super) struct PlanarSlice<'a> {
+    pub(super) re: &'a [f64],
+    pub(super) im: &'a [f64],
+}
+
+/// Mutable planar complex slices `(re, im)`.
+pub(super) struct PlanarSliceMut<'a> {
+    pub(super) re: &'a mut [f64],
+    pub(super) im: &'a mut [f64],
+}
+
+impl PlanarSliceMut<'_> {
+    #[inline]
+    pub(super) fn reborrow(&mut self) -> PlanarSliceMut<'_> {
+        PlanarSliceMut {
+            re: self.re,
+            im: self.im,
+        }
+    }
+
+    #[inline]
+    pub(super) fn split_at_mut(self, mid: usize) -> (Self, Self) {
+        let (re_l, re_r) = self.re.split_at_mut(mid);
+        let (im_l, im_r) = self.im.split_at_mut(mid);
+
+        (Self { re: re_l, im: im_l }, Self { re: re_r, im: im_r })
+    }
+}
+
+/// Read-only flat-SoA slice paired with its row stride for parallel gather workers.
+#[derive(Clone, Copy)]
+pub(super) struct SoaSrc<'a> {
+    pub(super) data: &'a [f64],
+    pub(super) stride: usize,
+}
+
+/// Geometry shared across recursive [`par_scatter_slabs_to_soa`] calls.
+#[derive(Clone, Copy)]
+pub(super) struct ScatterSpec {
+    pub(super) total_rows: usize,
+    pub(super) batch_size: usize,
+    pub(super) stride: usize,
+    pub(super) num_slabs: usize,
+}
+
+/// Batch dimensions and pivot threshold shared across SoA kernels.
+#[derive(Clone, Copy)]
+pub(super) struct SoaBatchSpec {
+    pub(super) batch_size: usize,
+    pub(super) stride: usize,
+    pub(super) min_pivot: f64,
+}
+
+/// Tile stride, starting lane offset, and pivot threshold for SIMD SoA solve kernels.
+#[derive(Clone, Copy)]
+pub(super) struct SoaTileCursor {
+    pub(super) stride: usize,
+    pub(super) base: usize,
+    pub(super) min_pivot: f64,
+}
+
+/// Slab range `[start..start + count)` and batch parameters for parallel slab workers.
+#[derive(Clone, Copy)]
+pub(super) struct SlabRange {
+    pub(super) start: usize,
+    pub(super) count: usize,
+    pub(super) batch_size: usize,
+    pub(super) min_pivot: f64,
+}
+
+impl SlabRange {
+    #[inline]
+    pub(super) fn split(self) -> (Self, Self, usize) {
+        let left_slabs = self.count / 2;
+
+        (
+            Self {
+                count: left_slabs,
+                ..self
+            },
+            Self {
+                start: self.start + left_slabs,
+                count: self.count - left_slabs,
+                ..self
+            },
+            left_slabs,
+        )
+    }
+}
+
 #[inline]
 pub(super) fn gather_soa_to_slab(
     src: &[f64],
@@ -31,19 +123,22 @@ pub(super) fn gather_soa_to_slab(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn par_scatter_slabs_to_soa(
     slabs: &[f64],
     dst_rows: &mut [f64],
-    total_rows: usize,
     row_start: usize,
     row_count: usize,
-    batch_size: usize,
-    stride: usize,
-    num_slabs: usize,
+    spec: ScatterSpec,
     exec: Executor<'_>,
     stack: &mut MemStack,
 ) {
+    let ScatterSpec {
+        total_rows,
+        batch_size,
+        stride,
+        num_slabs,
+    } = spec;
+
     if exec.lanes() <= 1 || row_count <= 32 {
         let slab_elems = total_rows * SOA_SLAB_WIDTH;
 
@@ -64,26 +159,14 @@ pub(super) fn par_scatter_slabs_to_soa(
 
     let mid = row_count / 2;
     let (lo, hi) = dst_rows.split_at_mut(mid * stride);
+
     exec.join(
         stack,
         |le, ls| {
-            par_scatter_slabs_to_soa(
-                slabs, lo, total_rows, row_start, mid, batch_size, stride, num_slabs, le, ls,
-            );
+            par_scatter_slabs_to_soa(slabs, lo, row_start, mid, spec, le, ls);
         },
         |re, rs| {
-            par_scatter_slabs_to_soa(
-                slabs,
-                hi,
-                total_rows,
-                row_start + mid,
-                row_count - mid,
-                batch_size,
-                stride,
-                num_slabs,
-                re,
-                rs,
-            );
+            par_scatter_slabs_to_soa(slabs, hi, row_start + mid, row_count - mid, spec, re, rs);
         },
     );
 }

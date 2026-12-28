@@ -11,25 +11,39 @@ use crate::kernels::{
 };
 
 use super::HipBatchedTapedLu;
-use super::pack::{consume_complex_chunk, consume_real_chunk, pack_complex_chunk, pack_real_chunk};
-use super::schedule::UploadedHipTape;
+use super::pack::{
+    TapedChunkOutput, TapedChunkSpec, TapedPinnedChunk, consume_complex_chunk, consume_real_chunk,
+    pack_complex_chunk, pack_real_chunk,
+};
+use super::schedule::{TapedDeviceBuffers, UploadedHipTape};
 use super::shaders::{BatchedTapedParams, taped_elem_bytes};
 use super::workspace::HipBatchedTapedReport;
 
+#[derive(Clone, Copy)]
+pub(super) struct TapedRunConfig {
+    pub(super) batch_size: usize,
+    pub(super) stride: usize,
+    pub(super) precision: HipGpuPrecision,
+    pub(super) min_pivot: f64,
+    pub(super) polish_steps: usize,
+}
+
 impl HipBatchedTapedLu {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_real_hip(
         &self,
         gpu: &UploadedHipTape,
         slots: &mut [f64],
         rhs_piv: &mut [f64],
-        batch_size: usize,
-        stride: usize,
-        precision: HipGpuPrecision,
-        min_pivot: f64,
-        polish_steps: usize,
+        cfg: TapedRunConfig,
         ok_lanes: &mut [bool],
     ) -> Result<HipBatchedTapedReport, HipError> {
+        let TapedRunConfig {
+            batch_size,
+            stride,
+            precision,
+            min_pivot,
+            polish_steps,
+        } = cfg;
         let prec = precision.resolve(gpu.ctx);
         let scalar_bytes = taped_elem_bytes(prec, false);
         let n = self.tape.nrows();
@@ -90,13 +104,16 @@ impl HipBatchedTapedLu {
             let end = batch_size;
             let count = end - start;
             let mut pf = PooledFlight::checkout(gpu.ctx)?;
-            pack_real_chunk(
+            let chunk_spec = TapedChunkSpec {
                 prec,
                 num_slots,
                 n,
                 stride,
                 start,
                 end,
+            };
+            pack_real_chunk(
+                chunk_spec,
                 slots,
                 rhs_piv,
                 pin_s[0].as_mut().expect("pin_s[0]"),
@@ -134,9 +151,11 @@ impl HipBatchedTapedLu {
                     fl,
                     prec,
                     false,
-                    ds0,
-                    dr0,
-                    dst0,
+                    TapedDeviceBuffers {
+                        slots: ds0,
+                        rhs: dr0,
+                        status: dst0,
+                    },
                     params,
                     &mut scratch.kernel_args,
                 )?;
@@ -156,17 +175,18 @@ impl HipBatchedTapedLu {
             pf.mark_clean();
             let (st_ok, chunk_berr) = consume_real_chunk(
                 &self.tape,
-                prec,
-                stride,
-                start,
-                end,
+                chunk_spec,
                 polish_steps,
-                pin_s[0].as_ref().expect("pin_s[0]"),
-                pin_r[0].as_ref().expect("pin_r[0]"),
-                pin_st[0].as_ref().expect("pin_st[0]"),
-                slots,
-                rhs_piv,
-                ok_lanes,
+                TapedPinnedChunk {
+                    ps: pin_s[0].as_ref().expect("pin_s[0]"),
+                    pr: pin_r[0].as_ref().expect("pin_r[0]"),
+                    pst: pin_st[0].as_ref().expect("pin_st[0]"),
+                },
+                TapedChunkOutput {
+                    slots,
+                    rhs: rhs_piv,
+                    ok_lanes,
+                },
                 &mut scratch,
             );
             stable += st_ok;
@@ -192,17 +212,25 @@ impl HipBatchedTapedLu {
                     }
                     let (st_ok, chunk_berr) = consume_real_chunk(
                         &self.tape,
-                        prec,
-                        stride,
-                        p_start,
-                        p_end,
+                        TapedChunkSpec {
+                            prec,
+                            num_slots,
+                            n,
+                            stride,
+                            start: p_start,
+                            end: p_end,
+                        },
                         polish_steps,
-                        pin_s[bi].as_ref().expect("pin_s[bi]"),
-                        pin_r[bi].as_ref().expect("pin_r[bi]"),
-                        pin_st[bi].as_ref().expect("pin_st[bi]"),
-                        slots,
-                        rhs_piv,
-                        ok_lanes,
+                        TapedPinnedChunk {
+                            ps: pin_s[bi].as_ref().expect("pin_s[bi]"),
+                            pr: pin_r[bi].as_ref().expect("pin_r[bi]"),
+                            pst: pin_st[bi].as_ref().expect("pin_st[bi]"),
+                        },
+                        TapedChunkOutput {
+                            slots,
+                            rhs: rhs_piv,
+                            ok_lanes,
+                        },
                         &mut scratch,
                     );
                     stable += st_ok;
@@ -210,12 +238,14 @@ impl HipBatchedTapedLu {
                 }
 
                 pack_real_chunk(
-                    prec,
-                    num_slots,
-                    n,
-                    stride,
-                    start,
-                    end,
+                    TapedChunkSpec {
+                        prec,
+                        num_slots,
+                        n,
+                        stride,
+                        start,
+                        end,
+                    },
                     slots,
                     rhs_piv,
                     pin_s[bi].as_mut().expect("pin_s[bi]"),
@@ -257,9 +287,11 @@ impl HipBatchedTapedLu {
                         &ring.compute,
                         prec,
                         false,
-                        dsb,
-                        drb,
-                        dstb,
+                        TapedDeviceBuffers {
+                            slots: dsb,
+                            rhs: drb,
+                            status: dstb,
+                        },
                         params,
                         &mut scratch.kernel_args,
                     )?;
@@ -289,17 +321,25 @@ impl HipBatchedTapedLu {
                     }
                     let (st_ok, chunk_berr) = consume_real_chunk(
                         &self.tape,
-                        prec,
-                        stride,
-                        p_start,
-                        p_end,
+                        TapedChunkSpec {
+                            prec,
+                            num_slots,
+                            n,
+                            stride,
+                            start: p_start,
+                            end: p_end,
+                        },
                         polish_steps,
-                        pin_s[bi].as_ref().expect("pin_s[bi]"),
-                        pin_r[bi].as_ref().expect("pin_r[bi]"),
-                        pin_st[bi].as_ref().expect("pin_st[bi]"),
-                        slots,
-                        rhs_piv,
-                        ok_lanes,
+                        TapedPinnedChunk {
+                            ps: pin_s[bi].as_ref().expect("pin_s[bi]"),
+                            pr: pin_r[bi].as_ref().expect("pin_r[bi]"),
+                            pst: pin_st[bi].as_ref().expect("pin_st[bi]"),
+                        },
+                        TapedChunkOutput {
+                            slots,
+                            rhs: rhs_piv,
+                            ok_lanes,
+                        },
                         &mut scratch,
                     );
                     stable += st_ok;
@@ -318,19 +358,21 @@ impl HipBatchedTapedLu {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_complex_hip(
         &self,
         gpu: &UploadedHipTape,
         slots: &mut [Complex64],
         rhs_piv: &mut [Complex64],
-        batch_size: usize,
-        stride: usize,
-        precision: HipGpuPrecision,
-        min_pivot: f64,
-        polish_steps: usize,
+        cfg: TapedRunConfig,
         ok_lanes: &mut [bool],
     ) -> Result<HipBatchedTapedReport, HipError> {
+        let TapedRunConfig {
+            batch_size,
+            stride,
+            precision,
+            min_pivot,
+            polish_steps,
+        } = cfg;
         let prec = precision.resolve(gpu.ctx);
         let elem_bytes = taped_elem_bytes(prec, true);
         let n = self.tape.nrows();
@@ -388,13 +430,16 @@ impl HipBatchedTapedLu {
             let end = batch_size;
             let count = end - start;
             let mut pf = PooledFlight::checkout(gpu.ctx)?;
-            pack_complex_chunk(
+            let chunk_spec = TapedChunkSpec {
                 prec,
                 num_slots,
                 n,
                 stride,
                 start,
                 end,
+            };
+            pack_complex_chunk(
+                chunk_spec,
                 slots,
                 rhs_piv,
                 pin_s[0].as_mut().expect("pin_s[0]"),
@@ -432,9 +477,11 @@ impl HipBatchedTapedLu {
                     fl,
                     prec,
                     true,
-                    ds0,
-                    dr0,
-                    dst0,
+                    TapedDeviceBuffers {
+                        slots: ds0,
+                        rhs: dr0,
+                        status: dst0,
+                    },
                     params,
                     &mut scratch.kernel_args,
                 )?;
@@ -454,17 +501,18 @@ impl HipBatchedTapedLu {
             pf.mark_clean();
             let (st_ok, chunk_berr) = consume_complex_chunk(
                 &self.tape,
-                prec,
-                stride,
-                start,
-                end,
+                chunk_spec,
                 polish_steps,
-                pin_s[0].as_ref().expect("pin_s[0]"),
-                pin_r[0].as_ref().expect("pin_r[0]"),
-                pin_st[0].as_ref().expect("pin_st[0]"),
-                slots,
-                rhs_piv,
-                ok_lanes,
+                TapedPinnedChunk {
+                    ps: pin_s[0].as_ref().expect("pin_s[0]"),
+                    pr: pin_r[0].as_ref().expect("pin_r[0]"),
+                    pst: pin_st[0].as_ref().expect("pin_st[0]"),
+                },
+                TapedChunkOutput {
+                    slots,
+                    rhs: rhs_piv,
+                    ok_lanes,
+                },
                 &mut scratch,
             );
             stable += st_ok;
@@ -490,17 +538,25 @@ impl HipBatchedTapedLu {
                     }
                     let (st_ok, chunk_berr) = consume_complex_chunk(
                         &self.tape,
-                        prec,
-                        stride,
-                        p_start,
-                        p_end,
+                        TapedChunkSpec {
+                            prec,
+                            num_slots,
+                            n,
+                            stride,
+                            start: p_start,
+                            end: p_end,
+                        },
                         polish_steps,
-                        pin_s[bi].as_ref().expect("pin_s[bi]"),
-                        pin_r[bi].as_ref().expect("pin_r[bi]"),
-                        pin_st[bi].as_ref().expect("pin_st[bi]"),
-                        slots,
-                        rhs_piv,
-                        ok_lanes,
+                        TapedPinnedChunk {
+                            ps: pin_s[bi].as_ref().expect("pin_s[bi]"),
+                            pr: pin_r[bi].as_ref().expect("pin_r[bi]"),
+                            pst: pin_st[bi].as_ref().expect("pin_st[bi]"),
+                        },
+                        TapedChunkOutput {
+                            slots,
+                            rhs: rhs_piv,
+                            ok_lanes,
+                        },
                         &mut scratch,
                     );
                     stable += st_ok;
@@ -508,12 +564,14 @@ impl HipBatchedTapedLu {
                 }
 
                 pack_complex_chunk(
-                    prec,
-                    num_slots,
-                    n,
-                    stride,
-                    start,
-                    end,
+                    TapedChunkSpec {
+                        prec,
+                        num_slots,
+                        n,
+                        stride,
+                        start,
+                        end,
+                    },
                     slots,
                     rhs_piv,
                     pin_s[bi].as_mut().expect("pin_s[bi]"),
@@ -555,9 +613,11 @@ impl HipBatchedTapedLu {
                         &ring.compute,
                         prec,
                         true,
-                        dsb,
-                        drb,
-                        dstb,
+                        TapedDeviceBuffers {
+                            slots: dsb,
+                            rhs: drb,
+                            status: dstb,
+                        },
                         params,
                         &mut scratch.kernel_args,
                     )?;
@@ -587,17 +647,25 @@ impl HipBatchedTapedLu {
                     }
                     let (st_ok, chunk_berr) = consume_complex_chunk(
                         &self.tape,
-                        prec,
-                        stride,
-                        p_start,
-                        p_end,
+                        TapedChunkSpec {
+                            prec,
+                            num_slots,
+                            n,
+                            stride,
+                            start: p_start,
+                            end: p_end,
+                        },
                         polish_steps,
-                        pin_s[bi].as_ref().expect("pin_s[bi]"),
-                        pin_r[bi].as_ref().expect("pin_r[bi]"),
-                        pin_st[bi].as_ref().expect("pin_st[bi]"),
-                        slots,
-                        rhs_piv,
-                        ok_lanes,
+                        TapedPinnedChunk {
+                            ps: pin_s[bi].as_ref().expect("pin_s[bi]"),
+                            pr: pin_r[bi].as_ref().expect("pin_r[bi]"),
+                            pst: pin_st[bi].as_ref().expect("pin_st[bi]"),
+                        },
+                        TapedChunkOutput {
+                            slots,
+                            rhs: rhs_piv,
+                            ok_lanes,
+                        },
                         &mut scratch,
                     );
                     stable += st_ok;

@@ -2,14 +2,13 @@
 
 use crate::index::SparseIndex;
 use crate::lu::NumericLuOptions;
-use crate::lu::symbolic::LuEtreeParallelPlan;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
 use gemmstone_core::{Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, Zero};
 
 use super::{
-    BlockFactor, UNPIVOTED, div_with_inv, fast_mag, fast_mag_in_range, fast_tol,
-    safe_inv_diag_from, sort_sparse_lane,
+    BlockFactor, BlockInput, RefactorTols, UNPIVOTED, div_with_inv, fast_mag, fast_mag_in_range,
+    fast_tol, safe_inv_diag_from, sort_sparse_lane,
 };
 
 /// Branchless IEEE-754 sticky non-finite probe (`v - v` yields `0` for any finite `v` and
@@ -21,18 +20,22 @@ fn sticky_nan<T: KernelScalar>(v: T) -> T {
 }
 
 impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn factor_block_scalar(
         &mut self,
-        col_ptrs: &[usize],
-        local_rows: &[I],
-        src_indices: &[usize],
-        source_id: u64,
-        mat_values: &[T],
+        input: BlockInput<'_, T, I>,
         options: NumericLuOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
+        let BlockInput {
+            col_ptrs,
+            local_rows,
+            src_indices,
+            source_id,
+            mat_values,
+            ..
+        } = input;
+
         let n = self.size;
         self.l_indices.clear();
         self.l_values.clear();
@@ -401,24 +404,28 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     /// Fast pattern-reusing refactorization of this block using either the pre-resolved supernodal
     /// `SME2` panel plan or the pre-resolved branchless scalar [`super::tape::RefactorTape`] (zero
     /// DFS, zero heap allocations on `Reused`). Returns `Ok(true)` if repivoted.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn refactor_block(
         &mut self,
-        col_ptrs: &[usize],
-        local_rows: &[I],
-        src_indices: &[usize],
-        source_id: u64,
-        supernodes: &[(usize, usize)],
-        etree_plan: &LuEtreeParallelPlan,
-        mat_values: &[T],
+        input: BlockInput<'_, T, I>,
         options: NumericLuOptions,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<bool, SolveError> {
+        let BlockInput {
+            col_ptrs,
+            local_rows,
+            src_indices,
+            source_id,
+            etree_plan,
+            mat_values,
+            ..
+        } = input;
+
         let n = self.size;
         if n == 0 {
             return Ok(false);
         }
+
         if self.inv_row_perm.len() != n {
             self.inv_row_perm.resize(n, UNPIVOTED);
             self.inv_row_perm.fill(UNPIVOTED);
@@ -428,13 +435,16 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 }
             }
         }
+
         if self.tape.valid && self.tape.source_id != source_id {
             self.compile_refactor_tape(local_rows, src_indices, source_id);
         }
 
-        let piv_tol = T::Real::from_f64(options.pivot_tolerance);
-        let refac_tol = T::Real::from_f64(options.refactor_pivot_tolerance);
-        let min_piv = T::Real::from_f64(options.min_pivot_abs);
+        let tols = RefactorTols {
+            piv_tol: T::Real::from_f64(options.pivot_tolerance),
+            refac_tol: T::Real::from_f64(options.refactor_pivot_tolerance),
+            min_piv: T::Real::from_f64(options.min_pivot_abs),
+        };
 
         // Fast Path 0: Zero-allocation parallel elimination-tree fixed-pivot refactorization.
         if exec.lanes() > 1
@@ -442,23 +452,10 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
             && etree_plan.has_parallelism()
             && self.tape.valid
         {
-            let needs_repivot = self.refactor_block_etree_parallel(
-                col_ptrs, etree_plan, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
-            )?;
+            let needs_repivot = self.refactor_block_etree_parallel(input, tols, exec, stack)?;
 
             if needs_repivot {
-                self.factor_block(
-                    col_ptrs,
-                    local_rows,
-                    src_indices,
-                    source_id,
-                    supernodes,
-                    etree_plan,
-                    mat_values,
-                    options,
-                    exec,
-                    stack,
-                )?;
+                self.factor_block(input, options, exec, stack)?;
                 return Ok(true);
             }
 
@@ -475,25 +472,16 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
                 .and(StackReq::new_aligned::<T>(max_h * max_pw, LANE_ALIGN))
                 .and(StackReq::new::<usize>(n))
                 .and(StackReq::new::<usize>(n));
+
             if stack.can_hold(snode_req) {
-                let needs_repivot = self.refactor_supernodal_inner(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
-                )?;
+                let needs_repivot =
+                    self.refactor_supernodal_inner(col_ptrs, mat_values, tols, exec, stack)?;
+
                 if needs_repivot {
-                    self.factor_block(
-                        col_ptrs,
-                        local_rows,
-                        src_indices,
-                        source_id,
-                        supernodes,
-                        etree_plan,
-                        mat_values,
-                        options,
-                        exec,
-                        stack,
-                    )?;
+                    self.factor_block(input, options, exec, stack)?;
                     return Ok(true);
                 }
+
                 return Ok(false);
             }
         }
@@ -504,94 +492,64 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
         let needs_repivot = if self.tape.valid {
             if n <= 128 {
                 let mut x = [T::ZERO; 128];
-                self.refactor_tape_masked::<128>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
-                )?
+                self.refactor_tape_masked::<128>(col_ptrs, mat_values, tols, exec, &mut x)?
             } else if n <= 256 {
                 let mut x = [T::ZERO; 256];
-                self.refactor_tape_masked::<256>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
-                )?
+                self.refactor_tape_masked::<256>(col_ptrs, mat_values, tols, exec, &mut x)?
             } else if n <= 1024 {
                 let mut x = [T::ZERO; 1024];
-                self.refactor_tape_masked::<1024>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, &mut x,
-                )?
+                self.refactor_tape_masked::<1024>(col_ptrs, mat_values, tols, exec, &mut x)?
             } else if n <= 2048 && stack.can_hold(StackReq::new_aligned::<T>(2048, LANE_ALIGN)) {
                 let (mut x_buf, _) = stack.make_aligned_with::<T>(2048, LANE_ALIGN, |_| T::ZERO);
                 let x_arr: &mut [T; 2048] = (&mut *x_buf).try_into().expect("2048 len");
-                self.refactor_tape_masked::<2048>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
-                )?
+                self.refactor_tape_masked::<2048>(col_ptrs, mat_values, tols, exec, x_arr)?
             } else if n <= 4096 && stack.can_hold(StackReq::new_aligned::<T>(4096, LANE_ALIGN)) {
                 let (mut x_buf, _) = stack.make_aligned_with::<T>(4096, LANE_ALIGN, |_| T::ZERO);
                 let x_arr: &mut [T; 4096] = (&mut *x_buf).try_into().expect("4096 len");
-                self.refactor_tape_masked::<4096>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
-                )?
+                self.refactor_tape_masked::<4096>(col_ptrs, mat_values, tols, exec, x_arr)?
             } else if n <= 8192 && stack.can_hold(StackReq::new_aligned::<T>(8192, LANE_ALIGN)) {
                 let (mut x_buf, _) = stack.make_aligned_with::<T>(8192, LANE_ALIGN, |_| T::ZERO);
                 let x_arr: &mut [T; 8192] = (&mut *x_buf).try_into().expect("8192 len");
-                self.refactor_tape_masked::<8192>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
-                )?
+                self.refactor_tape_masked::<8192>(col_ptrs, mat_values, tols, exec, x_arr)?
             } else if n <= 16384 && stack.can_hold(StackReq::new_aligned::<T>(16384, LANE_ALIGN)) {
                 let (mut x_buf, _) = stack.make_aligned_with::<T>(16384, LANE_ALIGN, |_| T::ZERO);
                 let x_arr: &mut [T; 16384] = (&mut *x_buf).try_into().expect("16384 len");
-                self.refactor_tape_masked::<16384>(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, x_arr,
-                )?
+                self.refactor_tape_masked::<16384>(col_ptrs, mat_values, tols, exec, x_arr)?
             } else {
-                self.refactor_tape_scalar_inner(
-                    col_ptrs, mat_values, piv_tol, refac_tol, min_piv, exec, stack,
-                )?
+                self.refactor_tape_scalar_inner(col_ptrs, mat_values, tols, exec, stack)?
             }
         } else {
-            self.refactor_untaped_scalar(
-                col_ptrs,
-                local_rows,
-                src_indices,
-                mat_values,
-                piv_tol,
-                refac_tol,
-                min_piv,
-                exec,
-                stack,
-            )?
+            self.refactor_untaped_scalar(input, tols, exec, stack)?
         };
 
         if needs_repivot {
-            self.factor_block(
-                col_ptrs,
-                local_rows,
-                src_indices,
-                source_id,
-                supernodes,
-                etree_plan,
-                mat_values,
-                options,
-                exec,
-                stack,
-            )?;
+            self.factor_block(input, options, exec, stack)?;
             Ok(true)
         } else {
             Ok(false)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn refactor_untaped_scalar(
         &mut self,
-        col_ptrs: &[usize],
-        local_rows: &[I],
-        src_indices: &[usize],
-        mat_values: &[T],
-        piv_tol: T::Real,
-        refac_tol: T::Real,
-        min_piv: T::Real,
+        input: BlockInput<'_, T, I>,
+        tols: RefactorTols<T::Real>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<bool, SolveError> {
+        let BlockInput {
+            col_ptrs,
+            local_rows,
+            src_indices,
+            mat_values,
+            ..
+        } = input;
+        let RefactorTols {
+            piv_tol,
+            refac_tol,
+            min_piv,
+        } = tols;
+
         let n = self.size;
         let (mut x, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let mut repivot = false;
@@ -685,17 +643,20 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
 
     /// Pre-resolved branchless scalar tape refactor (`0` DFS, `0` `inv_row_perm` lookups,
     /// `0` per-FMA finite checks, single-pass `L` scaling, and `abs_sq` fast magnitude checks).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn refactor_tape_scalar_inner(
         &mut self,
         col_ptrs: &[usize],
         mat_values: &[T],
-        piv_tol: T::Real,
-        refac_tol: T::Real,
-        min_piv: T::Real,
+        tols: RefactorTols<T::Real>,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<bool, SolveError> {
+        let RefactorTols {
+            piv_tol,
+            refac_tol,
+            min_piv,
+        } = tols;
+
         let n = self.size;
         let (mut x, _) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
         let scatter_pairs = &self.tape.scatter_pairs;
@@ -910,18 +871,22 @@ impl<T: KernelScalar, I: SparseIndex> BlockFactor<T, I> {
     /// eliminates every per-FMA `x[i]` bounds check under `#![forbid(unsafe_code)]`,
     /// 4x-unrolls the inner `L` scatter loop, and folds finiteness checks via sticky IEEE NaN
     /// propagation (`v - v`) out of inner scatter, `U`, and real `L` scaling loops.
-    #[allow(clippy::too_many_arguments)]
     fn refactor_tape_masked<const CAP: usize>(
         &mut self,
         col_ptrs: &[usize],
         mat_values: &[T],
-        piv_tol: T::Real,
-        refac_tol: T::Real,
-        min_piv: T::Real,
+        tols: RefactorTols<T::Real>,
         exec: Executor<'_>,
         x: &mut [T; CAP],
     ) -> Result<bool, SolveError> {
         const { assert!(CAP.is_power_of_two()) };
+
+        let RefactorTols {
+            piv_tol,
+            refac_tol,
+            min_piv,
+        } = tols;
+
         let mask = CAP - 1;
         let n = self.size;
         debug_assert!(n <= CAP);

@@ -12,6 +12,22 @@ const TRSM_BLOCK: usize = 64;
 const TRSM_RIGHT_GEMM_BLOCK: usize = 16;
 const INV_STACK_CAP: usize = 64;
 
+/// Zero-cost bundle describing the triangular solve geometry and transposition.
+#[derive(Clone, Copy)]
+pub(crate) struct TrsmSpec {
+    pub op_side: OpSide,
+    pub side: Side,
+    pub diag: Diag,
+    pub trans: ConjTrans,
+}
+
+#[derive(Clone, Copy)]
+enum TrsmValidation {
+    Full,
+    BOnly,
+    None,
+}
+
 #[cold]
 #[inline(never)]
 fn checked_div_cold<T: KernelScalar>(v: T, d: T) -> Result<T, SolveError> {
@@ -317,7 +333,18 @@ pub fn trsm<T: KernelScalar>(
 ) -> Result<(), SolveError> {
     let opts = GemmDispatchOptions::for_executor(exec);
     trsm_inner(
-        op_side, side, diag, trans, a, b, true, true, opts, exec, stack,
+        TrsmSpec {
+            op_side,
+            side,
+            diag,
+            trans,
+        },
+        a,
+        b,
+        TrsmValidation::Full,
+        opts,
+        exec,
+        stack,
     )
 }
 
@@ -339,7 +366,18 @@ pub fn trsm_with_options<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     trsm_inner(
-        op_side, side, diag, trans, a, b, true, true, opts, exec, stack,
+        TrsmSpec {
+            op_side,
+            side,
+            diag,
+            trans,
+        },
+        a,
+        b,
+        TrsmValidation::Full,
+        opts,
+        exec,
+        stack,
     )
 }
 
@@ -363,39 +401,39 @@ pub fn trsm_validated_with_options<T: KernelScalar>(
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
     trsm_inner(
-        op_side, side, diag, trans, a, b, false, false, opts, exec, stack,
+        TrsmSpec {
+            op_side,
+            side,
+            diag,
+            trans,
+        },
+        a,
+        b,
+        TrsmValidation::None,
+        opts,
+        exec,
+        stack,
     )
 }
 
 /// Pre-validated `TRSM` entry point for internal callers (`potrf`, `lu`, etc.) that already
 /// checked `a`'s finiteness and non-zero diagonals (still validates `b` finiteness upfront).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn trsm_validated_b_checked<T: KernelScalar>(
-    op_side: OpSide,
-    side: Side,
-    diag: Diag,
-    trans: ConjTrans,
+    spec: TrsmSpec,
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
     exec: Executor<'_>,
     opts: GemmDispatchOptions,
     stack: &mut MemStack,
 ) -> Result<(), SolveError> {
-    trsm_inner(
-        op_side, side, diag, trans, a, b, false, true, opts, exec, stack,
-    )
+    trsm_inner(spec, a, b, TrsmValidation::BOnly, opts, exec, stack)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trsm_inner<T: KernelScalar>(
-    op_side: OpSide,
-    side: Side,
-    diag: Diag,
-    trans: ConjTrans,
+    spec: TrsmSpec,
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
-    validate_a: bool,
-    validate_b: bool,
+    validation: TrsmValidation,
     opts: GemmDispatchOptions,
     exec: Executor<'_>,
     stack: &mut MemStack,
@@ -409,7 +447,7 @@ fn trsm_inner<T: KernelScalar>(
     let k = a.nrows();
     let (m, n) = b.shape();
 
-    match op_side {
+    match spec.op_side {
         OpSide::Left if m != k => {
             return Err(SolveError::DimensionMismatch {
                 expected: (k, n),
@@ -429,37 +467,37 @@ fn trsm_inner<T: KernelScalar>(
         return Ok(());
     }
 
-    if validate_a {
-        validate_trsm_inputs(side, diag, a, b.as_view())?;
-    } else if validate_b {
-        validate_b_finite(b.as_view())?;
+    match validation {
+        TrsmValidation::Full => validate_trsm_inputs(spec.side, spec.diag, a, b.as_view())?,
+        TrsmValidation::BOnly => validate_b_finite(b.as_view())?,
+        TrsmValidation::None => {}
     }
 
     // Single-vector triangular solves (`TRSV`) are purely Level-2; skip recursive GEMM blocking.
-    let single_rhs = match op_side {
+    let single_rhs = match spec.op_side {
         OpSide::Left => n == 1,
         OpSide::Right => m == 1,
     };
 
-    let block_limit = match op_side {
+    let block_limit = match spec.op_side {
         OpSide::Left => TRSM_BLOCK,
         OpSide::Right if m >= 16 => TRSM_RIGHT_GEMM_BLOCK,
         OpSide::Right => TRSM_BLOCK,
     };
 
     if k <= block_limit || single_rhs {
-        return trsm_unblocked(op_side, side, diag, trans, a, b);
+        return trsm_unblocked(spec.op_side, spec.side, spec.diag, spec.trans, a, b);
     }
 
-    let req = trsm_scratch_req::<T>(op_side, m, n, exec);
+    let req = trsm_scratch_req::<T>(spec.op_side, m, n, exec);
 
     if !stack.can_hold(req) {
-        return trsm_unblocked(op_side, side, diag, trans, a, b);
+        return trsm_unblocked(spec.op_side, spec.side, spec.diag, spec.trans, a, b);
     }
 
     let policy = gemmstone_core::KernelThresholds::DEFAULT;
 
-    if op_side == OpSide::Left && n >= policy.multi_rhs_batch_min {
+    if spec.op_side == OpSide::Left && n >= policy.multi_rhs_batch_min {
         let block_cols = policy.multi_rhs_block_cols.clamp(8, 16);
         exec.record_batch();
         let _permit = exec.try_acquire_matrix_unit();
@@ -472,73 +510,25 @@ fn trsm_inner<T: KernelScalar>(
 
             while rem.ncols() > panel_cols {
                 let (head, tail) = rem.split_at_columns(panel_cols)?;
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a,
-                    head,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a, head, block_limit, opts, exec, stack)?;
                 rem = tail;
             }
 
             if rem.ncols() > 0 {
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a,
-                    rem,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a, rem, block_limit, opts, exec, stack)?;
             }
 
             return Ok(());
         }
 
-        return trsm_blocked(
-            op_side,
-            side,
-            diag,
-            trans,
-            a,
-            b,
-            block_limit,
-            opts,
-            exec,
-            stack,
-        );
+        return trsm_blocked(spec, a, b, block_limit, opts, exec, stack);
     }
 
-    trsm_blocked(
-        op_side,
-        side,
-        diag,
-        trans,
-        a,
-        b,
-        block_limit,
-        opts,
-        exec,
-        stack,
-    )
+    trsm_blocked(spec, a, b, block_limit, opts, exec, stack)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trsm_blocked<T: KernelScalar>(
-    op_side: OpSide,
-    side: Side,
-    diag: Diag,
-    trans: ConjTrans,
+    spec: TrsmSpec,
     a: MatrixView<'_, T>,
     b: MatrixViewMut<'_, T>,
     block_limit: usize,
@@ -550,7 +540,7 @@ fn trsm_blocked<T: KernelScalar>(
     let k = a.nrows();
 
     if k <= block_limit {
-        return trsm_unblocked(op_side, side, diag, trans, a, b);
+        return trsm_unblocked(spec.op_side, spec.side, spec.diag, spec.trans, a, b);
     }
 
     let mid = k / 2;
@@ -559,181 +549,93 @@ fn trsm_blocked<T: KernelScalar>(
     let (a00, a01) = a_top.split_at_columns(mid)?;
     let (a10, a11) = a_bot.split_at_columns(mid)?;
 
-    match op_side {
+    match spec.op_side {
         OpSide::Left => {
             let (mut b0, mut b1) = b.split_at_rows(mid)?;
             let forward = matches!(
-                (side, trans),
+                (spec.side, spec.trans),
                 (Side::Lower, ConjTrans::NoTrans)
                     | (Side::Upper, ConjTrans::Trans | ConjTrans::ConjTrans)
             );
 
             if forward {
                 // Solve A00_op * X0 = B0, update B1 -= A10_op * X0, solve A11_op * X1 = B1.
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a00,
-                    b0.reborrow(),
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
-                let off = match trans {
+                trsm_blocked(spec, a00, b0.reborrow(), block_limit, opts, exec, stack)?;
+                let off = match spec.trans {
                     ConjTrans::NoTrans => a10,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a01.transpose(),
                 };
                 gemm_sub_left(
                     off,
-                    trans == ConjTrans::ConjTrans,
+                    spec.trans == ConjTrans::ConjTrans,
                     b0.as_view(),
                     b1.reborrow(),
                     opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a11,
-                    b1,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a11, b1, block_limit, opts, exec, stack)?;
             } else {
                 // Solve A11_op * X1 = B1, update B0 -= A01_op * X1, solve A00_op * X0 = B0.
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a11,
-                    b1.reborrow(),
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
-                let off = match trans {
+                trsm_blocked(spec, a11, b1.reborrow(), block_limit, opts, exec, stack)?;
+                let off = match spec.trans {
                     ConjTrans::NoTrans => a01,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a10.transpose(),
                 };
                 gemm_sub_left(
                     off,
-                    trans == ConjTrans::ConjTrans,
+                    spec.trans == ConjTrans::ConjTrans,
                     b1.as_view(),
                     b0.reborrow(),
                     opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a00,
-                    b0,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a00, b0, block_limit, opts, exec, stack)?;
             }
         }
         OpSide::Right => {
             let (mut b0, mut b1) = b.split_at_columns(mid)?;
             let forward = matches!(
-                (side, trans),
+                (spec.side, spec.trans),
                 (Side::Upper, ConjTrans::NoTrans)
                     | (Side::Lower, ConjTrans::Trans | ConjTrans::ConjTrans)
             );
 
             if forward {
                 // Solve X0 * A00_op = B0, update B1 -= X0 * A01_op, solve X1 * A11_op = B1.
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a00,
-                    b0.reborrow(),
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
-                let off = match trans {
+                trsm_blocked(spec, a00, b0.reborrow(), block_limit, opts, exec, stack)?;
+                let off = match spec.trans {
                     ConjTrans::NoTrans => a01,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a10.transpose(),
                 };
                 gemm_sub_right(
                     b0.as_view(),
                     off,
-                    trans == ConjTrans::ConjTrans,
+                    spec.trans == ConjTrans::ConjTrans,
                     b1.reborrow(),
                     opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a11,
-                    b1,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a11, b1, block_limit, opts, exec, stack)?;
             } else {
                 // Solve X1 * A11_op = B1, update B0 -= X1 * A10_op, solve X0 * A00_op = B0.
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a11,
-                    b1.reborrow(),
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
-                let off = match trans {
+                trsm_blocked(spec, a11, b1.reborrow(), block_limit, opts, exec, stack)?;
+                let off = match spec.trans {
                     ConjTrans::NoTrans => a10,
                     ConjTrans::Trans | ConjTrans::ConjTrans => a01.transpose(),
                 };
                 gemm_sub_right(
                     b1.as_view(),
                     off,
-                    trans == ConjTrans::ConjTrans,
+                    spec.trans == ConjTrans::ConjTrans,
                     b0.reborrow(),
                     opts,
                     exec,
                     stack,
                 )?;
-                trsm_blocked(
-                    op_side,
-                    side,
-                    diag,
-                    trans,
-                    a00,
-                    b0,
-                    block_limit,
-                    opts,
-                    exec,
-                    stack,
-                )?;
+                trsm_blocked(spec, a00, b0, block_limit, opts, exec, stack)?;
             }
         }
     }

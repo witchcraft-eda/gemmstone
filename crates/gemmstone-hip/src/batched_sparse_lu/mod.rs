@@ -41,7 +41,8 @@ use gemmstone_sparse::{
 use gpu::{execute_gpu_batch, execute_gpu_factor_vram, execute_gpu_solve_vram};
 use polish::{CsrResidualMap, HostPolishScratch, SparseHostState, VramFactorDomain, VramLaneState};
 use schedule::{
-    HipSparseGpuState, aligned_stride, build_synthetic_nominal_values, convert_pattern_to_u32,
+    ChunkCapacitySpec, HipSparseGpuState, aligned_stride, build_synthetic_nominal_values,
+    convert_pattern_to_u32,
 };
 use types::{ContiguousInput, ContiguousOutput, PerCircuitInput, PerCircuitOutput};
 
@@ -81,6 +82,16 @@ impl std::fmt::Debug for HipBatchedSparseLu {
             .field("vram_realloc_count", &self.vram_realloc_count)
             .finish()
     }
+}
+
+struct PreparedSparsePlan {
+    symbolic: SymbolicLu<u32>,
+    csr_map: CsrResidualMap,
+    dim: usize,
+    nnz_pattern: usize,
+    num_btf_blocks: usize,
+    tape: BatchRefactorTape,
+    pattern_slots: Vec<u32>,
 }
 
 impl HipBatchedSparseLu {
@@ -130,30 +141,34 @@ impl HipBatchedSparseLu {
         let csr_map = CsrResidualMap::from_pattern(&pattern_u32);
 
         Self::finish_prepare(
-            symbolic,
-            csr_map,
-            n,
-            nnz,
-            num_btf_blocks,
-            tape,
-            pattern_slots,
+            PreparedSparsePlan {
+                symbolic,
+                csr_map,
+                dim: n,
+                nnz_pattern: nnz,
+                num_btf_blocks,
+                tape,
+                pattern_slots,
+            },
             options,
             domain,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_prepare(
-        symbolic: SymbolicLu<u32>,
-        csr_map: CsrResidualMap,
-        dim: usize,
-        nnz_pattern: usize,
-        num_btf_blocks: usize,
-        tape: BatchRefactorTape,
-        pattern_slots: Vec<u32>,
+        plan: PreparedSparsePlan,
         options: HipBatchedSparseLuOptions,
         domain: PreparedDomain,
     ) -> Result<Self, SolveError> {
+        let PreparedSparsePlan {
+            symbolic,
+            csr_map,
+            dim,
+            nnz_pattern,
+            num_btf_blocks,
+            tape,
+            pattern_slots,
+        } = plan;
         let ctx_opt = HipContext::global();
         let initial_elem_bytes = match domain {
             PreparedDomain::Real => options.precision.resolve(ctx_opt, false).elem_bytes(),
@@ -333,13 +348,15 @@ impl HipBatchedSparseLu {
         };
 
         Self::finish_prepare(
-            symbolic,
-            csr_map,
-            n,
-            nnz,
-            num_btf_blocks,
-            tape,
-            pattern_slots,
+            PreparedSparsePlan {
+                symbolic,
+                csr_map,
+                dim: n,
+                nnz_pattern: nnz,
+                num_btf_blocks,
+                tape,
+                pattern_slots,
+            },
             options,
             domain,
         )
@@ -461,12 +478,14 @@ impl HipBatchedSparseLu {
             };
             let need_chunk = self.host.options.chunk_size.min(max_batch_size).max(1);
             gpu.ensure_chunk_capacity(
-                self.host.dim,
-                self.host.nnz_pattern,
-                self.host.tape.num_slots(),
-                need_chunk,
-                max_nrhs,
-                elem_bytes,
+                ChunkCapacitySpec {
+                    n: self.host.dim,
+                    nnz: self.host.nnz_pattern,
+                    num_slots: self.host.tape.num_slots(),
+                    need_chunk,
+                    need_nrhs: max_nrhs,
+                    need_elem_bytes: elem_bytes,
+                },
                 &mut self.vram_realloc_count,
             )
             .map_err(|_| SolveError::OutOfRange)?;
@@ -718,8 +737,7 @@ impl HipBatchedSparseLu {
                 &mut self.host,
                 gpu,
                 &mut self.vram_realloc_count,
-                batch_size,
-                nrhs,
+                (batch_size, nrhs),
                 &input,
                 &mut output,
                 exec,
@@ -769,8 +787,7 @@ impl HipBatchedSparseLu {
                 &mut self.host,
                 gpu,
                 &mut self.vram_realloc_count,
-                batch_size,
-                nrhs,
+                (batch_size, nrhs),
                 &input,
                 &mut output,
                 exec,
@@ -834,8 +851,7 @@ impl HipBatchedSparseLu {
                 &mut self.host,
                 gpu,
                 &mut self.vram_realloc_count,
-                batch_size,
-                nrhs,
+                (batch_size, nrhs),
                 &input,
                 &mut output,
                 exec,
@@ -885,8 +901,7 @@ impl HipBatchedSparseLu {
                 &mut self.host,
                 gpu,
                 &mut self.vram_realloc_count,
-                batch_size,
-                nrhs,
+                (batch_size, nrhs),
                 &input,
                 &mut output,
                 exec,

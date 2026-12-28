@@ -224,6 +224,7 @@ pub(super) unsafe fn pack_f64<const MR: usize>(
 ///
 /// # Safety
 /// `ptr` must point to `len` initialized writable `f32` elements where `len` is a multiple of 4.
+#[cfg(any(test, all(target_os = "macos", feature = "std")))]
 #[inline]
 pub unsafe fn scale_f32(ptr: *mut f32, len: usize, alpha: f32) {
     debug_assert!(len.is_multiple_of(4));
@@ -250,6 +251,7 @@ pub unsafe fn scale_f32(ptr: *mut f32, len: usize, alpha: f32) {
 ///
 /// # Safety
 /// `ptr` must point to `len` initialized writable `f64` elements where `len` is a multiple of 4.
+#[cfg(any(test, all(target_os = "macos", feature = "std")))]
 #[inline]
 pub unsafe fn scale_f64(ptr: *mut f64, len: usize, alpha: f64) {
     debug_assert!(len.is_multiple_of(4));
