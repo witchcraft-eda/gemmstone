@@ -4,6 +4,7 @@
 //! and composable sparse `ProductAccumulator` backward error / iterative refinement.
 
 mod diagnostics;
+pub(crate) mod dirty;
 mod etree_par;
 mod scalar;
 mod solve;
@@ -19,6 +20,7 @@ pub use diagnostics::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
+pub use dirty::{DirtyRefactorReport, DirtyRefactorWorkspace};
 
 use std::sync::Arc;
 
@@ -131,20 +133,20 @@ struct RefactorTols<R> {
 }
 
 #[derive(Clone, Debug)]
-struct BlockFactor<T: KernelScalar, I: SparseIndex> {
-    size: usize,
-    l_ptrs: Vec<usize>,
-    l_indices: Vec<I>,
-    l_values: Vec<T>,
-    u_ptrs: Vec<usize>,
-    u_indices: Vec<I>,
-    u_values: Vec<T>,
-    u_diag: Vec<T>,
+pub(crate) struct BlockFactor<T: KernelScalar, I: SparseIndex> {
+    pub(crate) size: usize,
+    pub(crate) l_ptrs: Vec<usize>,
+    pub(crate) l_indices: Vec<I>,
+    pub(crate) l_values: Vec<T>,
+    pub(crate) u_ptrs: Vec<usize>,
+    pub(crate) u_indices: Vec<I>,
+    pub(crate) u_values: Vec<T>,
+    pub(crate) u_diag: Vec<T>,
     /// Precomputed safe reciprocals `1 / u_diag[k]` (`T::ZERO` when out of normal range).
-    u_inv_diag: Vec<T>,
+    pub(crate) u_inv_diag: Vec<T>,
     /// Local row permutation inside the diagonal block: `row_perm[k]` is block-local row at step `k`.
-    row_perm: Vec<usize>,
-    inv_row_perm: Vec<usize>,
+    pub(crate) row_perm: Vec<usize>,
+    pub(crate) inv_row_perm: Vec<usize>,
     /// Pre-resolved branchless scatter/elimination tape for fast zero-alloc `refactor`.
     tape: RefactorTape,
     /// Supernodal `SME2` frontal plan for large 2D/3D PEX & coupled blocks.
@@ -314,7 +316,7 @@ impl<'a> ValueSource<'a> {
 }
 
 #[derive(Clone, Debug)]
-enum BlockNumeric<T: KernelScalar, I: SparseIndex> {
+pub(crate) enum BlockNumeric<T: KernelScalar, I: SparseIndex> {
     Singleton { diag: T, inv_diag: T },
     Factor(Box<BlockFactor<T, I>>),
 }
@@ -328,8 +330,9 @@ pub struct NumericLu<T: KernelScalar, I: SparseIndex = usize> {
     n: usize,
     plan: Arc<()>,
     pub(super) valid: bool,
-    blocks: Vec<BlockNumeric<T, I>>,
-    off_values: Vec<T>,
+    pub(crate) pattern_epoch: u64,
+    pub(crate) blocks: Vec<BlockNumeric<T, I>>,
+    pub(crate) off_values: Vec<T>,
 }
 
 /// Safe, zero-allocation parallel block execution using `Executor::join` binary fission
@@ -443,6 +446,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
             n: symbolic.nrows(),
             plan: Arc::clone(&symbolic.plan),
             valid: false,
+            pattern_epoch: 0,
             blocks,
             off_values: vec![T::ZERO; symbolic.off_src_indices.len()],
         };
@@ -463,7 +467,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         Ok(())
     }
 
-    pub(super) fn check_factors(&self, symbolic: &SymbolicLu<I>) -> Result<(), SolveError> {
+    pub(crate) fn check_factors(&self, symbolic: &SymbolicLu<I>) -> Result<(), SolveError> {
         self.check_plan(symbolic)?;
         if !self.valid {
             return Err(SolveError::InvalidFactorization);
@@ -475,6 +479,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         debug_assert!(Arc::ptr_eq(&self.plan, &src.plan));
         self.n = src.n;
         self.valid = src.valid;
+        self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
         self.off_values.clone_from(&src.off_values);
         if self.blocks.len() == src.blocks.len() {
             for (dst_b, src_b) in self.blocks.iter_mut().zip(src.blocks.iter()) {
@@ -624,6 +629,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         )?;
 
         exec.check_cancelled()?;
+        self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
         self.valid = true;
         Ok(())
     }
@@ -760,6 +766,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         exec.check_cancelled()?;
         self.valid = true;
         if any_repivoted {
+            self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
             Ok(RefactorStatus::Repivoted)
         } else {
             Ok(RefactorStatus::Reused)

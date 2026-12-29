@@ -1,11 +1,12 @@
 //! Symbolic ordering is shared across numeric workspaces. Only a successful update
 //! produces a handle with solve methods.
-use super::numeric::{BoundLuSlots, ValueSource};
+use super::numeric::{BoundLuSlots, DirtyRefactorReport, DirtyRefactorWorkspace, ValueSource};
 use super::{LuOptions, NumericLu, NumericLuOptions, RefactorStatus, SymbolicLu};
 use crate::{CompressedPattern, CompressedView, PatternSlots, SparseIndex, StructureError};
 use gemmstone_core::{
     Complex, ConjTrans, DirectWorkspace, ExecContext, Executor, Factorization, KernelReal,
-    KernelScalar, MatrixViewMut, MemBuffer, MemStack, Scratch, SolveError, StackReq, VectorViewMut,
+    KernelScalar, MatrixView, MatrixViewMut, MemBuffer, MemStack, Preconditioner, Scratch,
+    SolveError, StackReq, VectorView, VectorViewMut,
 };
 use std::sync::Arc;
 
@@ -341,6 +342,32 @@ impl<T: KernelScalar, I: SparseIndex> SparseLuWorkspace<T, I> {
         self.numeric.as_ref().filter(|factor| factor.lu.valid)
     }
 
+    /// Partially refactorize **only** the modified original columns in `dirty_cols` and their
+    /// elimination-tree / `U`-factor ancestors in place using caller-owned `work` (**zero
+    /// warm-loop heap allocations** when pivots remain stable).
+    ///
+    /// Untouched columns and subtrees remain strictly bit-for-bit identical.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if no valid factorization exists in this
+    /// workspace yet, or propagates [`SolveError`] from [`SparseLu::refactor_dirty_columns`].
+    pub fn refactor_dirty_columns<'a, 'c>(
+        &'a mut self,
+        view: CompressedView<'_, T, I>,
+        dirty_cols: &[usize],
+        work: &mut DirtyRefactorWorkspace<T>,
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<(SparseLuRef<'a, T, I>, DirtyRefactorReport), SolveError> {
+        let ExecContext { exec, scratch } = ctx.into();
+        let Some(factor) = self.numeric.as_mut().filter(|f| f.lu.valid) else {
+            return Err(SolveError::InvalidFactorization);
+        };
+
+        let report = factor.refactor_dirty_columns(view, dirty_cols, work, exec, scratch)?;
+        Ok((factor, report))
+    }
+
     /// Seed or reset this workspace's pivot order, `L`/`U` sparsity pattern, and refactorization
     /// tapes from a completed `source` sharing the same [`SymbolicLu`] plan.
     ///
@@ -495,8 +522,96 @@ impl<T: KernelScalar, I: SparseIndex> SparseLu<T, I> {
         self.lu.freeze();
     }
 
+    /// Partially refactorize **only** the modified original columns in `dirty_cols` and their
+    /// elimination-tree / `U`-factor ancestors in place using caller-owned `work` (**zero
+    /// warm-loop heap allocations** when pivots remain stable), leaving all untouched columns and
+    /// subtrees strictly bit-for-bit identical.
+    ///
+    /// If any dirty column violates pivot stability, that BTF diagonal block automatically
+    /// falls back to full pivoted refactorization and reports [`RefactorStatus::Repivoted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if cancelled, [`SolveError::SymbolicMismatch`] or
+    /// [`SolveError::DimensionMismatch`] if `view` does not match the analyzed pattern,
+    /// [`SolveError::InvalidFactorization`] if stored factors are invalid,
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOutOfBounds`] if any index in
+    /// `dirty_cols` is `>= self.nrows()`, [`SolveError::InsufficientScratch`] if fixed scratch is
+    /// insufficient on repivot fallback, [`SolveError::NonFinite`] if a read entry is non-finite,
+    /// or [`SolveError::Numeric`] if a pivot is singular.
+    pub fn refactor_dirty_columns<'s>(
+        &mut self,
+        view: CompressedView<'_, T, I>,
+        dirty_cols: &[usize],
+        work: &mut DirtyRefactorWorkspace<T>,
+        exec: Executor<'_>,
+        scratch: impl Into<Scratch<'s>>,
+    ) -> Result<DirtyRefactorReport, SolveError> {
+        exec.check_cancelled()?;
+        view.check_pattern(self.symbolic().pattern())?;
+        let mut scratch = scratch.into();
+        let stack = Self::update_stack(self.symbolic(), exec, &mut scratch)?;
+        let report = self.lu.refactor_dirty_columns(
+            view,
+            &self.analysis.symbolic,
+            self.analysis.options,
+            dirty_cols,
+            work,
+            exec,
+            stack,
+        )?;
+        self.status = Some(report.status);
+        Ok(report)
+    }
+
+    /// Return the sorted list of all original column indices that depend on `dirty_cols`
+    /// (`dirty_cols` together with all elimination-tree / `U`-factor ancestors).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if factors are invalid, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOutOfBounds`] if any index in
+    /// `dirty_cols` is `>= self.nrows()`.
+    pub fn dirty_ancestors(
+        &self,
+        dirty_cols: &[usize],
+        work: &mut DirtyRefactorWorkspace<T>,
+    ) -> Result<Vec<usize>, SolveError> {
+        self.lu
+            .dirty_ancestors(&self.analysis.symbolic, dirty_cols, work)
+    }
+
+    /// Snapshot `(u_col_values, u_diag, l_col_values)` for an original column `orig_col`.
+    ///
+    /// Useful for verifying bit-identical preservation of untouched subtrees after
+    /// [`Self::refactor_dirty_columns`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if factors are invalid, or
+    /// [`SolveError::Structure`] wrapping [`StructureError::IndexOutOfBounds`] if
+    /// `orig_col >= self.nrows()`.
+    pub fn factor_column_snapshot(
+        &self,
+        orig_col: usize,
+    ) -> Result<(Vec<T>, T, Vec<T>), SolveError> {
+        self.lu
+            .factor_column_snapshot(&self.analysis.symbolic, orig_col)
+    }
+
+    #[inline]
+    pub(crate) fn numeric(&self) -> &NumericLu<T, I> {
+        &self.lu
+    }
+
     /// Order of the factored system.
     pub fn nrows(&self) -> usize {
+        self.lu.nrows()
+    }
+
+    /// Dimension of the factored square system (alias for [`Self::nrows`]).
+    #[inline]
+    pub fn dim(&self) -> usize {
         self.lu.nrows()
     }
 
@@ -938,5 +1053,67 @@ impl<T: KernelScalar, I: SparseIndex> Factorization<T> for SparseLu<T, I> {
         let stack = scratch.try_as_stack(self.solve_scratch_req(rhs.ncols(), exec))?;
         self.lu
             .solve_in_place(self.symbolic(), rhs, mode, exec, stack)
+    }
+}
+
+impl<T: KernelScalar, I: SparseIndex> Preconditioner<T> for SparseLu<T, I> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.symbolic().nrows()
+    }
+
+    fn apply_scratch_req(&self, exec: Executor<'_>) -> StackReq {
+        self.solve_scratch_req(1, exec)
+    }
+
+    fn apply_block_scratch_req(
+        &self,
+        _trans: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        self.solve_scratch_req(nrhs, exec)
+    }
+
+    fn apply(
+        &self,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_trans(ConjTrans::NoTrans, r, z, exec, stack)
+    }
+
+    fn apply_trans(
+        &self,
+        trans: ConjTrans,
+        r: VectorView<'_, T>,
+        z: VectorViewMut<'_, T>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        self.apply_block(trans, r.as_matrix(), z.into_matrix(), exec, stack)
+    }
+
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        r: MatrixView<'_, T>,
+        mut z: MatrixViewMut<'_, T>,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let expected = (self.dim(), r.ncols());
+
+        if r.shape() != expected || z.shape() != expected {
+            return Err(SolveError::DimensionMismatch {
+                expected,
+                actual: z.shape(),
+            });
+        }
+
+        z.copy_from(r)?;
+        self.solve_with_scratch(z, trans, exec, Scratch::Fixed(stack))
     }
 }

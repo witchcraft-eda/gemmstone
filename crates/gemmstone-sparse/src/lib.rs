@@ -50,8 +50,10 @@ pub mod ooc;
 pub mod op;
 pub mod order;
 pub mod qr;
+pub mod scaling;
 pub mod schur_border;
 pub mod singularity;
+pub mod sparse_rhs;
 pub mod spmv;
 pub mod triangular;
 #[cfg(feature = "verified")]
@@ -66,7 +68,7 @@ pub use cholesky::{
 };
 pub use complex_symmetric::{
     ComplexSymmetricOptions, SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace,
-    SymbolicComplexSymmetric,
+    SparseComplexSymmetricLlt, SparseComplexSymmetricLltWorkspace, SymbolicComplexSymmetric,
 };
 pub use compressed::{
     CompressedIter, CompressedMat, CompressedPattern, CompressedView, Major, PatternValues,
@@ -96,10 +98,11 @@ pub use io::{
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, AmsCycle, AmsOptions, AmsPreconditioner, AmsStats,
     Ic0Options, Ic0Preconditioner, Ic0Workspace, Ilu0Options, Ilu0Preconditioner, Ilu0Workspace,
-    IlutOptions, IlutPreconditioner, IlutWorkspace, MixedPcg, MixedPcgPreconditioner,
-    MixedPcgWorkspace, NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, PreparedMixedPcg,
-    RasOptions, RasPreconditioner, SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions,
-    equilibrate_spd_fp32,
+    IlutOptions, IlutPreconditioner, IlutWorkspace, MixedLuIrReport, MixedPcg,
+    MixedPcgPreconditioner, MixedPcgWorkspace, MixedPrecisionLuOptions, MixedPrecisionLuPrecond,
+    NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, PreparedMixedPcg, RasOptions,
+    RasPreconditioner, SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions, SplitOperator,
+    SplitOperatorPrecond, equilibrate_spd_fp32,
 };
 pub use kkt::{
     KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,
@@ -107,15 +110,15 @@ pub use kkt::{
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
-    BatchRefactorTape, BtfDecomposition, DEFAULT_TAPE_MIN_PIVOT, LuOptions, NumericLuOptions,
-    Ordering, RefactorStatus, SOA_SLAB_WIDTH, SparseLu, SparseLuRef, SparseLuWorkspace,
-    StagedLuPlan, StagedLuWorkspace, StagedSparseLu, SymbolicLu, SymbolicLuOptions, TapeDivOp,
-    TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order, btf_decompose, colamd_order,
-    compressed_norm_1, compressed_norm_1_scratch_req, compressed_norm_1_with_scratch,
-    markowitz_order, max_product_transversal, max_product_transversal_scratch_req,
-    max_product_transversal_with_scratch, max_transversal, nested_dissection_order, rcm_order,
-    sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
-    sparse_componentwise_backward_error_trans,
+    BatchRefactorTape, BtfDecomposition, DEFAULT_TAPE_MIN_PIVOT, DirtyRefactorReport,
+    DirtyRefactorWorkspace, LuOptions, NumericLuOptions, Ordering, RefactorStatus, SOA_SLAB_WIDTH,
+    SparseLu, SparseLuRef, SparseLuWorkspace, StagedLuPlan, StagedLuWorkspace, StagedSparseLu,
+    SymbolicLu, SymbolicLuOptions, TapeDivOp, TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order,
+    btf_decompose, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
+    compressed_norm_1_with_scratch, markowitz_order, max_product_transversal,
+    max_product_transversal_scratch_req, max_product_transversal_with_scratch, max_transversal,
+    nested_dissection_order, rcm_order, sparse_componentwise_backward_error,
+    sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
@@ -138,12 +141,20 @@ pub use order::{
     partition_graph_kway, partition_hypergraph_kway,
 };
 pub use qr::{SparseQr, SparseQrOptions, SparseQrWorkspace, SymbolicSparseQr};
+pub use scaling::{
+    Mc64Matching, Mc64Work, RuizReport, RuizWork, StaticPivotScaling, equilibrate_ruiz,
+    equilibrate_ruiz_from_initial, mc64_matching,
+};
 pub use schur_border::{
     SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SymbolicSchurBorder,
 };
 pub use singularity::{
     OffendingIndex, SingularityOptions, SingularityWitness, diagnose_sparse_singularity,
     diagnose_sparse_singularity_with_options, factor_or_diagnose,
+};
+pub use sparse_rhs::{
+    SparseRhsResult, SparseRhsWorkspace, dfs_reach, solve_sparse_rhs_lower, solve_sparse_rhs_lu,
+    solve_sparse_rhs_upper,
 };
 pub use spmv::{
     spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, spmv, spmv_real_complex,
@@ -158,7 +169,10 @@ pub use verified::{
     VerifiedSparseOptions, VerifiedSparseSolution, verify_sparse_linear_system,
     verify_sparse_linear_system_with_options,
 };
-pub use woodbury::{WoodburyBranchUpdate, WoodburySolver};
+pub use woodbury::{
+    WoodburyBranchUpdate, WoodburySolver, compute_inverse_free_perturbation,
+    compute_inverse_free_perturbation_into, inverse_free_perturbation_scratch_req,
+};
 
 #[cfg(test)]
 mod tests;

@@ -35,13 +35,17 @@ pub use block_cg::BlockCg;
 pub use block_gmres::BlockGmres;
 pub use cg::Cg;
 pub use eig::{
-    EigenWhich, SparseEigenOptions, SymmetricEigenResult, UnsymmetricEigenResult,
-    implicitly_restarted_arnoldi, implicitly_restarted_arnoldi_generalized, thick_restart_lanczos,
+    EigenWhich, KrylovSchur, KrylovSchurOptions, KrylovSchurResult, SparseEigenOptions,
+    SymmetricEigenResult, UnsymmetricEigenResult, implicitly_restarted_arnoldi,
+    implicitly_restarted_arnoldi_generalized, thick_restart_lanczos,
     thick_restart_lanczos_generalized,
 };
 pub use fcg::FlexibleCg;
 pub use fgmres::Fgmres;
-pub use gcrodr::{GcroDr, GcroDrOptions};
+pub use gcrodr::{
+    BlockGcroDr, BlockGcroDrOptions, BlockGcroDrOutcome, BlockGcroDrWorkspace, GcroDr,
+    GcroDrOptions,
+};
 pub use gemmstone_matrix::Col;
 pub use gmres::Gmres;
 pub use hb_precond::{

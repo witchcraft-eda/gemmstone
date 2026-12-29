@@ -35,10 +35,12 @@
 mod bk;
 mod etree;
 mod factor;
+mod llt;
 mod supernodal;
 mod symbolic;
 
 pub use factor::{SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace};
+pub use llt::{SparseComplexSymmetricLlt, SparseComplexSymmetricLltWorkspace};
 pub use symbolic::SymbolicComplexSymmetric;
 
 use crate::index::SparseIndex;

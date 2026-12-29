@@ -18,6 +18,7 @@
 mod basis;
 mod generalized;
 mod ira;
+mod krylov_schur;
 mod lanczos;
 mod schur;
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub use generalized::{
     implicitly_restarted_arnoldi_generalized, thick_restart_lanczos_generalized,
 };
 pub use ira::implicitly_restarted_arnoldi;
+pub use krylov_schur::{KrylovSchur, KrylovSchurOptions, KrylovSchurResult};
 pub use lanczos::thick_restart_lanczos;
 
 /// Spectral selection target for [`thick_restart_lanczos`] and [`implicitly_restarted_arnoldi`].

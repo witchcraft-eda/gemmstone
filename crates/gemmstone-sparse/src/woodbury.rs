@@ -342,6 +342,161 @@ impl<T: KernelScalar, B: Factorization<T>> WoodburySolver<T, B> {
         })
     }
 
+    /// Borrow the precomputed `k × k` transfer matrix `K = Vᴴ A⁻¹ U`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if forming a view fails (never fails for valid instances).
+    #[inline]
+    pub fn transfer_matrix(&self) -> Result<MatrixView<'_, T>, SolveError> {
+        MatrixView::from_col_major(&self.vh_w, self.k, self.k).map_err(SolveError::from)
+    }
+
+    /// Compute the inverse-free singularity-safe Woodbury perturbation operator
+    /// `M = (I_k + Δ K)⁻¹ Δ` (`k × k`, where `Δ = C` and `K = Vᴴ A⁻¹ U`), which satisfies
+    /// `(A + U Δ Vᴴ)⁻¹ = A⁻¹ - W M Vᴴ A⁻¹` without ever inverting `Δ`.
+    ///
+    /// Works seamlessly when `Δ` is singular or identically zero (for example, pure reactive
+    /// `Δ = j ω ΔC` at `ω = 0`, where `M = 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Shape`] if allocating the output fails, or [`SolveError::OutOfRange`]
+    /// if solving `(I_k + Δ K) M = Δ` overflows.
+    pub fn perturbation_operator(&self) -> Result<Mat<T>, SolveError> {
+        let mut out = Mat::<T>::try_zeros(self.k, self.k)?;
+        self.perturbation_operator_into(out.view_mut())?;
+        Ok(out)
+    }
+
+    /// Compute the inverse-free singularity-safe Woodbury perturbation operator
+    /// `M = (I_k + Δ K)⁻¹ Δ` directly into caller-owned `out` (`k × k`) with **zero heap
+    /// allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `out.shape() != (self.rank(), self.rank())`,
+    /// or [`SolveError::OutOfRange`] on arithmetic overflow.
+    pub fn perturbation_operator_into(
+        &self,
+        mut out: MatrixViewMut<'_, T>,
+    ) -> Result<(), SolveError> {
+        let k = self.k;
+
+        if out.shape() != (k, k) {
+            return Err(SolveError::DimensionMismatch {
+                expected: (k, k),
+                actual: out.shape(),
+            });
+        }
+
+        if k == 0 {
+            return Ok(());
+        }
+
+        // Solve `(I_k + Δ K) m_col = Δ[:, col]` column-by-column directly in place using `out`
+        // when column-major contiguous, or a small stack slice otherwise.
+        let mut col_buf = [T::ZERO; 32];
+
+        for col in 0..k {
+            if k <= col_buf.len() {
+                for (r, slot) in col_buf.iter_mut().enumerate().take(k) {
+                    *slot = self.c[col * k + r];
+                }
+
+                solve_dense_lu_col(
+                    k,
+                    &self.cap_lu,
+                    &self.cap_piv,
+                    ConjTrans::NoTrans,
+                    &mut col_buf[..k],
+                )?;
+
+                for (r, &val) in col_buf.iter().enumerate().take(k) {
+                    out[(r, col)] = val;
+                }
+            } else {
+                let mut tmp = vec![T::ZERO; k];
+                tmp.copy_from_slice(&self.c[col * k..(col + 1) * k]);
+                solve_dense_lu_col(k, &self.cap_lu, &self.cap_piv, ConjTrans::NoTrans, &mut tmp)?;
+
+                for (r, &val) in tmp.iter().enumerate() {
+                    out[(r, col)] = val;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Transient scratch required by [`Self::update_perturbation_in_place`] for zero-allocation
+    /// atomic singularity-safe perturbation updates.
+    #[inline]
+    pub fn update_perturbation_scratch_req(&self) -> StackReq {
+        if self.k == 0 {
+            return StackReq::EMPTY;
+        }
+
+        let kk = self.k.saturating_mul(self.k);
+        StackReq::new_aligned::<T>(kk, LANE_ALIGN)
+            .and(StackReq::new_aligned::<T>(kk, LANE_ALIGN))
+            .and(StackReq::new::<usize>(self.k))
+    }
+
+    /// Atomically update the perturbation matrix `Δ` (`C <- delta`) and re-factor the inverse-free
+    /// capacitance operator `I_k + Δ K` in place using caller-provided `stack` (**zero heap
+    /// allocations**), handling singular or zero `Δ` cleanly without inverting `Δ`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `delta.shape() != (self.rank(), self.rank())`,
+    /// [`SolveError::NonFinite`] if `delta` contains non-finite values, [`SolveError::singular`]
+    /// if `I_k + Δ K` is singular (preserving prior state atomically), or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
+    pub fn update_perturbation_in_place(
+        &mut self,
+        delta: MatrixView<'_, T>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        let k = self.k;
+
+        if delta.shape() != (k, k) {
+            return Err(SolveError::DimensionMismatch {
+                expected: (k, k),
+                actual: delta.shape(),
+            });
+        }
+
+        if k == 0 {
+            return Ok(());
+        }
+
+        let kk = k * k;
+        let (mut new_c, stack) = stack.make_aligned_with::<T>(kk, LANE_ALIGN, |_| T::ZERO);
+        let (mut new_lu, stack) = stack.make_aligned_with::<T>(kk, LANE_ALIGN, |_| T::ZERO);
+        let (mut new_piv, _) = stack.make_with::<usize>(k, |_| 0usize);
+
+        for col in 0..k {
+            for row in 0..k {
+                let v = delta[(row, col)];
+
+                if !v.is_finite() {
+                    return Err(SolveError::NonFinite);
+                }
+
+                new_c[col * k + row] = v;
+            }
+        }
+
+        form_and_factor_capacitance(k, &new_c, &self.vh_w, &mut new_lu, &mut new_piv)?;
+
+        self.c.copy_from_slice(&new_c);
+        self.cap_lu.copy_from_slice(&new_lu);
+        self.cap_piv.copy_from_slice(&new_piv);
+
+        Ok(())
+    }
+
     /// Replace the `k × k` coupling matrix `C` in `O(k³)` time without re-solving `W = A⁻¹ U`.
     ///
     /// Reuses the cached `G = Vᴴ W` product and atomically updates the capacitance factorization
@@ -1103,6 +1258,130 @@ fn solve_dense_lu_col<T: KernelScalar>(
                     x.swap(col, p);
                 }
             }
+        }
+    }
+
+    Ok(())
+}
+
+/// Scratch memory required by [`compute_inverse_free_perturbation_into`] for a `k × k` system.
+#[inline]
+pub fn inverse_free_perturbation_scratch_req<T: KernelScalar>(k: usize) -> StackReq {
+    if k == 0 {
+        return StackReq::EMPTY;
+    }
+
+    let kk = k.saturating_mul(k);
+    StackReq::new_aligned::<T>(kk, LANE_ALIGN)
+        .and(StackReq::new_aligned::<T>(kk, LANE_ALIGN))
+        .and(StackReq::new_aligned::<T>(kk, LANE_ALIGN))
+        .and(StackReq::new::<usize>(k))
+        .and(StackReq::new_aligned::<T>(k, LANE_ALIGN))
+}
+
+/// Compute the inverse-free singularity-safe Woodbury perturbation operator
+/// `M = (I_k + Δ K)⁻¹ Δ` for arbitrary `k × k` matrices `(Δ, K)` without inverting `Δ`.
+///
+/// Handles singular or identically zero `Δ` (such as pure reactive `Δ = j ω ΔC` at `ω = 0`).
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `delta` or `k_mat` is not square,
+/// [`SolveError::DimensionMismatch`] if their dimensions differ, [`SolveError::NonFinite`] if any
+/// entry is non-finite, [`SolveError::singular`] if `I_k + Δ K` is singular, or
+/// [`SolveError::OutOfRange`] on numeric overflow.
+pub fn compute_inverse_free_perturbation<T: KernelScalar>(
+    delta: MatrixView<'_, T>,
+    k_mat: MatrixView<'_, T>,
+) -> Result<Mat<T>, SolveError> {
+    if delta.nrows() != delta.ncols() || k_mat.nrows() != k_mat.ncols() {
+        return Err(SolveError::NonSquare);
+    }
+
+    let k = delta.nrows();
+
+    if k_mat.shape() != (k, k) {
+        return Err(SolveError::DimensionMismatch {
+            expected: (k, k),
+            actual: k_mat.shape(),
+        });
+    }
+
+    let mut out = Mat::<T>::try_zeros(k, k)?;
+    let mut buf = MemBuffer::new(inverse_free_perturbation_scratch_req::<T>(k));
+    compute_inverse_free_perturbation_into(delta, k_mat, out.view_mut(), MemStack::new(&mut buf))?;
+
+    Ok(out)
+}
+
+/// Compute `M = (I_k + Δ K)⁻¹ Δ` directly into `out` using caller-provided `stack` (**zero heap
+/// allocations**).
+///
+/// # Errors
+///
+/// Returns [`SolveError::NonSquare`] if `delta` or `k_mat` is not square,
+/// [`SolveError::DimensionMismatch`] if `delta`, `k_mat`, or `out` dimensions differ,
+/// [`SolveError::NonFinite`] if any entry is non-finite, [`SolveError::singular`] if `I_k + Δ K`
+/// is singular, or [`SolveError::OutOfRange`] on numeric overflow.
+pub fn compute_inverse_free_perturbation_into<T: KernelScalar>(
+    delta: MatrixView<'_, T>,
+    k_mat: MatrixView<'_, T>,
+    mut out: MatrixViewMut<'_, T>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    if delta.nrows() != delta.ncols() || k_mat.nrows() != k_mat.ncols() {
+        return Err(SolveError::NonSquare);
+    }
+
+    let k = delta.nrows();
+
+    if k_mat.shape() != (k, k) {
+        return Err(SolveError::DimensionMismatch {
+            expected: (k, k),
+            actual: k_mat.shape(),
+        });
+    }
+
+    if out.shape() != (k, k) {
+        return Err(SolveError::DimensionMismatch {
+            expected: (k, k),
+            actual: out.shape(),
+        });
+    }
+
+    if k == 0 {
+        return Ok(());
+    }
+
+    let kk = k * k;
+    let (mut c_buf, stack) = stack.make_aligned_with::<T>(kk, LANE_ALIGN, |_| T::ZERO);
+    let (mut g_buf, stack) = stack.make_aligned_with::<T>(kk, LANE_ALIGN, |_| T::ZERO);
+    let (mut lu_buf, stack) = stack.make_aligned_with::<T>(kk, LANE_ALIGN, |_| T::ZERO);
+    let (mut piv_buf, stack) = stack.make_with::<usize>(k, |_| 0usize);
+    let (mut col_buf, _) = stack.make_aligned_with::<T>(k, LANE_ALIGN, |_| T::ZERO);
+
+    for col in 0..k {
+        for row in 0..k {
+            let dv = delta[(row, col)];
+            let kv = k_mat[(row, col)];
+
+            if !dv.is_finite() || !kv.is_finite() {
+                return Err(SolveError::NonFinite);
+            }
+
+            c_buf[col * k + row] = dv;
+            g_buf[col * k + row] = kv;
+        }
+    }
+
+    form_and_factor_capacitance(k, &c_buf, &g_buf, &mut lu_buf, &mut piv_buf)?;
+
+    for col in 0..k {
+        col_buf.copy_from_slice(&c_buf[col * k..(col + 1) * k]);
+        solve_dense_lu_col(k, &lu_buf, &piv_buf, ConjTrans::NoTrans, &mut col_buf)?;
+
+        for (row, &val) in col_buf.iter().enumerate() {
+            out[(row, col)] = val;
         }
     }
 

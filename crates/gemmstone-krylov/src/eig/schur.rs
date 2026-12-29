@@ -803,6 +803,39 @@ pub(super) fn small_schur_and_order<T: KernelScalar>(
     k_want: usize,
     which: EigenWhich,
 ) -> Result<SmallOrderedSchur<T>, SolveError> {
+    small_schur_and_order_with_shift(h, m, k_want, which, None)
+}
+
+/// Compare two complex Ritz values using optional shift proximity `|λ - σ|` (closest first)
+/// before falling back to `which`.
+pub(super) fn compare_complex_target<R: KernelReal>(
+    a: Complex<R>,
+    b: Complex<R>,
+    which: EigenWhich,
+    shift: Option<Complex<R>>,
+) -> core::cmp::Ordering {
+    if let Some(sigma) = shift {
+        let da = (a - sigma).abs();
+        let db = (b - sigma).abs();
+
+        let ord = da.partial_cmp(&db).unwrap_or(core::cmp::Ordering::Equal);
+        if ord != core::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+
+    compare_complex_which(a, b, which)
+}
+
+/// Compute ordered Schur decomposition `H = U T U^H`, moving the `k_want` highest-priority
+/// blocks under `(which, shift)` to the top-left of `T`.
+pub(super) fn small_schur_and_order_with_shift<T: KernelScalar>(
+    h: &mut [T],
+    m: usize,
+    k_want: usize,
+    which: EigenWhich,
+    shift: Option<Complex<T::Real>>,
+) -> Result<SmallOrderedSchur<T>, SolveError> {
     let mut u = small_hessenberg_reduce(h, m);
     if T::IS_REAL {
         small_schur_qr_real(h, &mut u, m)?;
@@ -813,12 +846,12 @@ pub(super) fn small_schur_and_order<T: KernelScalar>(
     let raw_blocks = small_schur_blocks(h, m);
     let eigs = small_schur_eigenvalues(h, m);
 
-    // Rank blocks by their best-scoring eigenvalue under `which`.
+    // Rank blocks by their best-scoring eigenvalue under `(which, shift)`.
     let mut ranked: Vec<usize> = (0..raw_blocks.len()).collect();
     ranked.sort_by(|&a, &b| {
         let ea = eigs[raw_blocks[a].0];
         let eb = eigs[raw_blocks[b].0];
-        compare_complex_which(ea, eb, which)
+        compare_complex_target(ea, eb, which, shift)
     });
 
     let mut selected = vec![false; raw_blocks.len()];

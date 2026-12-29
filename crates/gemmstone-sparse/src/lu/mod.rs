@@ -9,7 +9,7 @@ pub mod batch_tape;
 pub mod btf;
 #[cfg(feature = "dense")]
 pub mod btf_qz;
-mod numeric;
+pub(crate) mod numeric;
 mod plan;
 pub use batch_tape::{
     BatchRefactorTape, DEFAULT_TAPE_MIN_PIVOT, SOA_SLAB_WIDTH, TapeDivOp, TapeFmaOp, TapeTriOp,
@@ -27,11 +27,11 @@ pub use btf::{
 };
 pub(crate) use numeric::NumericLu;
 pub use numeric::{
-    compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
-    compressed_hermitian_norm_1_with_scratch, compressed_norm_1, compressed_norm_1_scratch_req,
-    compressed_norm_1_with_scratch, sparse_backward_error_with_residuals,
-    sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
-    sparse_componentwise_backward_error_trans,
+    DirtyRefactorReport, DirtyRefactorWorkspace, compressed_hermitian_norm_1,
+    compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
+    compressed_norm_1, compressed_norm_1_scratch_req, compressed_norm_1_with_scratch,
+    sparse_backward_error_with_residuals, sparse_componentwise_backward_error,
+    sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };

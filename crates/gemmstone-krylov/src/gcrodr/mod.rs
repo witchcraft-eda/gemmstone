@@ -8,12 +8,15 @@
 //! [`GcroDr::solve_in_place`] / [`GcroDr::solve`].
 #![forbid(unsafe_code)]
 
+mod block;
 mod kernels;
 mod recycle;
 mod schur;
 mod solve;
 #[cfg(test)]
 mod tests;
+
+pub use block::{BlockGcroDr, BlockGcroDrOptions, BlockGcroDrOutcome, BlockGcroDrWorkspace};
 
 use crate::{IterativeOutcome, KrylovError, StoppingNorm};
 use alloc::vec::Vec;

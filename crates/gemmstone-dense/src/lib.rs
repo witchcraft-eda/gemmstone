@@ -75,12 +75,14 @@ pub mod mixed_cholesky;
 #[cfg(feature = "mixed-lu")]
 pub mod mixed_lu;
 mod owned;
+pub mod passivity;
 pub mod pep;
 pub mod qr;
 pub mod rcond;
 pub mod refine;
 pub mod singularity;
 pub mod spectral;
+pub mod tsqr;
 #[cfg(feature = "verified")]
 pub mod verified;
 
@@ -140,6 +142,12 @@ pub use mixed_lu::{
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace,
     MixedPrecisionScalar, MixedSolveMode, MixedSolveReport,
 };
+pub use passivity::{
+    PassivityEnforcementResult, PassivityForm, PassivityOptions, PassivityReport,
+    PassivityViolationBand, build_hamiltonian_matrix, check_hamiltonian_passivity,
+    check_hamiltonian_passivity_with_options, enforce_passivity_perturbation,
+    enforce_passivity_perturbation_with_options,
+};
 pub use pep::{
     NepContourOptions, NepContourResult, NepEigenpair, NepNewtonOptions, PepOptions, PepResult,
     solve_nep_contour, solve_nep_newton, solve_pep, solve_pep_with_options,
@@ -167,6 +175,7 @@ pub use spectral::{
 };
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};
+pub use tsqr::{TsqrWorkspace, tsqr_f64, tsqr_f64_alloc, tsqr_f64_r_only};
 #[cfg(feature = "verified")]
 pub use verified::{
     VerifiedComplexDisk, VerifiedEigenpair, VerifiedGeneralSpectrum, VerifiedLinearSolution,

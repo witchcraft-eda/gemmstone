@@ -425,6 +425,7 @@ pub fn max_product_transversal_with_scratch<'s, T: KernelScalar, I: SparseIndex>
         &mut row_match,
         &mut col_match,
         Some((&mut row_scale, &mut col_scale)),
+        None,
         stack,
     )?;
 
@@ -438,12 +439,39 @@ pub fn max_product_transversal_with_scratch<'s, T: KernelScalar, I: SparseIndex>
 }
 
 type DualScales<'a, R> = (&'a mut [R], &'a mut [R]);
+type DualPotentials<'a> = (&'a mut [f64], &'a mut [f64]);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn max_product_transversal_with_duals_into<
+    T: KernelScalar,
+    R: KernelReal,
+    I: SparseIndex,
+>(
+    mat: CompressedView<'_, T, I>,
+    row_match: &mut [usize],
+    col_match: &mut [usize],
+    row_scale: &mut [R],
+    col_scale: &mut [R],
+    u_dual: &mut [f64],
+    v_dual: &mut [f64],
+    stack: &mut MemStack,
+) -> Result<usize, SolveError> {
+    max_product_transversal_into::<T, R, I>(
+        mat,
+        row_match,
+        col_match,
+        Some((row_scale, col_scale)),
+        Some((u_dual, v_dual)),
+        stack,
+    )
+}
 
 fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
     mat: CompressedView<'_, T, I>,
     row_match: &mut [usize],
     col_match: &mut [usize],
     scales_out: Option<DualScales<'_, R>>,
+    duals_out: Option<DualPotentials<'_>>,
     stack: &mut MemStack,
 ) -> Result<usize, SolveError> {
     let n = mat.nrows();
@@ -471,9 +499,10 @@ fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
         let mut fast_matched = 0usize;
         let mut all_normal = true;
 
-        // Reborrow `scales_out` mutably so we can write `col_scale` directly during the scan
-        // while keeping `scales_out` available for the general fallback if any collision occurs.
+        // Reborrow `scales_out` and `duals_out` mutably so we can write `col_scale`/`v_dual`
+        // directly during the scan while keeping both available for the general fallback.
         let mut scales_opt = scales_out;
+        let mut duals_opt = duals_out;
 
         for col in 0..n {
             let (rows, vals) = mat.lane(col);
@@ -521,11 +550,19 @@ fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
             if let Some((_, ref mut col_scale)) = scales_opt {
                 col_scale[col] = R::from_f64(1.0 / best_abs);
             }
+
+            if let Some((_, ref mut v_dual)) = duals_opt {
+                v_dual[col] = -best_abs.ln();
+            }
         }
 
         if fast_matched == n && all_normal {
             if let Some((row_scale, _)) = scales_opt {
                 row_scale.fill(R::ONE);
+            }
+
+            if let Some((u_dual, _)) = duals_opt {
+                u_dual.fill(0.0);
             }
 
             return Ok(n);
@@ -534,11 +571,13 @@ fn max_product_transversal_into<T: KernelScalar, R: KernelReal, I: SparseIndex>(
         row_match.fill(UNMATCHED);
         col_match.fill(UNMATCHED);
         return max_product_transversal_general::<T, R, I>(
-            mat, row_match, col_match, scales_opt, stack,
+            mat, row_match, col_match, scales_opt, duals_opt, stack,
         );
     }
 
-    max_product_transversal_general::<T, R, I>(mat, row_match, col_match, scales_out, stack)
+    max_product_transversal_general::<T, R, I>(
+        mat, row_match, col_match, scales_out, duals_out, stack,
+    )
 }
 
 fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseIndex>(
@@ -546,6 +585,7 @@ fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseInde
     row_match: &mut [usize],
     col_match: &mut [usize],
     scales_out: Option<DualScales<'_, R>>,
+    duals_out: Option<DualPotentials<'_>>,
     stack: &mut MemStack,
 ) -> Result<usize, SolveError> {
     let n = mat.nrows();
@@ -768,16 +808,25 @@ fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseInde
 
     // 4. Materialize positive dual scaling factors `r_i = exp(u_i)` and
     //    `s_j = exp(v_j) / max_r |A_{r, j}|` (balancing common exponent shift only when
-    //    subnormal/near-MAX columns would otherwise exceed `[R::MIN_POSITIVE, R::MAX]`).
-    if let Some((row_scale, col_scale)) = scales_out {
+    //    subnormal/near-MAX columns would otherwise exceed `[R::MIN_POSITIVE, R::MAX]`),
+    //    and optionally export log-scaling dual potentials `(u_dual, v_dual)`.
+    if scales_out.is_some() || duals_out.is_some() {
         if non_empty_cols == 0 {
-            row_scale.fill(R::ONE);
-            col_scale.fill(R::ONE);
+            if let Some((row_scale, col_scale)) = scales_out {
+                row_scale.fill(R::ONE);
+                col_scale.fill(R::ONE);
+            }
+
+            if let Some((u_dual, v_dual)) = duals_out {
+                u_dual.fill(0.0);
+                v_dual.fill(0.0);
+            }
         } else {
             let lo_bound = R::MIN_POSITIVE.to_f64().ln() + 1.0;
             let hi_bound = R::MAX.to_f64().ln() - 1.0;
             let mut min_lr = f64::INFINITY;
             let mut max_lr = f64::NEG_INFINITY;
+
             for &ui in u.iter() {
                 if ui < min_lr {
                     min_lr = ui;
@@ -786,8 +835,10 @@ fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseInde
                     max_lr = ui;
                 }
             }
+
             let mut min_ls = f64::INFINITY;
             let mut max_ls = f64::NEG_INFINITY;
+
             for j in 0..n {
                 if col_max_frac[j] > 0.0 {
                     let ls = v[j]
@@ -811,15 +862,35 @@ fn max_product_transversal_general<T: KernelScalar, R: KernelReal, I: SparseInde
                     0.0
                 };
 
-            for i in 0..n {
-                row_scale[i] = exp_div_clamped::<R>(u[i] + shift, 1.0, 0);
+            if let Some((row_scale, col_scale)) = scales_out {
+                for i in 0..n {
+                    row_scale[i] = exp_div_clamped::<R>(u[i] + shift, 1.0, 0);
+                }
+
+                for j in 0..n {
+                    if col_max_frac[j] == 0.0 {
+                        col_scale[j] = R::ONE;
+                    } else {
+                        col_scale[j] =
+                            exp_div_clamped::<R>(v[j] - shift, col_max_frac[j], col_max_exp[j]);
+                    }
+                }
             }
-            for j in 0..n {
-                if col_max_frac[j] == 0.0 {
-                    col_scale[j] = R::ONE;
-                } else {
-                    col_scale[j] =
-                        exp_div_clamped::<R>(v[j] - shift, col_max_frac[j], col_max_exp[j]);
+
+            if let Some((u_dual, v_dual)) = duals_out {
+                for i in 0..n {
+                    u_dual[i] = u[i] + shift;
+                }
+
+                for j in 0..n {
+                    if col_max_frac[j] == 0.0 {
+                        v_dual[j] = 0.0;
+                    } else {
+                        v_dual[j] = v[j]
+                            - shift
+                            - (col_max_frac[j].ln()
+                                + (col_max_exp[j] as f64) * std::f64::consts::LN_2);
+                    }
                 }
             }
         }
@@ -1233,6 +1304,7 @@ pub(crate) fn btf_decompose_weighted_with_scratch<T: KernelScalar, I: SparseInde
         &mut row_match,
         &mut col_match,
         Some((&mut row_scale, &mut col_scale)),
+        None,
         stack,
     )?;
     let structural_rank = if weighted_rank < n {

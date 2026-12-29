@@ -104,11 +104,15 @@ pub use dense::{
     MixedCholeskyOptions, MixedCholeskyRef, MixedCholeskyReport, MixedCholeskyWorkspace,
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace, MixedSolveMode,
     MixedSolveReport, NepContourOptions, NepContourResult, NepEigenpair, NepNewtonOptions,
-    PepOptions, PepResult, PivotedLdlt, PivotedLdltWorkspace, Qr, SaddleWorkspace, Schur,
-    SingularValues, SqrtmWorkspace, Svd, SvdJob, care_residual, dare_residual,
-    diagnose_singularity, diagnose_singularity_with_options, expm, logm, powm, powm_int, signm,
-    solve_care, solve_dare, solve_lyapunov, solve_nep_contour, solve_nep_newton, solve_pep,
-    solve_pep_with_options, solve_sylvester, sqrtm,
+    PassivityEnforcementResult, PassivityForm, PassivityOptions, PassivityReport,
+    PassivityViolationBand, PepOptions, PepResult, PivotedLdlt, PivotedLdltWorkspace, Qr,
+    SaddleWorkspace, Schur, SingularValues, SqrtmWorkspace, Svd, SvdJob, TsqrWorkspace,
+    build_hamiltonian_matrix, care_residual, check_hamiltonian_passivity,
+    check_hamiltonian_passivity_with_options, dare_residual, diagnose_singularity,
+    diagnose_singularity_with_options, enforce_passivity_perturbation,
+    enforce_passivity_perturbation_with_options, expm, logm, powm, powm_int, signm, solve_care,
+    solve_dare, solve_lyapunov, solve_nep_contour, solve_nep_newton, solve_pep,
+    solve_pep_with_options, solve_sylvester, sqrtm, tsqr_f64, tsqr_f64_alloc, tsqr_f64_r_only,
 };
 
 #[cfg(all(feature = "dense", feature = "double-double"))]
@@ -162,8 +166,9 @@ pub use gemmstone_krylov as iterative;
 
 #[cfg(feature = "iterative")]
 pub use iterative::{
-    BlockDiagonalPreconditioner, CirculantBlockPreconditioner, GcroDr, GcroDrOptions,
-    RealCirculantBlockPreconditioner,
+    BlockDiagonalPreconditioner, BlockGcroDr, BlockGcroDrOptions, BlockGcroDrOutcome,
+    BlockGcroDrWorkspace, CirculantBlockPreconditioner, GcroDr, GcroDrOptions, KrylovSchur,
+    KrylovSchurOptions, KrylovSchurResult, RealCirculantBlockPreconditioner,
 };
 
 #[cfg(feature = "matrix")]
@@ -192,23 +197,29 @@ pub mod sparse {
 pub use sparse::{
     AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BlockCsr,
     BlockFactor, BlockLuWorkspace, ComplexSymmetricOptions, CompressedMat, CompressedPattern,
-    CompressedView, Coo, FrontMemoryTelemetry, Hypergraph, HypergraphPartition,
-    KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,
-    KktPreconditionerOptions, MemoryBudget, MultilevelNdOptions, NonsymAmgCycle, NonsymAmgOptions,
-    NonsymAmgPreconditioner, OocCholesky, OocFactorStore, OocLu, OocOptions, OocScalar,
-    OocTelemetry, PartitionOptions, PatternBuilder, PatternValues, PrimaModel, PrimaOptions,
-    RasOptions, RasPreconditioner, SchurBorderOptions, SchurBorderSolver, SchurBorderStats,
-    SparseCholesky, SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace,
-    SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu, SparseLuWorkspace, SparseQr,
-    SparseQrOptions, SparseQrWorkspace, SparseSaddleSystem, SprimModel, SprimOptions,
-    SptrsvLevelSchedule, SymbolicComplexSymmetric, SymbolicSchurBorder, SymbolicSparseQr,
-    WoodburyBranchUpdate, WoodburySolver, diagnose_sparse_singularity,
-    diagnose_sparse_singularity_with_options, factor_or_diagnose,
-    multilevel_nested_dissection_order, multilevel_nested_dissection_order_with_options,
-    partition_graph_kway, partition_hypergraph_kway, prima_reduce, spmm, spmm_scaled,
-    spmm_scaled_with_executor, spmm_with_executor, sprim_reduce, sptrsv, sptrsv_levels,
-    sptrsv_parallel, sptrsv_parallel_multi, sptrsv_parallel_scratch_req,
-    sptrsv_parallel_with_scratch,
+    CompressedView, Coo, DirtyRefactorReport, DirtyRefactorWorkspace, FrontMemoryTelemetry,
+    Hypergraph, HypergraphPartition, KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner,
+    KktConstraintPreconditioner, KktPreconditionerOptions, Mc64Matching, Mc64Work, MemoryBudget,
+    MixedLuIrReport, MixedPrecisionLuOptions, MixedPrecisionLuPrecond, MultilevelNdOptions,
+    NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, OocCholesky, OocFactorStore, OocLu,
+    OocOptions, OocScalar, OocTelemetry, PartitionOptions, PatternBuilder, PatternValues,
+    PrimaModel, PrimaOptions, RasOptions, RasPreconditioner, RuizReport, RuizWork,
+    SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SparseCholesky,
+    SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace, SparseComplexSymmetricLlt,
+    SparseComplexSymmetricLltWorkspace, SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu,
+    SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace, SparseRhsResult,
+    SparseRhsWorkspace, SparseSaddleSystem, SplitOperator, SplitOperatorPrecond, SprimModel,
+    SprimOptions, SptrsvLevelSchedule, StaticPivotScaling, SymbolicComplexSymmetric,
+    SymbolicSchurBorder, SymbolicSparseQr, WoodburyBranchUpdate, WoodburySolver, btf_decompose,
+    compute_inverse_free_perturbation, compute_inverse_free_perturbation_into, dfs_reach,
+    diagnose_sparse_singularity, diagnose_sparse_singularity_with_options, equilibrate_ruiz,
+    equilibrate_ruiz_from_initial, factor_or_diagnose, inverse_free_perturbation_scratch_req,
+    mc64_matching, multilevel_nested_dissection_order,
+    multilevel_nested_dissection_order_with_options, partition_graph_kway,
+    partition_hypergraph_kway, prima_reduce, solve_sparse_rhs_lower, solve_sparse_rhs_lu,
+    solve_sparse_rhs_upper, spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor,
+    sprim_reduce, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
+    sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch,
 };
 
 #[cfg(all(feature = "sparse", feature = "dense"))]
