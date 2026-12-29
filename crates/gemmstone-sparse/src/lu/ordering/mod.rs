@@ -1395,11 +1395,18 @@ fn amd_order_raw_usize<I: SparseIndex>(n: usize, ptrs: &[I], indices: &[I]) -> V
     perm
 }
 
+mod camd;
 mod colamd_rcm;
+mod portfolio;
 #[cfg(test)]
 mod tests;
 
+pub use camd::{amf_order, camd_order, incomplete_nd_camd_order};
 pub use colamd_rcm::{colamd_order, markowitz_order, nested_dissection_order, rcm_order};
 pub(crate) use colamd_rcm::{
     colamd_order_raw, markowitz_order_raw, nested_dissection_order_raw, rcm_order_raw,
+};
+pub use portfolio::{
+    CircuitOrderingKind, CircuitOrderingResult, select_best_circuit_ordering,
+    select_best_circuit_ordering_with_executor,
 };

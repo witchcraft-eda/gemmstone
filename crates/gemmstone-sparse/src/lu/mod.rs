@@ -18,6 +18,7 @@ pub use batch_tape::{
 pub use btf_qz::{BtfQzOptions, BtfQzResult, btf_qz, btf_qz_dense};
 pub use plan::{SparseLu, SparseLuRef, SparseLuWorkspace};
 pub mod ordering;
+pub mod speculative;
 mod staged;
 pub(crate) mod symbolic;
 
@@ -35,7 +36,15 @@ pub use numeric::{
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };
-pub use ordering::{amd_order, colamd_order, markowitz_order, nested_dissection_order, rcm_order};
+pub use ordering::{
+    CircuitOrderingKind, CircuitOrderingResult, amd_order, amf_order, camd_order, colamd_order,
+    incomplete_nd_camd_order, markowitz_order, nested_dissection_order, rcm_order,
+    select_best_circuit_ordering, select_best_circuit_ordering_with_executor,
+};
+pub use speculative::{
+    DEFAULT_CLUSTER_MIN_WIDTH, SpeculativeEGraphLu, SpeculativeEGraphWorkspace,
+    SpeculativeFactorReport, SpeculativeLuOptions,
+};
 pub use staged::{StagedLuPlan, StagedLuWorkspace, StagedSparseLu};
 pub use symbolic::SymbolicLu;
 

@@ -11,8 +11,8 @@ use gemmstone_core::{
     Preconditioner, VectorView, VectorViewMut,
 };
 use gemmstone_lowrank::{
-    DeterministicRng, KernelLinOp, NystromApprox, NystromOptions, NystromPcg, NystromPcgOptions,
-    NystromPreconditioner,
+    Admissibility, BlrBuilder, BlrOptions, ClusterTree, DeterministicRng, KernelLinOp,
+    NystromApprox, NystromOptions, NystromPcg, NystromPcgOptions, NystromPreconditioner,
 };
 use gemmstone_matrix::Mat;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -613,4 +613,67 @@ fn nystrom_pcg_kernel_linop_solve_zero_allocations() {
 
     assert!(x_real.iter().all(|v| v.is_finite()));
     assert!(x_cplx.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn blr_matrix_apply_batch_f32_and_f64_zero_allocations() {
+    let _guard = TrackGuard::lock();
+
+    let m = 128usize;
+    let j = 112usize;
+    let batch = 6usize;
+
+    let row_pts: Vec<[f64; 3]> = (0..m)
+        .map(|i| [32.0 * (i as f64) / (m as f64), 0.2 * (i as f64).sin(), 0.0])
+        .collect();
+    let col_pts: Vec<[f64; 3]> = (0..j)
+        .map(|i| {
+            [
+                32.0 * (i as f64) / (j as f64) + 0.1,
+                0.2 * (i as f64).cos(),
+                0.1,
+            ]
+        })
+        .collect();
+
+    let row_tree = ClusterTree::from_points_3d(&row_pts, 24).unwrap();
+    let col_tree = ClusterTree::from_points_3d(&col_pts, 24).unwrap();
+    let opts = BlrOptions::default()
+        .with_tile_size(24)
+        .with_tolerance(1e-4)
+        .with_admissibility(Admissibility::Strong { eta: 1.0 });
+
+    let blr = BlrBuilder::from_cluster_trees(&row_tree, &col_tree, opts)
+        .unwrap()
+        .build_from_kernel(|r, c| {
+            let dx = row_pts[r][0] - col_pts[c][0];
+            let dy = row_pts[r][1] - col_pts[c][1];
+            let dz = row_pts[r][2] - col_pts[c][2];
+            1.0 / (0.25 + dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .unwrap();
+
+    let x_f64 = Mat::from_fn(j, batch, |r, b| ((r + b) as f64 * 0.11).sin());
+    let x_f32 = Mat::from_fn(j, batch, |r, b| x_f64[(r, b)] as f32);
+    let mut y_f64 = Mat::zeros(m, batch);
+    let mut y_f32 = Mat::zeros(m, batch);
+    let mut buf_f64 = MemBuffer::new(blr.apply_batch_scratch_req_f64(batch));
+    let mut buf_f32 = MemBuffer::new(blr.apply_batch_scratch_req_f32(batch));
+
+    // Warm up once.
+    blr.apply_batch_f64(x_f64.view(), y_f64.view_mut(), MemStack::new(&mut buf_f64))
+        .unwrap();
+    blr.apply_batch_f32(x_f32.view(), y_f32.view_mut(), MemStack::new(&mut buf_f32))
+        .unwrap();
+
+    assert_zero_allocations("BlrMatrix::apply_batch_f64_and_f32", || {
+        for _ in 0..4 {
+            blr.apply_batch_f64(x_f64.view(), y_f64.view_mut(), MemStack::new(&mut buf_f64))
+                .unwrap();
+            blr.apply_batch_f32(x_f32.view(), y_f32.view_mut(), MemStack::new(&mut buf_f32))
+                .unwrap();
+        }
+    });
+
+    assert!(y_f64[(0, 0)].is_finite() && y_f32[(0, 0)].is_finite());
 }

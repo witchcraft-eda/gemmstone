@@ -872,6 +872,7 @@ fn seal_panel<T: KernelScalar>(
     col_to_panel: Option<&mut [usize]>,
     store: &OocFactorStore,
     next_col_start: usize,
+    cold_async: bool,
 ) -> Result<(), SolveError> {
     if active.num_cols() == 0 {
         active.reset(next_col_start);
@@ -881,7 +882,11 @@ fn seal_panel<T: KernelScalar>(
     let col_start = active.col_start;
     let col_end = col_start + active.num_cols();
     let encoded = active.encode()?;
-    let block_id = store.push_block(encoded)?;
+    let block_id = if cold_async {
+        store.push_block_cold_async(encoded)?
+    } else {
+        store.push_block(encoded)?
+    };
     let panel_idx = panels.len();
 
     panels.push(PanelMeta {
@@ -1234,6 +1239,8 @@ fn factor_ooc_block<T: KernelScalar, I: SparseIndex>(
         nnz_u += col_u_idx.len();
 
         // 6. Seal active panels before overflowing `target_panel_bytes` or `MAX_LU_PANEL_COLS`.
+        let evict_cold_u = options.right_looking_target_caching;
+
         if active_l.num_cols() > 0
             && (active_l.num_cols() >= MAX_LU_PANEL_COLS
                 || active_l.serialized_bytes_with(1, col_l_idx.len()) > target_panel_bytes)
@@ -1244,6 +1251,7 @@ fn factor_ooc_block<T: KernelScalar, I: SparseIndex>(
                 Some(&mut col_to_l_panel),
                 store,
                 k,
+                false,
             )?;
         }
 
@@ -1258,6 +1266,7 @@ fn factor_ooc_block<T: KernelScalar, I: SparseIndex>(
                 Some(&mut col_to_l_panel),
                 store,
                 k + 1,
+                false,
             )?;
         }
 
@@ -1265,7 +1274,7 @@ fn factor_ooc_block<T: KernelScalar, I: SparseIndex>(
             && (active_u.num_cols() >= MAX_LU_PANEL_COLS
                 || active_u.serialized_bytes_with(1, col_u_idx.len()) > target_panel_bytes)
         {
-            seal_panel(&mut active_u, &mut u_panels, None, store, k)?;
+            seal_panel(&mut active_u, &mut u_panels, None, store, k, evict_cold_u)?;
         }
 
         active_u.push_col(&col_u_idx, &col_u_val);
@@ -1273,19 +1282,37 @@ fn factor_ooc_block<T: KernelScalar, I: SparseIndex>(
         if active_u.serialized_bytes_with(0, 0) >= target_panel_bytes
             || active_u.num_cols() >= MAX_LU_PANEL_COLS
         {
-            seal_panel(&mut active_u, &mut u_panels, None, store, k + 1)?;
+            seal_panel(
+                &mut active_u,
+                &mut u_panels,
+                None,
+                store,
+                k + 1,
+                evict_cold_u,
+            )?;
         }
     }
 
     // Seal trailing partially filled L and U panels into `OocFactorStore`.
+    let evict_cold_u = options.right_looking_target_caching;
     seal_panel(
         &mut active_l,
         &mut l_panels,
         Some(&mut col_to_l_panel),
         store,
         bs,
+        false,
     )?;
-    seal_panel(&mut active_u, &mut u_panels, None, store, bs)?;
+    seal_panel(&mut active_u, &mut u_panels, None, store, bs, evict_cold_u)?;
+
+    // Once this BTF diagonal block is completely factored, none of its L panels will be read
+    // again by subsequent BTF blocks: immediately schedule overlapped async eviction so their
+    // RAM budget is recycled for the next BTF block.
+    if options.right_looking_target_caching {
+        for pm in &l_panels {
+            store.mark_block_final_consumed(pm.block_id)?;
+        }
+    }
 
     Ok(OocBlockMeta {
         offset,

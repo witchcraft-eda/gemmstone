@@ -432,7 +432,7 @@ fn gather_entry_value<T: KernelScalar, I: SparseIndex>(
 }
 
 #[inline]
-fn gather_lower_entry_value<T: KernelScalar>(vals: &[T], entry: &LowerPanelEntry) -> T {
+pub(super) fn gather_lower_entry_value<T: KernelScalar>(vals: &[T], entry: &LowerPanelEntry) -> T {
     let raw = vals[entry.src_offset];
     let v0 = if entry.conj { raw.conj() } else { raw };
 
@@ -457,7 +457,10 @@ fn gather_lower_entry_value<T: KernelScalar>(vals: &[T], entry: &LowerPanelEntry
 }
 
 #[inline]
-fn deterministic_gemm_options(exec: Executor<'_>, allow_intra_par: bool) -> GemmDispatchOptions {
+pub(super) fn deterministic_gemm_options(
+    exec: Executor<'_>,
+    allow_intra_par: bool,
+) -> GemmDispatchOptions {
     let backend = match exec.kernel_preference() {
         KernelPreference::Scalar => GemmBackendPolicy::ForceScalar,
         KernelPreference::MatrixUnit => GemmBackendPolicy::ForceSme2,
@@ -575,7 +578,12 @@ fn compute_local_a_scale<T: KernelScalar, I: SparseIndex>(
 }
 
 #[inline]
-fn map_sorted_subset(needle: &[usize], haystack: &[usize], offset: usize, out: &mut [usize]) {
+pub(super) fn map_sorted_subset(
+    needle: &[usize],
+    haystack: &[usize],
+    offset: usize,
+    out: &mut [usize],
+) {
     if needle.len() == haystack.len() {
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = offset + i;
@@ -604,7 +612,7 @@ fn map_sorted_subset(needle: &[usize], haystack: &[usize], offset: usize, out: &
     }
 }
 
-fn snode_kernel_scratch_req<T: KernelScalar>(
+pub(super) fn snode_kernel_scratch_req<T: KernelScalar>(
     sn: &SupernodalSymbolic,
     exec: Executor<'_>,
 ) -> StackReq {
@@ -655,6 +663,28 @@ fn factor_supernodal_ooc<T: KernelScalar, I: SparseIndex>(
             required_bytes: max_panel_bytes.min(usize::MAX as u64) as usize,
             available_bytes: budget_limit.min(usize::MAX as u64) as usize,
         });
+    }
+
+    if options.right_looking_target_caching
+        && let Some(res) = super::cholesky_rl::try_factor_supernodal_ooc_right_looking(
+            vals,
+            symbolic,
+            sn,
+            local_a_scale,
+            eps_imag_scale,
+            options,
+            exec,
+        )?
+    {
+        return Ok(res);
+    }
+
+    let mut last_consumer = vec![NONE; num_snodes];
+
+    for s in 0..num_snodes {
+        for upd in &sn.upd_entries[sn.upd_ptrs[s]..sn.upd_ptrs[s + 1]] {
+            last_consumer[upd.src_snode] = s;
+        }
     }
 
     let store = OocFactorStore::with_capacity(num_snodes, options)?;
@@ -875,6 +905,10 @@ fn factor_supernodal_ooc<T: KernelScalar, I: SparseIndex>(
             }
 
             drop(pinned_k);
+
+            if options.right_looking_target_caching && last_consumer[k] == s {
+                store.mark_block_final_consumed(k)?;
+            }
         }
 
         // Overlap the next supernode's first descendant prefetch with local `potrf` + `trsm`.

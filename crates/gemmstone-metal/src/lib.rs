@@ -13,12 +13,18 @@ pub use batched_dense_lu::{
     MetalBatchedDenseLu,
 };
 pub use frontal::{
-    MetalFrontalOffload, MetalFrontalOptions, MetalFrontalPrecision, MetalFrontalStats,
+    MetalCblkSlotPool, MetalCblkSlotStats, MetalFrontalOffload, MetalFrontalOptions,
+    MetalFrontalPrecision, MetalFrontalStats,
 };
 pub use kernels::{
     AxpbyParams, CsrSpmvParams, MetalAmgAsyncBatch, MetalAmgSlot, MetalCoreKernels, SmoothParams,
     ValidatedMetalAmgLevel, validate_csr_u32,
 };
+
+#[cfg(feature = "lowrank")]
+pub mod blr;
+#[cfg(feature = "lowrank")]
+pub use blr::{MetalBlrApply, MetalBlrStats};
 
 #[cfg(feature = "sparse")]
 pub mod amg;
@@ -26,6 +32,8 @@ pub mod amg;
 pub mod batched_lu;
 #[cfg(feature = "sparse")]
 pub mod batched_sparse_lu;
+#[cfg(feature = "sparse")]
+pub mod supernodal_icb;
 #[cfg(feature = "sparse")]
 pub use amg::{
     MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdBatchReport,
@@ -41,3 +49,5 @@ pub use batched_lu::{
 pub use batched_sparse_lu::{
     BatchedSparseLuOptions, BatchedSparseLuReport, BatchedSparsePrecision, MetalBatchedSparseLu,
 };
+#[cfg(feature = "sparse")]
+pub use supernodal_icb::{MetalStaticSupernodalExecutor, MetalStaticSupernodalReport};

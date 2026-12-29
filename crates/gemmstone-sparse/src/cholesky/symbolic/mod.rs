@@ -8,13 +8,15 @@ mod supernode;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use etree::{EtreeParallelPlan, EtreeTask, ereach_row, ereach_row_shifted};
+pub(crate) use etree::{
+    EtreeParallelPlan, EtreeTask, compute_l_col_counts_gnp, ereach_row, ereach_row_shifted,
+};
 pub(crate) use supernode::{LowerPanelEntry, SnodeTask, SupernodalSymbolic};
 
 use self::amd::partitioned_amd_order;
 use self::etree::{
     build_etree_parallel_plan, build_l_row_indices, build_strict_lower_b, compute_etree_from_b,
-    compute_l_col_counts_gnp, compute_permuted_etree_postorder,
+    compute_permuted_etree_postorder,
 };
 use self::supernode::{amalgamate_supernodes, build_supernodal_symbolic};
 use crate::cholesky::CholeskyOptions;

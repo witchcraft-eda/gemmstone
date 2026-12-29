@@ -38,6 +38,7 @@ pub mod constraints;
 pub mod coo;
 #[cfg(feature = "dense")]
 pub mod feast;
+pub mod hybrid_trsv;
 pub mod index;
 pub mod io;
 pub mod iterative;
@@ -62,9 +63,12 @@ pub mod woodbury;
 
 pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
 pub use cholesky::{
-    CholeskyOptions, SparseCholesky, SparseCholeskyRef, SparseCholeskyWorkspace, SparseLdlt,
-    SparseLdltRef, SparseLdltWorkspace, SymbolicCholesky, compressed_hermitian_norm_1,
-    compressed_hermitian_norm_1_scratch_req, compressed_hermitian_norm_1_with_scratch,
+    CholeskyOptions, DEFAULT_STATIC_SCHEDULE_LANES, DEFAULT_STATIC_SCHEDULE_ROW_TILE,
+    LowerScatterEntry, SparseCholesky, SparseCholeskyRef, SparseCholeskyWorkspace, SparseLdlt,
+    SparseLdltRef, SparseLdltWorkspace, StaticScheduleOptions, StaticScheduleWave,
+    StaticSupernodalSchedule, SupernodalTask, SupernodalTaskKind, SupernodeLayoutInfo,
+    SymbolicCholesky, compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
+    compressed_hermitian_norm_1_with_scratch,
 };
 pub use complex_symmetric::{
     ComplexSymmetricOptions, SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace,
@@ -89,6 +93,12 @@ pub use gemmstone_core::{
     VectorViewMut, Zero,
 };
 pub use gemmstone_matrix::{Col, Mat};
+pub use hybrid_trsv::{
+    DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WIDTH, DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WORK,
+    DEFAULT_HYBRID_TRSV_DENSE_FILL, DEFAULT_HYBRID_TRSV_DENSE_MIN_NNZ,
+    DEFAULT_HYBRID_TRSV_DENSE_RATIO, DEFAULT_HYBRID_TRSV_NUM_SLICES, HybridParallelTrsv,
+    HybridTrsvOptions, HybridTrsvSlice, HybridTrsvStats,
+};
 pub use index::SparseIndex;
 pub use io::{
     MatrixMarketError, MatrixMarketField, MatrixMarketFormat, MatrixMarketHeader,
@@ -110,15 +120,19 @@ pub use kkt::{
 };
 pub use kron::{KronRef, KronWorkspace};
 pub use lu::{
-    BatchRefactorTape, BtfDecomposition, DEFAULT_TAPE_MIN_PIVOT, DirtyRefactorReport,
-    DirtyRefactorWorkspace, LuOptions, NumericLuOptions, Ordering, RefactorStatus, SOA_SLAB_WIDTH,
-    SparseLu, SparseLuRef, SparseLuWorkspace, StagedLuPlan, StagedLuWorkspace, StagedSparseLu,
-    SymbolicLu, SymbolicLuOptions, TapeDivOp, TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order,
-    btf_decompose, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
-    compressed_norm_1_with_scratch, markowitz_order, max_product_transversal,
-    max_product_transversal_scratch_req, max_product_transversal_with_scratch, max_transversal,
-    nested_dissection_order, rcm_order, sparse_componentwise_backward_error,
-    sparse_componentwise_backward_error_scratch_req, sparse_componentwise_backward_error_trans,
+    BatchRefactorTape, BtfDecomposition, CircuitOrderingKind, CircuitOrderingResult,
+    DEFAULT_CLUSTER_MIN_WIDTH, DEFAULT_TAPE_MIN_PIVOT, DirtyRefactorReport, DirtyRefactorWorkspace,
+    LuOptions, NumericLuOptions, Ordering, RefactorStatus, SOA_SLAB_WIDTH, SparseLu, SparseLuRef,
+    SparseLuWorkspace, SpeculativeEGraphLu, SpeculativeEGraphWorkspace, SpeculativeFactorReport,
+    SpeculativeLuOptions, StagedLuPlan, StagedLuWorkspace, StagedSparseLu, SymbolicLu,
+    SymbolicLuOptions, TapeDivOp, TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order, amf_order,
+    btf_decompose, camd_order, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
+    compressed_norm_1_with_scratch, incomplete_nd_camd_order, markowitz_order,
+    max_product_transversal, max_product_transversal_scratch_req,
+    max_product_transversal_with_scratch, max_transversal, nested_dissection_order, rcm_order,
+    select_best_circuit_ordering, select_best_circuit_ordering_with_executor,
+    sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
+    sparse_componentwise_backward_error_trans,
     sparse_componentwise_backward_error_trans_with_scratch,
     sparse_componentwise_backward_error_with_scratch,
 };

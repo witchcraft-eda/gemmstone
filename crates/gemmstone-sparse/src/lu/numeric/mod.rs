@@ -39,7 +39,7 @@ use self::tape::{RefactorTape, SupernodalRefactorPlan};
 const UNPIVOTED: usize = usize::MAX;
 
 #[inline]
-fn div_with_inv<T: KernelScalar>(v: T, diag: T, inv_diag: T, use_mul: bool) -> T {
+pub(super) fn div_with_inv<T: KernelScalar>(v: T, diag: T, inv_diag: T, use_mul: bool) -> T {
     if use_mul {
         let m = v * inv_diag;
         if m.is_finite() {
@@ -876,7 +876,7 @@ fn validate_square_pattern<T, I: SparseIndex>(
 }
 
 /// In-place allocation-free sort of a sparse column's `(indices, values)` by ascending index.
-fn sort_sparse_lane<T: Copy, I: SparseIndex>(indices: &mut [I], values: &mut [T]) {
+pub(super) fn sort_sparse_lane<T: Copy, I: SparseIndex>(indices: &mut [I], values: &mut [T]) {
     let len = indices.len();
     if len <= 1 {
         return;

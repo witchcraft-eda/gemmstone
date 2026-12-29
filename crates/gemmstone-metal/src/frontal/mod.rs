@@ -21,7 +21,10 @@ mod cpu;
 mod dispatch;
 mod pack;
 mod shaders;
+pub mod slot_pool;
 mod uma;
+
+pub use slot_pool::{MetalCblkSlotPool, MetalCblkSlotStats};
 
 #[cfg(doc)]
 use cauldrun_metal::SharedMetalBuffer;

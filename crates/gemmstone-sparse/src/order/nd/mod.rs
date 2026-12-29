@@ -1055,7 +1055,9 @@ fn coarsen_graph_level(
 }
 
 mod bisection;
+pub(crate) mod constraints;
 mod vsep_refine;
 
 use bisection::*;
+pub(crate) use constraints::multilevel_nd_group_constraints_raw;
 use vsep_refine::*;

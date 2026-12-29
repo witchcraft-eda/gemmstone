@@ -46,6 +46,9 @@ pub struct OocOptions {
     pub prefetch_depth: usize,
     /// Fill-reducing permutation ordering used during symbolic analysis.
     pub ordering: Ordering,
+    /// Enable right-looking target-`cblk` residency caching with immediate source-`cblk` slot
+    /// recycling and overlapped asynchronous eviction (default `true`).
+    pub right_looking_target_caching: bool,
 }
 
 impl Default for OocOptions {
@@ -57,6 +60,7 @@ impl Default for OocOptions {
             block_align_bytes: DEFAULT_OOC_BLOCK_ALIGN_BYTES,
             prefetch_depth: DEFAULT_OOC_PREFETCH_DEPTH,
             ordering: Ordering::MultilevelNd,
+            right_looking_target_caching: true,
         }
     }
 }
@@ -101,6 +105,14 @@ impl OocOptions {
     #[inline]
     pub fn with_ordering(mut self, ordering: Ordering) -> Self {
         self.ordering = ordering;
+        self
+    }
+
+    /// Enable or disable right-looking target-`cblk` residency caching with immediate source-`cblk`
+    /// slot recycling and overlapped async eviction (`true` by default).
+    #[inline]
+    pub fn with_right_looking_target_caching(mut self, enabled: bool) -> Self {
+        self.right_looking_target_caching = enabled;
         self
     }
 
@@ -173,6 +185,13 @@ pub struct OocTelemetry {
     pub prefetch_hits: usize,
     /// Total number of non-empty factor blocks registered in the pager.
     pub num_blocks: usize,
+    /// Number of finished source-`cblk` blocks evicted asynchronously immediately upon final
+    /// consumption to overlap disk writes with trailing updates.
+    pub immediate_async_evictions: usize,
+    /// Number of target-`cblk` trailing updates that hit an already-resident target buffer.
+    pub target_residency_hits: usize,
+    /// Number of source-`cblk` working slots recycled immediately upon final consumption.
+    pub recycled_slots: usize,
 }
 
 /// Pure-safe little-endian byte codec for kernel scalar slices (`f32`, `f64`, `Complex32`,
@@ -515,6 +534,9 @@ struct PagerInner {
     prefetches_issued: usize,
     prefetch_hits: usize,
     num_blocks: usize,
+    immediate_async_evictions: usize,
+    target_residency_hits: usize,
+    recycled_slots: usize,
     in_flight_writes: usize,
     in_flight_reads: usize,
     io_error: Option<String>,
@@ -539,6 +561,9 @@ impl PagerInner {
             prefetches_issued: 0,
             prefetch_hits: 0,
             num_blocks: 0,
+            immediate_async_evictions: 0,
+            target_residency_hits: 0,
+            recycled_slots: 0,
             in_flight_writes: 0,
             in_flight_reads: 0,
             io_error: None,
@@ -593,6 +618,25 @@ impl PagerInner {
         }
 
         self.lru_tail = id;
+    }
+
+    fn lru_push_front(&mut self, id: usize) {
+        if self.blocks[id].in_lru {
+            self.lru_remove(id);
+        }
+
+        let old_head = self.lru_head;
+        self.blocks[id].lru_prev = NONE;
+        self.blocks[id].lru_next = old_head;
+        self.blocks[id].in_lru = true;
+
+        if old_head != NONE {
+            self.blocks[old_head].lru_prev = id;
+        } else {
+            self.lru_tail = id;
+        }
+
+        self.lru_head = id;
     }
 
     fn check_io_error(&self) -> Result<(), SolveError> {
@@ -873,6 +917,9 @@ impl OocFactorStore {
             prefetches_issued: inner.prefetches_issued,
             prefetch_hits: inner.prefetch_hits,
             num_blocks: inner.num_blocks,
+            immediate_async_evictions: inner.immediate_async_evictions,
+            target_residency_hits: inner.target_residency_hits,
+            recycled_slots: inner.recycled_slots,
         }
     }
 
@@ -955,6 +1002,166 @@ impl OocFactorStore {
         let (lock, cvar) = &*self.shared;
         let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         self.store_block_locked(inner, cvar, id, data, Some(guard))
+    }
+
+    /// Store a finished source-`cblk` block under `id` (transferring `guard` with zero peak
+    /// double-counting) and immediately begin overlapped asynchronous NVMe eviction whenever RAM
+    /// headroom warrants, keeping hot target-`cblk` buffers resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if additional bytes beyond `guard` cannot fit
+    /// within the RAM budget, or [`SolveError::Operator`] on disk I/O failure.
+    pub fn store_block_and_evict_async(
+        &self,
+        id: usize,
+        data: Vec<u8>,
+        guard: BudgetGuard,
+    ) -> Result<(), SolveError> {
+        let is_nonempty = !data.is_empty();
+        self.store_block_with_guard(id, data, guard)?;
+
+        if is_nonempty {
+            self.mark_block_final_consumed(id)?;
+        }
+
+        Ok(())
+    }
+
+    /// Append a write-once cold factor block (such as an `OocLu` `U` panel that is never read
+    /// again during factorization) and immediately schedule overlapped asynchronous NVMe spill
+    /// so it does not displace hot resident factor panels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InsufficientScratch`] if `data.len()` exceeds available budget, or
+    /// [`SolveError::Operator`] on disk I/O failure.
+    pub fn push_block_cold_async(&self, data: Vec<u8>) -> Result<usize, SolveError> {
+        let is_nonempty = !data.is_empty();
+        let id = self.push_block(data)?;
+
+        if is_nonempty {
+            self.mark_block_final_consumed(id)?;
+        }
+
+        Ok(id)
+    }
+
+    /// Mark resident block `id` as finally consumed for the remainder of factorization:
+    /// - If already clean on disk and unpinned, immediately drops its RAM buffer back to
+    ///   [`cauldrun_core::MemoryBudget`].
+    /// - If dirty and unpinned, immediately dispatches an overlapped background NVMe write
+    ///   (or demotes `id` to the LRU eviction head if the async write queue is full).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Operator`] on disk I/O failure.
+    pub fn mark_block_final_consumed(&self, id: usize) -> Result<(), SolveError> {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.check_io_error()?;
+
+        if id >= inner.blocks.len() {
+            return Ok(());
+        }
+
+        match inner.blocks[id].state {
+            BlockState::Resident {
+                pin_count: 0,
+                on_disk: true,
+                ..
+            } => {
+                inner.evict_clean_resident(id, &self.budget);
+                inner.immediate_async_evictions += 1;
+            }
+            BlockState::Resident {
+                pin_count: 0,
+                on_disk: false,
+                ..
+            } => {
+                if inner.in_flight_writes < MAX_IN_FLIGHT_WRITES {
+                    inner.dispatch_dirty_eviction(id, &self.cmd_tx)?;
+                    inner.immediate_async_evictions += 1;
+                } else {
+                    inner.lru_push_front(id);
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    /// Record a target-`cblk` residency cache hit in [`OocTelemetry`].
+    #[inline]
+    pub fn record_target_residency_hit(&self) {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.target_residency_hits = inner.target_residency_hits.saturating_add(1);
+    }
+
+    /// Record an immediately recycled source-`cblk` working arena slot in [`OocTelemetry`].
+    #[inline]
+    pub fn record_recycled_slot(&self) {
+        let (lock, _) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner.recycled_slots = inner.recycled_slots.saturating_add(1);
+    }
+
+    /// Non-blocking attempt to reserve `bytes` of transient working RAM without failing if
+    /// eviction alone cannot free enough space (evicting unpinned store blocks first).
+    pub(crate) fn try_reserve_working_bytes(
+        &self,
+        bytes: u64,
+    ) -> Result<Option<BudgetGuard>, SolveError> {
+        if bytes == 0 {
+            return Ok(Some(BudgetGuard {
+                budget: Arc::clone(&self.budget),
+                bytes: 0,
+            }));
+        }
+
+        if bytes > self.budget.limit_bytes() {
+            return Ok(None);
+        }
+
+        let (lock, cvar) = &*self.shared;
+        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
+            inner.check_io_error()?;
+
+            if self.budget.try_reserve_raw(bytes).is_ok() {
+                return Ok(Some(BudgetGuard {
+                    budget: Arc::clone(&self.budget),
+                    bytes,
+                }));
+            }
+
+            if let Some(victim) = inner.find_lru_clean_resident(NONE) {
+                inner.evict_clean_resident(victim, &self.budget);
+                continue;
+            }
+
+            if inner.in_flight_writes < MAX_IN_FLIGHT_WRITES
+                && let Some(dirty) = inner.find_lru_dirty_resident(NONE)
+            {
+                inner.dispatch_dirty_eviction(dirty, &self.cmd_tx)?;
+                continue;
+            }
+
+            if let Some(ready) = inner.find_lru_ready(NONE) {
+                inner.evict_ready(ready, &self.budget);
+                continue;
+            }
+
+            if inner.in_flight_writes > 0 || inner.in_flight_reads > 0 {
+                inner = cvar.wait(inner).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+
+            return Ok(None);
+        }
     }
 
     /// Hint that block `id` will soon be pinned, asynchronously loading it from disk on the

@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cholesky;
+mod cholesky_rl;
 pub mod lu;
 pub mod pager;
 

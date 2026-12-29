@@ -23,3 +23,4 @@ pub use multilevel::{
     multilevel_nested_dissection_order, multilevel_nested_dissection_order_with_options,
     partition_graph_kway, partition_hypergraph_kway,
 };
+pub(crate) use nd::multilevel_nd_group_constraints_raw;

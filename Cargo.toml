@@ -101,7 +101,7 @@ dense = [
     "gemmstone-sparse?/dense",
     "gemmstone-hip?/dense",
 ]
-lowrank = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-lowrank"]
+lowrank = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-lowrank", "gemmstone-metal?/lowrank"]
 tensor = ["alloc", "matrix", "kernels", "dense", "dep:gemmstone-tensor"]
 verified = ["alloc", "gemmstone-dense?/verified", "gemmstone-sparse?/verified"]
 double-double = ["alloc", "gemmstone-dense?/double-double"]

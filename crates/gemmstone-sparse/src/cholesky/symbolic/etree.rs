@@ -498,7 +498,7 @@ fn dsu_find(ancestor: &mut [usize], mut x: usize) -> usize {
 
 /// Compute exact strict-lower column counts `l_col_counts[0..n]` of `L` in `O(nnz(B) * α(n))`
 /// using the Gilbert–Ng–Peyton skeleton-graph / Tarjan offline LCA algorithm (`cs_counts`).
-pub(super) fn compute_l_col_counts_gnp(
+pub(crate) fn compute_l_col_counts_gnp(
     n: usize,
     etree: &[usize],
     etree_is_postordered: bool,

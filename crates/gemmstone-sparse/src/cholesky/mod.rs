@@ -14,6 +14,7 @@
 
 pub(crate) mod multifrontal_bk;
 pub(crate) mod numeric;
+pub mod static_schedule;
 mod workspace;
 pub use workspace::*;
 pub(crate) mod symbolic;
@@ -21,6 +22,11 @@ pub(crate) mod symbolic;
 pub use crate::lu::{
     compressed_hermitian_norm_1, compressed_hermitian_norm_1_scratch_req,
     compressed_hermitian_norm_1_with_scratch,
+};
+pub use static_schedule::{
+    DEFAULT_STATIC_SCHEDULE_LANES, DEFAULT_STATIC_SCHEDULE_ROW_TILE, LowerScatterEntry,
+    StaticScheduleOptions, StaticScheduleWave, StaticSupernodalSchedule, SupernodalTask,
+    SupernodalTaskKind, SupernodeLayoutInfo,
 };
 pub use symbolic::SymbolicCholesky;
 

@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod aca;
+pub mod blr;
 pub mod hmatrix;
 pub mod hss;
 pub mod nystrom;
@@ -17,6 +18,11 @@ pub mod rsvd;
 mod util;
 
 pub use aca::{AcaOptions, LowRankBlock, aca_plus, aca_plus_matrix};
+pub use blr::{
+    BlrBuilder, BlrDenseTile, BlrLowRankTile, BlrMatrix, BlrOptions, BlrStats, BlrTile,
+    BlrTilePrecision, DEFAULT_BLR_TILE_SIZE, FP32_TILE_RATIO_THRESHOLD, blr_add_lowrank,
+    classify_blr_tile_precision, f16_bits_to_f32, f32_to_f16_bits,
+};
 pub use hmatrix::{Admissibility, ClusterNode, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions};
 pub use hss::HssMatrix;
 pub use nystrom::{NystromApprox, NystromOptions, NystromPreconditioner};
