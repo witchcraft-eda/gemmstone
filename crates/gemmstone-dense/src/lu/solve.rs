@@ -475,32 +475,202 @@ fn solve_small_col_major_col<T: KernelScalar>(
                 }
             }
 
-            // Forward unit-lower solve L * y = P * b (contiguous NEON-vectorizable AXPY).
-            for j in 0..n {
+            // Forward unit-lower solve L * y = P * b (4-column blocked AXPY reducing L1
+            // load/store traffic on `work` by 4x while preserving zero-column skipping).
+            let mut j = 0usize;
+            while j + 4 <= n {
+                let c0 = lu
+                    .factors
+                    .column(j)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c1 = lu
+                    .factors
+                    .column(j + 1)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c2 = lu
+                    .factors
+                    .column(j + 2)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c3 = lu
+                    .factors
+                    .column(j + 3)?
+                    .as_slice()
+                    .expect("unit row stride column");
+
+                let y0 = work[j];
+                if !y0.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+
+                let mut y1 = work[j + 1];
+                let mut y2 = work[j + 2];
+                let mut y3 = work[j + 3];
+
+                if y0 != T::ZERO {
+                    let ny0 = -y0;
+                    y1 = Arithmetic::mul_add(ny0, c0[j + 1], y1);
+                    y2 = Arithmetic::mul_add(ny0, c0[j + 2], y2);
+                    y3 = Arithmetic::mul_add(ny0, c0[j + 3], y3);
+                }
+
+                if !y1.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                work[j + 1] = y1;
+
+                if y1 != T::ZERO {
+                    let ny1 = -y1;
+                    y2 = Arithmetic::mul_add(ny1, c1[j + 2], y2);
+                    y3 = Arithmetic::mul_add(ny1, c1[j + 3], y3);
+                }
+
+                if !y2.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                work[j + 2] = y2;
+
+                if y2 != T::ZERO {
+                    let ny2 = -y2;
+                    y3 = Arithmetic::mul_add(ny2, c2[j + 3], y3);
+                }
+
+                if !y3.is_finite() {
+                    return Err(SolveError::OutOfRange);
+                }
+                work[j + 3] = y3;
+
+                if y0 != T::ZERO || y1 != T::ZERO || y2 != T::ZERO || y3 != T::ZERO {
+                    let ny0 = -y0;
+                    let ny1 = -y1;
+                    let ny2 = -y2;
+                    let ny3 = -y3;
+
+                    for i in (j + 4)..n {
+                        let mut acc = work[i];
+                        acc = Arithmetic::mul_add(ny0, c0[i], acc);
+                        acc = Arithmetic::mul_add(ny1, c1[i], acc);
+                        acc = Arithmetic::mul_add(ny2, c2[i], acc);
+                        acc = Arithmetic::mul_add(ny3, c3[i], acc);
+                        work[i] = acc;
+                    }
+                }
+
+                j += 4;
+            }
+
+            while j < n {
                 let yj = work[j];
 
                 if !yj.is_finite() {
                     return Err(SolveError::OutOfRange);
                 }
 
-                if yj == T::ZERO {
-                    continue;
+                if yj != T::ZERO {
+                    let neg_yj = -yj;
+                    let col_j = lu
+                        .factors
+                        .column(j)?
+                        .as_slice()
+                        .expect("unit row stride column");
+
+                    for (dst, &l_ij) in work[j + 1..n].iter_mut().zip(&col_j[j + 1..n]) {
+                        *dst = Arithmetic::mul_add(neg_yj, l_ij, *dst);
+                    }
                 }
 
-                let neg_yj = -yj;
-                let col_j = lu
+                j += 1;
+            }
+
+            // Backward upper solve U * x = y (4-column blocked AXPY + cached 1/U_jj).
+            let mut rem = n;
+            while rem >= 4 {
+                let j0 = rem - 4;
+                let j1 = rem - 3;
+                let j2 = rem - 2;
+                let j3 = rem - 1;
+
+                let c0 = lu
                     .factors
-                    .column(j)?
+                    .column(j0)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c1 = lu
+                    .factors
+                    .column(j1)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c2 = lu
+                    .factors
+                    .column(j2)?
+                    .as_slice()
+                    .expect("unit row stride column");
+                let c3 = lu
+                    .factors
+                    .column(j3)?
                     .as_slice()
                     .expect("unit row stride column");
 
-                for (dst, &l_ij) in work[j + 1..n].iter_mut().zip(&col_j[j + 1..n]) {
-                    *dst = Arithmetic::mul_add(neg_yj, l_ij, *dst);
+                let inv3 = lu.u_inv_diag.map_or(T::ZERO, |inv| inv[j3]);
+                let x3 = div_diag_cached(work[j3], c3[j3], inv3)?;
+                work[j3] = x3;
+
+                let mut w2 = work[j2];
+                let mut w1 = work[j1];
+                let mut w0 = work[j0];
+
+                if x3 != T::ZERO {
+                    let nx3 = -x3;
+                    w2 = Arithmetic::mul_add(nx3, c3[j2], w2);
+                    w1 = Arithmetic::mul_add(nx3, c3[j1], w1);
+                    w0 = Arithmetic::mul_add(nx3, c3[j0], w0);
                 }
+
+                let inv2 = lu.u_inv_diag.map_or(T::ZERO, |inv| inv[j2]);
+                let x2 = div_diag_cached(w2, c2[j2], inv2)?;
+                work[j2] = x2;
+
+                if x2 != T::ZERO {
+                    let nx2 = -x2;
+                    w1 = Arithmetic::mul_add(nx2, c2[j1], w1);
+                    w0 = Arithmetic::mul_add(nx2, c2[j0], w0);
+                }
+
+                let inv1 = lu.u_inv_diag.map_or(T::ZERO, |inv| inv[j1]);
+                let x1 = div_diag_cached(w1, c1[j1], inv1)?;
+                work[j1] = x1;
+
+                if x1 != T::ZERO {
+                    let nx1 = -x1;
+                    w0 = Arithmetic::mul_add(nx1, c1[j0], w0);
+                }
+
+                let inv0 = lu.u_inv_diag.map_or(T::ZERO, |inv| inv[j0]);
+                let x0 = div_diag_cached(w0, c0[j0], inv0)?;
+                work[j0] = x0;
+
+                if x0 != T::ZERO || x1 != T::ZERO || x2 != T::ZERO || x3 != T::ZERO {
+                    let nx0 = -x0;
+                    let nx1 = -x1;
+                    let nx2 = -x2;
+                    let nx3 = -x3;
+
+                    for i in 0..j0 {
+                        let mut acc = work[i];
+                        acc = Arithmetic::mul_add(nx3, c3[i], acc);
+                        acc = Arithmetic::mul_add(nx2, c2[i], acc);
+                        acc = Arithmetic::mul_add(nx1, c1[i], acc);
+                        acc = Arithmetic::mul_add(nx0, c0[i], acc);
+                        work[i] = acc;
+                    }
+                }
+
+                rem -= 4;
             }
 
-            // Backward upper solve U * x = y (contiguous NEON-vectorizable AXPY + cached 1/U_jj).
-            for j in (0..n).rev() {
+            for j in (0..rem).rev() {
                 let col_j = lu
                     .factors
                     .column(j)?

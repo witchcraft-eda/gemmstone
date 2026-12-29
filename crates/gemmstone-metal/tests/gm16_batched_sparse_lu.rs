@@ -12,7 +12,10 @@ use cauldrun_metal::MetalContext;
 use gemmstone_core::{
     Complex, ConjTrans, Executor, MemBuffer, SolveError, StackReq, VectorView, VectorViewMut,
 };
-use gemmstone_metal::{BatchedSparseLuOptions, BatchedSparsePrecision, MetalBatchedSparseLu};
+use gemmstone_metal::{
+    BatchedSparseLuOptions, BatchedSparsePrecision, MetalBatchedSparseLu, PodTapeDivOp,
+    PodTapeFmaOp, PodTapeTriOp,
+};
 use gemmstone_sparse::{
     CompressedMat, CompressedView, Coo, NumericLuOptions, Ordering, SparseLu, SymbolicLu,
     SymbolicLuOptions, sparse_componentwise_backward_error,
@@ -1486,4 +1489,81 @@ fn gm16_parallel_executor_pack_unpack_matches_seq_bit_for_bit() {
         xs_par.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "parallel AoSoA pack/unpack diverged from Seq"
     );
+}
+
+#[test]
+fn batched_sparse_lu_per_lane_berr_and_public_pod_tape_views() {
+    let nominal = build_real_mna_circuit(0, false);
+    let n = nominal.nrows();
+
+    let batch_size = 8usize;
+    let singular_lane = 3usize;
+    let mats: Vec<_> = (0..batch_size)
+        .map(|lane| build_real_mna_circuit(lane, lane == singular_lane))
+        .collect();
+    let val_refs: Vec<&[f64]> = mats.iter().map(CompressedMat::values).collect();
+    let rhs_flat = make_real_rhs(batch_size, 1, n, 911);
+    let rhs_refs: Vec<&[f64]> = (0..batch_size)
+        .map(|lane| &rhs_flat[lane * n..(lane + 1) * n])
+        .collect();
+
+    let mut solver = MetalBatchedSparseLu::prepare_real(
+        nominal.as_view(),
+        BatchedSparseLuOptions::default_real()
+            .with_precision(BatchedSparsePrecision::DoubleSingle)
+            .with_max_batch_size(batch_size),
+    )
+    .expect("prepare per-lane berr solver");
+
+    let mut x_out = vec![vec![0.0_f64; n]; batch_size];
+    let mut berr_out = vec![-1.0_f64; batch_size];
+
+    let report = solver
+        .factor_and_solve_batch_f64_with_berr(&val_refs, &rhs_refs, &mut x_out, &mut berr_out)
+        .expect("factor_and_solve_batch_f64_with_berr");
+
+    assert_eq!(report.singular_lanes, vec![singular_lane]);
+    assert_eq!(berr_out[singular_lane], f64::INFINITY);
+
+    for (lane, &berr) in berr_out.iter().enumerate() {
+        if lane == singular_lane {
+            continue;
+        }
+        assert!(
+            berr.is_finite() && berr < 1e-12,
+            "lane {lane} berr {berr:e} exceeds 1e-12"
+        );
+    }
+
+    // Wrong `berr_out` length is rejected cleanly.
+    let mut short_berr = vec![0.0_f64; batch_size - 1];
+    assert!(matches!(
+        solver.factor_and_solve_batch_f64_with_berr(
+            &val_refs,
+            &rhs_refs,
+            &mut x_out,
+            &mut short_berr
+        ),
+        Err(SolveError::DimensionMismatch { .. })
+    ));
+
+    // Verify public zero-copy `PodTape*Op::as_pod_slice` wrappers.
+    let div_ops = [gemmstone_sparse::TapeDivOp {
+        dst_slot: 4,
+        piv_slot: 1,
+    }];
+    let fma_ops = [gemmstone_sparse::TapeFmaOp {
+        dst_slot: 5,
+        l_slot: 4,
+        u_slot: 2,
+    }];
+    let tri_ops = [gemmstone_sparse::TapeTriOp {
+        dst_row: 3,
+        src_row: 1,
+        slot: 4,
+    }];
+
+    assert_eq!(PodTapeDivOp::as_pod_slice(&div_ops)[0].op, div_ops[0]);
+    assert_eq!(PodTapeFmaOp::as_pod_slice(&fma_ops)[0].op, fma_ops[0]);
+    assert_eq!(PodTapeTriOp::as_pod_slice(&tri_ops)[0].op, tri_ops[0]);
 }

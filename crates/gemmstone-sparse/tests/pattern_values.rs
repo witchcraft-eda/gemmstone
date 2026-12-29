@@ -2,10 +2,14 @@
 //! and Markowitz/compact-tape refactorization.
 
 use cauldrun_scheduler::ThreadPool;
-use gemmstone_core::{ConjTrans, Executor, MemBuffer, MemStack, SolveError, StructureError};
+use gemmstone_core::{
+    ConjTrans, Executor, MemBuffer, MemStack, SolveError, StackReq, StructureError,
+};
 use gemmstone_sparse::{
-    Complex, Coo, LuOptions, Ordering, PatternBuilder, PatternSlots, RefactorStatus,
-    SparseLuWorkspace, VectorViewMut,
+    Complex, Coo, LuOptions, NumericLuOptions, Ordering, PatternBuilder, PatternSlots,
+    RefactorStatus, SchurBorderOptions, SchurBorderSolver, SparseCholeskyWorkspace,
+    SparseLdltWorkspace, SparseLuWorkspace, StagedLuPlan, SymbolicLuOptions, SymbolicSchurBorder,
+    VectorViewMut,
 };
 
 #[test]
@@ -443,4 +447,206 @@ fn markowitz_ordering_and_compact_tape_solve_asymmetric_mna_with_repivot() {
     )
     .unwrap();
     assert!(xc.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn cholesky_ldlt_staged_and_schur_border_slot_apis_match_view_factorization() {
+    // 1. Symmetric positive-definite 6x6 tridiagonal system for Cholesky & LDL^T `factor_slots`.
+    let n = 6usize;
+    let mut coo = Coo::<f64, usize>::new(n, n);
+    for i in 0..n {
+        coo.push(i, i, 5.0 + 0.5 * (i as f64));
+        if i + 1 < n {
+            coo.push(i, i + 1, -0.75);
+            coo.push(i + 1, i, -0.75);
+        }
+    }
+    let (mat_spd, _) = coo.compile_csc().unwrap();
+
+    let mut mat_spd2 = mat_spd.clone();
+    for v in mat_spd2.values_mut() {
+        *v *= 1.25;
+    }
+
+    let rhs = vec![1.0, -0.5, 2.0, 0.25, -1.5, 0.75];
+
+    let mut chol_ref = SparseCholeskyWorkspace::<f64>::analyze(mat_spd.pattern()).unwrap();
+    let mut chol_slots = chol_ref.fork::<f64>();
+    let mut chol_buf = MemBuffer::new(chol_ref.factor_scratch_req(Executor::Seq));
+
+    let mut x_ref = rhs.clone();
+    let mut x_slots = rhs.clone();
+
+    chol_ref
+        .factor(mat_spd.as_view(), &mut chol_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_ref),
+            Executor::Seq,
+            MemStack::new(&mut chol_buf),
+        )
+        .unwrap();
+    chol_slots
+        .factor_slots(mat_spd.values(), &mut chol_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_slots),
+            Executor::Seq,
+            MemStack::new(&mut chol_buf),
+        )
+        .unwrap();
+
+    assert_eq!(x_slots, x_ref);
+
+    // Warm refactor via `factor_slots` and invalid length check.
+    let mut x_ref2 = rhs.clone();
+    let mut x_slots2 = rhs.clone();
+
+    chol_ref
+        .factor(mat_spd2.as_view(), &mut chol_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_ref2),
+            Executor::Seq,
+            MemStack::new(&mut chol_buf),
+        )
+        .unwrap();
+    chol_slots
+        .factor_slots(mat_spd2.values(), &mut chol_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut x_slots2),
+            Executor::Seq,
+            MemStack::new(&mut chol_buf),
+        )
+        .unwrap();
+
+    assert_eq!(x_slots2, x_ref2);
+    assert!(matches!(
+        chol_slots.factor_slots(&mat_spd.values()[..1], &mut chol_buf),
+        Err(SolveError::Structure(
+            StructureError::PointerValueMismatch { .. }
+        ))
+    ));
+
+    // LDL^T `factor_slots`.
+    let mut ldlt_ref = SparseLdltWorkspace::<f64>::analyze(mat_spd.pattern()).unwrap();
+    let mut ldlt_slots = ldlt_ref.fork::<f64>();
+    let mut ldlt_buf = MemBuffer::new(ldlt_ref.factor_scratch_req(Executor::Seq));
+
+    let mut xl_ref = rhs.clone();
+    let mut xl_slots = rhs.clone();
+
+    ldlt_ref
+        .factor(mat_spd2.as_view(), &mut ldlt_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xl_ref),
+            Executor::Seq,
+            MemStack::new(&mut ldlt_buf),
+        )
+        .unwrap();
+    ldlt_slots
+        .factor_slots(mat_spd2.values(), &mut ldlt_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xl_slots),
+            Executor::Seq,
+            MemStack::new(&mut ldlt_buf),
+        )
+        .unwrap();
+
+    assert_eq!(xl_slots, xl_ref);
+
+    // 2. `StagedLuWorkspace::factor_mutable_slots` bit-identical parity + error check.
+    let mutable_mask = [false, false, false, true, true, true];
+    let plan = StagedLuPlan::analyze(
+        mat_spd.pattern(),
+        &mutable_mask,
+        SymbolicLuOptions::default(),
+    )
+    .unwrap();
+    let mut st_ref = plan.workspace::<f64>(NumericLuOptions::default()).unwrap();
+    let mut st_slots = plan.workspace::<f64>(NumericLuOptions::default()).unwrap();
+    let mut st_buf = MemBuffer::new(StackReq::EMPTY);
+
+    st_ref
+        .factor_static(mat_spd.as_view(), &mut st_buf)
+        .unwrap();
+    st_slots
+        .factor_static(mat_spd.as_view(), &mut st_buf)
+        .unwrap();
+
+    let mut xs_ref = rhs.clone();
+    let mut xs_slots = rhs.clone();
+
+    st_ref
+        .factor_mutable(mat_spd2.as_view(), &mut st_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xs_ref),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut st_buf),
+        )
+        .unwrap();
+    st_slots
+        .factor_mutable_slots(mat_spd2.values(), &mut st_buf)
+        .unwrap()
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xs_slots),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut st_buf),
+        )
+        .unwrap();
+
+    assert_eq!(xs_slots, xs_ref);
+    assert!(matches!(
+        st_slots.factor_mutable_slots(&mat_spd2.values()[..1], &mut st_buf),
+        Err(SolveError::Structure(
+            StructureError::PointerValueMismatch { .. }
+        ))
+    ));
+
+    // 3. `SchurBorderSolver::refactor_slots` bit-identical parity + error check.
+    let sb_opts = SchurBorderOptions::default().with_explicit_border_nodes(vec![0, n - 1]);
+    let sb_sym = SymbolicSchurBorder::analyze(mat_spd.pattern(), sb_opts).unwrap();
+    let mut sb_ref = SchurBorderSolver::factor(mat_spd.as_view(), &sb_sym, Executor::Seq).unwrap();
+    let mut sb_slots =
+        SchurBorderSolver::factor(mat_spd.as_view(), &sb_sym, Executor::Seq).unwrap();
+
+    sb_ref.refactor(mat_spd2.as_view(), Executor::Seq).unwrap();
+    sb_slots
+        .refactor_slots(mat_spd2.values(), Executor::Seq)
+        .unwrap();
+
+    let mut xb_ref = rhs.clone();
+    let mut xb_slots = rhs.clone();
+    let mut sb_buf = MemBuffer::new(sb_ref.solve_scratch_req(1, Executor::Seq));
+
+    sb_ref
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xb_ref),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut sb_buf),
+        )
+        .unwrap();
+    sb_slots
+        .solve_vec_in_place(
+            VectorViewMut::from_slice(&mut xb_slots),
+            ConjTrans::NoTrans,
+            Executor::Seq,
+            MemStack::new(&mut sb_buf),
+        )
+        .unwrap();
+
+    assert_eq!(xb_slots, xb_ref);
+    assert!(matches!(
+        sb_slots.refactor_slots(&mat_spd2.values()[..1], Executor::Seq),
+        Err(SolveError::Structure(
+            StructureError::PointerValueMismatch { .. }
+        ))
+    ));
 }

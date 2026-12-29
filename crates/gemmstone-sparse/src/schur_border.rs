@@ -378,6 +378,12 @@ impl SymbolicSchurBorder {
         self.orig_dim
     }
 
+    /// Number of stored nonzeros in the analyzed pattern.
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.orig_nnz
+    }
+
     /// Dimension `n_i` of the sparse interior block `A_ii`.
     #[inline]
     pub fn interior_dim(&self) -> usize {
@@ -609,8 +615,42 @@ impl<T: KernelScalar> SchurBorderSolver<T> {
     ) -> Result<RefactorStatus, SolveError> {
         exec.check_cancelled()?;
         self.symbolic.check_view(mat)?;
+        self.refactor_values_unchecked(mat.values(), exec)
+    }
 
-        let values = mat.values();
+    /// Pattern-locked counterpart of [`Self::refactor`] accepting a flat value slice aligned with
+    /// the analyzed sparsity pattern (length `self.symbolic().nnz()`), skipping CSC pattern
+    /// equality validation on warm Newton iterations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled, [`SolveError::Structure`] if
+    /// `values.len() != self.symbolic().nnz()`, [`SolveError::InvalidFactorization`] if a previous
+    /// refactor left the interior factor invalidated, [`SolveError::NonFinite`] if `values`
+    /// contains NaN or infinity, [`SolveError::singular`] if `A_ii` or `S` is singular, or
+    /// [`SolveError::OutOfRange`] on numeric overflow.
+    pub fn refactor_slots(
+        &mut self,
+        values: &[T],
+        exec: Executor<'_>,
+    ) -> Result<RefactorStatus, SolveError> {
+        exec.check_cancelled()?;
+        let expected = self.symbolic.nnz();
+        if values.len() != expected {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: expected,
+                values_len: values.len(),
+            }
+            .into());
+        }
+        self.refactor_values_unchecked(values, exec)
+    }
+
+    fn refactor_values_unchecked(
+        &mut self,
+        values: &[T],
+        exec: Executor<'_>,
+    ) -> Result<RefactorStatus, SolveError> {
         if values.iter().any(|v| !v.is_finite()) {
             return Err(SolveError::NonFinite);
         }

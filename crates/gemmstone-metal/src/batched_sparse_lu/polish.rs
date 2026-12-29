@@ -1330,7 +1330,7 @@ fn verify_4lanes_real_cberr(
     cberr
 }
 
-fn compute_real_residual_and_cberr(
+pub(super) fn compute_real_residual_and_cberr(
     csr: &CsrResidualMap,
     vals: &[f64],
     b: &[f64],

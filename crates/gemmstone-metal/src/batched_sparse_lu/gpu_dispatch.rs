@@ -47,6 +47,105 @@ impl MetalBatchedSparseLu {
         )
     }
 
+    /// Factor and solve a batch of real `f64` sparse circuits and compute exact per-lane
+    /// Oettli–Prager componentwise backward errors into `berr_out` (length `values_per_circuit.len()`,
+    /// with `f64::INFINITY` for any singular lane).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if this engine was prepared for complex systems, or
+    /// [`SolveError::DimensionMismatch`] if slice counts/lengths (including `berr_out`) do not match.
+    pub fn factor_and_solve_batch_f64_with_berr(
+        &mut self,
+        values_per_circuit: &[&[f64]],
+        rhs_per_circuit: &[&[f64]],
+        x_out: &mut [Vec<f64>],
+        berr_out: &mut [f64],
+    ) -> Result<BatchedSparseLuReport, SolveError> {
+        if berr_out.len() != values_per_circuit.len() {
+            return Err(SolveError::DimensionMismatch {
+                expected: (values_per_circuit.len(), 1),
+                actual: (berr_out.len(), 1),
+            });
+        }
+
+        let report = self.factor_and_solve_batch_f64(values_per_circuit, rhs_per_circuit, x_out)?;
+        self.compute_lane_backward_errors_f64(
+            values_per_circuit,
+            rhs_per_circuit,
+            x_out,
+            berr_out,
+        )?;
+
+        for &s_lane in &report.singular_lanes {
+            if let Some(slot) = berr_out.get_mut(s_lane) {
+                *slot = f64::INFINITY;
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Compute exact per-lane Oettli–Prager componentwise backward errors `max_i |b_i - (Ax)_i| / (|b_i| + (|A||x|)_i)`
+    /// into `berr_out` reusing the pre-built CSR residual map with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidOption`] if this engine was prepared for complex systems, or
+    /// [`SolveError::DimensionMismatch`] if slice counts or dimensions do not match.
+    pub fn compute_lane_backward_errors_f64(
+        &mut self,
+        values_per_circuit: &[&[f64]],
+        rhs_per_circuit: &[&[f64]],
+        x_out: &[Vec<f64>],
+        berr_out: &mut [f64],
+    ) -> Result<(), SolveError> {
+        self.ensure_domain(false)?;
+        let batch_size = values_per_circuit.len();
+        if rhs_per_circuit.len() != batch_size
+            || x_out.len() != batch_size
+            || berr_out.len() != batch_size
+        {
+            return Err(SolveError::DimensionMismatch {
+                expected: (batch_size, 1),
+                actual: (berr_out.len(), 1),
+            });
+        }
+
+        let n = self.host.dim;
+        let nnz = self.host.nnz_pattern;
+        for lane in 0..batch_size {
+            if values_per_circuit[lane].len() != nnz
+                || rhs_per_circuit[lane].len() != x_out[lane].len()
+                || (n > 0 && !rhs_per_circuit[lane].len().is_multiple_of(n))
+            {
+                return Err(SolveError::DimensionMismatch {
+                    expected: (n, 1),
+                    actual: (x_out[lane].len(), 1),
+                });
+            }
+
+            let nrhs = rhs_per_circuit[lane].len().checked_div(n).unwrap_or(0);
+            let mut worst = 0.0_f64;
+            for col in 0..nrhs {
+                let off = col * n;
+                let (_, berr) = super::polish::compute_real_residual_and_cberr(
+                    &self.host.csr_map,
+                    values_per_circuit[lane],
+                    &rhs_per_circuit[lane][off..off + n],
+                    &x_out[lane][off..off + n],
+                    &mut self.host.scratch.r_real,
+                );
+                if berr > worst || !berr.is_finite() {
+                    worst = berr;
+                }
+            }
+            berr_out[lane] = worst;
+        }
+
+        Ok(())
+    }
+
     /// Executor-aware counterpart of [`Self::factor_and_solve_batch_f64`] that parallelizes host
     /// SoA packing and unpacking across `exec` lanes when `exec.lanes() > 1` and the active lane
     /// count is at least `64`.

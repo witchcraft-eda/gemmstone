@@ -1099,6 +1099,45 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
             return Err(SolveError::InvalidFactorization);
         }
         view.check_pattern(self.inner.plan.pattern())?;
+        self.factor_mutable_values(view.values(), exec, scratch)
+    }
+
+    /// Pattern-locked Stage 2 update accepting a flat value slice aligned with
+    /// `self.plan().pattern()`, skipping redundant CSC pattern validation on warm Newton steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if Stage 1 has not run,
+    /// [`SolveError::Cancelled`] if cancelled, [`SolveError::Structure`] if
+    /// `values.len() != self.plan().pattern().nnz()`, [`SolveError::NonFinite`] or
+    /// [`SolveError::OutOfRange`] on invalid mutable entries, or [`SolveError`] if refactoring
+    /// the reduced Schur complement fails.
+    pub fn factor_mutable_slots<'a, 'c>(
+        &'a mut self,
+        values: &[T],
+        ctx: impl Into<ExecContext<'c>>,
+    ) -> Result<&'a StagedSparseLu<T, I>, SolveError> {
+        let ExecContext { exec, scratch } = ctx.into();
+        exec.check_cancelled()?;
+        if !self.static_valid {
+            return Err(SolveError::InvalidFactorization);
+        }
+        if values.len() != self.inner.plan.pattern().nnz() {
+            return Err(StructureError::PointerValueMismatch {
+                ptr_nnz: self.inner.plan.pattern().nnz(),
+                values_len: values.len(),
+            }
+            .into());
+        }
+        self.factor_mutable_values(values, exec, scratch)
+    }
+
+    fn factor_mutable_values<'a, 'c>(
+        &'a mut self,
+        vals: &[T],
+        exec: Executor<'_>,
+        scratch: Scratch<'c>,
+    ) -> Result<&'a StagedSparseLu<T, I>, SolveError> {
         self.mutable_valid = false;
 
         if self.inner.plan.n_mutable == 0 {
@@ -1106,7 +1145,6 @@ impl<T: KernelScalar, I: SparseIndex> StagedLuWorkspace<T, I> {
             return Ok(&self.inner);
         }
 
-        let vals = view.values();
         let schur_mat = self
             .schur_mat
             .as_mut()

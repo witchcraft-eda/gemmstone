@@ -25,24 +25,52 @@ use crate::batched_harness::{
 
 use shaders::{BatchedLuPipelines, batched_lu_pipelines};
 
-// Local transparent newtypes satisfy the orphan rule for `cauldrun_metal::MetalPod` while
-// preserving the exact `#[repr(C)]` MSL ABI layout of `gemmstone_sparse` tape ops.
+/// Transparent Metal-uploadable POD wrapper over [`TapeDivOp`] (`#[repr(C)]` `2 × u32`).
 #[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodTapeDivOp {
-    _op: TapeDivOp,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PodTapeDivOp {
+    /// Underlying [`TapeDivOp`] instruction.
+    pub op: TapeDivOp,
 }
 
+/// Transparent Metal-uploadable POD wrapper over [`TapeFmaOp`] (`#[repr(C)]` `3 × u32`).
 #[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodTapeFmaOp {
-    _op: TapeFmaOp,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PodTapeFmaOp {
+    /// Underlying [`TapeFmaOp`] instruction.
+    pub op: TapeFmaOp,
 }
 
+/// Transparent Metal-uploadable POD wrapper over [`TapeTriOp`] (`#[repr(C)]` `3 × u32`).
 #[repr(transparent)]
-#[derive(Clone, Copy)]
-struct PodTapeTriOp {
-    _op: TapeTriOp,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PodTapeTriOp {
+    /// Underlying [`TapeTriOp`] instruction.
+    pub op: TapeTriOp,
+}
+
+impl PodTapeDivOp {
+    /// Zero-copy view of a [`TapeDivOp`] slice as Metal POD records.
+    #[inline]
+    pub fn as_pod_slice(ops: &[TapeDivOp]) -> &[Self] {
+        pod_div_ops(ops)
+    }
+}
+
+impl PodTapeFmaOp {
+    /// Zero-copy view of a [`TapeFmaOp`] slice as Metal POD records.
+    #[inline]
+    pub fn as_pod_slice(ops: &[TapeFmaOp]) -> &[Self] {
+        pod_fma_ops(ops)
+    }
+}
+
+impl PodTapeTriOp {
+    /// Zero-copy view of a [`TapeTriOp`] slice as Metal POD records.
+    #[inline]
+    pub fn as_pod_slice(ops: &[TapeTriOp]) -> &[Self] {
+        pod_tri_ops(ops)
+    }
 }
 
 // SAFETY: `TapeDivOp`, `TapeFmaOp`, and `TapeTriOp` are `#[repr(C)]` structs containing only `u32`

@@ -150,6 +150,36 @@ macro_rules! symmetric_workspace {
                     }
                 }
             }
+
+            /// Pattern-locked counterpart of [`Self::factor`] accepting a flat value slice aligned
+            /// with `self.symbolic().pattern()` (skipping redundant pointer/index pattern equality
+            /// validation on repeated warm-loop refactors).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+            /// [`SolveError::Structure`] if `values.len() != self.symbolic().pattern().nnz()`,
+            /// [`SolveError::InsufficientScratch`] if fixed scratch is too small, or
+            /// [`SolveError::Numeric`] if numeric factorization fails.
+            pub fn factor_slots<'a, 'c>(
+                &'a mut self,
+                values: &[T],
+                ctx: impl Into<ExecContext<'c>>,
+            ) -> Result<$borrowed<'a, T, I>, SolveError> {
+                let ExecContext { exec, mut scratch } = ctx.into();
+                exec.check_cancelled()?;
+                let mat = CompressedView::from_parts(self.symbolic.pattern(), values)?;
+                let stack = scratch.try_as_stack(self.symbolic.factor_scratch_req::<T>(exec))?;
+                match &mut self.storage {
+                    Some(f) => {
+                        f.numeric.refactor(mat, &self.symbolic, exec, stack)?;
+                        Ok(f)
+                    }
+                    slot @ None => {
+                        Ok(slot.insert($factor::factor(mat, &self.symbolic, exec, stack)?))
+                    }
+                }
+            }
         }
 
         impl<T: KernelScalar, I: SparseIndex> DirectWorkspace for $workspace<T, I> {

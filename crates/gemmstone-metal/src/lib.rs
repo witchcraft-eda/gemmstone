@@ -35,7 +35,7 @@ pub use amg::{
 pub use batched_lu::{
     BatchedTapedComplexPrecision, BatchedTapedComplexReport, BatchedTapedLu,
     BatchedTapedMultiRhsReport, BatchedTapedPipelinedReport, BatchedTapedPrecision,
-    BatchedTapedReport,
+    BatchedTapedReport, PodTapeDivOp, PodTapeFmaOp, PodTapeTriOp,
 };
 #[cfg(feature = "sparse")]
 pub use batched_sparse_lu::{
