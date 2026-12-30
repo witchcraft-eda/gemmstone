@@ -16,7 +16,7 @@ use gemmstone_core::{
 
 use super::{
     BlockFactor, BlockInput, BlockNumeric, NumericLu, RefactorTols, UNPIVOTED, div_with_inv,
-    fast_mag, fast_mag_in_range, fast_tol, safe_inv_diag, safe_inv_diag_from,
+    fast_mag, fast_mag_in_range, fast_tol, next_pattern_epoch, safe_inv_diag, safe_inv_diag_from,
     validate_square_pattern,
 };
 
@@ -843,7 +843,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         }
 
         if any_repivoted {
-            self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
+            self.pattern_epoch = next_pattern_epoch();
         }
 
         Ok(DirtyRefactorReport {

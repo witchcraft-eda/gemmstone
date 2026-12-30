@@ -39,7 +39,7 @@ gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.5.3", default-
 gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.5.4", default-features = false }
 gemmstone-tensor = { path = "crates/gemmstone-tensor", version = "0.5.3", default-features = false }
 gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.5.3", default-features = false }
-gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.5.3", default-features = false }
+gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.5.4", default-features = false }
 dyn-stack = { version = "0.13.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 serde = { version = "1", default-features = false }

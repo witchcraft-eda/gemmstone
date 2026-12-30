@@ -23,6 +23,14 @@ pub use diagnostics::{
 pub use dirty::{DirtyRefactorReport, DirtyRefactorWorkspace};
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_PATTERN_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(super) fn next_pattern_epoch() -> u64 {
+    NEXT_PATTERN_EPOCH.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 use crate::compressed::CompressedView;
 use crate::coo::PatternSlots;
@@ -479,7 +487,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         debug_assert!(Arc::ptr_eq(&self.plan, &src.plan));
         self.n = src.n;
         self.valid = src.valid;
-        self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
+        self.pattern_epoch = next_pattern_epoch();
         self.off_values.clone_from(&src.off_values);
         if self.blocks.len() == src.blocks.len() {
             for (dst_b, src_b) in self.blocks.iter_mut().zip(src.blocks.iter()) {
@@ -629,7 +637,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         )?;
 
         exec.check_cancelled()?;
-        self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
+        self.pattern_epoch = next_pattern_epoch();
         self.valid = true;
         Ok(())
     }
@@ -766,7 +774,7 @@ impl<T: KernelScalar, I: SparseIndex> NumericLu<T, I> {
         exec.check_cancelled()?;
         self.valid = true;
         if any_repivoted {
-            self.pattern_epoch = self.pattern_epoch.wrapping_add(1);
+            self.pattern_epoch = next_pattern_epoch();
             Ok(RefactorStatus::Repivoted)
         } else {
             Ok(RefactorStatus::Reused)

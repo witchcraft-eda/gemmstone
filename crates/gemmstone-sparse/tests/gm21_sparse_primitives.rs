@@ -1315,3 +1315,179 @@ fn woodbury_inverse_free_singular_delta_and_freq_sweep() {
         );
     }
 }
+
+#[test]
+fn sparse_rhs_and_dirty_workspaces_handle_distinct_factorizations_sharing_symbolic_lu() {
+    // Arrange: one shared `SymbolicLu` (single block) with a sparse backbone plus a dense last
+    // row (mimicking a supply/tail hub node in an MNA matrix). In `mat_a` diagonal entries
+    // dominate so no row swaps occur; in `mat_b` the dense hub row is dominant in column 0 so
+    // partial pivoting swaps it to step 0, producing a strictly different pivot permutation AND
+    // dramatically different L/U fill-in.
+    let n = 10usize;
+    let mut coo_pat = Coo::<Complex<f64>, usize>::new(n, n);
+
+    for i in 0..n {
+        coo_pat.push(i, i, Complex::ONE);
+
+        if i + 1 < n {
+            coo_pat.push(i + 1, i, Complex::ONE);
+            coo_pat.push(i, i + 1, Complex::ONE);
+        }
+
+        // Dense hub row `n - 1` and dense hub column `n - 1`.
+        if i + 1 < n {
+            coo_pat.push(n - 1, i, Complex::ONE);
+            coo_pat.push(i, n - 1, Complex::ONE);
+        }
+    }
+
+    let (pat_mat, _) = coo_pat.compile_csc().expect("pattern CSC");
+    let pattern = pat_mat.pattern().clone();
+    let sym = SymbolicLu::with_options(
+        &pattern,
+        SymbolicLuOptions {
+            ordering: Ordering::Natural,
+            use_btf: false,
+        },
+    )
+    .expect("shared symbolic LU");
+
+    let build_mat = |hub_pivots_first: bool| -> CompressedMat<Complex<f64>, usize> {
+        let mut vals = vec![Complex::ZERO; pattern.nnz()];
+
+        for col in 0..n {
+            for off in pattern.lane_range(col) {
+                let row = pattern.indices()[off];
+                vals[off] = if row == col {
+                    if hub_pivots_first && col == 0 {
+                        Complex::from_cartesian(1e-4, 2e-4)
+                    } else {
+                        Complex::from_cartesian(10.0 + 0.3 * col as f64, 0.4)
+                    }
+                } else if row == n - 1 {
+                    if hub_pivots_first && col == 0 {
+                        Complex::from_cartesian(2.0, 25.0)
+                    } else {
+                        Complex::from_cartesian(-0.35, 0.65 + 0.05 * col as f64)
+                    }
+                } else if col == n - 1 {
+                    Complex::from_cartesian(0.45, -0.55 - 0.04 * row as f64)
+                } else if row > col {
+                    Complex::from_cartesian(-0.7, 0.25)
+                } else {
+                    Complex::from_cartesian(-0.5, -0.3)
+                };
+            }
+        }
+
+        CompressedMat::from_pattern_and_values(pattern.clone(), vals).expect("mat")
+    };
+
+    let mat_a = build_mat(false);
+    let mat_b = build_mat(true);
+    let opts = NumericLuOptions {
+        pivot_tolerance: 0.5,
+        ..NumericLuOptions::default()
+    };
+
+    let mut scratch = MemBuffer::new(sym.factor_scratch_req::<Complex<f64>>(Executor::Seq));
+    let lu_a = SparseLu::factor(mat_a.as_view(), &sym, opts, Executor::Seq, &mut scratch)
+        .expect("factor A");
+    let lu_b = SparseLu::factor(mat_b.as_view(), &sym, opts, Executor::Seq, &mut scratch)
+        .expect("factor B");
+
+    assert_ne!(
+        lu_a.l_nnz() + lu_a.u_nnz(),
+        lu_b.l_nnz() + lu_b.u_nnz(),
+        "test setup must trigger distinct pivot fill patterns between lu_a and lu_b"
+    );
+
+    let rhs_idx = [1usize, 5];
+    let rhs_val = [
+        Complex::from_cartesian(1.5, -0.8),
+        Complex::from_cartesian(-0.4, 2.2),
+    ];
+    let mut b_dense = vec![Complex::ZERO; n];
+
+    for (&i, &v) in rhs_idx.iter().zip(rhs_val.iter()) {
+        b_dense[i] = v;
+    }
+
+    // Act & Assert: reuse ONE `SparseRhsWorkspace` across `lu_a -> lu_b -> lu_a` for all transposes.
+    let mut rhs_ws = SparseRhsWorkspace::<Complex<f64>>::with_capacity(n);
+
+    for &(lu, label) in &[(&lu_a, "A1"), (&lu_b, "B"), (&lu_a, "A2")] {
+        for &trans in &[ConjTrans::NoTrans, ConjTrans::Trans, ConjTrans::ConjTrans] {
+            let sparse = solve_sparse_rhs_lu(lu, trans, &rhs_idx, &rhs_val, &mut rhs_ws)
+                .expect("sparse RHS solve");
+            let mut x_sparse = vec![Complex::ZERO; n];
+            sparse.scatter_into_dense(&mut x_sparse).expect("scatter");
+
+            let mut x_dense = vec![Complex::ZERO; n];
+            lu.solve_trans_into(trans, &b_dense, &mut x_dense)
+                .expect("dense LU solve");
+
+            let diff = x_sparse
+                .iter()
+                .zip(x_dense.iter())
+                .map(|(&x, &y)| (x - y).abs_sq())
+                .sum::<f64>()
+                .sqrt();
+            let norm = x_dense.iter().map(|v| v.abs_sq()).sum::<f64>().sqrt();
+
+            assert!(
+                diff / norm.max(1e-30) < 1e-13,
+                "shared SymbolicLu {label} {trans:?} stale cache mismatch: rel_err={:.3e}",
+                diff / norm.max(1e-30)
+            );
+        }
+    }
+
+    // Act & Assert: reuse ONE `DirtyRefactorWorkspace` across distinct `lu_a` and `lu_b` sharing `sym`.
+    let mut dirty_ws = DirtyRefactorWorkspace::<Complex<f64>>::new();
+    let mut lu_a_mut = lu_a;
+    let mut lu_b_mut = lu_b;
+
+    let mut mat_a_mod = mat_a.clone();
+    let mut mat_b_mod = mat_b.clone();
+    mat_a_mod.values_mut()[pattern.lane_range(3).start] += Complex::from_cartesian(0.7, -0.3);
+    mat_b_mod.values_mut()[pattern.lane_range(3).start] += Complex::from_cartesian(-0.4, 0.9);
+
+    let mut dirty_scratch = MemBuffer::new(
+        sym.factor_scratch_req::<Complex<f64>>(Executor::Seq)
+            .or(sym.refactor_scratch_req::<Complex<f64>>(Executor::Seq)),
+    );
+
+    lu_a_mut
+        .refactor_dirty_columns(
+            mat_a_mod.as_view(),
+            &[3],
+            &mut dirty_ws,
+            Executor::Seq,
+            &mut dirty_scratch,
+        )
+        .expect("dirty refactor A");
+    lu_b_mut
+        .refactor_dirty_columns(
+            mat_b_mod.as_view(),
+            &[3],
+            &mut dirty_ws,
+            Executor::Seq,
+            &mut dirty_scratch,
+        )
+        .expect("dirty refactor B");
+
+    let mut x_a = vec![Complex::ZERO; n];
+    lu_a_mut.solve_into(&b_dense, &mut x_a).expect("solve A");
+    assert!(
+        rel_residual_c64(mat_a_mod.as_view(), ConjTrans::NoTrans, &x_a, &b_dense) < 1e-13,
+        "dirty refactor A residual too large"
+    );
+
+    let mut x_b = vec![Complex::ZERO; n];
+    lu_b_mut.solve_into(&b_dense, &mut x_b).expect("solve B");
+    assert!(
+        rel_residual_c64(mat_b_mod.as_view(), ConjTrans::NoTrans, &x_b, &b_dense) < 1e-13,
+        "dirty refactor B residual too large"
+    );
+}
