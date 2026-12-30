@@ -146,14 +146,15 @@ pub use gemmstone_lowrank as lowrank;
 
 #[cfg(feature = "lowrank")]
 pub use lowrank::{
-    AcaOptions, Admissibility, BlrBuilder, BlrDenseTile, BlrLowRankTile, BlrMatrix, BlrOptions,
-    BlrStats, BlrTile, BlrTilePrecision, ClusterTree, DEFAULT_BLR_TILE_SIZE, DeviceRandomizedSvd,
-    DownloadedSvdFactors, FP32_TILE_RATIO_THRESHOLD, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix,
-    KernelLinOp, LowRankBlock, NystromApprox, NystromFactor, NystromOptions, NystromPcg,
-    NystromPcgOptions, NystromPcgReport, NystromPreconditioner, RandomizedSvd, RsvdOptions,
-    aca_plus, blr_add_lowrank, classify_blr_tile_precision, device_rsvd, device_rsvd_with_options,
-    f16_bits_to_f32, f32_to_f16_bits, nystrom_pcg_solve, nystrom_pcg_solve_op,
-    randomized_range_finder, rsvd,
+    AcaOptions, Admissibility, BlendenpikSolver, BlrBuilder, BlrDenseTile, BlrLowRankTile,
+    BlrMatrix, BlrOptions, BlrStats, BlrTile, BlrTilePrecision, ClusterTree, DEFAULT_BLR_TILE_SIZE,
+    DeviceRandomizedSvd, DownloadedSvdFactors, FP32_TILE_RATIO_THRESHOLD, HMatrix, HMatrixLu,
+    HMatrixOptions, HssMatrix, KernelLinOp, KrylovLsMethod, LowRankBlock, LsrnSolver,
+    NystromApprox, NystromFactor, NystromOptions, NystromPcg, NystromPcgOptions, NystromPcgReport,
+    NystromPreconditioner, RandomizedSvd, RsvdOptions, SketchKind, SketchLsOptions, SketchLsReport,
+    SketchLsWorkspace, SketchPreconditioner, aca_plus, blr_add_lowrank,
+    classify_blr_tile_precision, device_rsvd, device_rsvd_with_options, f16_bits_to_f32,
+    f32_to_f16_bits, nystrom_pcg_solve, nystrom_pcg_solve_op, randomized_range_finder, rsvd,
 };
 
 #[cfg(feature = "tensor")]
@@ -199,6 +200,8 @@ pub use iterative::{
     DeviceKrylovSchurWorkspace, DeviceLanczos, DeviceLanczosWorkspace, DeviceSymmetricEigenResult,
     GcroDr, GcroDrOptions, KrylovSchur, KrylovSchurOptions, KrylovSchurResult, PipelinedCg,
     PipelinedCgOptions, PipelinedGmres, PipelinedGmresOptions, RealCirculantBlockPreconditioner,
+    RecycledMinres, RecycledMinresOptions, RecycledMinresReport, RecycledPcg, RecycledPcgOptions,
+    RecycledPcgReport,
 };
 
 #[cfg(feature = "matrix")]
@@ -228,23 +231,26 @@ pub mod sparse {
 
 #[cfg(feature = "sparse")]
 pub use sparse::{
-    AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BcsrMat, BlockCsr,
-    BlockFactor, BlockLuWorkspace, CircuitOrderingKind, CircuitOrderingResult,
-    ComplexSymmetricOptions, CompressedMat, CompressedPattern, CompressedView, Coo, CsrMat,
-    CsrPattern, CsrView, DEFAULT_CLUSTER_MIN_WIDTH, DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WIDTH,
-    DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WORK, DEFAULT_HYBRID_TRSV_DENSE_FILL,
-    DEFAULT_HYBRID_TRSV_DENSE_MIN_NNZ, DEFAULT_HYBRID_TRSV_DENSE_RATIO,
-    DEFAULT_HYBRID_TRSV_NUM_SLICES, DEFAULT_STATIC_SCHEDULE_LANES,
-    DEFAULT_STATIC_SCHEDULE_ROW_TILE, DirtyRefactorReport, DirtyRefactorWorkspace,
+    AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BcsrMat, BddcMode,
+    BddcOptions, BddcPreconditioner, BddcSubdomain, BlockCsr, BlockFactor, BlockLuWorkspace,
+    BlockSaAmgCycle, BlockSaAmgLevel, BlockSaAmgOptions, BlockSaAmgPreconditioner, BlockSaSmoother,
+    CircuitOrderingKind, CircuitOrderingResult, ComplexSymmetricOptions, CompressedMat,
+    CompressedPattern, CompressedView, Coo, CsrMat, CsrPattern, CsrView, DEFAULT_CLUSTER_MIN_WIDTH,
+    DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WIDTH, DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WORK,
+    DEFAULT_HYBRID_TRSV_DENSE_FILL, DEFAULT_HYBRID_TRSV_DENSE_MIN_NNZ,
+    DEFAULT_HYBRID_TRSV_DENSE_RATIO, DEFAULT_HYBRID_TRSV_NUM_SLICES, DEFAULT_STATIC_SCHEDULE_LANES,
+    DEFAULT_STATIC_SCHEDULE_ROW_TILE, DirtyRefactorReport, DirtyRefactorWorkspace, FieldSolverKind,
+    FieldSplitMode, FieldSplitOptions, FieldSplitPreconditioner, FieldSplitSpec,
     FrontMemoryTelemetry, HybridParallelTrsv, HybridTrsvOptions, HybridTrsvSlice, HybridTrsvStats,
     Hypergraph, HypergraphPartition, KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner,
     KktConstraintPreconditioner, KktPreconditionerOptions, LowerScatterEntry, Mc64Matching,
     Mc64Work, MemoryBudget, MixedLuIrReport, MixedPrecisionLuOptions, MixedPrecisionLuPrecond,
     MultilevelNdOptions, NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, OocCholesky,
     OocFactorStore, OocLu, OocOptions, OocScalar, OocTelemetry, PartitionOptions, PatternBuilder,
-    PatternValues, PrimaModel, PrimaOptions, RasOptions, RasPreconditioner, RuizReport, RuizWork,
-    SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SellCSigmaMat, SparseCholesky,
-    SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace, SparseComplexSymmetricLlt,
+    PatternValues, PcdOperators, PrimaModel, PrimaOptions, RasOptions, RasPartitioner,
+    RasPreconditioner, RuizReport, RuizWork, SchurApprox, SchurBorderOptions, SchurBorderSolver,
+    SchurBorderStats, SchurFactorType, SellCSigmaMat, SparseCholesky, SparseComplexSymmetricLdlt,
+    SparseComplexSymmetricLdltWorkspace, SparseComplexSymmetricLlt,
     SparseComplexSymmetricLltWorkspace, SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu,
     SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace, SparseRhsResult,
     SparseRhsWorkspace, SparseSaddleSystem, SpeculativeEGraphLu, SpeculativeEGraphWorkspace,
@@ -259,20 +265,21 @@ pub use sparse::{
     factor_or_diagnose, incomplete_nd_camd_order, inverse_free_perturbation_scratch_req,
     mc64_matching, merge_path_search, multilevel_nested_dissection_order,
     multilevel_nested_dissection_order_with_options, partition_graph_kway,
-    partition_hypergraph_kway, prima_reduce, select_best_circuit_ordering,
-    select_best_circuit_ordering_with_executor, solve_sparse_rhs_lower, solve_sparse_rhs_lu,
-    solve_sparse_rhs_upper, spmm, spmm_csr_decoupled_with_executor, spmm_packed_scratch_req,
-    spmm_scaled, spmm_scaled_with_executor, spmm_scaled_with_workspace, spmm_with_executor,
-    spmm_with_scratch, spmm_with_workspace, spmv_csr_decoupled, spmv_csr_decoupled_with_executor,
-    sprim_reduce, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
-    sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch,
+    partition_hypergraph_kway, prima_reduce, rigid_body_modes_2d, rigid_body_modes_3d,
+    select_best_circuit_ordering, select_best_circuit_ordering_with_executor,
+    solve_sparse_rhs_lower, solve_sparse_rhs_lu, solve_sparse_rhs_upper, spmm,
+    spmm_csr_decoupled_with_executor, spmm_packed_scratch_req, spmm_scaled,
+    spmm_scaled_with_executor, spmm_scaled_with_workspace, spmm_with_executor, spmm_with_scratch,
+    spmm_with_workspace, spmv_csr_decoupled, spmv_csr_decoupled_with_executor, sprim_reduce,
+    sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi, sptrsv_parallel_scratch_req,
+    sptrsv_parallel_with_scratch,
 };
 
 #[cfg(all(feature = "sparse", feature = "dense"))]
 pub use sparse::{
-    FeastContour, FeastOptions, FeastResult, LoewnerModel, LoewnerOptions, LoewnerSample,
-    ShiftInvertOptions, feast_general, feast_hermitian_generalized, loewner_interpolate,
-    shift_invert_eigenvalues,
+    FeastContour, FeastOptions, FeastResult, GeneoMode, GeneoRasOptions, GeneoRasPreconditioner,
+    LoewnerModel, LoewnerOptions, LoewnerSample, ShiftInvertOptions, feast_general,
+    feast_hermitian_generalized, loewner_interpolate, shift_invert_eigenvalues,
 };
 
 #[cfg(all(feature = "sparse", feature = "verified"))]

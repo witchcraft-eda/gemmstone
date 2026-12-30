@@ -14,6 +14,8 @@ pub mod amg;
 pub mod batched_sparse_lu;
 #[cfg(feature = "sparse")]
 pub mod batched_taped_lu;
+#[cfg(feature = "sparse")]
+pub mod block_sa_amg;
 #[cfg(feature = "dense")]
 pub mod ozaki_wmma;
 #[cfg(feature = "sparse")]
@@ -53,6 +55,8 @@ pub use batched_sparse_lu::{
 };
 #[cfg(feature = "sparse")]
 pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
+#[cfg(feature = "sparse")]
+pub use block_sa_amg::HipBlockSaAmgPreconditioner;
 #[cfg(feature = "dense")]
 pub use ozaki_wmma::{HipOzakiGemm, HipOzakiReport, HipOzakiWorkspace};
 #[cfg(feature = "sparse")]

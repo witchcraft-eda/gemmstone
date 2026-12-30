@@ -48,8 +48,8 @@ pub mod sell_c_sigma;
 pub mod supernodal_icb;
 #[cfg(feature = "sparse")]
 pub use amg::{
-    MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalCsrMatrix, MetalSpdBatchReport,
-    MetalSpdSolver,
+    MetalAmgHierarchy, MetalAmgLevel, MetalAmgPreconditioner, MetalBlockSaAmgPreconditioner,
+    MetalCsrMatrix, MetalSpdBatchReport, MetalSpdSolver,
 };
 #[cfg(feature = "sparse")]
 pub use batched_lu::{

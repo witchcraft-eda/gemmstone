@@ -27,6 +27,9 @@ mod mixed;
 mod pipelined_cg;
 mod pipelined_gmres;
 mod plan;
+mod rcg;
+mod recycle_la;
+mod rminres;
 mod vec_ops;
 
 use gemmstone_core::{Float, KernelReal, KernelScalar, Magnitude, Scaled, Zero};
@@ -68,6 +71,8 @@ pub use mixed::{DiagonalScaling, MixedPrecisionPreconditioner, MixedPrecisionSca
 pub use pipelined_cg::{PipelinedCg, PipelinedCgOptions};
 pub use pipelined_gmres::{PipelinedGmres, PipelinedGmresOptions};
 pub use plan::{KrylovConfig, KrylovError, KrylovMethod, KrylovPlan};
+pub use rcg::{RecycledPcg, RecycledPcgOptions, RecycledPcgReport};
+pub use rminres::{RecycledMinres, RecycledMinresOptions, RecycledMinresReport};
 
 /// Norm used to evaluate right-hand side and residual magnitudes in stopping checks.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

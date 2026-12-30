@@ -23,7 +23,9 @@ use gemmstone_sparse::{
     SpdSolveReport, SpdSolver, SpdSolverOptions, equilibrate_spd_fp32,
 };
 
+mod block_sa_amg;
 mod hierarchy;
+pub use block_sa_amg::MetalBlockSaAmgPreconditioner;
 pub use hierarchy::{MetalAmgHierarchy, MetalAmgLevel};
 
 pub use crate::{MetalAmgAsyncBatch, MetalAmgSlot as MetalAmgVcycleSlot};

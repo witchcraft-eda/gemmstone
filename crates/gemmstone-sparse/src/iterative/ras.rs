@@ -16,12 +16,26 @@ use std::collections::VecDeque;
 use crate::compressed::{CompressedMat, CompressedPattern, CompressedView, Major};
 use crate::index::SparseIndex;
 use crate::lu::{LuOptions, SparseLu, SymbolicLu};
+use crate::order::{PartitionOptions, partition_graph_kway};
 use gemmstone_core::{
     ConjTrans, Executor, Factorization, KernelScalar, LANE_ALIGN, MemBuffer, MemStack,
     Preconditioner, Scratch, SolveError, StackReq, VectorView, VectorViewMut,
 };
 
 const UNASSIGNED: usize = usize::MAX;
+
+/// Graph partitioning strategy used by [`RasPreconditioner`] to form non-overlapping owned
+/// subdomains `Ω_k^0`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RasPartitioner {
+    /// Fast multi-seed BFS balanced graph growing (default for backward compatibility).
+    #[default]
+    BalancedBfs,
+    /// Multilevel `k`-way hypergraph/graph partitioner ([`partition_graph_kway`]) minimizing
+    /// interface cut across subdomains.
+    MultilevelKway,
+}
 
 /// Configuration options for [`RasPreconditioner::setup`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -33,6 +47,10 @@ pub struct RasOptions {
     pub overlap: usize,
     /// Symbolic ordering and numeric pivot policy for each local subdomain [`SparseLu`] solver.
     pub subdomain_lu_options: LuOptions,
+    /// Graph partitioning algorithm used to construct owned subdomains (default
+    /// [`RasPartitioner::BalancedBfs`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub partitioner: RasPartitioner,
 }
 
 impl Default for RasOptions {
@@ -41,6 +59,7 @@ impl Default for RasOptions {
             num_subdomains: 4,
             overlap: 1,
             subdomain_lu_options: LuOptions::default(),
+            partitioner: RasPartitioner::default(),
         }
     }
 }
@@ -64,6 +83,13 @@ impl RasOptions {
     #[inline]
     pub fn with_subdomain_lu_options(mut self, subdomain_lu_options: LuOptions) -> Self {
         self.subdomain_lu_options = subdomain_lu_options;
+        self
+    }
+
+    /// Return a copy with `partitioner` updated.
+    #[inline]
+    pub fn with_partitioner(mut self, partitioner: RasPartitioner) -> Self {
+        self.partitioner = partitioner;
         self
     }
 
@@ -176,7 +202,32 @@ impl<T: KernelScalar> RasPreconditioner<T> {
         let p = options.num_subdomains.clamp(1, n);
 
         // 1. Partition 0..n into p balanced non-overlapping owned subdomains \Omega_k^0.
-        let owned_sets = partition_graph_balanced(n, &adj_ptrs, &adj_idx, p);
+        let owned_sets = match options.partitioner {
+            RasPartitioner::BalancedBfs => partition_graph_balanced(n, &adj_ptrs, &adj_idx, p),
+            RasPartitioner::MultilevelKway => {
+                let part = partition_graph_kway(
+                    n,
+                    &adj_ptrs,
+                    &adj_idx,
+                    None,
+                    PartitionOptions::new(p),
+                    exec,
+                )?;
+                let mut sets: Vec<Vec<usize>> = vec![Vec::new(); p];
+
+                for (node, &owner) in part.part_of.iter().enumerate() {
+                    sets[owner.min(p - 1)].push(node);
+                }
+
+                sets.retain(|s| !s.is_empty());
+
+                if sets.is_empty() {
+                    vec![(0..n).collect()]
+                } else {
+                    sets
+                }
+            }
+        };
 
         // 2. Expand each owned subdomain by `options.overlap` graph hops and extract CSC A_{\Omega_k}.
         let mut extracted: Vec<ExtractedSubdomain<T>> = Vec::with_capacity(p);

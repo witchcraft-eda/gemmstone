@@ -112,13 +112,19 @@ pub use io::{
 };
 pub use iterative::{
     AmgLevel, AmgOptions, AmgPreconditioner, AmsCycle, AmsOptions, AmsPreconditioner, AmsStats,
-    Ic0Options, Ic0Preconditioner, Ic0Workspace, Ilu0Options, Ilu0Preconditioner, Ilu0Workspace,
-    IlutOptions, IlutPreconditioner, IlutWorkspace, MixedLuIrReport, MixedPcg,
-    MixedPcgPreconditioner, MixedPcgWorkspace, MixedPrecisionLuOptions, MixedPrecisionLuPrecond,
-    NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, PreparedMixedPcg, RasOptions,
-    RasPreconditioner, SpdMethod, SpdSolveReport, SpdSolver, SpdSolverOptions, SplitOperator,
-    SplitOperatorPrecond, equilibrate_spd_fp32,
+    BddcMode, BddcOptions, BddcPreconditioner, BddcSubdomain, BlockSaAmgCycle, BlockSaAmgLevel,
+    BlockSaAmgOptions, BlockSaAmgPreconditioner, BlockSaSmoother, FieldSolverKind, FieldSplitMode,
+    FieldSplitOptions, FieldSplitPreconditioner, FieldSplitSpec, Ic0Options, Ic0Preconditioner,
+    Ic0Workspace, Ilu0Options, Ilu0Preconditioner, Ilu0Workspace, IlutOptions, IlutPreconditioner,
+    IlutWorkspace, MixedLuIrReport, MixedPcg, MixedPcgPreconditioner, MixedPcgWorkspace,
+    MixedPrecisionLuOptions, MixedPrecisionLuPrecond, NonsymAmgCycle, NonsymAmgOptions,
+    NonsymAmgPreconditioner, PcdOperators, PreparedMixedPcg, RasOptions, RasPartitioner,
+    RasPreconditioner, SchurApprox, SchurFactorType, SpdMethod, SpdSolveReport, SpdSolver,
+    SpdSolverOptions, SplitOperator, SplitOperatorPrecond, equilibrate_spd_fp32,
+    rigid_body_modes_2d, rigid_body_modes_3d,
 };
+#[cfg(feature = "dense")]
+pub use iterative::{GeneoMode, GeneoRasOptions, GeneoRasPreconditioner};
 pub use kkt::{
     KktBlockDiagPreconditioner, KktBlockTriangularPreconditioner, KktConstraintPreconditioner,
     KktPreconditionerOptions, SparseKktOptions, SparseKktSolver, SparseSaddleSystem,

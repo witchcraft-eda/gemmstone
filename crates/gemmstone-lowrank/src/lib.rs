@@ -16,6 +16,7 @@ pub mod nystrom;
 pub mod nystrom_pcg;
 pub mod rng;
 pub mod rsvd;
+pub mod sketch_ls;
 mod util;
 
 pub use aca::{AcaOptions, LowRankBlock, aca_plus, aca_plus_matrix};
@@ -38,6 +39,10 @@ pub use rng::{DEFAULT_SEED, DeterministicRng};
 pub use rsvd::{
     RandomizedSvd, RsvdOptions, randomized_range_finder, randomized_range_finder_op, rsvd,
     rsvd_with_options,
+};
+pub use sketch_ls::{
+    BlendenpikSolver, KrylovLsMethod, LsrnSolver, SketchKind, SketchLsOptions, SketchLsReport,
+    SketchLsWorkspace, SketchPreconditioner,
 };
 
 #[cfg(test)]
