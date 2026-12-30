@@ -10,6 +10,7 @@ extern crate std;
 pub mod aca;
 pub mod blr;
 pub mod device_rsvd;
+pub mod h2;
 pub mod hmatrix;
 pub mod hss;
 pub mod nystrom;
@@ -27,6 +28,10 @@ pub use blr::{
 };
 pub use device_rsvd::{
     DeviceRandomizedSvd, DownloadedSvdFactors, device_rsvd, device_rsvd_with_options,
+};
+pub use h2::{
+    H2ClusterNode, H2ClusterTree, H2Matrix, H2MatvecWorkspace, H2Options, H2PrecondKind,
+    H2PrecondOptions, H2Preconditioner, H2Stats,
 };
 pub use hmatrix::{Admissibility, ClusterNode, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions};
 pub use hss::HssMatrix;

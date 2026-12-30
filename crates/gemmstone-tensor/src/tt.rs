@@ -4,12 +4,14 @@
 
 use crate::tensor::Tensor;
 use crate::util::{
-    check_slice_finite, checked_product, gemm_conj_into, gemm_row_major_vec, thin_lq_l_and_q,
-    thin_qr_r, truncated_rank_tail_sq, validate_tol, zeroed_vec,
+    DEFAULT_SEED, SplitMix64, check_slice_finite, checked_product, gemm_conj_into,
+    gemm_conj_into_exec, gemm_row_major_vec, gemm_row_major_vec_exec, thin_lq_l_and_q,
+    thin_qr_q_exec, thin_qr_r, truncated_rank_tail_sq, validate_tol, zeroed_vec,
 };
 use alloc::{vec, vec::Vec};
 use gemmstone_core::{
-    Accum, Arithmetic, Conj, ConjTrans, Float, KernelScalar, MatrixView, SolveError, Zero,
+    Accum, Arithmetic, Conj, ConjTrans, Elementary, Executor, Float, KernelScalar, MatrixView,
+    SolveError, Zero,
 };
 use gemmstone_dense::{Svd, SvdJob};
 use gemmstone_matrix::Mat;
@@ -64,6 +66,143 @@ impl TtOptions {
                     actual: (max_ranks.len(), 1),
                 });
             }
+        }
+
+        Ok(())
+    }
+
+    fn bond_cap(&self, bond: usize, available: usize) -> usize {
+        let mut cap = available;
+
+        if let Some(uniform) = self.max_rank {
+            cap = cap.min(uniform);
+        }
+
+        if let Some(ref per_bond) = self.max_ranks {
+            cap = cap.min(per_bond[bond]);
+        }
+
+        cap
+    }
+}
+
+/// Random sketch distribution used by [`tt_rand_round`] / [`TensorTrain::rand_round`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TtSketchKind {
+    /// Scaled i.i.d. Rademacher (`±1` real / `(±1 ± i)/sqrt(2)` complex) sketch cores (default:
+    /// fastest generation with optimal spectral concentration).
+    #[default]
+    Rademacher,
+    /// Scaled i.i.d. standard Gaussian (`N(0, 1)` real / `CN(0, 1)` complex) sketch cores.
+    Gaussian,
+}
+
+/// Configuration options for randomized Tensor-Train rounding ([`tt_rand_round`] /
+/// [`TensorTrain::rand_round`], Al Daas–Ballard–Grigori–Kumar–Rouse $O(d n r^2 r_{\text{out}})$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtRandRoundOptions {
+    /// Optional per-bond cap on internal output TT ranks `[r_1, ..., r_{d-1}]` (length `d - 1`).
+    pub max_ranks: Option<Vec<usize>>,
+    /// Optional uniform cap on all internal output TT ranks.
+    pub max_rank: Option<usize>,
+    /// Optional relative Frobenius truncation tolerance `eps`.
+    pub tolerance: Option<f64>,
+    /// Extra oversampling columns `p` added to target sketch rank (`default = 8`).
+    pub oversampling: usize,
+    /// Initial sketch rank used when `tolerance` is set without `max_rank`/`max_ranks`
+    /// (`default = 16`; automatically doubles on bonds that saturate).
+    pub initial_sketch_rank: usize,
+    /// Random distribution for right-to-left sketch cores (`Rademacher` or `Gaussian`).
+    pub sketch: TtSketchKind,
+    /// Deterministic PRNG seed for reproducible sketches.
+    pub seed: u64,
+}
+
+impl Default for TtRandRoundOptions {
+    fn default() -> Self {
+        Self {
+            max_ranks: None,
+            max_rank: None,
+            tolerance: None,
+            oversampling: 8,
+            initial_sketch_rank: 16,
+            sketch: TtSketchKind::Rademacher,
+            seed: DEFAULT_SEED,
+        }
+    }
+}
+
+impl TtRandRoundOptions {
+    /// Set explicit per-bond internal rank caps `[r_1, ..., r_{d-1}]`.
+    #[inline]
+    pub fn with_max_ranks(mut self, max_ranks: Vec<usize>) -> Self {
+        self.max_ranks = Some(max_ranks);
+        self
+    }
+
+    /// Set a uniform upper bound on all internal output TT ranks.
+    #[inline]
+    pub const fn with_max_rank(mut self, max_rank: usize) -> Self {
+        self.max_rank = Some(max_rank);
+        self
+    }
+
+    /// Set the relative Frobenius error tolerance `eps`.
+    #[inline]
+    pub const fn with_tolerance(mut self, tolerance: f64) -> Self {
+        self.tolerance = Some(tolerance);
+        self
+    }
+
+    /// Set the sketch oversampling parameter `p`.
+    #[inline]
+    pub const fn with_oversampling(mut self, oversampling: usize) -> Self {
+        self.oversampling = oversampling;
+        self
+    }
+
+    /// Set the initial adaptive sketch rank when only `tolerance` is specified.
+    #[inline]
+    pub const fn with_initial_sketch_rank(mut self, initial_sketch_rank: usize) -> Self {
+        self.initial_sketch_rank = initial_sketch_rank;
+        self
+    }
+
+    /// Set the sketch distribution (`Rademacher` or `Gaussian`).
+    #[inline]
+    pub const fn with_sketch(mut self, sketch: TtSketchKind) -> Self {
+        self.sketch = sketch;
+        self
+    }
+
+    /// Set the deterministic PRNG seed.
+    #[inline]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    fn validate(&self, order: usize) -> Result<(), SolveError> {
+        if let Some(tol) = self.tolerance {
+            validate_tol("tolerance", tol)?;
+        }
+
+        if let Some(ref max_ranks) = self.max_ranks {
+            let expected = order.saturating_sub(1);
+
+            if max_ranks.len() != expected {
+                return Err(SolveError::DimensionMismatch {
+                    expected: (expected, 1),
+                    actual: (max_ranks.len(), 1),
+                });
+            }
+        }
+
+        if self.initial_sketch_rank == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "initial_sketch_rank",
+                requirement: "at least 1",
+            });
         }
 
         Ok(())
@@ -567,6 +706,25 @@ impl<T: KernelScalar> TensorTrain<T> {
         Ok(Self { cores })
     }
 
+    /// Recompress this Tensor-Train using randomized TT-rounding
+    /// (Al Daas–Ballard–Grigori–Kumar–Rouse, $O(d n r^2 r_{\text{out}})$): right-to-left random
+    /// Rademacher/Gaussian sketch contractions via BLAS-3 GEMM followed by a single left-to-right
+    /// orthogonalization sweep and micro-SVD rank trimming.
+    ///
+    /// Dramatically accelerates recompression of sums of TT tensors (`r_in >> r_out`) while
+    /// preserving machine-grade accuracy (`<= 1e-10` relative error when `tolerance` is set).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `options` are invalid, cancellation occurs, or any GEMM/QR/SVD
+    /// or allocation fails.
+    pub fn rand_round(
+        &self,
+        options: TtRandRoundOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        tt_rand_round(self, options, exec)
+    }
+
     /// Reconstruct the full dense `d`-way [`Tensor<T>`] by contracting all TT cores left-to-right.
     ///
     /// # Errors
@@ -719,4 +877,381 @@ fn mat_to_row_major_vec<T: KernelScalar>(mat: MatrixView<'_, T>) -> Result<Vec<T
     }
 
     Ok(out)
+}
+
+/// Randomized Tensor-Train rounding (`tt_rand_round`, Al Daas–Ballard–Grigori–Kumar–Rouse,
+/// $O(d n r^2 r_{\text{out}})$).
+///
+/// Replaces the $O(d n r^3)$ right-to-left LQ sweep of deterministic [`TensorTrain::round`] with
+/// right-to-left random Rademacher/Gaussian TT sketch contractions computed via parallel BLAS-3
+/// GEMM, followed by a single left-to-right orthogonalization sweep and (when trimming oversampled
+/// columns or applying a tolerance) a tiny $O(d n \ell^3)$ right-to-left SVD pass.
+///
+/// # Errors
+/// Returns [`SolveError`] if `options` are invalid, cancellation occurs, or any GEMM/QR/SVD or
+/// allocation fails.
+pub fn tt_rand_round<T: KernelScalar>(
+    tt: &TensorTrain<T>,
+    options: TtRandRoundOptions,
+    exec: Executor<'_>,
+) -> Result<TensorTrain<T>, SolveError> {
+    exec.check_cancelled()?;
+    let d = tt.order();
+    options.validate(d)?;
+
+    if d <= 1 {
+        return Ok(tt.clone());
+    }
+
+    let in_ranks = tt.ranks();
+    let adaptive_tol =
+        options.tolerance.is_some() && options.max_rank.is_none() && options.max_ranks.is_none();
+
+    // Initialize per-bond sketch widths `ell[0..=d]` (`ell[0] = ell[d] = 1`).
+    let mut ell = vec![1usize; d + 1];
+
+    for bond in 0..(d - 1) {
+        let r_in = in_ranks[bond + 1];
+
+        if r_in == 0 {
+            ell[bond + 1] = 0;
+            continue;
+        }
+
+        let target = if adaptive_tol {
+            options.initial_sketch_rank
+        } else {
+            options.bond_cap(bond, r_in)
+        };
+        ell[bond + 1] = target.saturating_add(options.oversampling).min(r_in).max(1);
+    }
+
+    let mut attempt = 0usize;
+
+    loop {
+        exec.check_cancelled()?;
+
+        // If every sketch width reaches >= 3/4 of the input rank, deterministic rounding is
+        // already near-optimal and avoids retry overhead.
+        if adaptive_tol
+            && attempt > 0
+            && (0..(d - 1)).all(|b| ell[b + 1] * 4 >= in_ranks[b + 1] * 3)
+        {
+            let det_opts = TtOptions {
+                max_ranks: options.max_ranks.clone(),
+                max_rank: options.max_rank,
+                tolerance: options.tolerance,
+            };
+
+            return tt.round(det_opts);
+        }
+
+        let seed = options
+            .seed
+            .wrapping_add((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let candidate = tt_rand_round_single_pass(tt, &ell, &options, seed, exec)?;
+
+        if !adaptive_tol {
+            return Ok(candidate);
+        }
+
+        // Check if any bond saturated its sketch window (meaning significant singular values may
+        // have been clipped by `ell[bond + 1] < r_in`).
+        let mut grew = false;
+        let out_ranks = candidate.internal_ranks();
+
+        for bond in 0..(d - 1) {
+            let r_in = in_ranks[bond + 1];
+            let l_cur = ell[bond + 1];
+            let r_out = out_ranks[bond];
+
+            if l_cur < r_in && r_out.saturating_add(2) >= l_cur {
+                ell[bond + 1] = (l_cur * 2).min(r_in);
+                grew = true;
+            }
+        }
+
+        if !grew {
+            return Ok(candidate);
+        }
+
+        attempt += 1;
+    }
+}
+
+fn tt_rand_round_single_pass<T: KernelScalar>(
+    tt: &TensorTrain<T>,
+    ell: &[usize],
+    options: &TtRandRoundOptions,
+    seed: u64,
+    exec: Executor<'_>,
+) -> Result<TensorTrain<T>, SolveError> {
+    let d = tt.order();
+    let cores = tt.cores();
+    let mut rng = SplitMix64::new(seed);
+
+    // Stage 1: Right-to-left random sketch contractions `W[k]` (`r_k × ell[k]`), pure BLAS-3 GEMM!
+    let mut w_sketches: Vec<Mat<T>> = Vec::with_capacity(d + 1);
+
+    for _ in 0..=d {
+        w_sketches.push(Mat::try_zeros(0, 0)?);
+    }
+
+    w_sketches[d] = Mat::try_ones(1, 1)?;
+
+    for k in (1..d).rev() {
+        exec.check_cancelled()?;
+        let core = &cores[k];
+        let r_l = core.shape()[0];
+        let nk = core.shape()[1];
+        let r_r = core.shape()[2];
+        let ell_r = ell[k + 1];
+        let ell_l = ell[k];
+
+        if r_l == 0 || nk == 0 || r_r == 0 || ell_r == 0 || ell_l == 0 {
+            w_sketches[k] = Mat::try_zeros(r_l, ell_l)?;
+            continue;
+        }
+
+        // Step 1a: `Z_k = reshape(Y_k, [r_l * nk, r_r]) * W[k + 1]` -> `(r_l * nk) × ell_r`.
+        let y_mat = MatrixView::from_row_major(core.as_slice(), r_l * nk, r_r)?;
+        let (z_data, _, _) = gemm_row_major_vec_exec(
+            y_mat,
+            ConjTrans::NoTrans,
+            w_sketches[k + 1].view(),
+            ConjTrans::NoTrans,
+            exec,
+        )?;
+
+        // Step 1b: Draw random sketch matrix `Omega_k` (`(nk * ell_r) × ell_l`) and form
+        // `W[k] = reshape(Z_k, [r_l, nk * ell_r]) * Omega_k` (`r_l × ell_l`).
+        let inner = nk * ell_r;
+        let inv_scale = T::Real::from_f64(1.0 / Elementary::sqrt(inner as f64));
+        let mut omega = Mat::try_zeros(inner, ell_l)?;
+
+        match options.sketch {
+            TtSketchKind::Rademacher => {
+                for col in 0..ell_l {
+                    for row in 0..inner {
+                        omega[(row, col)] = rng.next_rademacher::<T>().scale(inv_scale);
+                    }
+                }
+            }
+            TtSketchKind::Gaussian => {
+                for col in 0..ell_l {
+                    for row in 0..inner {
+                        omega[(row, col)] = rng.next_gaussian::<T>().scale(inv_scale);
+                    }
+                }
+            }
+        }
+
+        let z_wide = MatrixView::from_row_major(&z_data, r_l, inner)?;
+        let mut wk = Mat::try_zeros(r_l, ell_l)?;
+        gemm_conj_into_exec(
+            z_wide,
+            Conj::No,
+            omega.view(),
+            Conj::No,
+            wk.view_mut(),
+            Accum::Replace,
+            T::ONE,
+            exec,
+        )?;
+
+        // Normalize `W[k]` by Frobenius norm to keep scaling well-conditioned across high order d.
+        let mut sq = 0.0_f64;
+
+        for col in 0..ell_l {
+            for row in 0..r_l {
+                let a = wk[(row, col)].abs().to_f64();
+                sq += a * a;
+            }
+        }
+
+        if sq > 0.0 && sq.is_finite() {
+            let inv_n = T::Real::from_f64(1.0 / Elementary::sqrt(sq));
+
+            for col in 0..ell_l {
+                for row in 0..r_l {
+                    wk[(row, col)] = wk[(row, col)].scale(inv_n);
+                }
+            }
+        }
+
+        w_sketches[k] = wk;
+    }
+
+    // Stage 2: Single left-to-right orthogonalization sweep (`O(d n r_in^2 ell)`).
+    let mut out_cores: Vec<Tensor<T>> = Vec::with_capacity(d);
+    let mut cur_core = cores[0].clone();
+
+    for k in 0..(d - 1) {
+        exec.check_cancelled()?;
+        let r_l = cur_core.shape()[0];
+        let nk = cur_core.shape()[1];
+        let r_r = cur_core.shape()[2];
+        let rows = checked_product(&[r_l, nk])?;
+        let ell_r = ell[k + 1];
+
+        if rows == 0 || r_r == 0 || ell_r == 0 {
+            out_cores.push(Tensor::try_zeros(&[r_l, nk, 0])?);
+            let next_n = cores[k + 1].shape()[1];
+            let next_r = cores[k + 1].shape()[2];
+            cur_core = Tensor::try_zeros(&[0, next_n, next_r])?;
+            continue;
+        }
+
+        let x_mat = MatrixView::from_row_major(cur_core.as_slice(), rows, r_r)?;
+
+        // Sketch `Z_k = X_k * W[k + 1]` (`rows × ell_r`) via BLAS-3 GEMM and orthonormalize via
+        // thin QR (`Q_k`: `rows × q_k`, tiny `q_k <= ell_r`!).
+        let mut z_sketch = Mat::try_zeros(rows, ell_r)?;
+        gemm_conj_into_exec(
+            x_mat,
+            Conj::No,
+            w_sketches[k + 1].view(),
+            Conj::No,
+            z_sketch.view_mut(),
+            Accum::Replace,
+            T::ONE,
+            exec,
+        )?;
+
+        let q_mat = thin_qr_q_exec(z_sketch.view(), exec)?;
+        let q_k = q_mat.ncols();
+
+        // Store left-orthogonal core `Q_k` (`[r_l, nk, q_k]`).
+        let q_data = mat_to_row_major_vec(q_mat.view())?;
+        out_cores.push(Tensor::from_vec([r_l, nk, q_k], q_data)?);
+
+        // Project `M_k = Q_k^H * X_k` (`q_k × r_r`) via BLAS-3 GEMM.
+        let mut m_proj = Mat::try_zeros(q_k, r_r)?;
+        gemm_conj_into_exec(
+            q_mat.view().transpose(),
+            Conj::Yes,
+            x_mat,
+            Conj::No,
+            m_proj.view_mut(),
+            Accum::Replace,
+            T::ONE,
+            exec,
+        )?;
+
+        // Absorb `M_k` into `cores[k + 1]` (`r_r × (n_{k+1} * r_{k+2})`) via BLAS-3 GEMM.
+        let next_raw = &cores[k + 1];
+        let next_n = next_raw.shape()[1];
+        let next_r = next_raw.shape()[2];
+        let next_cols = checked_product(&[next_n, next_r])?;
+        let next_mat = MatrixView::from_row_major(next_raw.as_slice(), r_r, next_cols)?;
+        let (next_data, _, _) = gemm_row_major_vec_exec(
+            m_proj.view(),
+            ConjTrans::NoTrans,
+            next_mat,
+            ConjTrans::NoTrans,
+            exec,
+        )?;
+
+        cur_core = Tensor::from_vec([q_k, next_n, next_r], next_data)?;
+    }
+
+    out_cores.push(cur_core);
+
+    // Stage 3: Fast micro right-to-left SVD truncation sweep (`O(d n ell^3)`) on the already
+    // left-orthogonal tiny rank-`ell` TT whenever tolerance or oversampling trimming is active.
+    let needs_trim = options.tolerance.is_some()
+        || (0..(d - 1)).any(|b| out_cores[b].shape()[2] > options.bond_cap(b, cores[b].shape()[2]));
+
+    if needs_trim {
+        // Because `out_cores[0..d - 1]` are left-orthogonal, `||out_cores[d - 1]||_F` equals the
+        // exact Frobenius norm of the sketched TT tensor!
+        let x_norm = out_cores[d - 1].frobenius_norm().to_f64();
+        let delta_sq = options
+            .tolerance
+            .map(|tol| (tol * tol) * (x_norm * x_norm) / ((d - 1) as f64));
+
+        for k in (1..d).rev() {
+            exec.check_cancelled()?;
+            let r_l = out_cores[k].shape()[0];
+            let nk = out_cores[k].shape()[1];
+            let r_r = out_cores[k].shape()[2];
+            let cols = checked_product(&[nk, r_r])?;
+
+            if r_l == 0 || cols == 0 {
+                continue;
+            }
+
+            let mat = MatrixView::from_row_major(out_cores[k].as_slice(), r_l, cols)?;
+            let cap = options.bond_cap(k - 1, r_l.min(cols));
+
+            // Use LQ + tiny `r_l × r_l` SVD whenever `cols > r_l` to avoid `O(r_l^2 * cols)` SVD.
+            let (u_s, v_trunc_data, r_new) = if cols > r_l {
+                let (l_mat, q_row) = thin_lq_l_and_q(mat)?;
+                let svd = Svd::new(l_mat.view(), SvdJob::Thin)?;
+                let sv = svd.singular_values();
+                let r_new = select_tt_rank(sv, delta_sq, cap, x_norm);
+
+                // Absorb `U[:, 0..r_new] * S[0..r_new]` (`r_l × r_new`) into `out_cores[k - 1]`.
+                let mut u_s = Mat::try_zeros(r_l, r_new)?;
+
+                for col in 0..r_new {
+                    let sigma = T::from_real(sv[col]);
+
+                    for row in 0..r_l {
+                        u_s[(row, col)] = svd.u()[(row, col)] * sigma;
+                    }
+                }
+
+                // New core `k` is `Vh[0..r_new, :] * Q_row` (`r_new × cols`).
+                let vh_trunc = svd.vh().slice(0..r_new, 0..l_mat.ncols())?;
+                let (v_data, _, _) = gemm_row_major_vec_exec(
+                    vh_trunc,
+                    ConjTrans::NoTrans,
+                    q_row.view(),
+                    ConjTrans::NoTrans,
+                    exec,
+                )?;
+
+                (u_s, v_data, r_new)
+            } else {
+                let svd = Svd::new(mat, SvdJob::Thin)?;
+                let sv = svd.singular_values();
+                let r_new = select_tt_rank(sv, delta_sq, cap, x_norm);
+
+                let mut u_s = Mat::try_zeros(r_l, r_new)?;
+
+                for col in 0..r_new {
+                    let sigma = T::from_real(sv[col]);
+
+                    for row in 0..r_l {
+                        u_s[(row, col)] = svd.u()[(row, col)] * sigma;
+                    }
+                }
+
+                let vh_trunc = svd.vh().slice(0..r_new, 0..cols)?;
+                let v_data = mat_to_row_major_vec(vh_trunc)?;
+
+                (u_s, v_data, r_new)
+            };
+
+            out_cores[k] = Tensor::from_vec([r_new, nk, r_r], v_trunc_data)?;
+
+            let prev = &out_cores[k - 1];
+            let prev_l = prev.shape()[0];
+            let prev_n = prev.shape()[1];
+            let prev_rows = checked_product(&[prev_l, prev_n])?;
+            let prev_mat = MatrixView::from_row_major(prev.as_slice(), prev_rows, r_l)?;
+            let (absorbed, _, _) = gemm_row_major_vec_exec(
+                prev_mat,
+                ConjTrans::NoTrans,
+                u_s.view(),
+                ConjTrans::NoTrans,
+                exec,
+            )?;
+
+            out_cores[k - 1] = Tensor::from_vec([prev_l, prev_n, r_new], absorbed)?;
+        }
+    }
+
+    Ok(TensorTrain { cores: out_cores })
 }

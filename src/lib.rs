@@ -148,13 +148,15 @@ pub use gemmstone_lowrank as lowrank;
 pub use lowrank::{
     AcaOptions, Admissibility, BlendenpikSolver, BlrBuilder, BlrDenseTile, BlrLowRankTile,
     BlrMatrix, BlrOptions, BlrStats, BlrTile, BlrTilePrecision, ClusterTree, DEFAULT_BLR_TILE_SIZE,
-    DeviceRandomizedSvd, DownloadedSvdFactors, FP32_TILE_RATIO_THRESHOLD, HMatrix, HMatrixLu,
-    HMatrixOptions, HssMatrix, KernelLinOp, KrylovLsMethod, LowRankBlock, LsrnSolver,
-    NystromApprox, NystromFactor, NystromOptions, NystromPcg, NystromPcgOptions, NystromPcgReport,
-    NystromPreconditioner, RandomizedSvd, RsvdOptions, SketchKind, SketchLsOptions, SketchLsReport,
-    SketchLsWorkspace, SketchPreconditioner, aca_plus, blr_add_lowrank,
-    classify_blr_tile_precision, device_rsvd, device_rsvd_with_options, f16_bits_to_f32,
-    f32_to_f16_bits, nystrom_pcg_solve, nystrom_pcg_solve_op, randomized_range_finder, rsvd,
+    DeviceRandomizedSvd, DownloadedSvdFactors, FP32_TILE_RATIO_THRESHOLD, H2ClusterNode,
+    H2ClusterTree, H2Matrix, H2MatvecWorkspace, H2Options, H2PrecondKind, H2PrecondOptions,
+    H2Preconditioner, H2Stats, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix, KernelLinOp,
+    KrylovLsMethod, LowRankBlock, LsrnSolver, NystromApprox, NystromFactor, NystromOptions,
+    NystromPcg, NystromPcgOptions, NystromPcgReport, NystromPreconditioner, RandomizedSvd,
+    RsvdOptions, SketchKind, SketchLsOptions, SketchLsReport, SketchLsWorkspace,
+    SketchPreconditioner, aca_plus, blr_add_lowrank, classify_blr_tile_precision, device_rsvd,
+    device_rsvd_with_options, f16_bits_to_f32, f32_to_f16_bits, nystrom_pcg_solve,
+    nystrom_pcg_solve_op, randomized_range_finder, rsvd,
 };
 
 #[cfg(feature = "tensor")]
@@ -163,8 +165,11 @@ pub use gemmstone_tensor as tensor;
 
 #[cfg(feature = "tensor")]
 pub use tensor::{
-    CpAlsOptions, CpAlsReport, CpDecomp, Tensor, TensorTrain, TtOptions, TuckerDecomp,
-    TuckerOptions, cp_als, hooi, hosvd, khatri_rao, st_hosvd, tt_svd,
+    CpAlsOptions, CpAlsReport, CpDecomp, RandomizedTuckerOptions, Tensor, TensorContractWorkspace,
+    TensorTrain, TtOptions, TtRandRoundOptions, TtSketchKind, TuckerDecomp, TuckerOptions,
+    contract, contract_into, contract_tt_cores_into, contract_tt_cores_par, cp_als, fold_par, hooi,
+    hosvd, khatri_rao, mode_product_into, mode_product_par, randomized_st_hosvd, st_hosvd,
+    tt_rand_round, tt_svd, unfold_into_par, unfold_par,
 };
 
 #[cfg(feature = "fixed")]

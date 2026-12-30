@@ -68,6 +68,22 @@ impl SplitMix64 {
         radius * cos_a
     }
 
+    /// Draw a standard Rademacher scalar (`±1` for real, `(±1 ± i) / sqrt(2)` for complex).
+    #[inline]
+    pub(crate) fn next_rademacher<T: KernelScalar>(&mut self) -> T {
+        let bits = self.next_u64();
+
+        if T::IS_REAL {
+            let s = if (bits & 1) == 0 { 1.0 } else { -1.0 };
+            T::from_real(T::Real::from_f64(s))
+        } else {
+            let scale = core::f64::consts::FRAC_1_SQRT_2;
+            let re = if (bits & 1) == 0 { scale } else { -scale };
+            let im = if (bits & 2) == 0 { scale } else { -scale };
+            T::from_real_imag(T::Real::from_f64(re), T::Real::from_f64(im))
+        }
+    }
+
     /// Draw a standard Gaussian scalar for `T` (`N(0, 1)` for real, `CN(0, 1)` for complex).
     pub(crate) fn next_gaussian<T: KernelScalar>(&mut self) -> T {
         if T::IS_REAL {
@@ -204,6 +220,131 @@ pub(crate) fn gemm_alloc<T: KernelScalar>(
     )?;
 
     Ok(out)
+}
+
+/// Compute `out = alpha * op_a(A) * op_b(B)` with explicit conjugation flags and [`Executor`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_conj_into_exec<T: KernelScalar>(
+    a: MatrixView<'_, T>,
+    conj_a: Conj,
+    b: MatrixView<'_, T>,
+    conj_b: Conj,
+    mut out: MatrixViewMut<'_, T>,
+    accum: Accum,
+    alpha: T,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let (m, k) = a.shape();
+    let (bk, n) = b.shape();
+
+    if k != bk {
+        return Err(SolveError::DimensionMismatch {
+            expected: (k, n),
+            actual: (bk, n),
+        });
+    }
+
+    if out.shape() != (m, n) {
+        return Err(SolveError::DimensionMismatch {
+            expected: (m, n),
+            actual: out.shape(),
+        });
+    }
+
+    if m == 0 || n == 0 || k == 0 || alpha == T::ZERO {
+        if accum == Accum::Replace {
+            out.fill(T::ZERO);
+        }
+
+        return Ok(());
+    }
+
+    let req = gemm_scratch_req::<T>(m, k, n, exec);
+    let mut buf = MemBuffer::new(req);
+    gemm_conj(
+        a,
+        conj_a,
+        b,
+        conj_b,
+        out,
+        accum,
+        alpha,
+        exec,
+        MemStack::new(&mut buf),
+    )?;
+
+    Ok(())
+}
+
+/// Allocate a contiguous row-major `Vec<T>` storing `op_a(A) * op_b(B)` (`m × n`) using `exec`.
+pub(crate) fn gemm_row_major_vec_exec<T: KernelScalar>(
+    a: MatrixView<'_, T>,
+    trans_a: ConjTrans,
+    b: MatrixView<'_, T>,
+    trans_b: ConjTrans,
+    exec: Executor<'_>,
+) -> Result<(Vec<T>, usize, usize), SolveError> {
+    let (a_view, conj_a) = view_and_conj(a, trans_a);
+    let (b_view, conj_b) = view_and_conj(b, trans_b);
+
+    let m = a_view.nrows();
+    let k = a_view.ncols();
+    let n = b_view.ncols();
+
+    if k != b_view.nrows() {
+        return Err(SolveError::DimensionMismatch {
+            expected: (k, n),
+            actual: b_view.shape(),
+        });
+    }
+
+    let len = checked_product(&[m, n])?;
+    let mut data = zeroed_vec::<T>(len)?;
+
+    if m == 0 || n == 0 || k == 0 {
+        return Ok((data, m, n));
+    }
+
+    let out_view = MatrixViewMut::from_row_major(&mut data, m, n)?;
+    gemm_conj_into_exec(
+        a_view,
+        conj_a,
+        b_view,
+        conj_b,
+        out_view,
+        Accum::Replace,
+        T::ONE,
+        exec,
+    )?;
+
+    Ok((data, m, n))
+}
+
+/// Compute thin orthonormal `Q` (`m × min(m, n)`) from Householder QR of `mat` (`m × n`) using
+/// `exec`.
+pub(crate) fn thin_qr_q_exec<T: KernelScalar>(
+    mat: MatrixView<'_, T>,
+    exec: Executor<'_>,
+) -> Result<Mat<T>, SolveError> {
+    let (m, n) = mat.shape();
+    let k = m.min(n);
+
+    if k == 0 {
+        return Ok(Mat::try_zeros(m, 0)?);
+    }
+
+    let qr = Qr::new(mat)?;
+    let mut q = Mat::try_zeros(m, k)?;
+
+    for i in 0..k {
+        q[(i, i)] = T::ONE;
+    }
+
+    let req = Qr::<T>::solve_scratch_req(m, n, k, exec);
+    let mut buf = MemBuffer::new(req);
+    qr.apply_q_in_place(q.view_mut(), exec, MemStack::new(&mut buf))?;
+
+    Ok(q)
 }
 
 /// Compute `out = alpha * op_a(A) * op_b(B)` with explicit conjugation flags.

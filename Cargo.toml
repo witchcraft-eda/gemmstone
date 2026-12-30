@@ -199,3 +199,8 @@ required-features = ["dense", "sparse", "metal"]
 name = "wave2_gm23_gm25_bench"
 harness = false
 required-features = ["dense", "metal"]
+
+[[bench]]
+name = "wave3_gm26_gm27_bench"
+harness = false
+required-features = ["dense", "sparse", "lowrank", "tensor", "metal"]

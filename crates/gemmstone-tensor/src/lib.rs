@@ -7,16 +7,25 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod contract;
 pub mod cp;
 pub mod tensor;
 pub mod tt;
 pub mod tucker;
 mod util;
 
+pub use contract::{
+    TensorContractWorkspace, contract, contract_into, contract_tt_cores_into,
+    contract_tt_cores_par, fold_par, mode_product_into, mode_product_par, unfold_into_par,
+    unfold_par,
+};
 pub use cp::{CpAlsOptions, CpAlsReport, CpDecomp, cp_als};
 pub use tensor::{Tensor, khatri_rao};
-pub use tt::{TensorTrain, TtOptions, tt_svd};
-pub use tucker::{TuckerDecomp, TuckerOptions, hooi, hosvd, st_hosvd};
+pub use tt::{TensorTrain, TtOptions, TtRandRoundOptions, TtSketchKind, tt_rand_round, tt_svd};
+pub use tucker::{
+    RandomizedTuckerOptions, TuckerDecomp, TuckerOptions, hooi, hosvd, randomized_st_hosvd,
+    st_hosvd,
+};
 
 #[cfg(test)]
 mod tests {

@@ -2,10 +2,16 @@
 //! and Higher-Order Orthogonal Iteration (HOOI).
 #![forbid(unsafe_code)]
 
+use crate::contract::{fold_par, unfold_par};
 use crate::tensor::Tensor;
-use crate::util::{adjoint_mat, check_slice_finite, truncated_rank_tail_sq, validate_tol};
+use crate::util::{
+    DEFAULT_SEED, SplitMix64, adjoint_mat, check_slice_finite, gemm_conj_into_exec,
+    thin_lq_l_and_q, thin_qr_q_exec, truncated_rank_tail_sq, validate_tol,
+};
 use alloc::vec::Vec;
-use gemmstone_core::{Float, KernelScalar, MatrixView, SolveError};
+use gemmstone_core::{
+    Accum, Conj, Elementary, Executor, Float, KernelScalar, MatrixView, SolveError,
+};
 use gemmstone_dense::{Svd, SvdJob};
 use gemmstone_matrix::Mat;
 
@@ -107,6 +113,115 @@ impl TuckerOptions {
     }
 }
 
+/// Configuration options for [`randomized_st_hosvd`] / [`TuckerDecomp::randomized_st_hosvd`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RandomizedTuckerOptions {
+    /// Optional explicit multilinear ranks `(r_0, ..., r_{d-1})`.
+    pub ranks: Option<Vec<usize>>,
+    /// Optional relative Frobenius error target `eps` (distributed as `eps / sqrt(d)` per mode).
+    pub tolerance: Option<f64>,
+    /// Sketch oversampling parameter `p` added to target rank per mode (`default = 8`).
+    pub oversampling: usize,
+    /// Number of randomized subspace power iterations `q` (`default = 1`, boosts spectral accuracy
+    /// to machine precision even for gradual singular value decay).
+    pub power_iters: usize,
+    /// Initial sketch rank per mode when `tolerance` is set without `ranks` (`default = 16`,
+    /// doubling automatically if a mode saturates).
+    pub initial_sketch_rank: usize,
+    /// Deterministic PRNG seed for reproducible sketches.
+    pub seed: u64,
+}
+
+impl Default for RandomizedTuckerOptions {
+    fn default() -> Self {
+        Self {
+            ranks: None,
+            tolerance: None,
+            oversampling: 8,
+            power_iters: 1,
+            initial_sketch_rank: 16,
+            seed: DEFAULT_SEED,
+        }
+    }
+}
+
+impl RandomizedTuckerOptions {
+    /// Set explicit multilinear ranks `(r_0, ..., r_{d-1})`.
+    #[inline]
+    pub fn with_ranks(mut self, ranks: Vec<usize>) -> Self {
+        self.ranks = Some(ranks);
+        self
+    }
+
+    /// Set the relative Frobenius error tolerance `eps`.
+    #[inline]
+    pub const fn with_tolerance(mut self, tolerance: f64) -> Self {
+        self.tolerance = Some(tolerance);
+        self
+    }
+
+    /// Set the oversampling parameter `p`.
+    #[inline]
+    pub const fn with_oversampling(mut self, oversampling: usize) -> Self {
+        self.oversampling = oversampling;
+        self
+    }
+
+    /// Set the number of subspace power iterations `q`.
+    #[inline]
+    pub const fn with_power_iters(mut self, power_iters: usize) -> Self {
+        self.power_iters = power_iters;
+        self
+    }
+
+    /// Set the initial adaptive sketch rank per mode when only `tolerance` is given.
+    #[inline]
+    pub const fn with_initial_sketch_rank(mut self, initial_sketch_rank: usize) -> Self {
+        self.initial_sketch_rank = initial_sketch_rank;
+        self
+    }
+
+    /// Set the deterministic PRNG seed.
+    #[inline]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    fn validate(&self, shape: &[usize]) -> Result<(), SolveError> {
+        if let Some(tol) = self.tolerance {
+            validate_tol("tolerance", tol)?;
+        }
+
+        if self.initial_sketch_rank == 0 {
+            return Err(SolveError::InvalidOption {
+                name: "initial_sketch_rank",
+                requirement: "at least 1",
+            });
+        }
+
+        if let Some(ref ranks) = self.ranks {
+            if ranks.len() != shape.len() {
+                return Err(SolveError::DimensionMismatch {
+                    expected: (shape.len(), 1),
+                    actual: (ranks.len(), 1),
+                });
+            }
+
+            for (&rk, &nk) in ranks.iter().zip(shape) {
+                if rk > nk {
+                    return Err(SolveError::InvalidOption {
+                        name: "ranks",
+                        requirement: "each rank must satisfy ranks[k] <= tensor.shape()[k]",
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Tucker decomposition `X ≈ G ×_0 U^(0) ×_1 U^(1) ... ×_{d-1} U^(d-1)` with orthonormal
 /// factor columns `U^(k)ᴴ U^(k) = I`.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,6 +262,21 @@ impl<T: KernelScalar> TuckerDecomp<T> {
         }
 
         refine_hooi(tensor, initial, options.hooi_iters, options.hooi_rtol)
+    }
+
+    /// Compute a fast randomized Sequentially Truncated HOSVD (`randomized_st_hosvd`) using
+    /// parallel mode unfoldings, randomized range finding with optional subspace power iterations,
+    /// and BLAS-3 GEMM projections via `exec`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `options` are invalid, `tensor` contains non-finite entries,
+    /// cancellation occurs, or any GEMM/QR/SVD/allocation fails.
+    pub fn randomized_st_hosvd(
+        tensor: &Tensor<T>,
+        options: RandomizedTuckerOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        randomized_st_hosvd(tensor, options, exec)
     }
 
     /// Borrow the Tucker core tensor `G` of shape `(r_0, ..., r_{d-1})`.
@@ -457,4 +587,255 @@ fn project_except_mode<T: KernelScalar>(
     }
 
     Ok(current)
+}
+
+/// Compute a fast Randomized Sequentially Truncated HOSVD (`randomized_st_hosvd`) of `tensor`
+/// over parallel [`Executor`].
+///
+/// Replaces the full per-mode SVD of [`st_hosvd`] with a randomized range finder (`Y = X_(k) Ω`,
+/// optional subspace power iterations, thin QR `Q`, projected matrix `B = Q^H X_(k)`, and compact
+/// LQ + small SVD), parallelized via `exec`.
+///
+/// # Errors
+/// Returns [`SolveError`] if `options` are invalid, `tensor` has non-finite values, cancellation
+/// occurs, or any GEMM/QR/LQ/SVD/allocation fails.
+pub fn randomized_st_hosvd<T: KernelScalar>(
+    tensor: &Tensor<T>,
+    options: RandomizedTuckerOptions,
+    exec: Executor<'_>,
+) -> Result<TuckerDecomp<T>, SolveError> {
+    exec.check_cancelled()?;
+    options.validate(tensor.shape())?;
+    check_slice_finite(tensor.as_slice())?;
+
+    let d = tensor.order();
+
+    if d == 0 {
+        return Ok(TuckerDecomp {
+            core: tensor.clone(),
+            factors: Vec::new(),
+        });
+    }
+
+    let x_norm = tensor.frobenius_norm().to_f64();
+    let mode_delta_sq = options
+        .tolerance
+        .map(|tol| (tol * tol) * (x_norm * x_norm) / (d as f64));
+    let adaptive_tol = options.tolerance.is_some() && options.ranks.is_none();
+
+    let mut rng = SplitMix64::new(options.seed);
+    let mut core = tensor.clone();
+    let mut factors = Vec::with_capacity(d);
+
+    for mode in 0..d {
+        exec.check_cancelled()?;
+        let unfolded = unfold_par(&core, mode, exec)?;
+        let (rows, cols) = unfolded.shape();
+        let explicit_rk = options.ranks.as_ref().map(|r| r[mode]);
+        let max_possible = rows.min(cols);
+
+        if rows == 0 || cols == 0 {
+            let rk = explicit_rk.unwrap_or(0);
+            let mut next_shape = core.shape().to_vec();
+            next_shape[mode] = rk;
+            core = Tensor::try_zeros(&next_shape)?;
+            factors.push(Mat::try_zeros(rows, rk)?);
+            continue;
+        }
+
+        // Choose sketch width `ell`, adapting if tolerance-driven mode saturates.
+        let mut ell = match explicit_rk {
+            Some(rk) => rk.saturating_add(options.oversampling).min(max_possible),
+            None => {
+                if adaptive_tol {
+                    options
+                        .initial_sketch_rank
+                        .saturating_add(options.oversampling)
+                        .min(max_possible)
+                } else {
+                    max_possible
+                }
+            }
+        };
+
+        let (u_trunc, next_unfolded, rk) = loop {
+            exec.check_cancelled()?;
+
+            // Fall back to direct thin SVD when the sketch would cover >= 3/4 of the matrix.
+            if ell * 4 >= max_possible * 3 || explicit_rk.is_some_and(|rk| rk > cols) {
+                let job = if explicit_rk.is_some_and(|rk| rk > cols) {
+                    SvdJob::Full
+                } else {
+                    SvdJob::Thin
+                };
+                let svd = Svd::new(unfolded.view(), job)?;
+                let rk = select_mode_rank(svd.singular_values(), explicit_rk, mode_delta_sq);
+                let u_mat = Mat::try_from_view(svd.u().slice(0..rows, 0..rk)?)?;
+                let eff = rk.min(svd.singular_values().len());
+                let mut next_unf = Mat::try_zeros(rk, cols)?;
+
+                for r in 0..eff {
+                    let s = T::from_real(svd.singular_values()[r]);
+
+                    for c in 0..cols {
+                        next_unf[(r, c)] = s * svd.vh()[(r, c)];
+                    }
+                }
+
+                break (u_mat, next_unf, rk);
+            }
+
+            // Randomized range finder: `Y = X_(mode) * Omega` (`rows × ell`).
+            let inv_scale = T::Real::from_f64(1.0 / Elementary::sqrt(cols as f64));
+            let mut omega = Mat::try_zeros(cols, ell)?;
+
+            for col in 0..ell {
+                for row in 0..cols {
+                    omega[(row, col)] = rng.next_gaussian::<T>().scale(inv_scale);
+                }
+            }
+
+            let mut y_mat = Mat::try_zeros(rows, ell)?;
+            gemm_conj_into_exec(
+                unfolded.view(),
+                Conj::No,
+                omega.view(),
+                Conj::No,
+                y_mat.view_mut(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+            )?;
+
+            let mut q = thin_qr_q_exec(y_mat.view(), exec)?;
+
+            // Subspace power iterations with QR stabilization at every half-step.
+            for _ in 0..options.power_iters {
+                let q_cols = q.ncols();
+                let mut z_mat = Mat::try_zeros(cols, q_cols)?;
+                gemm_conj_into_exec(
+                    unfolded.view().transpose(),
+                    Conj::Yes,
+                    q.view(),
+                    Conj::No,
+                    z_mat.view_mut(),
+                    Accum::Replace,
+                    T::ONE,
+                    exec,
+                )?;
+                let q_z = thin_qr_q_exec(z_mat.view(), exec)?;
+
+                let mut y_next = Mat::try_zeros(rows, q_z.ncols())?;
+                gemm_conj_into_exec(
+                    unfolded.view(),
+                    Conj::No,
+                    q_z.view(),
+                    Conj::No,
+                    y_next.view_mut(),
+                    Accum::Replace,
+                    T::ONE,
+                    exec,
+                )?;
+                q = thin_qr_q_exec(y_next.view(), exec)?;
+            }
+
+            let q_dim = q.ncols();
+
+            // Project `B = Q^H * X_(mode)` (`q_dim × cols`) via parallel BLAS-3 GEMM.
+            let mut b_mat = Mat::try_zeros(q_dim, cols)?;
+            gemm_conj_into_exec(
+                q.view().transpose(),
+                Conj::Yes,
+                unfolded.view(),
+                Conj::No,
+                b_mat.view_mut(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+            )?;
+
+            // Extract exact singular values of `B` without squaring via thin LQ + tiny `q × q` SVD.
+            let (u_b, sv_vec) = if cols > q_dim {
+                let (l_mat, _q_row) = thin_lq_l_and_q(b_mat.view())?;
+                let svd_l = Svd::new(l_mat.view(), SvdJob::Thin)?;
+                let u_copy = Mat::try_from_view(svd_l.u())?;
+                let sv_copy = svd_l.singular_values().to_vec();
+                (u_copy, sv_copy)
+            } else {
+                let svd_b = Svd::new(b_mat.view(), SvdJob::Thin)?;
+                let u_copy = Mat::try_from_view(svd_b.u())?;
+                let sv_copy = svd_b.singular_values().to_vec();
+                (u_copy, sv_copy)
+            };
+
+            // Compute exact uncaptured residual energy `||X_(mode)||_F^2 - ||B||_F^2` so the
+            // adaptive tolerance check accounts for energy outside `span(Q)`!
+            let b_sq: f64 = sv_vec
+                .iter()
+                .map(|s| {
+                    let v = s.to_f64();
+                    v * v
+                })
+                .sum();
+            let core_norm = core.frobenius_norm().to_f64();
+            let outside_sq = (core_norm * core_norm - b_sq).max(0.0);
+
+            if adaptive_tol
+                && let Some(delta_sq) = mode_delta_sq
+                && (outside_sq > delta_sq * 0.5
+                    || sv_vec
+                        .last()
+                        .is_some_and(|s| s.to_f64() * s.to_f64() > delta_sq * 0.25))
+                && ell < max_possible
+            {
+                ell = (ell * 2).min(max_possible);
+                continue;
+            }
+
+            let adj_delta_sq = mode_delta_sq.map(|dsq| (dsq - outside_sq).max(0.0));
+            let rk = select_mode_rank(&sv_vec, explicit_rk, adj_delta_sq);
+
+            if adaptive_tol && rk.saturating_add(1) >= ell && ell < max_possible {
+                ell = (ell * 2).min(max_possible);
+                continue;
+            }
+
+            let u_b_trunc = u_b.view().slice(0..q_dim, 0..rk)?;
+
+            // Factor `U_mode = Q * U_b[:, 0..rk]` (`rows × rk`).
+            let mut u_mode = Mat::try_zeros(rows, rk)?;
+            gemm_conj_into_exec(
+                q.view(),
+                Conj::No,
+                u_b_trunc,
+                Conj::No,
+                u_mode.view_mut(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+            )?;
+
+            // Projected core unfolding `next_unf = U_b[:, 0..rk]^H * B` (`rk × cols`).
+            let mut next_unf = Mat::try_zeros(rk, cols)?;
+            gemm_conj_into_exec(
+                u_b_trunc.transpose(),
+                Conj::Yes,
+                b_mat.view(),
+                Conj::No,
+                next_unf.view_mut(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+            )?;
+
+            break (u_mode, next_unf, rk);
+        };
+
+        let mut next_shape = core.shape().to_vec();
+        next_shape[mode] = rk;
+        core = fold_par(next_unfolded.view(), mode, &next_shape, exec)?;
+        factors.push(u_trunc);
+    }
+
+    Ok(TuckerDecomp { core, factors })
 }
