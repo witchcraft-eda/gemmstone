@@ -14,6 +14,8 @@ pub mod amg;
 pub mod batched_sparse_lu;
 #[cfg(feature = "sparse")]
 pub mod batched_taped_lu;
+#[cfg(feature = "sparse")]
+pub mod sell_c_sigma;
 #[cfg(feature = "dense")]
 pub mod wmma_gmres_ir;
 
@@ -49,6 +51,8 @@ pub use batched_sparse_lu::{
 };
 #[cfg(feature = "sparse")]
 pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
+#[cfg(feature = "sparse")]
+pub use sell_c_sigma::HipSellCSigmaMatrix;
 #[cfg(feature = "dense")]
 pub use wmma_gmres_ir::{
     HipWmmaGemm, HipWmmaGmresIr, HipWmmaGmresIrOptions, HipWmmaGmresIrReport,

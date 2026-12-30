@@ -222,6 +222,23 @@ pub struct NonsymAmgPreconditioner<T: KernelScalar> {
 }
 
 impl<T: KernelScalar> NonsymAmgPreconditioner<T> {
+    /// Build a non-symmetric Petrov–Galerkin AMG hierarchy from a decoupled `(P, I)` CSR view
+    /// [`CsrView`](crate::CsrView).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if validation, index conversion, or hierarchy setup fails.
+    pub fn setup_csr_decoupled<P: SparseIndex, I: SparseIndex>(
+        mat: crate::decoupled::CsrView<'_, T, P, I>,
+        options: NonsymAmgOptions,
+    ) -> Result<Self, SolveError> {
+        let ptrs: Vec<usize> = mat.ptrs().iter().map(|p| p.to_usize()).collect();
+        let indices: Vec<usize> = mat.indices().iter().map(|c| c.to_usize()).collect();
+        let pattern = CompressedPattern::new(Major::Row, mat.nrows(), mat.ncols(), ptrs, indices)?;
+        let owned = CompressedMat::from_pattern_and_values(pattern, mat.values().to_vec())?;
+        Self::setup(owned.as_view(), options)
+    }
+
     /// Build a non-symmetric Petrov–Galerkin AMG hierarchy using [`NonsymAmgOptions::default`].
     ///
     /// # Errors

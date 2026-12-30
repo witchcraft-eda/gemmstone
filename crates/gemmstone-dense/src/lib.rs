@@ -82,6 +82,7 @@ pub mod rcond;
 pub mod refine;
 pub mod singularity;
 pub mod spectral;
+pub mod tile_dag;
 pub mod tsqr;
 #[cfg(feature = "verified")]
 pub mod verified;
@@ -116,7 +117,11 @@ pub use gemmstone_core::{
     VectorViewMut, Zero,
 };
 pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
-pub use gemmstone_matrix::{OpView, SelfAdjointView, TriangularView, col, macros, mat, ops};
+pub use gemmstone_matrix::{
+    DEFAULT_TILE_SIZE_COMPLEX64, DEFAULT_TILE_SIZE_F32, DEFAULT_TILE_SIZE_F64, OpView,
+    SelfAdjointView, TileMat, TriangularView, col, default_tile_size, macros, mat, morton_encode,
+    ops,
+};
 pub use givens::Givens;
 pub use hermitian_eigen::{
     GeneralizedHermitianEigen, HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace,
@@ -175,6 +180,12 @@ pub use spectral::{
 };
 pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};
+pub use tile_dag::{
+    TileCaluFactors, TileCaluWorkspace, TileCholeskyWorkspace, TileDagWorkspace, TileQrFactors,
+    TileQrWorkspace, tile_calu, tile_calu_in_place, tile_calu_solve_in_place, tile_cholesky,
+    tile_cholesky_in_place, tile_cholesky_solve_in_place, tile_qr, tile_qr_apply_qh,
+    tile_qr_form_q, tile_qr_in_place, tile_qr_solve_in_place,
+};
 pub use tsqr::{TsqrWorkspace, tsqr_f64, tsqr_f64_alloc, tsqr_f64_r_only};
 #[cfg(feature = "verified")]
 pub use verified::{

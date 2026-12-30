@@ -178,6 +178,23 @@ pub struct SymbolicCholesky<I: SparseIndex = usize> {
 }
 
 impl<I: SparseIndex> SymbolicCholesky<I> {
+    /// Analyze a square decoupled `(P, I)` [`CsrPattern`](crate::CsrPattern) using
+    /// [`CholeskyOptions`] and caller-owned scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or propagates any
+    /// [`SolveError`] from pattern conversion or symbolic analysis.
+    pub fn analyze_decoupled<P: SparseIndex>(
+        pattern: &crate::decoupled::CsrPattern<P, I>,
+        options: CholeskyOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        let compressed = pattern.to_compressed_pattern::<I>()?;
+        Self::analyze(&compressed, options, exec, stack)
+    }
+
     /// Analyze a square `CSC` or `CSR` sparsity pattern using [`CholeskyOptions::default()`].
     ///
     /// # Errors

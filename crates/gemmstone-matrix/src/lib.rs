@@ -16,6 +16,7 @@ mod product;
 mod serialization;
 pub mod solve;
 mod structured;
+pub mod tile;
 
 use alloc::vec::Vec;
 use gemmstone_core::KernelScalar;
@@ -24,6 +25,10 @@ pub use col::Col;
 pub use gemmstone_core::{LayoutError, MatrixLayout, ShapeError};
 pub use mat::Mat;
 pub use structured::{OpView, SelfAdjointView, TriangularView};
+pub use tile::{
+    DEFAULT_TILE_SIZE_COMPLEX64, DEFAULT_TILE_SIZE_F32, DEFAULT_TILE_SIZE_F64, TileMat,
+    default_tile_size, morton_encode,
+};
 
 fn zeroed_buffer<T: KernelScalar>(elements: usize) -> Result<Vec<T>, ShapeError> {
     let mut data = Vec::new();

@@ -116,6 +116,24 @@ pub struct RasPreconditioner<T: KernelScalar> {
 }
 
 impl<T: KernelScalar> RasPreconditioner<T> {
+    /// Partition a decoupled `(P, I)` CSR matrix [`CsrView`](crate::CsrView) into balanced
+    /// overlapping subdomains and factor every local submatrix concurrently via `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError`] if validation, index conversion, or subdomain LU factorization fails.
+    pub fn setup_csr_decoupled<P: SparseIndex, I: SparseIndex>(
+        mat: crate::decoupled::CsrView<'_, T, P, I>,
+        options: RasOptions,
+        exec: Executor<'_>,
+    ) -> Result<Self, SolveError> {
+        let ptrs: Vec<usize> = mat.ptrs().iter().map(|p| p.to_usize()).collect();
+        let indices: Vec<usize> = mat.indices().iter().map(|c| c.to_usize()).collect();
+        let pattern = CompressedPattern::new(Major::Row, mat.nrows(), mat.ncols(), ptrs, indices)?;
+        let owned = CompressedMat::from_pattern_and_values(pattern, mat.values().to_vec())?;
+        Self::setup(owned.as_view(), options, exec)
+    }
+
     /// Partition `mat` into balanced overlapping subdomains and factor every local submatrix
     /// concurrently via `exec`.
     ///

@@ -108,13 +108,17 @@ pub use dense::{
     MixedSolveReport, NepContourOptions, NepContourResult, NepEigenpair, NepNewtonOptions,
     PassivityEnforcementResult, PassivityForm, PassivityOptions, PassivityReport,
     PassivityViolationBand, PepOptions, PepResult, PivotedLdlt, PivotedLdltWorkspace, Qr,
-    SaddleWorkspace, Schur, SingularValues, SqrtmWorkspace, Svd, SvdJob, TsqrWorkspace,
-    build_hamiltonian_matrix, care_residual, check_hamiltonian_passivity,
+    SaddleWorkspace, Schur, SingularValues, SqrtmWorkspace, Svd, SvdJob, TileCaluFactors,
+    TileCaluWorkspace, TileCholeskyWorkspace, TileDagWorkspace, TileQrFactors, TileQrWorkspace,
+    TsqrWorkspace, build_hamiltonian_matrix, care_residual, check_hamiltonian_passivity,
     check_hamiltonian_passivity_with_options, dare_residual, diagnose_singularity,
     diagnose_singularity_with_options, enforce_passivity_perturbation,
     enforce_passivity_perturbation_with_options, expm, logm, powm, powm_int, signm, solve_care,
     solve_dare, solve_lyapunov, solve_nep_contour, solve_nep_newton, solve_pep,
-    solve_pep_with_options, solve_sylvester, sqrtm, tsqr_f64, tsqr_f64_alloc, tsqr_f64_r_only,
+    solve_pep_with_options, solve_sylvester, sqrtm, tile_calu, tile_calu_in_place,
+    tile_calu_solve_in_place, tile_cholesky, tile_cholesky_in_place, tile_cholesky_solve_in_place,
+    tile_qr, tile_qr_apply_qh, tile_qr_form_q, tile_qr_in_place, tile_qr_solve_in_place, tsqr_f64,
+    tsqr_f64_alloc, tsqr_f64_r_only,
 };
 
 #[cfg(all(feature = "dense", feature = "double-double"))]
@@ -186,7 +190,10 @@ pub use iterative::{
 pub use gemmstone_matrix as matrix;
 
 #[cfg(feature = "matrix")]
-pub use gemmstone_matrix::{Col, Mat, OpView, SelfAdjointView, TriangularView, col, mat};
+pub use gemmstone_matrix::{
+    Col, DEFAULT_TILE_SIZE_COMPLEX64, DEFAULT_TILE_SIZE_F32, DEFAULT_TILE_SIZE_F64, Mat, OpView,
+    SelfAdjointView, TileMat, TriangularView, col, default_tile_size, mat, morton_encode,
+};
 
 #[cfg(feature = "metal")]
 #[doc(inline)]
@@ -205,10 +212,10 @@ pub mod sparse {
 
 #[cfg(feature = "sparse")]
 pub use sparse::{
-    AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BlockCsr,
+    AmsCycle, AmsOptions, AmsPreconditioner, AmsStats, BandLu, BandLuWorkspace, BcsrMat, BlockCsr,
     BlockFactor, BlockLuWorkspace, CircuitOrderingKind, CircuitOrderingResult,
-    ComplexSymmetricOptions, CompressedMat, CompressedPattern, CompressedView, Coo,
-    DEFAULT_CLUSTER_MIN_WIDTH, DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WIDTH,
+    ComplexSymmetricOptions, CompressedMat, CompressedPattern, CompressedView, Coo, CsrMat,
+    CsrPattern, CsrView, DEFAULT_CLUSTER_MIN_WIDTH, DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WIDTH,
     DEFAULT_HYBRID_TRSV_CLUSTER_MIN_WORK, DEFAULT_HYBRID_TRSV_DENSE_FILL,
     DEFAULT_HYBRID_TRSV_DENSE_MIN_NNZ, DEFAULT_HYBRID_TRSV_DENSE_RATIO,
     DEFAULT_HYBRID_TRSV_NUM_SLICES, DEFAULT_STATIC_SCHEDULE_LANES,
@@ -220,24 +227,27 @@ pub use sparse::{
     MultilevelNdOptions, NonsymAmgCycle, NonsymAmgOptions, NonsymAmgPreconditioner, OocCholesky,
     OocFactorStore, OocLu, OocOptions, OocScalar, OocTelemetry, PartitionOptions, PatternBuilder,
     PatternValues, PrimaModel, PrimaOptions, RasOptions, RasPreconditioner, RuizReport, RuizWork,
-    SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SparseCholesky,
+    SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SellCSigmaMat, SparseCholesky,
     SparseComplexSymmetricLdlt, SparseComplexSymmetricLdltWorkspace, SparseComplexSymmetricLlt,
     SparseComplexSymmetricLltWorkspace, SparseKktOptions, SparseKktSolver, SparseLdlt, SparseLu,
     SparseLuWorkspace, SparseQr, SparseQrOptions, SparseQrWorkspace, SparseRhsResult,
     SparseRhsWorkspace, SparseSaddleSystem, SpeculativeEGraphLu, SpeculativeEGraphWorkspace,
-    SpeculativeFactorReport, SpeculativeLuOptions, SplitOperator, SplitOperatorPrecond, SprimModel,
-    SprimOptions, SptrsvLevelSchedule, StaticPivotScaling, StaticScheduleOptions,
-    StaticScheduleWave, StaticSupernodalSchedule, SupernodalTask, SupernodalTaskKind,
-    SupernodeLayoutInfo, SymbolicComplexSymmetric, SymbolicSchurBorder, SymbolicSparseQr,
-    WoodburyBranchUpdate, WoodburySolver, amf_order, btf_decompose, camd_order,
-    compute_inverse_free_perturbation, compute_inverse_free_perturbation_into, dfs_reach,
-    diagnose_sparse_singularity, diagnose_sparse_singularity_with_options, equilibrate_ruiz,
-    equilibrate_ruiz_from_initial, factor_or_diagnose, incomplete_nd_camd_order,
-    inverse_free_perturbation_scratch_req, mc64_matching, multilevel_nested_dissection_order,
+    SpeculativeFactorReport, SpeculativeLuOptions, SplitOperator, SplitOperatorPrecond,
+    SpmmWorkspace, SprimModel, SprimOptions, SptrsvLevelSchedule, StaticPivotScaling,
+    StaticScheduleOptions, StaticScheduleWave, StaticSupernodalSchedule, SupernodalTask,
+    SupernodalTaskKind, SupernodeLayoutInfo, SymbolicComplexSymmetric, SymbolicSchurBorder,
+    SymbolicSparseQr, VALID_SELL_SLICE_HEIGHTS, WoodburyBranchUpdate, WoodburySolver, amf_order,
+    btf_decompose, camd_order, compute_inverse_free_perturbation,
+    compute_inverse_free_perturbation_into, dfs_reach, diagnose_sparse_singularity,
+    diagnose_sparse_singularity_with_options, equilibrate_ruiz, equilibrate_ruiz_from_initial,
+    factor_or_diagnose, incomplete_nd_camd_order, inverse_free_perturbation_scratch_req,
+    mc64_matching, merge_path_search, multilevel_nested_dissection_order,
     multilevel_nested_dissection_order_with_options, partition_graph_kway,
     partition_hypergraph_kway, prima_reduce, select_best_circuit_ordering,
     select_best_circuit_ordering_with_executor, solve_sparse_rhs_lower, solve_sparse_rhs_lu,
-    solve_sparse_rhs_upper, spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor,
+    solve_sparse_rhs_upper, spmm, spmm_csr_decoupled_with_executor, spmm_packed_scratch_req,
+    spmm_scaled, spmm_scaled_with_executor, spmm_scaled_with_workspace, spmm_with_executor,
+    spmm_with_scratch, spmm_with_workspace, spmv_csr_decoupled, spmv_csr_decoupled_with_executor,
     sprim_reduce, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
     sptrsv_parallel_scratch_req, sptrsv_parallel_with_scratch,
 };

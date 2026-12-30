@@ -20,7 +20,7 @@ use gemmstone_metal::{
     MetalJacobiPreconditioner, MetalSpdSolver, MetalVectorSpace,
 };
 #[cfg(feature = "sparse")]
-use gemmstone_sparse::{SpdSolverOptions, equilibrate_spd_fp32};
+use gemmstone_sparse::{SpdMethod, SpdSolverOptions, equilibrate_spd_fp32};
 
 fn build_2d_poisson_csr(grid: usize) -> (CompressedMat<f64, u32>, Vec<f64>) {
     let n = grid * grid;
@@ -428,10 +428,13 @@ fn metal_f32_vector_space_and_spd_solver_device_resident_and_cpu_fallback() {
 
     // Test MetalSpdSolver::solve_device_resident (works both on Metal GPU AND under
     // `CAULDRUN_DISABLE_METAL=1` CPU fallback!).
-    let mut opts = SpdSolverOptions::default();
-    opts.iterative = IterativeOptions::<f64>::default()
-        .with_max_iterations(400)
-        .with_rtol(1e-12);
+    let opts = SpdSolverOptions {
+        method: SpdMethod::MixedPcgAmg,
+        iterative: IterativeOptions::<f64>::default()
+            .with_max_iterations(400)
+            .with_rtol(1e-12),
+        ..SpdSolverOptions::default()
+    };
     let mut solver =
         MetalSpdSolver::prepare_with_metal_cutoff(csr_spd.as_view(), opts, 256).unwrap();
     let mut x = vec![0.0_f64; n];
@@ -471,6 +474,10 @@ fn metal_f32_vector_space_and_spd_solver_device_resident_and_cpu_fallback() {
         let mut x32_dev = space32.alloc_zero().unwrap();
         space32.upload(&b32, &mut b32_dev).unwrap();
 
+        // Pure f32 CG on 32x32 Dirichlet Poisson (kappa ~ 441, kappa * eps_f32 ~ 5.3e-5).
+        let opts32_jacobi = IterativeOptions::<f32>::default()
+            .with_max_iterations(400)
+            .with_rtol(1e-4);
         let opts32 = IterativeOptions::<f32>::default()
             .with_max_iterations(400)
             .with_rtol(1e-5);
@@ -480,10 +487,10 @@ fn metal_f32_vector_space_and_spd_solver_device_resident_and_cpu_fallback() {
             &jacobi32,
             &b32_dev,
             &mut x32_dev,
-            opts32,
+            opts32_jacobi,
         )
         .unwrap();
-        assert!(out32.is_converged());
+        assert!(out32.is_converged(), "f32 Metal CG failed: {out32:?}");
 
         // Standalone GPU-resident MetalDeviceAmgPreconditioner (FP32) & MetalDsAmgPreconditioner (ds).
         let (eq_csr32, inv_sqrt) = equilibrate_spd_fp32(csr_spd.as_view()).unwrap();

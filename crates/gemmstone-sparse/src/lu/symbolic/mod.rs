@@ -81,6 +81,23 @@ impl<I: SparseIndex> SymbolicLu<I> {
         super::SparseLuWorkspace::from_symbolic(self.clone(), options)
     }
 
+    /// Analyze a square decoupled `(P, I)` [`CsrPattern`](crate::CsrPattern) with caller-selected
+    /// options and scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::NonSquare`] if `pattern` is not square, or propagates any
+    /// [`SolveError`] from pattern conversion or symbolic analysis.
+    pub fn analyze_decoupled<P: SparseIndex>(
+        pattern: &crate::decoupled::CsrPattern<P, I>,
+        options: SymbolicLuOptions,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<Self, SolveError> {
+        let compressed = pattern.to_compressed_pattern::<I>()?;
+        Self::analyze(&compressed, options, exec, stack)
+    }
+
     /// Analyze a square CSC sparsity pattern using [`SymbolicLuOptions::default()`] and an internal
     /// scratch buffer.
     ///

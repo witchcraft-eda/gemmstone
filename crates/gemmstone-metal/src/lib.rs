@@ -41,6 +41,8 @@ pub mod batched_lu;
 #[cfg(feature = "sparse")]
 pub mod batched_sparse_lu;
 #[cfg(feature = "sparse")]
+pub mod sell_c_sigma;
+#[cfg(feature = "sparse")]
 pub mod supernodal_icb;
 #[cfg(feature = "sparse")]
 pub use amg::{
@@ -57,5 +59,7 @@ pub use batched_lu::{
 pub use batched_sparse_lu::{
     BatchedSparseLuOptions, BatchedSparseLuReport, BatchedSparsePrecision, MetalBatchedSparseLu,
 };
+#[cfg(feature = "sparse")]
+pub use sell_c_sigma::{MetalDsSellCSigmaMatrix, MetalSellCSigmaMatrix};
 #[cfg(feature = "sparse")]
 pub use supernodal_icb::{MetalStaticSupernodalExecutor, MetalStaticSupernodalReport};

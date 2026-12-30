@@ -31,11 +31,13 @@
 
 mod band_lu;
 mod banded;
+pub mod bcsr;
 pub mod cholesky;
 pub mod complex_symmetric;
 pub mod compressed;
 pub mod constraints;
 pub mod coo;
+pub mod decoupled;
 #[cfg(feature = "dense")]
 pub mod feast;
 pub mod hybrid_trsv;
@@ -53,6 +55,7 @@ pub mod order;
 pub mod qr;
 pub mod scaling;
 pub mod schur_border;
+pub mod sell_c_sigma;
 pub mod singularity;
 pub mod sparse_rhs;
 pub mod spmv;
@@ -62,6 +65,7 @@ pub mod verified;
 pub mod woodbury;
 
 pub use band_lu::{BandLu, BandLuWorkspace, BlockFactor, BlockLuWorkspace};
+pub use bcsr::BcsrMat;
 pub use cholesky::{
     CholeskyOptions, DEFAULT_STATIC_SCHEDULE_LANES, DEFAULT_STATIC_SCHEDULE_ROW_TILE,
     LowerScatterEntry, SparseCholesky, SparseCholeskyRef, SparseCholeskyWorkspace, SparseLdlt,
@@ -79,6 +83,7 @@ pub use compressed::{
 };
 pub use constraints::{BlockCsr, ColumnColoring, ContactReport, ProjectedGaussSeidel};
 pub use coo::{Coo, DirichletSystem, PatternBuilder, PatternSlots, StampMap, StampSlot};
+pub use decoupled::{CsrMat, CsrPattern, CsrView};
 #[cfg(feature = "dense")]
 pub use feast::{
     FeastContour, FeastOptions, FeastResult, ShiftInvertOptions, feast_general,
@@ -162,6 +167,7 @@ pub use scaling::{
 pub use schur_border::{
     SchurBorderOptions, SchurBorderSolver, SchurBorderStats, SymbolicSchurBorder,
 };
+pub use sell_c_sigma::{SellCSigmaMat, VALID_SELL_SLICE_HEIGHTS};
 pub use singularity::{
     OffendingIndex, SingularityOptions, SingularityWitness, diagnose_sparse_singularity,
     diagnose_sparse_singularity_with_options, factor_or_diagnose,
@@ -171,8 +177,11 @@ pub use sparse_rhs::{
     solve_sparse_rhs_upper,
 };
 pub use spmv::{
-    spmm, spmm_scaled, spmm_scaled_with_executor, spmm_with_executor, spmv, spmv_real_complex,
-    spmv_real_complex_with_executor, spmv_with_executor,
+    SpmmWorkspace, merge_path_search, spmm, spmm_csr_decoupled_with_executor,
+    spmm_packed_scratch_req, spmm_scaled, spmm_scaled_with_executor, spmm_scaled_with_workspace,
+    spmm_with_executor, spmm_with_scratch, spmm_with_workspace, spmv, spmv_csr_decoupled,
+    spmv_csr_decoupled_with_executor, spmv_real_complex, spmv_real_complex_with_executor,
+    spmv_with_executor,
 };
 pub use triangular::{
     SptrsvLevelSchedule, sptrsv, sptrsv_levels, sptrsv_parallel, sptrsv_parallel_multi,
