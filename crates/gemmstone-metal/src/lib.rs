@@ -7,6 +7,7 @@ pub mod batched_dense_lu;
 pub mod device_algebra;
 pub mod frontal;
 pub mod kernels;
+pub mod ozaki_gemm;
 
 pub use batched_dense_lu::{
     BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuReport,
@@ -28,6 +29,7 @@ pub use kernels::{
     AxpbyParams, CsrSpmvParams, MetalAmgAsyncBatch, MetalAmgSlot, MetalCoreKernels, SmoothParams,
     ValidatedMetalAmgLevel, validate_csr_u32,
 };
+pub use ozaki_gemm::{MetalInt8Kernel, MetalOzakiGemm, MetalOzakiReport, MetalOzakiWorkspace};
 
 #[cfg(feature = "lowrank")]
 pub mod blr;

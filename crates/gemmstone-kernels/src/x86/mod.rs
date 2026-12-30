@@ -16,6 +16,8 @@ mod bf16;
 mod detect;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod pack;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod vnni;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 pub(crate) use avx2::{avx2_fma_4x4_c64, avx2_fma_4x8_c32, avx2_fma_6x8_f64, avx2_fma_8x8_f32};
@@ -30,7 +32,7 @@ pub(crate) use bf16::avx512bf16_12x32_f32;
 pub(crate) use bf16::gemm_bf16_avx512;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 pub(crate) use detect::{
-    detect_l3_bytes, has_avx2_fma, has_avx512_bf16, has_avx512f, has_avx512vl,
+    detect_l3_bytes, has_avx2_fma, has_avx512_bf16, has_avx512_vnni, has_avx512f, has_avx512vl,
 };
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 pub(crate) use pack::{
@@ -38,6 +40,8 @@ pub(crate) use pack::{
     pack_f64_avx512, transpose_4x4_c64_avx512, transpose_8x8_f64_avx512,
     transpose_16x16_f32_avx512,
 };
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(crate) use vnni::gemm_i8_avx512_vnni;
 
 /// Packed microtile row height for `x86_64` `AVX2 + FMA` `f64` (`6` rows × `8` columns = 12 YMM accumulators).
 #[cfg(any(target_arch = "x86_64", test))]
@@ -110,6 +114,14 @@ pub(crate) const AVX512_BF16_MR: usize = 12;
 /// Packed microtile column width for `x86_64` `AVX-512 BF16` (`2 × __m512` `f32` accumulators).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const AVX512_BF16_NR: usize = 32;
+
+/// Packed microtile row height for `x86_64` `AVX-512 VNNI` (`vpdpbusd`, `12` rows × `32` columns = 24 ZMM `i32` accumulators).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const AVX512_VNNI_MR: usize = 12;
+
+/// Packed microtile column width for `x86_64` `AVX-512 VNNI` (`2 × __m512i` `i32` accumulators).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const AVX512_VNNI_NR: usize = 32;
 
 #[cfg(test)]
 mod tests;

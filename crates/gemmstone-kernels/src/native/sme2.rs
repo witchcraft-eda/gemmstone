@@ -103,6 +103,11 @@ pub(in crate::native) fn bf16_fmopa_available() -> bool {
     f.single && f.sme2 && f.bf16
 }
 
+pub(in crate::native) fn i8_smopa_available() -> bool {
+    let f = features();
+    f.single && f.sme2
+}
+
 // SAFETY: base C ABI, d8-d15/SP restored, x18/callee GPRs untouched.
 // Requires SME2 and SVL=512 with inactive SM/ZA/lazy-save state. Source has
 // readable rows*cols logical f64 cells with cs 1 or 3. Destination is a
@@ -251,6 +256,27 @@ pub(in crate::native) unsafe extern "C" fn bf16_f32_kernel(
     alpha: f32,
 ) -> u32 {
     core::arch::naked_asm!(include_str!("sme2/sme_bf16_f32.s"), options(raw));
+}
+
+// SAFETY: base AArch64 C ABI, restores d8-d15, x19-x24, and SP; leaves x18 untouched.
+// Checks SVL=512 and inactive SM/ZA/TPIDR2 before touching state or memory, returning 0
+// cleanly if SME state is active/dormant or SVL != 512.
+// Caller supplies ceil(rows/32) initialized packed A panels and ceil(cols/32) initialized
+// packed B panels (each k_quads * 128 i8 elements), plus a writable row-contiguous
+// (`col_stride == 1`) rows-by-cols i32 C buffer with stride `c_row_bytes` (initialized
+// logical cells required when `accumulate != 0`).
+#[unsafe(naked)]
+pub(in crate::native) unsafe extern "C" fn i8_i32_kernel(
+    a_packed: *const i8,
+    b_packed: *const i8,
+    c: *mut i32,
+    k_quads: usize,
+    cols: usize,
+    c_row_bytes: usize,
+    rows: usize,
+    accumulate: usize,
+) -> u32 {
+    core::arch::naked_asm!(include_str!("sme2/sme_i8_i32.s"), options(raw));
 }
 
 #[repr(C, align(128))]
@@ -724,6 +750,439 @@ pub(in crate::native) fn lowprec_gemm_sme2(
         )
     } else {
         run_lowprec_strided(kernel, is_bf16, a_bits, b_bits, c, accum, alpha)
+    }
+}
+
+#[repr(C, align(128))]
+struct AlignedI8<const N: usize>([core::mem::MaybeUninit<i8>; N]);
+
+#[repr(C, align(128))]
+struct AlignedTileI32([[i32; 32]; 32]);
+
+const INT8_MB_PANELS: usize = 2;
+const INT8_NB_PANELS: usize = 8;
+const INT8_KC_QUADS: usize = 128;
+const INT8_KC: usize = INT8_KC_QUADS * 4;
+const INT8_MC: usize = INT8_MB_PANELS * 32;
+const INT8_NC: usize = INT8_NB_PANELS * 32;
+
+/// Pack `mc × kc` elements of `mat[ic..ic+mc, pc..pc+kc]` into `ceil(mc/32)` SME2 4-way
+/// widening INT8 panels (each `k_quads * 128` `i8` elements, zero-padded to 32 rows and 4-aligned `kc`).
+fn pack_i8_panels(
+    mat: MatrixView<'_, i8>,
+    ic: usize,
+    pc: usize,
+    mc: usize,
+    kc: usize,
+    out: &mut [core::mem::MaybeUninit<i8>],
+) {
+    use core::arch::aarch64::*;
+
+    let k_quads = kc.div_ceil(4);
+    let row_panels = mc.div_ceil(32);
+    let (rs_raw, cs_raw) = mat.strides();
+
+    if cs_raw == 1 && rs_raw >= 0 {
+        let rs = rs_raw as usize;
+        let full_quads = kc / 4;
+        let full_quads_4 = full_quads & !3;
+        let base_ptr = mat.as_ptr();
+        let dst_base = out.as_mut_ptr().cast::<i8>();
+
+        for rp in 0..row_panels {
+            let r_base = ic + rp * 32;
+            let mr = (mc - rp * 32).min(32);
+            let mr_4 = mr & !3;
+            let panel_base = rp * k_quads * 128;
+
+            // SAFETY: `mat` has unit column stride and non-negative row stride `rs`, with
+            // `(r_base + r, pc + k)` strictly in bounds for `r < mr` and `k < kc`. Every
+            // `full_quads_4` step reads 4 contiguous `u32` (16 `i8`) quads within `kc`.
+            unsafe {
+                let mut rb = 0usize;
+
+                while rb < mr_4 {
+                    let row0 = base_ptr.add((r_base + rb) * rs + pc);
+                    let row1 = base_ptr.add((r_base + rb + 1) * rs + pc);
+                    let row2 = base_ptr.add((r_base + rb + 2) * rs + pc);
+                    let row3 = base_ptr.add((r_base + rb + 3) * rs + pc);
+
+                    let mut kq = 0usize;
+
+                    while kq < full_quads_4 {
+                        let off = 4 * kq;
+                        let v0 = vld1q_u32(row0.add(off).cast::<u32>());
+                        let v1 = vld1q_u32(row1.add(off).cast::<u32>());
+                        let v2 = vld1q_u32(row2.add(off).cast::<u32>());
+                        let v3 = vld1q_u32(row3.add(off).cast::<u32>());
+
+                        let t0 = vreinterpretq_u64_u32(vtrn1q_u32(v0, v1));
+                        let t1 = vreinterpretq_u64_u32(vtrn2q_u32(v0, v1));
+                        let t2 = vreinterpretq_u64_u32(vtrn1q_u32(v2, v3));
+                        let t3 = vreinterpretq_u64_u32(vtrn2q_u32(v2, v3));
+
+                        let c0 = vreinterpretq_u32_u64(vzip1q_u64(t0, t2));
+                        let c1 = vreinterpretq_u32_u64(vzip1q_u64(t1, t3));
+                        let c2 = vreinterpretq_u32_u64(vzip2q_u64(t0, t2));
+                        let c3 = vreinterpretq_u32_u64(vzip2q_u64(t1, t3));
+
+                        let dst = dst_base.add(panel_base + kq * 128 + 4 * rb);
+                        vst1q_u32(dst.cast::<u32>(), c0);
+                        vst1q_u32(dst.add(128).cast::<u32>(), c1);
+                        vst1q_u32(dst.add(256).cast::<u32>(), c2);
+                        vst1q_u32(dst.add(384).cast::<u32>(), c3);
+
+                        kq += 4;
+                    }
+
+                    while kq < k_quads {
+                        let off = 4 * kq;
+                        let rem = (kc - off).min(4);
+                        let dst = dst_base.add(panel_base + kq * 128 + 4 * rb);
+
+                        for (lane, row_p) in [row0, row1, row2, row3].into_iter().enumerate() {
+                            for t in 0..4 {
+                                dst.add(4 * lane + t).write(if t < rem {
+                                    row_p.add(off + t).read()
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+
+                        kq += 1;
+                    }
+
+                    rb += 4;
+                }
+
+                for kq in 0..k_quads {
+                    let off = 4 * kq;
+                    let rem = (kc - off).min(4);
+                    let dst = dst_base.add(panel_base + kq * 128);
+
+                    for r in mr_4..mr {
+                        let row_p = base_ptr.add((r_base + r) * rs + pc);
+
+                        for t in 0..4 {
+                            dst.add(4 * r + t).write(if t < rem {
+                                row_p.add(off + t).read()
+                            } else {
+                                0
+                            });
+                        }
+                    }
+
+                    if mr < 32 {
+                        core::ptr::write_bytes(dst.add(4 * mr), 0, 128 - 4 * mr);
+                    }
+                }
+            }
+        }
+
+        return;
+    }
+
+    if rs_raw == 1 && cs_raw >= 0 {
+        let cs = cs_raw as usize;
+        let base_ptr = mat.as_ptr();
+        let dst_base = out.as_mut_ptr().cast::<i8>();
+
+        for rp in 0..row_panels {
+            let r_base = ic + rp * 32;
+            let mr = (mc - rp * 32).min(32);
+            let mr_16 = mr & !15;
+            let panel_base = rp * k_quads * 128;
+
+            // SAFETY: `mat` has unit row stride and non-negative column stride `cs`, with
+            // `(r_base + r, pc + k)` strictly in bounds for `r < mr` and `k < kc`.
+            unsafe {
+                let zeros = vdupq_n_s8(0);
+
+                for kq in 0..k_quads {
+                    let off = 4 * kq;
+                    let rem = (kc - off).min(4);
+                    let k0 = pc + off;
+                    let src0 = base_ptr.add(r_base + k0 * cs);
+                    let src1 = if rem > 1 { src0.add(cs) } else { src0 };
+                    let src2 = if rem > 2 { src0.add(2 * cs) } else { src0 };
+                    let src3 = if rem > 3 { src0.add(3 * cs) } else { src0 };
+                    let dst = dst_base.add(panel_base + kq * 128);
+
+                    let mut r = 0usize;
+
+                    while r < mr_16 {
+                        let c0 = vld1q_s8(src0.add(r));
+                        let c1 = if rem > 1 {
+                            vld1q_s8(src1.add(r))
+                        } else {
+                            zeros
+                        };
+                        let c2 = if rem > 2 {
+                            vld1q_s8(src2.add(r))
+                        } else {
+                            zeros
+                        };
+                        let c3 = if rem > 3 {
+                            vld1q_s8(src3.add(r))
+                        } else {
+                            zeros
+                        };
+
+                        let z01_lo = vreinterpretq_s16_s8(vzip1q_s8(c0, c1));
+                        let z01_hi = vreinterpretq_s16_s8(vzip2q_s8(c0, c1));
+                        let z23_lo = vreinterpretq_s16_s8(vzip1q_s8(c2, c3));
+                        let z23_hi = vreinterpretq_s16_s8(vzip2q_s8(c2, c3));
+
+                        let q0 = vreinterpretq_s8_s16(vzip1q_s16(z01_lo, z23_lo));
+                        let q1 = vreinterpretq_s8_s16(vzip2q_s16(z01_lo, z23_lo));
+                        let q2 = vreinterpretq_s8_s16(vzip1q_s16(z01_hi, z23_hi));
+                        let q3 = vreinterpretq_s8_s16(vzip2q_s16(z01_hi, z23_hi));
+
+                        vst1q_s8(dst.add(4 * r), q0);
+                        vst1q_s8(dst.add(4 * r + 16), q1);
+                        vst1q_s8(dst.add(4 * r + 32), q2);
+                        vst1q_s8(dst.add(4 * r + 48), q3);
+
+                        r += 16;
+                    }
+
+                    while r < mr {
+                        dst.add(4 * r).write(src0.add(r).read());
+                        dst.add(4 * r + 1)
+                            .write(if rem > 1 { src1.add(r).read() } else { 0 });
+                        dst.add(4 * r + 2)
+                            .write(if rem > 2 { src2.add(r).read() } else { 0 });
+                        dst.add(4 * r + 3)
+                            .write(if rem > 3 { src3.add(r).read() } else { 0 });
+                        r += 1;
+                    }
+
+                    if mr < 32 {
+                        core::ptr::write_bytes(dst.add(4 * mr), 0, 128 - 4 * mr);
+                    }
+                }
+            }
+        }
+
+        return;
+    }
+
+    for rp in 0..row_panels {
+        let r_base = ic + rp * 32;
+        let mr = (mc - rp * 32).min(32);
+        let panel_base = rp * k_quads * 128;
+
+        for kq in 0..k_quads {
+            let off = 4 * kq;
+            let rem = (kc - off).min(4);
+            let k0 = pc + off;
+            let dst = panel_base + kq * 128;
+
+            for r in 0..mr {
+                for t in 0..4 {
+                    out[dst + 4 * r + t].write(if t < rem {
+                        mat[(r_base + r, k0 + t)]
+                    } else {
+                        0
+                    });
+                }
+            }
+
+            if mr < 32 {
+                for slot in &mut out[dst + 4 * mr..dst + 128] {
+                    slot.write(0);
+                }
+            }
+        }
+    }
+}
+
+fn run_i8_direct(
+    a: MatrixView<'_, i8>,
+    b: MatrixView<'_, i8>,
+    mut c: MatrixViewMut<'_, i32>,
+    accum: Accum,
+) -> bool {
+    let (m, k) = a.shape();
+    let n = b.ncols();
+    let c_rs = c.strides().0 as usize;
+
+    let Some(c_row_bytes) = c_rs.checked_mul(core::mem::size_of::<i32>()) else {
+        return false;
+    };
+
+    let mut pa =
+        AlignedI8([core::mem::MaybeUninit::uninit(); INT8_MB_PANELS * INT8_KC_QUADS * 128]);
+    let mut pb =
+        AlignedI8([core::mem::MaybeUninit::uninit(); INT8_NB_PANELS * INT8_KC_QUADS * 128]);
+    let mut wrote_output = false;
+
+    for pc in (0..k).step_by(INT8_KC) {
+        let kc = INT8_KC.min(k - pc);
+        let k_quads = kc.div_ceil(4);
+        let block_accum = if accum == Accum::Add || pc != 0 {
+            Accum::Add
+        } else {
+            Accum::Replace
+        };
+
+        for jc in (0..n).step_by(INT8_NC) {
+            let nc = INT8_NC.min(n - jc);
+            pack_i8_panels(b.transpose(), jc, pc, nc, kc, &mut pb.0);
+
+            for ic in (0..m).step_by(INT8_MC) {
+                let mc = INT8_MC.min(m - ic);
+                pack_i8_panels(a, ic, pc, mc, kc, &mut pa.0);
+
+                // SAFETY: `c` has unit column stride and non-negative row stride `c_rs`, so
+                // `(ic, jc)` lies inside `c` and `mc × nc` logical elements are exclusively
+                // writable. `pa` and `pb` hold initialized `ceil(mc/32)` and `ceil(nc/32)`
+                // panels of `k_quads * 128` i8 elements each.
+                let ok = unsafe {
+                    i8_i32_kernel(
+                        pa.0.as_ptr().cast::<i8>(),
+                        pb.0.as_ptr().cast::<i8>(),
+                        c.as_mut_ptr().add(ic * c_rs + jc),
+                        k_quads,
+                        nc,
+                        c_row_bytes,
+                        mc,
+                        usize::from(block_accum == Accum::Add),
+                    )
+                };
+
+                if ok == 0 {
+                    if !wrote_output {
+                        return false;
+                    }
+
+                    crate::int8::subblock_i8_portable(
+                        a,
+                        b,
+                        c.reborrow(),
+                        ic,
+                        jc,
+                        pc,
+                        mc,
+                        nc,
+                        kc,
+                        block_accum,
+                    );
+                }
+
+                wrote_output = true;
+            }
+        }
+    }
+
+    true
+}
+
+fn run_i8_strided(
+    a: MatrixView<'_, i8>,
+    b: MatrixView<'_, i8>,
+    mut c: MatrixViewMut<'_, i32>,
+    accum: Accum,
+) -> bool {
+    let (m, k) = a.shape();
+    let n = b.ncols();
+
+    let mut pa = AlignedI8([core::mem::MaybeUninit::uninit(); INT8_KC_QUADS * 128]);
+    let mut pb = AlignedI8([core::mem::MaybeUninit::uninit(); INT8_KC_QUADS * 128]);
+    let mut tile = AlignedTileI32([[0i32; 32]; 32]);
+    let mut wrote_output = false;
+
+    for ic in (0..m).step_by(32) {
+        let mc = (m - ic).min(32);
+
+        for jc in (0..n).step_by(32) {
+            let nc = (n - jc).min(32);
+
+            for pc in (0..k).step_by(INT8_KC) {
+                let kc = INT8_KC.min(k - pc);
+                let k_quads = kc.div_ceil(4);
+                pack_i8_panels(a, ic, pc, mc, kc, &mut pa.0);
+                pack_i8_panels(b.transpose(), jc, pc, nc, kc, &mut pb.0);
+
+                // SAFETY: `tile.0` is a 128-byte-aligned contiguous 32x32 i32 buffer (`row_bytes = 128`),
+                // and `pa`/`pb` hold one initialized 32-lane panel of `k_quads * 128` i8 elements.
+                let ok = unsafe {
+                    i8_i32_kernel(
+                        pa.0.as_ptr().cast::<i8>(),
+                        pb.0.as_ptr().cast::<i8>(),
+                        tile.0.as_mut_ptr().cast::<i32>(),
+                        k_quads,
+                        nc,
+                        128,
+                        mc,
+                        usize::from(pc != 0),
+                    )
+                };
+
+                if ok == 0 {
+                    if !wrote_output && pc == 0 {
+                        return false;
+                    }
+
+                    if let Ok(mut tile_view) =
+                        MatrixViewMut::from_row_major(tile.0.as_flattened_mut(), 32, 32)
+                        && let Ok(tile_sub) = tile_view.slice_mut(0..mc, 0..nc)
+                    {
+                        crate::int8::subblock_i8_portable(
+                            a,
+                            b,
+                            tile_sub,
+                            ic,
+                            jc,
+                            pc,
+                            mc,
+                            nc,
+                            kc,
+                            if pc == 0 { Accum::Replace } else { Accum::Add },
+                        );
+                    }
+                }
+            }
+
+            for r in 0..mc {
+                for j in 0..nc {
+                    let val = tile.0[r][j];
+
+                    match accum {
+                        Accum::Replace => c[(ic + r, jc + j)] = val,
+                        Accum::Add => c[(ic + r, jc + j)] = c[(ic + r, jc + j)].wrapping_add(val),
+                    }
+                }
+            }
+
+            wrote_output = true;
+        }
+    }
+
+    true
+}
+
+/// Safe entry point dispatching signed `INT8 × INT8 -> INT32` GEMM to Apple Silicon SME2 `SMOPA`.
+/// Returns `true` if the SME2 kernel completed the product, or `false` if unavailable or declined.
+pub(in crate::native) fn i8_gemm_sme2(
+    a: MatrixView<'_, i8>,
+    b: MatrixView<'_, i8>,
+    c: MatrixViewMut<'_, i32>,
+    accum: Accum,
+) -> bool {
+    if !i8_smopa_available() {
+        return false;
+    }
+
+    let (c_rs, c_cs) = c.strides();
+
+    if c_cs == 1 && c_rs >= 0 {
+        run_i8_direct(a, b, c, accum)
+    } else if c_rs == 1 && c_cs >= 0 {
+        run_i8_direct(b.transpose(), a.transpose(), c.into_transpose(), accum)
+    } else {
+        run_i8_strided(a, b, c, accum)
     }
 }
 

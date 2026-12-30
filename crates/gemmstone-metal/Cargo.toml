@@ -24,6 +24,7 @@ lowrank = ["dep:gemmstone-lowrank"]
 [dependencies]
 cauldrun-metal.workspace = true
 gemmstone-core = { workspace = true, features = ["std"] }
+gemmstone-kernels = { workspace = true, features = ["std"] }
 gemmstone-krylov = { workspace = true, optional = true, features = ["std"] }
 gemmstone-lowrank = { workspace = true, optional = true, features = ["std"] }
 gemmstone-sparse = { workspace = true, optional = true, default-features = false }

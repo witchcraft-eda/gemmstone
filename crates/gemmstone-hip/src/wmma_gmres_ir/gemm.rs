@@ -7,7 +7,7 @@ use cauldrun_hip::{Dim3, HipBuffer, HipContext, HipError, HipFlight, HipKernelAr
 use crate::kernels::{PooledFlight, lease_arena_device_bytes, lease_arena_pinned_bytes};
 
 use super::HipWmmaPrecision;
-use super::shaders::{WmmaGemmParams, wmma_pipelines};
+use super::shaders::{WmmaGemmParams, WmmaInt8GemmParams, wmma_pipelines};
 
 /// Direct RDNA 4 (`gfx12`) `FP16`/`BF16`/`FP8` (`E4M3FN`) MALL-swizzled LDS-double-buffered
 /// register-blocked WMMA `C = alpha * A * B + beta * C` (`FP32` accumulate) helper for row-major matrices.
@@ -540,6 +540,141 @@ impl HipWmmaGemm {
         let ms = fl.elapsed_ms().ok().filter(|v| v.is_finite() && *v >= 0.0);
         pf.mark_clean();
         c.copy_from_slice(pin_c.as_slice::<f32>(c.len()));
+
+        Ok(ms)
+    }
+
+    /// Enqueue native RDNA 4 (`gfx1201`) signed `INT8 × INT8 -> INT32` `128x128x64` WMMA GEMM
+    /// (`wmma_i32_16x16x16_iu8`) onto `flight` for VRAM-resident `i8` inputs and `i32` output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`], [`HipError::InvalidArgument`], or [`HipError::ExecutionFailed`].
+    ///
+    /// # Safety
+    /// Caller guarantees `a_i8` (`m * lda` bytes), `b_i8` (`k * ldb` bytes), and `c_i32`
+    /// (`m * ldc * 4` bytes) remain alive and free of data races until `flight` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_gemm_i8_buffers(
+        flight: &HipFlight,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_i8: &HipBuffer,
+        lda: usize,
+        b_i8: &HipBuffer,
+        ldb: usize,
+        c_i32: &mut HipBuffer,
+        ldc: usize,
+        accumulate: bool,
+    ) -> Result<(), HipError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let pipes = wmma_pipelines(ctx)?;
+        let params = WmmaInt8GemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            lda: lda as u32,
+            ldb: ldb as u32,
+            ldc: ldc as u32,
+            accum: u32::from(accumulate),
+            _pad: 0,
+        };
+        let mut args = HipKernelArgs::with_capacity(4);
+        args.push_buffer(a_i8)
+            .push_buffer(b_i8)
+            .push_buffer(c_i32)
+            .push_pod(&params);
+        let gx = (n as u32).div_ceil(128);
+        let gy = (m as u32).div_ceil(128);
+
+        // SAFETY: Caller upholds buffer sizing and lifetimes through `flight` completion.
+        unsafe {
+            flight.launch(
+                &pipes.gemm_i8_i32,
+                Dim3::new_2d(gx, gy),
+                Dim3::new_1d(128),
+                0,
+                &args,
+            )
+        }
+    }
+
+    /// Execute row-major signed `INT8 × INT8 -> INT32` GEMM on host slices using RDNA 4
+    /// `wmma_i32_16x16x16_iu8`, returning pure kernel GPU milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::Unavailable`] when HIP is disabled/missing, or
+    /// [`HipError::InvalidArgument`] on mismatched dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_i8_row_major(
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[i8],
+        b: &[i8],
+        c: &mut [i32],
+        accumulate: bool,
+    ) -> Result<Option<f32>, HipError> {
+        if a.len() != m * k || b.len() != k * n || c.len() != m * n {
+            return Err(HipError::InvalidArgument {
+                message: "HipWmmaGemm::gemm_i8_row_major slice dimensions mismatch (m, n, k)"
+                    .into(),
+            });
+        }
+
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(Some(0.0));
+        }
+
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+        let a_bytes = std::mem::size_of_val(a);
+        let b_bytes = std::mem::size_of_val(b);
+        let c_bytes = std::mem::size_of_val(c);
+
+        let mut pin_a = lease_arena_pinned_bytes(ctx, a_bytes)?;
+        let mut pin_b = lease_arena_pinned_bytes(ctx, b_bytes)?;
+        let mut pin_c = lease_arena_pinned_bytes(ctx, c_bytes)?;
+        let mut dev_a = lease_arena_device_bytes(ctx, a_bytes)?;
+        let mut dev_b = lease_arena_device_bytes(ctx, b_bytes)?;
+        let mut dev_c = lease_arena_device_bytes(ctx, c_bytes)?;
+        let mut pf = PooledFlight::checkout(ctx)?;
+
+        pin_a.as_mut_slice::<i8>(a.len()).copy_from_slice(a);
+        pin_b.as_mut_slice::<i8>(b.len()).copy_from_slice(b);
+
+        if accumulate {
+            pin_c.as_mut_slice::<i32>(c.len()).copy_from_slice(c);
+        }
+
+        let fl = pf.flight();
+
+        // SAFETY: All arena leases outlive `pf` and synchronize before host readback.
+        unsafe {
+            fl.upload_async(&pin_a, &mut dev_a, a_bytes)?;
+            fl.upload_async(&pin_b, &mut dev_b, b_bytes)?;
+
+            if accumulate {
+                fl.upload_async(&pin_c, &mut dev_c, c_bytes)?;
+            }
+
+            fl.record_start()?;
+            Self::enqueue_gemm_i8_buffers(
+                fl, m, n, k, &dev_a, k, &dev_b, n, &mut dev_c, n, accumulate,
+            )?;
+            fl.record_end()?;
+            fl.download_async(&dev_c, &mut pin_c, c_bytes)?;
+        }
+
+        fl.synchronize()?;
+        let ms = fl.elapsed_ms().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        pf.mark_clean();
+        c.copy_from_slice(pin_c.as_slice::<i32>(c.len()));
 
         Ok(ms)
     }

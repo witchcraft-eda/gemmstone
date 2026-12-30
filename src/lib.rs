@@ -170,6 +170,18 @@ pub use gemmstone_fixed as fixed;
 #[doc(inline)]
 pub use gemmstone_kernels as kernels;
 
+#[cfg(feature = "kernels")]
+pub use gemmstone_kernels::{
+    MAX_OZAKI_MODULI, MIN_OZAKI_MODULI, OZAKI_MODULI, OzakiDecision, OzakiFallbackReason,
+    OzakiGuard, OzakiMode, OzakiOptions, OzakiReport, avx512_vnni_available, gemm_i8_to_i32,
+    neon_dotprod_available, sme2_i8_smopa_available,
+};
+
+#[cfg(all(feature = "kernels", feature = "alloc"))]
+pub use gemmstone_kernels::{
+    OzakiWorkspace, ozaki_dgemm_with_workspace, ozaki_zgemm_with_workspace,
+};
+
 #[cfg(feature = "iterative")]
 #[doc(inline)]
 pub use gemmstone_krylov as iterative;

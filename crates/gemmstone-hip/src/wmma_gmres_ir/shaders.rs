@@ -46,18 +46,33 @@ pub(super) struct PackPanelParams {
     pub(super) dst_ld: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WmmaInt8GemmParams {
+    pub(super) m: u32,
+    pub(super) n: u32,
+    pub(super) k: u32,
+    pub(super) lda: u32,
+    pub(super) ldb: u32,
+    pub(super) ldc: u32,
+    pub(super) accum: u32,
+    pub(super) _pad: u32,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<WmmaGemmParams>() == 32);
     assert!(std::mem::size_of::<LuPanelParams>() == 16);
     assert!(std::mem::size_of::<LuPanelCfg>() == 16);
     assert!(std::mem::size_of::<PackPanelParams>() == 16);
+    assert!(std::mem::size_of::<WmmaInt8GemmParams>() == 32);
 };
 
-// SAFETY: All four structs are `#[repr(C)]` of 32-bit `u32`/`f32` words with zero padding gaps.
+// SAFETY: All five structs are `#[repr(C)]` of 32-bit `u32`/`f32` words with zero padding gaps.
 unsafe impl HipPod for WmmaGemmParams {}
 unsafe impl HipPod for LuPanelParams {}
 unsafe impl HipPod for LuPanelCfg {}
 unsafe impl HipPod for PackPanelParams {}
+unsafe impl HipPod for WmmaInt8GemmParams {}
 
 const WMMA_GEMM_HIP: &str = include_str!("../../shaders/wmma_gmres_ir_kernels.hip");
 
@@ -68,6 +83,7 @@ pub(super) struct WmmaPipelines {
     pub(super) gemm_f16_u16: Arc<HipPipeline>,
     pub(super) gemm_bf16_u16: Arc<HipPipeline>,
     pub(super) gemm_fp8_u8: Arc<HipPipeline>,
+    pub(super) gemm_i8_i32: Arc<HipPipeline>,
     pub(super) pack_f16: Arc<HipPipeline>,
     pub(super) pack_bf16: Arc<HipPipeline>,
     pub(super) pack_fp8: Arc<HipPipeline>,
@@ -86,7 +102,7 @@ pub(super) fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines,
     let res = WMMA_PIPES.get_or_init(|| {
         let mut it = ctx
             .compile_module_kernels(
-                "gemmstone_hip_wmma_gemm_v10",
+                "gemmstone_hip_wmma_gemm_v11",
                 WMMA_GEMM_HIP,
                 &[
                     "wmma_gemm_f16_f32",
@@ -95,6 +111,7 @@ pub(super) fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines,
                     "wmma_gemm_f16_u16_f32",
                     "wmma_gemm_bf16_u16_f32",
                     "wmma_gemm_fp8_u8_f32",
+                    "wmma_gemm_i8_i32",
                     "pack_f32_to_f16_u16",
                     "pack_f32_to_bf16_u16",
                     "pack_f32_to_fp8_u8",
@@ -117,6 +134,7 @@ pub(super) fn wmma_pipelines(ctx: &HipContext) -> Result<&'static WmmaPipelines,
             gemm_f16_u16: it.next().expect("wmma_gemm_f16_u16_f32"),
             gemm_bf16_u16: it.next().expect("wmma_gemm_bf16_u16_f32"),
             gemm_fp8_u8: it.next().expect("wmma_gemm_fp8_u8_f32"),
+            gemm_i8_i32: it.next().expect("wmma_gemm_i8_i32"),
             pack_f16: it.next().expect("pack_f32_to_f16_u16"),
             pack_bf16: it.next().expect("pack_f32_to_bf16_u16"),
             pack_fp8: it.next().expect("pack_f32_to_fp8_u8"),

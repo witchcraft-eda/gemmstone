@@ -139,6 +139,42 @@ pub(crate) fn has_avx512_bf16() -> bool {
     }
 }
 
+/// Runtime check for `x86_64` `AVX-512 VNNI` (`vpdpbusd`, requires `avx512vnni + avx512bw +
+/// avx512vl + avx512f`), cached in a lock-free `AtomicU8` with zero heap allocation.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+pub(crate) fn has_avx512_vnni() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+
+        match CACHED.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let ok = std::arch::is_x86_feature_detected!("avx512vnni")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx512f");
+                CACHED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
+            target_feature = "avx512vnni",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512f"
+        ))
+    }
+}
+
 /// Dynamically detect shared L3 cache size in bytes via safe `x86_64` `CPUID` topology leaves
 /// (`0x8000_001D` on AMD Zen 4/5 including `96 MiB` 3D V-Cache vs `32 MiB` standard CCD, with
 /// fallback to Intel deterministic cache leaf `0x0000_0004`), cached in a lock-free `AtomicUsize`

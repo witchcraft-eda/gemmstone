@@ -143,6 +143,54 @@ pub(crate) fn lowprec_gemm_sme2(
     }
 }
 
+pub(crate) fn i8_smopa_available() -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    {
+        sme::i8_smopa_available()
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )))]
+    {
+        false
+    }
+}
+
+pub(crate) fn i8_gemm_sme2(
+    a: MatrixView<'_, i8>,
+    b: MatrixView<'_, i8>,
+    c: MatrixViewMut<'_, i32>,
+    accum: Accum,
+) -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    ))]
+    {
+        sme::i8_gemm_sme2(a, b, c, accum)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_os = "macos",
+        feature = "std",
+        not(miri)
+    )))]
+    {
+        let _ = (a, b, c, accum);
+        false
+    }
+}
+
 /// Element mappers, accumulation mode, and scalar multiplier for native real GEMM dispatch.
 #[derive(Clone, Copy)]
 pub(crate) struct ScalarProduct<FA, FB, S> {

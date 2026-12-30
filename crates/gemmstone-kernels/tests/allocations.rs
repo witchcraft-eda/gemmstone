@@ -6,8 +6,10 @@ use gemmstone_core::{
     VectorViewMut,
 };
 use gemmstone_kernels::{
-    Accum, Conj, HerkTrans, Side, SyrkTrans, f32_to_bf16_bits, f32_to_f16_bits, gemm,
-    gemm_bf16_to_f32, gemm_f16_to_f32, gemm_scratch_req, herk, herk_scratch_req,
+    Accum, Conj, HerkTrans, OzakiMode, OzakiOptions, OzakiWorkspace, Side, SyrkTrans,
+    f32_to_bf16_bits, f32_to_f16_bits, gemm, gemm_bf16_to_f32, gemm_f16_to_f32, gemm_i8_to_i32,
+    gemm_scratch_req, herk, herk_scratch_req, ozaki_dgemm_with_workspace,
+    ozaki_zgemm_with_workspace,
     panel::{axpy_contiguous, gemv, ger, scal},
     syrk, syrk_scratch_req,
 };
@@ -102,6 +104,45 @@ fn gemm_hot_path_zero_heap_allocations() {
     let b_bf16 = vec![f32_to_bf16_bits(0.25); lk * ln];
     let mut c_lp = vec![0.0_f32; lm * ln];
 
+    // INT8 SMOPA & Ozaki-II / Ozaki-I DGEMM / ZGEMM fixtures.
+    let (om, ok, on) = (64, 64, 64);
+    let a_i8 = vec![3i8; om * ok];
+    let b_i8 = vec![-2i8; ok * on];
+    let mut c_i32 = vec![0i32; om * on];
+    let a_oz: Vec<f64> = (0..om * ok)
+        .map(|i| ((i % 19) as f64 - 9.0) * 0.125)
+        .collect();
+    let b_oz: Vec<f64> = (0..ok * on)
+        .map(|i| ((i % 17) as f64 - 8.0) * 0.125)
+        .collect();
+    let mut c_oz = vec![0.0_f64; om * on];
+    let za_oz: Vec<Complex<f64>> = (0..om * ok)
+        .map(|i| {
+            Complex::from_cartesian(
+                ((i % 13) as f64 - 6.0) * 0.125,
+                ((i % 11) as f64 - 5.0) * 0.125,
+            )
+        })
+        .collect();
+    let zb_oz: Vec<Complex<f64>> = (0..ok * on)
+        .map(|i| {
+            Complex::from_cartesian(
+                ((i % 15) as f64 - 7.0) * 0.125,
+                ((i % 9) as f64 - 4.0) * 0.125,
+            )
+        })
+        .collect();
+    let mut zc_oz = vec![Complex::from_cartesian(0.0, 0.0); om * on];
+    let mut oz_ws = OzakiWorkspace::for_zgemm(om, ok, on);
+    let oz_ii_opts = OzakiOptions {
+        mode: OzakiMode::OzakiII,
+        ..OzakiOptions::default()
+    };
+    let oz_i_opts = OzakiOptions {
+        mode: OzakiMode::OzakiI,
+        ..OzakiOptions::default()
+    };
+
     // NEON panel BLAS-1 / BLAS-2 fixtures.
     let pn = 64usize;
     let p_a64 = vec![0.25_f64; pn * pn];
@@ -150,6 +191,49 @@ fn gemm_hot_path_zero_heap_allocations() {
         Accum::Replace,
         1.0,
         Executor::Seq,
+    )
+    .unwrap();
+    gemm_i8_to_i32(
+        MatrixView::from_row_major(&a_i8, om, ok).unwrap(),
+        MatrixView::from_row_major(&b_i8, ok, on).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_i32, om, on).unwrap(),
+        Accum::Replace,
+        Executor::Seq,
+    )
+    .unwrap();
+    ozaki_dgemm_with_workspace(
+        MatrixView::from_row_major(&a_oz, om, ok).unwrap(),
+        MatrixView::from_row_major(&b_oz, ok, on).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_oz, om, on).unwrap(),
+        Accum::Replace,
+        1.0,
+        oz_ii_opts,
+        Executor::Seq,
+        &mut oz_ws,
+    )
+    .unwrap();
+    ozaki_dgemm_with_workspace(
+        MatrixView::from_row_major(&a_oz, om, ok).unwrap(),
+        MatrixView::from_row_major(&b_oz, ok, on).unwrap(),
+        MatrixViewMut::from_row_major(&mut c_oz, om, on).unwrap(),
+        Accum::Replace,
+        1.0,
+        oz_i_opts,
+        Executor::Seq,
+        &mut oz_ws,
+    )
+    .unwrap();
+    ozaki_zgemm_with_workspace(
+        MatrixView::from_row_major(&za_oz, om, ok).unwrap(),
+        Conj::No,
+        MatrixView::from_row_major(&zb_oz, ok, on).unwrap(),
+        Conj::No,
+        MatrixViewMut::from_row_major(&mut zc_oz, om, on).unwrap(),
+        Accum::Replace,
+        Complex::from_cartesian(1.0, -0.5),
+        oz_ii_opts,
+        Executor::Seq,
+        &mut oz_ws,
     )
     .unwrap();
 
@@ -304,6 +388,51 @@ fn gemm_hot_path_zero_heap_allocations() {
             Accum::Add,
             0.5,
             Executor::Seq,
+        )
+        .unwrap();
+
+        // INT8 SMOPA & Ozaki-II / Ozaki-I DGEMM / ZGEMM hot-loop zero-alloc checks:
+        gemm_i8_to_i32(
+            MatrixView::from_row_major(&a_i8, om, ok).unwrap(),
+            MatrixView::from_row_major(&b_i8, ok, on).unwrap(),
+            MatrixViewMut::from_row_major(&mut c_i32, om, on).unwrap(),
+            Accum::Replace,
+            Executor::Seq,
+        )
+        .unwrap();
+        ozaki_dgemm_with_workspace(
+            MatrixView::from_row_major(&a_oz, om, ok).unwrap(),
+            MatrixView::from_row_major(&b_oz, ok, on).unwrap(),
+            MatrixViewMut::from_row_major(&mut c_oz, om, on).unwrap(),
+            Accum::Replace,
+            1.0,
+            oz_ii_opts,
+            Executor::Seq,
+            &mut oz_ws,
+        )
+        .unwrap();
+        ozaki_dgemm_with_workspace(
+            MatrixView::from_row_major(&a_oz, om, ok).unwrap(),
+            MatrixView::from_row_major(&b_oz, ok, on).unwrap(),
+            MatrixViewMut::from_row_major(&mut c_oz, om, on).unwrap(),
+            Accum::Replace,
+            1.0,
+            oz_i_opts,
+            Executor::Seq,
+            &mut oz_ws,
+        )
+        .unwrap();
+        ozaki_zgemm_with_workspace(
+            MatrixView::from_row_major(&za_oz, om, ok).unwrap(),
+            Conj::No,
+            MatrixView::from_row_major(&zb_oz, ok, on).unwrap(),
+            Conj::No,
+            MatrixViewMut::from_row_major(&mut zc_oz, om, on).unwrap(),
+            Accum::Replace,
+            Complex::from_cartesian(1.0, -0.5),
+            oz_ii_opts,
+            Executor::Seq,
+            &mut oz_ws,
         )
         .unwrap();
 

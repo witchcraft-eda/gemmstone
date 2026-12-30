@@ -31,10 +31,22 @@ struct PackPanelParams {
     unsigned int dst_ld;
 };
 
+struct WmmaInt8GemmParams {
+    unsigned int m;
+    unsigned int n;
+    unsigned int k;
+    unsigned int lda;
+    unsigned int ldb;
+    unsigned int ldc;
+    unsigned int accum;
+    unsigned int _pad;
+};
+
 static_assert(sizeof(WmmaGemmParams) == 32, "WmmaGemmParams ABI size");
 static_assert(sizeof(LuPanelParams) == 16, "LuPanelParams ABI size");
 static_assert(sizeof(LuPanelCfg) == 16, "LuPanelCfg ABI size");
 static_assert(sizeof(PackPanelParams) == 16, "PackPanelParams ABI size");
+static_assert(sizeof(WmmaInt8GemmParams) == 32, "WmmaInt8GemmParams ABI size");
 
 __device__ __forceinline__ short f32_to_bf16_rne(float x) {
     unsigned int bits = __float_as_uint(x);
@@ -2080,4 +2092,211 @@ extern "C" __global__ void lu_trsm_u12_f32(
         }
         a_mat[dst_idx] = s;
     }
+}
+
+// Native RDNA 4 (`gfx1200`/`gfx1201`) signed INT8 -> INT32 `128x128x64` WMMA GEMM using
+// `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12` (4 wave32s = 128 threads, 2x2 waves,
+// 4x4 WMMA tiles/wave, 32 KiB double-buffered XOR-swizzled LDS, 8-wide MALL tile swizzle).
+// Powers Ozaki-II CRT `FP64` DGEMM emulation at peak RDNA 4 INT8 matrix throughput.
+extern "C" __global__ __launch_bounds__(128, 2) void wmma_gemm_i8_i32(
+    const signed char* __restrict__ a_mat,
+    const signed char* __restrict__ b_mat,
+    int* __restrict__ c_mat,
+    WmmaInt8GemmParams p)
+{
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    typedef int int8_vec __attribute__((ext_vector_type(8)));
+
+    __shared__ unsigned char lds_a[2][WMMA_BM][WMMA_FP8_LDS_STRIDE];
+    __shared__ unsigned char lds_b[2][WMMA_BN][WMMA_FP8_LDS_STRIDE];
+
+    unsigned int tid = threadIdx.x; // 0..127
+    unsigned int wid = tid >> 5;    // 0..3
+    unsigned int lane = tid & 31u;
+    unsigned int lane_mod = lane & 15u;
+    unsigned int half_wave = lane >> 4;
+    unsigned int k_sub = half_wave * 8u;
+
+    unsigned int wave_m = wid >> 1; // 0..1 -> 64 rows/wave
+    unsigned int wave_n = wid & 1u; // 0..1 -> 64 cols/wave
+    unsigned int tile_m, tile_n;
+    wmma_swizzle_wg(gridDim.x, gridDim.y, tile_m, tile_n);
+    unsigned int block_row = tile_m * WMMA_BM;
+    unsigned int block_col = tile_n * WMMA_BN;
+
+    const unsigned char* a_u8 = reinterpret_cast<const unsigned char*>(a_mat);
+    const unsigned char* b_u8 = reinterpret_cast<const unsigned char*>(b_mat);
+
+    bool aligned_a = (((unsigned long long)a_u8 & 15ull) == 0ull) && ((p.lda & 15u) == 0u);
+    bool aligned_b = (((unsigned long long)b_u8 & 15ull) == 0ull) && ((p.ldb & 15u) == 0u);
+    bool fast_tile = aligned_a && aligned_b
+        && (block_row + WMMA_BM <= p.m) && (block_col + WMMA_BN <= p.n)
+        && ((p.k & (WMMA_FP8_BK - 1u)) == 0u);
+
+    unsigned int a_r = tid >> 2;
+    unsigned int a_k = (tid & 3u) << 4;
+    unsigned int b_k = (tid >> 3) << 2;
+    unsigned int b_c = (tid & 7u) << 4;
+
+    int8_vec acc[4][4];
+    #pragma unroll
+    for (int wm = 0; wm < 4; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn] = {0, 0, 0, 0, 0, 0, 0, 0};
+        }
+    }
+    if (p.k == 0u) { return; }
+
+    auto wmma_i8_tile = [&](unsigned int st) {
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < WMMA_FP8_BK; ks += 16u) {
+            unsigned int k_lds = ks + k_sub;
+            wmma_int2 fa[4];
+            #pragma unroll
+            for (unsigned int wm = 0u; wm < 4u; ++wm) {
+                unsigned int ar = wave_m * 64u + wm * 16u + lane_mod;
+                fa[wm] = *reinterpret_cast<const wmma_int2*>(&lds_a[st][ar][wmma_swiz_fp8(ar, k_lds)]);
+            }
+            #pragma unroll
+            for (unsigned int wn = 0u; wn < 4u; ++wn) {
+                unsigned int bc = wave_n * 64u + wn * 16u + lane_mod;
+                wmma_int2 fb = *reinterpret_cast<const wmma_int2*>(&lds_b[st][bc][wmma_swiz_fp8(bc, k_lds)]);
+                #pragma unroll
+                for (unsigned int wm = 0u; wm < 4u; ++wm) {
+                    acc[wm][wn] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, fa[wm], true, fb, acc[wm][wn], false);
+                }
+            }
+        }
+    };
+
+    if (fast_tile) {
+        auto load_ab_fast = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                *reinterpret_cast<uint4*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) =
+                    *reinterpret_cast<const uint4*>(
+                        a_u8 + (unsigned long long)(block_row + lr) * p.lda + kk + a_k);
+            }
+            uint4 b0 = *reinterpret_cast<const uint4*>(
+                b_u8 + (unsigned long long)(kk + b_k + 0u) * p.ldb + block_col + b_c);
+            uint4 b1 = *reinterpret_cast<const uint4*>(
+                b_u8 + (unsigned long long)(kk + b_k + 1u) * p.ldb + block_col + b_c);
+            uint4 b2 = *reinterpret_cast<const uint4*>(
+                b_u8 + (unsigned long long)(kk + b_k + 2u) * p.ldb + block_col + b_c);
+            uint4 b3 = *reinterpret_cast<const uint4*>(
+                b_u8 + (unsigned long long)(kk + b_k + 3u) * p.ldb + block_col + b_c);
+            store_fp8_b_4x4(lds_b[st], b_c + 0u,  b_k, b0.x, b1.x, b2.x, b3.x);
+            store_fp8_b_4x4(lds_b[st], b_c + 4u,  b_k, b0.y, b1.y, b2.y, b3.y);
+            store_fp8_b_4x4(lds_b[st], b_c + 8u,  b_k, b0.z, b1.z, b2.z, b3.z);
+            store_fp8_b_4x4(lds_b[st], b_c + 12u, b_k, b0.w, b1.w, b2.w, b3.w);
+        };
+
+        load_ab_fast(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab_fast(next_stage, next_kk);
+            }
+            wmma_i8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    } else {
+        auto load_ab = [&](unsigned int st, unsigned int kk) {
+            #pragma unroll
+            for (unsigned int s = 0u; s < 4u; ++s) {
+                unsigned int lr = a_r + s * 32u;
+                *reinterpret_cast<uint4*>(&lds_a[st][lr][wmma_swiz_fp8(lr, a_k)]) =
+                    load_u8x16_safe(a_u8, block_row + lr, kk + a_k, p.m, p.k, p.lda, aligned_a);
+            }
+            uint4 b0 = load_u8x16_safe(b_u8, kk + b_k + 0u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b1 = load_u8x16_safe(b_u8, kk + b_k + 1u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b2 = load_u8x16_safe(b_u8, kk + b_k + 2u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            uint4 b3 = load_u8x16_safe(b_u8, kk + b_k + 3u, block_col + b_c, p.k, p.n, p.ldb, aligned_b);
+            store_fp8_b_4x4(lds_b[st], b_c + 0u,  b_k, b0.x, b1.x, b2.x, b3.x);
+            store_fp8_b_4x4(lds_b[st], b_c + 4u,  b_k, b0.y, b1.y, b2.y, b3.y);
+            store_fp8_b_4x4(lds_b[st], b_c + 8u,  b_k, b0.z, b1.z, b2.z, b3.z);
+            store_fp8_b_4x4(lds_b[st], b_c + 12u, b_k, b0.w, b1.w, b2.w, b3.w);
+        };
+
+        load_ab(0u, 0u);
+        __syncthreads();
+        unsigned int stage = 0u;
+        for (unsigned int kk = 0u; kk < p.k; kk += WMMA_FP8_BK) {
+            unsigned int next_stage = stage ^ 1u;
+            unsigned int next_kk = kk + WMMA_FP8_BK;
+            if (next_kk < p.k) {
+                load_ab(next_stage, next_kk);
+            }
+            wmma_i8_tile(stage);
+            if (next_kk < p.k) {
+                __syncthreads();
+                stage = next_stage;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int wm = 0u; wm < 4u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 64u + wm * 16u + half_wave * 8u;
+        #pragma unroll
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + lane_mod;
+            if (out_col < p.n) {
+                #pragma unroll
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int out_row = out_row_base + i;
+                    if (out_row < p.m) {
+                        unsigned long long idx = (unsigned long long)out_row * p.ldc + out_col;
+                        if (p.accum != 0u) {
+                            c_mat[idx] += acc[wm][wn][i];
+                        } else {
+                            c_mat[idx] = acc[wm][wn][i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    unsigned int tid = threadIdx.x;
+    unsigned int wid = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wave_m = wid >> 1;
+    unsigned int wave_n = wid & 1u;
+    unsigned int block_col = blockIdx.x * 128u;
+    unsigned int block_row = blockIdx.y * 128u;
+    for (unsigned int wm = 0u; wm < 4u; ++wm) {
+        unsigned int out_row_base = block_row + wave_m * 64u + wm * 16u + (lane >> 4) * 8u;
+        for (unsigned int wn = 0u; wn < 4u; ++wn) {
+            unsigned int out_col = block_col + wave_n * 64u + wn * 16u + (lane & 15u);
+            if (out_col < p.n) {
+                for (unsigned int i = 0u; i < 8u; ++i) {
+                    unsigned int r = out_row_base + i;
+                    if (r < p.m) {
+                        int acc_s = 0;
+                        for (unsigned int kk = 0u; kk < p.k; ++kk) {
+                            acc_s += (int)a_mat[(unsigned long long)r * p.lda + kk]
+                                * (int)b_mat[(unsigned long long)kk * p.ldb + out_col];
+                        }
+                        unsigned long long idx = (unsigned long long)r * p.ldc + out_col;
+                        if (p.accum != 0u) {
+                            c_mat[idx] += acc_s;
+                        } else {
+                            c_mat[idx] = acc_s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 }

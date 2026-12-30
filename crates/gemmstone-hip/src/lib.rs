@@ -14,6 +14,8 @@ pub mod amg;
 pub mod batched_sparse_lu;
 #[cfg(feature = "sparse")]
 pub mod batched_taped_lu;
+#[cfg(feature = "dense")]
+pub mod ozaki_wmma;
 #[cfg(feature = "sparse")]
 pub mod sell_c_sigma;
 #[cfg(feature = "dense")]
@@ -51,6 +53,8 @@ pub use batched_sparse_lu::{
 };
 #[cfg(feature = "sparse")]
 pub use batched_taped_lu::{HipBatchedTapedLu, HipBatchedTapedReport, HipBatchedTapedWorkspace};
+#[cfg(feature = "dense")]
+pub use ozaki_wmma::{HipOzakiGemm, HipOzakiReport, HipOzakiWorkspace};
 #[cfg(feature = "sparse")]
 pub use sell_c_sigma::HipSellCSigmaMatrix;
 #[cfg(feature = "dense")]

@@ -116,7 +116,12 @@ pub use gemmstone_core::{
     Real, Scalar, Scratch, Shape, ShapeError, SolveWorkspace, StackReq, Strides, VectorView,
     VectorViewMut, Zero,
 };
-pub use gemmstone_kernels::{GemmScalar, trsm, trsm_scratch_req};
+pub use gemmstone_kernels::{
+    GemmScalar, MAX_OZAKI_MODULI, MIN_OZAKI_MODULI, OZAKI_MODULI, OzakiDecision,
+    OzakiFallbackReason, OzakiGuard, OzakiMode, OzakiOptions, OzakiReport, OzakiWorkspace,
+    avx512_vnni_available, gemm_i8_to_i32, neon_dotprod_available, ozaki_dgemm_with_workspace,
+    ozaki_zgemm_with_workspace, sme2_i8_smopa_available, trsm, trsm_scratch_req,
+};
 pub use gemmstone_matrix::{
     DEFAULT_TILE_SIZE_COMPLEX64, DEFAULT_TILE_SIZE_F32, DEFAULT_TILE_SIZE_F64, OpView,
     SelfAdjointView, TileMat, TriangularView, col, default_tile_size, macros, mat, morton_encode,
