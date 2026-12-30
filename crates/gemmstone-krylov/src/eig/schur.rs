@@ -7,7 +7,7 @@ use gemmstone_core::{
 };
 
 #[inline]
-pub(super) fn to_complex<T: KernelScalar>(x: T) -> Complex<T::Real> {
+pub(crate) fn to_complex<T: KernelScalar>(x: T) -> Complex<T::Real> {
     Complex::from_cartesian(x.real(), x.imag())
 }
 
@@ -790,9 +790,9 @@ pub(super) fn swap_small_schur_blocks<T: KernelScalar>(
     Ok(())
 }
 
-pub(super) struct SmallOrderedSchur<T: KernelScalar> {
-    pub(super) u: Vec<T>,
-    pub(super) k_keep: usize,
+pub(crate) struct SmallOrderedSchur<T: KernelScalar> {
+    pub(crate) u: Vec<T>,
+    pub(crate) k_keep: usize,
 }
 
 /// Compute ordered Schur decomposition `H = U T U^H`, moving the `k_want` highest-priority
@@ -808,7 +808,7 @@ pub(super) fn small_schur_and_order<T: KernelScalar>(
 
 /// Compare two complex Ritz values using optional shift proximity `|λ - σ|` (closest first)
 /// before falling back to `which`.
-pub(super) fn compare_complex_target<R: KernelReal>(
+pub(crate) fn compare_complex_target<R: KernelReal>(
     a: Complex<R>,
     b: Complex<R>,
     which: EigenWhich,
@@ -829,7 +829,7 @@ pub(super) fn compare_complex_target<R: KernelReal>(
 
 /// Compute ordered Schur decomposition `H = U T U^H`, moving the `k_want` highest-priority
 /// blocks under `(which, shift)` to the top-left of `T`.
-pub(super) fn small_schur_and_order_with_shift<T: KernelScalar>(
+pub(crate) fn small_schur_and_order_with_shift<T: KernelScalar>(
     h: &mut [T],
     m: usize,
     k_want: usize,
@@ -957,14 +957,14 @@ fn solve_complex_2x2_safe<R: KernelReal>(
     x
 }
 
-pub(super) struct SmallSchurEigenpairs<R: KernelReal> {
-    pub(super) eigenvalues: Vec<Complex<R>>,
-    pub(super) eigenvectors: Vec<Complex<R>>,
+pub(crate) struct SmallSchurEigenpairs<R: KernelReal> {
+    pub(crate) eigenvalues: Vec<Complex<R>>,
+    pub(crate) eigenvectors: Vec<Complex<R>>,
 }
 
 /// Compute right eigenvectors `Z = U * Y` (`m × m` col-major in `Complex<T::Real>`) of an
 /// already-computed Schur form `(T, U)`.
-pub(super) fn small_schur_right_eigenvectors<T: KernelScalar>(
+pub(crate) fn small_schur_right_eigenvectors<T: KernelScalar>(
     t: &[T],
     u: &[T],
     m: usize,

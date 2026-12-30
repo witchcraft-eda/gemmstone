@@ -116,7 +116,7 @@ impl<T: KernelScalar, const FLEXIBLE: bool> Cycle<'_, T, FLEXIBLE> {
             m,
             stack,
             |mut basis, stack| {
-                basis.init_cycle(r0, beta);
+                basis.init_cycle(r0, beta, gemmstone_core::Executor::Seq);
                 let (mut work, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
                 let mut storage;
                 let (directions, stack) = if FLEXIBLE {
@@ -170,7 +170,9 @@ impl<T: KernelScalar> Cycle<'_, T, false> {
             return Ok(None);
         };
         apply(v, self.work)?;
-        self.basis.advance_step(self.work).map(Some)
+        self.basis
+            .advance_step(self.work, gemmstone_core::Executor::Seq)
+            .map(Some)
     }
 
     /// Write the current least-squares direction into a vector of length `n`.
@@ -180,7 +182,8 @@ impl<T: KernelScalar> Cycle<'_, T, false> {
     /// least-squares system encounters a zero, non-finite, or overflowing pivot.
     pub fn compute_krylov_direction(&mut self, dx: &mut [T]) -> Result<(), SolveError> {
         check_length(self.work.len(), dx.len())?;
-        self.basis.compute_direction(dx)
+        self.basis
+            .compute_direction(dx, gemmstone_core::Executor::Seq)
     }
 }
 
@@ -205,7 +208,9 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
         if z.iter().any(|val| !val.is_finite()) {
             return Err(SolveError::NonFinite);
         }
-        self.basis.advance_step(self.work).map(Some)
+        self.basis
+            .advance_step(self.work, gemmstone_core::Executor::Seq)
+            .map(Some)
     }
 
     /// Write the current candidate into `x_out` without changing `x_base`.
@@ -221,7 +226,7 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
 
         let y = self.basis.solve_least_squares()?;
         x_out.copy_from_slice(x_base);
-        accumulate_columns(self.directions, n, y, x_out);
+        accumulate_columns(self.directions, n, y, x_out, gemmstone_core::Executor::Seq);
         Ok(())
     }
 
@@ -235,7 +240,7 @@ impl<T: KernelScalar> Cycle<'_, T, true> {
         check_length(n, x.len())?;
 
         let y = self.basis.solve_least_squares()?;
-        accumulate_columns(self.directions, n, y, x);
+        accumulate_columns(self.directions, n, y, x, gemmstone_core::Executor::Seq);
         Ok(())
     }
 }

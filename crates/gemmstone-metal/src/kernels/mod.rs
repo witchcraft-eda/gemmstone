@@ -96,6 +96,12 @@ pub fn validate_csr_u32(
 }
 
 impl MetalCoreKernels {
+    #[cfg(feature = "sparse")]
+    #[inline]
+    pub(crate) fn csr_spmv_f32_pipeline(&self) -> &MetalPipeline {
+        &self.csr_spmv_f32
+    }
+
     /// Return the globally compiled `OnceLock`-cached core Metal compute library.
     ///
     /// # Errors

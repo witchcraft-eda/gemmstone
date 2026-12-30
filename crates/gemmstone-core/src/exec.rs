@@ -10,10 +10,12 @@ use dyn_stack::{MemStack, StackReq};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
+#[cfg(feature = "alloc")]
+pub use cauldrun_core::DeterministicBackend;
 pub use cauldrun_core::{
-    Cancelled, CoprocessorThresholds, Executor, Fission, KernelPreference, LANE_ALIGN,
-    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, ScratchError,
-    fission_scratch_req_for_lanes,
+    Cancelled, CoprocessorThresholds, DeterministicFold, Executor, Fission, KernelPreference,
+    LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, ScratchError,
+    ScratchMode, fission_scratch_req_for_lanes,
 };
 #[cfg(feature = "std")]
 pub use cauldrun_core::{default_matrix_governor, register_default_matrix_governor};

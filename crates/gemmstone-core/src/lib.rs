@@ -8,6 +8,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod device;
 pub mod equilibrate;
 pub mod error;
 pub mod exec;
@@ -36,6 +37,11 @@ pub use broomstick_views::{
     MatrixLayout, MatrixView, MatrixViewMut, VectorView, VectorViewMut, ViewIter, ViewIterMut, view,
 };
 #[cfg(feature = "alloc")]
+pub use device::{CpuLinOpAdapter, CpuPrecondAdapter, CpuVec, CpuVectorScratch, CpuVectorSpace};
+pub use device::{
+    DeviceIdentityPreconditioner, DeviceLinOp, DevicePreconditioner, DeviceVectorSpace,
+};
+#[cfg(feature = "alloc")]
 pub use dyn_stack::MemBuffer;
 pub use dyn_stack::{MemStack, StackReq};
 #[cfg(feature = "alloc")]
@@ -45,9 +51,12 @@ pub use equilibrate::{
     div_entry_field, div_entry_scale, rescale_field,
 };
 pub use error::{NumericError, SolveError, StructureError};
+#[cfg(feature = "alloc")]
+pub use exec::DeterministicBackend;
 pub use exec::{
-    ExecContext, Executor, Fission, KernelPreference, KernelThresholds, LANE_ALIGN,
-    MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, fission_scratch_req_for_lanes,
+    DeterministicFold, ExecContext, Executor, Fission, KernelPreference, KernelThresholds,
+    LANE_ALIGN, MatrixUnitGovernor, MatrixUnitLease, ParallelBackend, Scratch, ScratchMode,
+    fission_scratch_req_for_lanes,
 };
 #[cfg(feature = "std")]
 pub use exec::{default_matrix_governor, register_default_matrix_governor};

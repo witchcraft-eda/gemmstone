@@ -15,12 +15,12 @@
 //! directly with operator combinators such as [`gemmstone_core::ShiftedOp`] and
 //! [`gemmstone_core::FnLinOp`].
 
-mod basis;
+pub(crate) mod basis;
 mod generalized;
 mod ira;
 mod krylov_schur;
-mod lanczos;
-mod schur;
+pub(crate) mod lanczos;
+pub(crate) mod schur;
 #[cfg(test)]
 mod tests;
 
@@ -126,7 +126,7 @@ impl<R: KernelReal> SparseEigenOptions<R> {
         self
     }
 
-    fn validate_and_choose_ncv(&self, n: usize) -> Result<usize, SolveError> {
+    pub(crate) fn validate_and_choose_ncv(&self, n: usize) -> Result<usize, SolveError> {
         if n == 0 {
             return Err(SolveError::InvalidOption {
                 name: "dim",

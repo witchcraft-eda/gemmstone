@@ -1,9 +1,12 @@
 use super::EigenWhich;
+use crate::vec_ops::{
+    can_parallel_vec, par_basis_axpy, par_basis_axpy_real, par_basis_dot_conj, par_scale_div_real,
+};
 use crate::{inner_product as dot_conj, norm2 as vec_norm2};
 use alloc::vec;
 use gemmstone_core::{
-    Arithmetic, Complex, Float, KernelReal, KernelScalar, Magnitude, One, SolveError, VectorView,
-    Zero,
+    Arithmetic, Complex, Executor, Float, KernelReal, KernelScalar, Magnitude, One, SolveError,
+    VectorView, Zero,
 };
 
 /// L1-friendly row strip length for blocked 4-way basis orthogonalization and linear combinations.
@@ -290,12 +293,12 @@ pub(super) fn basis_axpy_add_real_tiled<T: KernelScalar>(
 }
 
 /// Deterministic SplitMix64 generator for reproducible starting and invariant-subspace vectors.
-pub(super) struct DetRng {
+pub(crate) struct DetRng {
     state: u64,
 }
 
 impl DetRng {
-    pub(super) fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
@@ -313,7 +316,7 @@ impl DetRng {
         2.0 * u - 1.0
     }
 
-    pub(super) fn fill_scalar<T: KernelScalar>(&mut self, dst: &mut [T]) {
+    pub(crate) fn fill_scalar<T: KernelScalar>(&mut self, dst: &mut [T]) {
         for slot in dst.iter_mut() {
             let re = T::Real::from_f64(self.next_unit_f64());
             if T::IS_REAL {
@@ -438,7 +441,7 @@ fn cmp_real<R: KernelReal>(a: R, b: R) -> core::cmp::Ordering {
 }
 
 #[inline]
-pub(super) fn compare_real_which<R: KernelReal>(
+pub(crate) fn compare_real_which<R: KernelReal>(
     a: R,
     b: R,
     which: EigenWhich,
@@ -481,6 +484,75 @@ pub(super) fn compare_complex_which<R: KernelReal>(
     cmp_real(key_a, key_b)
         .then_with(|| cmp_real(b.im.abs(), a.im.abs()))
         .then_with(|| cmp_real(b.im, a.im))
+}
+
+/// Executor-parallel deterministic variant of [`basis_dot_conj_tiled`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn basis_dot_conj_tiled_exec<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    v: &[T],
+    basis_norm_range: (T::Real, T::Real),
+    v_norm: T::Real,
+    out: &mut [T],
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    if can_parallel_vec(n, exec)
+        && is_safe_dot_pair(basis_norm_range.0, v_norm)
+        && is_safe_dot_pair(basis_norm_range.1, v_norm)
+    {
+        return par_basis_dot_conj(basis, n, ncols, v, out, exec);
+    }
+
+    basis_dot_conj_tiled(basis, n, ncols, v, basis_norm_range, v_norm, out)
+}
+
+/// Executor-parallel variant of [`basis_axpy_sub_tiled`].
+pub(super) fn basis_axpy_sub_tiled_exec<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T],
+    dst: &mut [T],
+    exec: Executor<'_>,
+) {
+    if can_parallel_vec(n, exec) {
+        par_basis_axpy(basis, n, ncols, coeffs, true, dst, exec);
+    } else {
+        basis_axpy_sub_tiled(basis, n, ncols, coeffs, dst);
+    }
+}
+
+/// Executor-parallel variant of [`basis_axpy_add_real_tiled`].
+pub(super) fn basis_axpy_add_real_tiled_exec<T: KernelScalar>(
+    basis: &[T],
+    n: usize,
+    ncols: usize,
+    coeffs: &[T::Real],
+    dst: &mut [T],
+    exec: Executor<'_>,
+) {
+    if can_parallel_vec(n, exec) {
+        par_basis_axpy_real(basis, n, ncols, coeffs, dst, exec);
+    } else {
+        basis_axpy_add_real_tiled(basis, n, ncols, coeffs, dst);
+    }
+}
+
+/// Executor-parallel variant of [`scale_div_slice_real`].
+#[inline]
+pub(super) fn scale_div_slice_real_exec<T: KernelScalar>(
+    src: &[T],
+    denom: T::Real,
+    dst: &mut [T],
+    exec: Executor<'_>,
+) {
+    if can_parallel_vec(src.len(), exec) {
+        par_scale_div_real(src, denom, dst, exec);
+    } else {
+        scale_div_slice_real(src, denom, dst);
+    }
 }
 
 #[inline]

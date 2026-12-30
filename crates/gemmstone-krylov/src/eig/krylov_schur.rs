@@ -6,8 +6,8 @@
 
 use super::EigenWhich;
 use super::basis::{
-    DetRng, basis_axpy_sub_tiled, basis_dot_conj_tiled, generate_orthogonal_unit,
-    initialize_start_vector, scale_div_slice_real,
+    DetRng, basis_axpy_sub_tiled_exec, basis_dot_conj_tiled_exec, generate_orthogonal_unit,
+    initialize_start_vector, scale_div_slice_real_exec,
 };
 use super::ira::{KrylovSchurStep, krylov_schur_lock_and_truncate};
 use super::schur::{
@@ -15,6 +15,7 @@ use super::schur::{
     small_schur_and_order_with_shift, small_schur_right_eigenvectors, to_complex,
 };
 use crate::norm2 as vec_norm2;
+use crate::vec_ops::par_norm2;
 use alloc::{vec, vec::Vec};
 use gemmstone_core::{
     Accum, Arithmetic, Complex, ConjTrans, Elementary, Executor, Float, KernelReal, KernelScalar,
@@ -397,7 +398,7 @@ where
             let vj = &v_basis[j * n..(j + 1) * n];
             matvec(vj, &mut w)?;
 
-            let w_norm = vec_norm2(&w);
+            let w_norm = par_norm2(&w, exec);
             if !w_norm.is_finite() {
                 return Err(SolveError::NonFinite);
             }
@@ -408,7 +409,7 @@ where
             let mut beta_next = T::Real::ZERO;
 
             for _pass in 0..3 {
-                basis_dot_conj_tiled(
+                basis_dot_conj_tiled_exec(
                     &v_basis,
                     n,
                     j + 1,
@@ -416,6 +417,7 @@ where
                     (T::Real::ONE, T::Real::ONE),
                     cur_norm,
                     &mut proj_buf[..=j],
+                    exec,
                 )?;
 
                 if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
@@ -426,9 +428,9 @@ where
                     h_mat[j * m + i] += proj_buf[i];
                 }
 
-                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+                basis_axpy_sub_tiled_exec(&v_basis, n, j + 1, &proj_buf[..=j], &mut w, exec);
 
-                beta_next = vec_norm2(&w);
+                beta_next = par_norm2(&w, exec);
                 if !beta_next.is_finite() {
                     return Err(SolveError::NonFinite);
                 }
@@ -455,13 +457,18 @@ where
                     }
                 } else {
                     h_mat[j * m + (j + 1)] = T::from_real(beta_next);
-                    scale_div_slice_real(&w, beta_next, &mut v_basis[(j + 1) * n..(j + 2) * n]);
+                    scale_div_slice_real_exec(
+                        &w,
+                        beta_next,
+                        &mut v_basis[(j + 1) * n..(j + 2) * n],
+                        exec,
+                    );
                 }
             } else if invariant {
                 beta_m = T::Real::ZERO;
             } else {
                 beta_m = beta_next;
-                scale_div_slice_real(&w, beta_next, &mut v_basis[m * n..(m + 1) * n]);
+                scale_div_slice_real_exec(&w, beta_next, &mut v_basis[m * n..(m + 1) * n], exec);
             }
         }
 

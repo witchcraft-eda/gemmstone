@@ -868,7 +868,7 @@ impl BlockGmres {
             for slot in 0..s_act {
                 let dst = &mut w_blk[slot * n..(slot + 1) * n];
                 let y_col = &y_ls[slot * max_h..slot * max_h + h_cols];
-                crate::arnoldi::accumulate_columns(&v_basis, n, y_col, dst);
+                crate::arnoldi::accumulate_columns(&v_basis, n, y_col, dst, exec);
             }
 
             precond.apply_block(

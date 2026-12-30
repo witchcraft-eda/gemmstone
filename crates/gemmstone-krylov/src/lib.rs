@@ -11,8 +11,10 @@ pub mod arnoldi;
 mod bicgstab;
 mod block_cg;
 mod block_gmres;
+mod ca_gmres;
 mod cg;
 pub mod cycle;
+pub mod device_solvers;
 pub mod eig;
 mod fcg;
 mod fgmres;
@@ -22,7 +24,10 @@ pub mod hb_precond;
 mod lsqr;
 mod minres;
 mod mixed;
+mod pipelined_cg;
+mod pipelined_gmres;
 mod plan;
+mod vec_ops;
 
 use gemmstone_core::{Float, KernelReal, KernelScalar, Magnitude, Scaled, Zero};
 
@@ -33,7 +38,13 @@ pub use arnoldi::{
 pub use bicgstab::BiCgStab;
 pub use block_cg::BlockCg;
 pub use block_gmres::BlockGmres;
+pub use ca_gmres::{CaBasisKind, CaGmres, CaGmresOptions};
 pub use cg::Cg;
+pub use device_solvers::{
+    DeviceBlockGmres, DeviceBlockGmresWorkspace, DeviceBlockOutcome, DeviceCg, DeviceCgWorkspace,
+    DeviceGmres, DeviceGmresWorkspace, DeviceKrylovSchur, DeviceKrylovSchurResult,
+    DeviceKrylovSchurWorkspace, DeviceLanczos, DeviceLanczosWorkspace, DeviceSymmetricEigenResult,
+};
 pub use eig::{
     EigenWhich, KrylovSchur, KrylovSchurOptions, KrylovSchurResult, SparseEigenOptions,
     SymmetricEigenResult, UnsymmetricEigenResult, implicitly_restarted_arnoldi,
@@ -54,6 +65,8 @@ pub use hb_precond::{
 pub use lsqr::{Lsmr, Lsqr, LsqrOptions, LsqrOutcome, LsqrStopReason};
 pub use minres::Minres;
 pub use mixed::{DiagonalScaling, MixedPrecisionPreconditioner, MixedPrecisionScalar};
+pub use pipelined_cg::{PipelinedCg, PipelinedCgOptions};
+pub use pipelined_gmres::{PipelinedGmres, PipelinedGmresOptions};
 pub use plan::{KrylovConfig, KrylovError, KrylovMethod, KrylovPlan};
 
 /// Norm used to evaluate right-hand side and residual magnitudes in stopping checks.

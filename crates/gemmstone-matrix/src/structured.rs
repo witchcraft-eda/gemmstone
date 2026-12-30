@@ -6,9 +6,9 @@ use gemmstone_core::{
     ProductAccumulator, Side, SolveError, VectorView, VectorViewMut,
 };
 #[cfg(feature = "kernels")]
-use gemmstone_core::{MatrixViewMut, OpSide, Scratch, check_shape};
+use gemmstone_core::{Elementary, Float, MatrixViewMut, OpSide, Scratch, StackReq, check_shape};
 #[cfg(feature = "kernels")]
-use gemmstone_kernels::{trsm, trsm_scratch_req};
+use gemmstone_kernels::{gemm_conj, gemm_scratch_req, trsm, trsm_scratch_req};
 
 /// A strided view with a lazy conjugation flag. Transposition swaps the strides.
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +81,104 @@ impl<T: KernelScalar> LinOp<T> for OpView<'_, T> {
     #[inline]
     fn ncols(&self) -> usize {
         self.view.ncols()
+    }
+
+    #[inline]
+    #[cfg(feature = "kernels")]
+    fn apply_block_scratch_req(
+        &self,
+        mode: ConjTrans,
+        nrhs: usize,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        if nrhs < 2 {
+            return StackReq::EMPTY;
+        }
+
+        let (m, k) = self.shape_for(mode);
+        gemm_scratch_req::<T>(m, k, nrhs, exec)
+    }
+
+    #[cfg(feature = "kernels")]
+    fn apply_block(
+        &self,
+        mode: ConjTrans,
+        x: MatrixView<'_, T>,
+        mut y: MatrixViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        stack: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let eff = match mode {
+            ConjTrans::NoTrans => *self,
+            ConjTrans::Trans => self.transpose(),
+            ConjTrans::ConjTrans => self.adjoint(),
+        };
+        let (m, k) = eff.shape();
+
+        for (expected, actual) in [((k, x.ncols()), x.shape()), ((m, x.ncols()), y.shape())] {
+            if expected != actual {
+                return Err(SolveError::DimensionMismatch { expected, actual });
+            }
+        }
+
+        if x.ncols() == 0 {
+            return Ok(());
+        }
+
+        if x.ncols() == 1 {
+            return self.apply_trans(
+                mode,
+                x.column(0)?,
+                y.into_column(0)?,
+                accum,
+                alpha,
+                exec,
+                stack,
+            );
+        }
+
+        let req = self.apply_block_scratch_req(mode, x.ncols(), exec);
+        let mut scratch = Scratch::Fixed(stack);
+        let stack = scratch.try_as_stack(req)?;
+
+        let alpha_abs = alpha.abs();
+        let lo = T::Real::MIN_POSITIVE.sqrt() * T::Real::from_f64(1e4);
+        let hi = T::Real::MAX.sqrt() * T::Real::from_f64(1e-4);
+        let alpha_safe =
+            alpha.is_finite() && (alpha == T::ZERO || (alpha_abs >= lo && alpha_abs <= hi));
+
+        if !alpha_safe {
+            for col in 0..x.ncols() {
+                exec.check_cancelled()?;
+                self.apply_trans(
+                    mode,
+                    x.column(col)?,
+                    y.reborrow().into_column(col)?,
+                    accum,
+                    alpha,
+                    exec,
+                    stack,
+                )?;
+            }
+
+            return Ok(());
+        }
+
+        gemm_conj(
+            eff.view,
+            eff.conj,
+            x,
+            Conj::No,
+            y,
+            accum,
+            alpha,
+            exec,
+            stack,
+        )?;
+        Ok(())
     }
 
     fn apply(

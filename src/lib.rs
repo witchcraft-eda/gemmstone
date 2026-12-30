@@ -71,20 +71,22 @@ pub mod scalar {
 
 pub use gemmstone_core::{
     Accum, Accuracy, AdditivePreconditioner, Arithmetic, Block2x2Op, Complex, Complex32, Complex64,
-    ComposedOp, CompositePreconditioner, Conj, ConjTrans, Conjugate, Diag, DirectWorkspace,
-    Elementary, ExecContext, Executor, Factorization, Field, Float, FnAdjointLinOp, FnLinOp,
-    FnPreconditioner, Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout,
-    LayoutError, LinOp, Magnitude, Major, MatrixLayout, MatrixView, MatrixViewMut, MemStack,
-    NumericError, One, OpSide, Preconditioner, Real, RefinementReport, RefinementStatus, Scalar,
-    ScaledOp, ScaledPreconditioner, Scratch, Shape, ShapeError, ShiftedOp, Side, SolveError,
-    StackReq, Strides, StructureError, SumOp, TransposeOp, VectorView, VectorViewMut, Zero,
+    ComposedOp, CompositePreconditioner, Conj, ConjTrans, Conjugate, DeviceIdentityPreconditioner,
+    DeviceLinOp, DevicePreconditioner, DeviceVectorSpace, Diag, DirectWorkspace, Elementary,
+    ExecContext, Executor, Factorization, Field, Float, FnAdjointLinOp, FnLinOp, FnPreconditioner,
+    Givens, IdentityPreconditioner, Inverse, KernelReal, KernelScalar, Layout, LayoutError, LinOp,
+    Magnitude, Major, MatrixLayout, MatrixView, MatrixViewMut, MemStack, NumericError, One, OpSide,
+    Preconditioner, Real, RefinementReport, RefinementStatus, Scalar, ScaledOp,
+    ScaledPreconditioner, Scratch, Shape, ShapeError, ShiftedOp, Side, SolveError, StackReq,
+    Strides, StructureError, SumOp, TransposeOp, VectorView, VectorViewMut, Zero,
     componentwise_backward_error, estimate_rcond_1_with, matrix_hermitian_norm_1, matrix_norm_1,
     reduction, validate_backward_error,
 };
 #[cfg(feature = "alloc")]
 pub use gemmstone_core::{
-    Equilibration, LinearSolver, MatrixStorage, MemBuffer, OffendingIndex, SingularityOptions,
-    SingularityWitness, SolveWorkspace,
+    CpuLinOpAdapter, CpuPrecondAdapter, CpuVec, CpuVectorScratch, CpuVectorSpace, Equilibration,
+    LinearSolver, MatrixStorage, MemBuffer, OffendingIndex, SingularityOptions, SingularityWitness,
+    SolveWorkspace,
 };
 
 #[cfg(feature = "dense")]
@@ -137,12 +139,13 @@ pub use gemmstone_lowrank as lowrank;
 #[cfg(feature = "lowrank")]
 pub use lowrank::{
     AcaOptions, Admissibility, BlrBuilder, BlrDenseTile, BlrLowRankTile, BlrMatrix, BlrOptions,
-    BlrStats, BlrTile, BlrTilePrecision, ClusterTree, DEFAULT_BLR_TILE_SIZE,
-    FP32_TILE_RATIO_THRESHOLD, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix, KernelLinOp,
-    LowRankBlock, NystromApprox, NystromFactor, NystromOptions, NystromPcg, NystromPcgOptions,
-    NystromPcgReport, NystromPreconditioner, RandomizedSvd, RsvdOptions, aca_plus, blr_add_lowrank,
-    classify_blr_tile_precision, f16_bits_to_f32, f32_to_f16_bits, nystrom_pcg_solve,
-    nystrom_pcg_solve_op, randomized_range_finder, rsvd,
+    BlrStats, BlrTile, BlrTilePrecision, ClusterTree, DEFAULT_BLR_TILE_SIZE, DeviceRandomizedSvd,
+    DownloadedSvdFactors, FP32_TILE_RATIO_THRESHOLD, HMatrix, HMatrixLu, HMatrixOptions, HssMatrix,
+    KernelLinOp, LowRankBlock, NystromApprox, NystromFactor, NystromOptions, NystromPcg,
+    NystromPcgOptions, NystromPcgReport, NystromPreconditioner, RandomizedSvd, RsvdOptions,
+    aca_plus, blr_add_lowrank, classify_blr_tile_precision, device_rsvd, device_rsvd_with_options,
+    f16_bits_to_f32, f32_to_f16_bits, nystrom_pcg_solve, nystrom_pcg_solve_op,
+    randomized_range_finder, rsvd,
 };
 
 #[cfg(feature = "tensor")]
@@ -170,8 +173,12 @@ pub use gemmstone_krylov as iterative;
 #[cfg(feature = "iterative")]
 pub use iterative::{
     BlockDiagonalPreconditioner, BlockGcroDr, BlockGcroDrOptions, BlockGcroDrOutcome,
-    BlockGcroDrWorkspace, CirculantBlockPreconditioner, GcroDr, GcroDrOptions, KrylovSchur,
-    KrylovSchurOptions, KrylovSchurResult, RealCirculantBlockPreconditioner,
+    BlockGcroDrWorkspace, CaBasisKind, CaGmres, CaGmresOptions, CirculantBlockPreconditioner,
+    DeviceBlockGmres, DeviceBlockGmresWorkspace, DeviceBlockOutcome, DeviceCg, DeviceCgWorkspace,
+    DeviceGmres, DeviceGmresWorkspace, DeviceKrylovSchur, DeviceKrylovSchurResult,
+    DeviceKrylovSchurWorkspace, DeviceLanczos, DeviceLanczosWorkspace, DeviceSymmetricEigenResult,
+    GcroDr, GcroDrOptions, KrylovSchur, KrylovSchurOptions, KrylovSchurResult, PipelinedCg,
+    PipelinedCgOptions, PipelinedGmres, PipelinedGmresOptions, RealCirculantBlockPreconditioner,
 };
 
 #[cfg(feature = "matrix")]

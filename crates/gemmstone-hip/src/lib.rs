@@ -5,6 +5,7 @@
 //! AMD HIP/ROCm GPU dense and sparse linear algebra solvers built atop Layer-0 [`cauldrun_hip`].
 
 pub mod batched_dense_lu;
+pub mod device_algebra;
 pub mod kernels;
 
 #[cfg(feature = "sparse")]
@@ -25,6 +26,10 @@ pub use cauldrun_hip::{
 };
 
 pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport, HipBatchedDenseWorkspace};
+pub use device_algebra::{
+    HipDeviceVec, HipDsCsrMatrix, HipDsDeviceVec, HipDsJacobiPreconditioner, HipDsVectorScratch,
+    HipDsVectorSpace, HipJacobiPreconditioner, HipVectorKernels, HipVectorScratch, HipVectorSpace,
+};
 #[cfg(feature = "sparse")]
 pub use kernels::ValidatedHipAmgLevel;
 pub use kernels::{

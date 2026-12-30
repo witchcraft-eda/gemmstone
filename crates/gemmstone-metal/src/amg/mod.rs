@@ -145,6 +145,36 @@ impl MetalCsrMatrix {
             )
         }
     }
+
+    #[inline]
+    pub(crate) const fn metal_ctx(&self) -> &'static MetalContext {
+        self.ctx
+    }
+
+    #[inline]
+    pub(crate) const fn core_kernels(&self) -> &'static MetalCoreKernels {
+        self.kernels
+    }
+
+    #[inline]
+    pub(crate) const fn validated_dim(&self) -> usize {
+        self.validated_n
+    }
+
+    #[inline]
+    pub(crate) const fn row_ptr_buf(&self) -> &SharedMetalBuffer {
+        &self.row_ptr
+    }
+
+    #[inline]
+    pub(crate) const fn col_idx_buf(&self) -> &SharedMetalBuffer {
+        &self.col_idx
+    }
+
+    #[inline]
+    pub(crate) const fn values_buf(&self) -> &SharedMetalBuffer {
+        &self.values
+    }
 }
 
 /// Hybrid Unified-Memory `Metal` GPU / CPU `FP32` Aggregation Algebraic Multigrid (`AMG`)
@@ -262,6 +292,47 @@ impl MetalAmgPreconditioner {
     /// `z.len() != self.dim()`, or [`SolveError`] if CPU fallback application fails.
     pub fn try_apply(&mut self, r: &[f32], z: &mut [f32]) -> Result<(), SolveError> {
         self.try_apply_with_executor(r, z, Executor::Seq)
+    }
+
+    #[inline]
+    pub(crate) fn try_apply_with_exec(
+        &mut self,
+        r: &[f32],
+        z: &mut [f32],
+        exec: Executor<'_>,
+    ) -> Result<(), SolveError> {
+        self.try_apply_with_executor(r, z, exec)
+    }
+
+    /// Execute one AMG V-cycle reading directly from GPU buffer `r_buf` and writing into `z_buf`
+    /// with zero fine-grid host vector copies. Returns `Ok(true)` when GPU executed directly, or
+    /// `Ok(false)` when no GPU hierarchy is active and caller should use CPU slice fallback.
+    pub(crate) fn try_apply_buffers(
+        &mut self,
+        r_buf: &SharedMetalBuffer,
+        z_buf: &mut SharedMetalBuffer,
+        exec: Executor<'_>,
+    ) -> Result<bool, SolveError> {
+        exec.check_cancelled()?;
+
+        let Some(gpu) = &mut self.gpu else {
+            return Ok(false);
+        };
+
+        match gpu.apply_buffers_fallible_coarse(r_buf, z_buf, |level, rhs, x| {
+            exec.check_cancelled()?;
+            self.cpu_amg
+                .solve_from_level(level, rhs, x, (exec, &mut self.cpu_scratch))?;
+            exec.check_cancelled()?;
+            Ok(())
+        }) {
+            Ok(Ok(())) => {
+                self.gpu_vcycles_executed += 1;
+                Ok(true)
+            }
+            Ok(Err(SolveError::Cancelled)) => Err(SolveError::Cancelled),
+            Ok(Err(_)) | Err(_) => Ok(false),
+        }
     }
 
     fn try_apply_with_executor(
@@ -422,6 +493,20 @@ impl Preconditioner<f32> for MetalAmgAdapter<'_> {
     }
 }
 
+struct MetalDeviceSpdCache {
+    ctx: &'static MetalContext,
+    kernels: &'static crate::device_algebra::MetalVectorKernels,
+    space: crate::device_algebra::MetalDsVectorSpace,
+    op: crate::device_algebra::MetalDsCsrMatrix,
+    inv_sqrt_ds: SharedMetalBuffer,
+    inv_sqrt_max: f64,
+    r_f32: std::cell::RefCell<SharedMetalBuffer>,
+    z_f32: std::cell::RefCell<SharedMetalBuffer>,
+    rhs_dev: crate::device_algebra::MetalDsDeviceVec,
+    x_dev: crate::device_algebra::MetalDsDeviceVec,
+    cg_ws: gemmstone_krylov::DeviceCgWorkspace<f64, crate::device_algebra::MetalDsVectorSpace>,
+}
+
 struct MetalAmgState<'a, I: SparseIndex> {
     mat: CompressedView<'a, f64, I>,
     single_triangle: bool,
@@ -429,6 +514,64 @@ struct MetalAmgState<'a, I: SparseIndex> {
     amg: MetalAmgPreconditioner,
     workspace: MixedPcgWorkspace,
     options: SpdSolverOptions,
+    device_cache: Option<MetalDeviceSpdCache>,
+}
+
+struct MetalDsAmgBorrowPrecond<'a> {
+    ctx: &'static MetalContext,
+    kernels: &'static crate::device_algebra::MetalVectorKernels,
+    dim: usize,
+    inv_sqrt_ds: &'a SharedMetalBuffer,
+    inv_sqrt_max: f64,
+    r_f32: &'a std::cell::RefCell<SharedMetalBuffer>,
+    z_f32: &'a std::cell::RefCell<SharedMetalBuffer>,
+    amg: std::cell::RefCell<&'a mut MetalAmgPreconditioner>,
+    exec: Executor<'a>,
+}
+
+impl gemmstone_core::DevicePreconditioner<f64, crate::device_algebra::MetalDsVectorSpace>
+    for MetalDsAmgBorrowPrecond<'_>
+{
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn apply_device(
+        &self,
+        space: &crate::device_algebra::MetalDsVectorSpace,
+        r: &crate::device_algebra::MetalDsDeviceVec,
+        z: &mut crate::device_algebra::MetalDsDeviceVec,
+        scratch: &mut crate::device_algebra::MetalDsVectorScratch,
+    ) -> Result<(), SolveError> {
+        let mut amg = self
+            .amg
+            .try_borrow_mut()
+            .map_err(|_| SolveError::UnsupportedOperation)?;
+        let mut r_f32 = self
+            .r_f32
+            .try_borrow_mut()
+            .map_err(|_| SolveError::UnsupportedOperation)?;
+        let mut z_f32 = self
+            .z_f32
+            .try_borrow_mut()
+            .map_err(|_| SolveError::UnsupportedOperation)?;
+
+        crate::device_algebra::apply_ds_amg_buffers(
+            self.ctx,
+            self.kernels,
+            space,
+            &mut amg,
+            self.inv_sqrt_ds,
+            self.inv_sqrt_max,
+            &mut r_f32,
+            &mut z_f32,
+            r,
+            z,
+            scratch,
+            self.exec,
+        )
+    }
 }
 
 /// Execution and CPU↔GPU overlap telemetry returned by [`MetalSpdSolver::solve_batch_pipelined`].
@@ -863,6 +1006,7 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
                     amg,
                     workspace: MixedPcgWorkspace::default(),
                     options,
+                    device_cache: None,
                 })),
             });
         }
@@ -936,6 +1080,7 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
                     amg,
                     workspace,
                     options,
+                    device_cache: _,
                 } = state.as_mut();
                 let mut precond_err: Option<SolveError> = None;
                 let outcome = workspace.solve_with_fp32_precond_and_executor(
@@ -1014,6 +1159,160 @@ impl<'a, I: SparseIndex> MetalSpdSolver<'a, I> {
         let mut x = vec![0.0_f64; self.dim];
         let report = self.solve_slices(rhs, &mut x)?;
         Ok((x, report))
+    }
+
+    /// Solve `A x = rhs` fully GPU-resident on Metal (`MetalDsVectorSpace` + `MetalDsCsrMatrix` +
+    /// GPU-resident `MetalAmgPreconditioner` via [`gemmstone_krylov::DeviceCg`]) with **zero
+    /// per-iteration host↔GPU fine-vector copies**.
+    ///
+    /// Only uploads `rhs`/`x` once before the loop and downloads `x` once at convergence. Falls
+    /// back seamlessly to [`Self::solve_slices`] when Metal is disabled
+    /// (`CAULDRUN_DISABLE_METAL=1`), unavailable, or below the GPU cutoff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `rhs.len() != self.dim()` or
+    /// `x.len() != self.dim()`, or propagates [`SolveError`] from the active backend.
+    pub fn solve_device_resident(
+        &mut self,
+        rhs: &[f64],
+        x: &mut [f64],
+    ) -> Result<SpdSolveReport, SolveError> {
+        self.solve_device_resident_with_executor(rhs, x, Executor::Seq)
+    }
+
+    /// Executor-aware counterpart of [`Self::solve_device_resident`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::Cancelled`] if execution is cancelled,
+    /// [`SolveError::DimensionMismatch`] if `rhs.len() != self.dim()` or `x.len() != self.dim()`,
+    /// or propagates [`SolveError`] from the active backend.
+    pub fn solve_device_resident_with_executor(
+        &mut self,
+        rhs: &[f64],
+        x: &mut [f64],
+        exec: Executor<'_>,
+    ) -> Result<SpdSolveReport, SolveError> {
+        use gemmstone_core::DeviceVectorSpace;
+
+        exec.check_cancelled()?;
+
+        if rhs.len() != self.dim {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.dim, 1),
+                actual: (rhs.len(), 1),
+            });
+        }
+
+        if x.len() != self.dim {
+            return Err(SolveError::DimensionMismatch {
+                expected: (self.dim, 1),
+                actual: (x.len(), 1),
+            });
+        }
+
+        let MetalSpdBackend::MetalAmg(state) = &mut self.backend else {
+            return self.solve_with_executor(
+                VectorView::from_slice(rhs),
+                VectorViewMut::from_slice(x),
+                exec,
+            );
+        };
+
+        if !state.amg.is_using_metal() || self.dim == 0 {
+            return self.solve_with_executor(
+                VectorView::from_slice(rhs),
+                VectorViewMut::from_slice(x),
+                exec,
+            );
+        }
+
+        if state.device_cache.is_none() {
+            let built = (|| -> Result<MetalDeviceSpdCache, SolveError> {
+                let space = crate::device_algebra::MetalDsVectorSpace::new(self.dim)
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let ctx = space.context();
+                let kernels = crate::device_algebra::MetalVectorKernels::global()
+                    .map_err(|e| SolveError::operator(e.to_string()))?;
+                let op = crate::device_algebra::MetalDsCsrMatrix::from_symmetric_csr(
+                    state.mat,
+                    state.single_triangle,
+                )
+                .map_err(|e| SolveError::operator(e.to_string()))?;
+                let (inv_sqrt_ds, inv_sqrt_max, r_f32, z_f32) =
+                    crate::device_algebra::upload_equil_buffers(ctx, &state.inv_sqrt)
+                        .map_err(|e| SolveError::operator(e.to_string()))?;
+                let rhs_dev = space.alloc_zero()?;
+                let x_dev = space.alloc_zero()?;
+                let cg_ws = gemmstone_krylov::DeviceCgWorkspace::new(&space)?;
+
+                Ok(MetalDeviceSpdCache {
+                    ctx,
+                    kernels,
+                    space,
+                    op,
+                    inv_sqrt_ds,
+                    inv_sqrt_max,
+                    r_f32: std::cell::RefCell::new(r_f32),
+                    z_f32: std::cell::RefCell::new(z_f32),
+                    rhs_dev,
+                    x_dev,
+                    cg_ws,
+                })
+            })();
+
+            match built {
+                Ok(cache) => state.device_cache = Some(cache),
+                Err(_) => {
+                    return self.solve_with_executor(
+                        VectorView::from_slice(rhs),
+                        VectorViewMut::from_slice(x),
+                        exec,
+                    );
+                }
+            }
+        }
+
+        let Some(cache) = state.device_cache.as_mut() else {
+            return self.solve_with_executor(
+                VectorView::from_slice(rhs),
+                VectorViewMut::from_slice(x),
+                exec,
+            );
+        };
+
+        cache.space.upload(rhs, &mut cache.rhs_dev)?;
+        cache.space.upload(x, &mut cache.x_dev)?;
+
+        let precond = MetalDsAmgBorrowPrecond {
+            ctx: cache.ctx,
+            kernels: cache.kernels,
+            dim: self.dim,
+            inv_sqrt_ds: &cache.inv_sqrt_ds,
+            inv_sqrt_max: cache.inv_sqrt_max,
+            r_f32: &cache.r_f32,
+            z_f32: &cache.z_f32,
+            amg: std::cell::RefCell::new(&mut state.amg),
+            exec,
+        };
+
+        let outcome = gemmstone_krylov::DeviceCg::solve_with_workspace(
+            &cache.space,
+            &cache.op,
+            &precond,
+            &cache.rhs_dev,
+            &mut cache.x_dev,
+            state.options.iterative,
+            &mut cache.cg_ws,
+        )?;
+
+        cache.space.download(&cache.x_dev, x)?;
+
+        Ok(SpdSolveReport {
+            method: SpdMethod::MixedPcgAmg,
+            outcome: Some(outcome),
+        })
     }
 
     /// Solve a batch of `nrhs` right-hand sides `A X = B` in place using double-buffered

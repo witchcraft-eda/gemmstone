@@ -5,10 +5,8 @@
 //! (e.g., `FP32` block-circulant `HB`/`PAC` preconditioners or `FP32` AMG V-cycles) while keeping
 //! Arnoldi orthogonalization and final residual verification in full `FP64`.
 use crate::arnoldi::{ArnoldiHessenberg, accumulate_columns};
-use crate::{
-    IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason, norm_inf, norm2,
-    stopping_norm,
-};
+use crate::vec_ops::{par_norm_inf, par_norm2, par_stopping_norm};
+use crate::{IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason};
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
 use gemmstone_core::SolveError;
@@ -177,7 +175,7 @@ impl Fgmres {
                 }
                 w[i] = rhs[i];
             }
-            let b_norm = stopping_norm(&w, options.norm);
+            let b_norm = par_stopping_norm(&w, options.norm, exec);
             if !b_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -206,10 +204,10 @@ impl Fgmres {
                 for i in 0..n {
                     r[i] = rhs[i] - r[i];
                 }
-                let beta = norm2(&r);
+                let beta = par_norm2(&r, exec);
                 let res_norm = match options.norm {
                     StoppingNorm::L2 => beta,
-                    StoppingNorm::LInf => norm_inf(&r),
+                    StoppingNorm::LInf => par_norm_inf(&r, exec),
                 };
                 let mut last_res = res_norm;
                 if !beta.is_finite() || !res_norm.is_finite() {
@@ -257,7 +255,7 @@ impl Fgmres {
                 }
                 prev_cycle_beta = beta;
 
-                arnoldi.init_cycle(&r, beta);
+                arnoldi.init_cycle(&r, beta, exec);
                 for _ in 0..m {
                     exec.check_cancelled()?;
                     if total_iters >= options.max_iterations {
@@ -291,7 +289,7 @@ impl Fgmres {
                     )?;
 
                     let step = match arnoldi
-                        .advance_step(&mut w)
+                        .advance_step(&mut w, exec)
                         .map_err(crate::arnoldi::termination_reason)
                     {
                         Ok(s) => s,
@@ -328,7 +326,7 @@ impl Fgmres {
                 for i in 0..n {
                     w[i] = x[i];
                 }
-                accumulate_columns(&z_basis, n, y, &mut w);
+                accumulate_columns(&z_basis, n, y, &mut w, exec);
                 for i in 0..n {
                     x[i] = w[i];
                 }

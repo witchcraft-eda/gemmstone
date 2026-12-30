@@ -267,6 +267,165 @@ impl<T: KernelScalar, A: LinOp<T> + ?Sized> LinOp<T> for alloc::boxed::Box<A> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gemm_tile_chunk<T: KernelScalar>(
+    a: MatrixView<'_, T>,
+    trans: ConjTrans,
+    x: MatrixView<'_, T>,
+    mut y: MatrixViewMut<'_, T>,
+    row_offset: usize,
+    in_cols: usize,
+    alpha: T,
+    unit_alpha: bool,
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) {
+    const KC: usize = 64;
+    let rows = y.nrows();
+    let nrhs = x.ncols();
+
+    if exec.lanes() > 1
+        && !exec.is_in_parallel_scope()
+        && rows >= 32
+        && rows.saturating_mul(in_cols).saturating_mul(nrhs) >= 32_768
+        && exec.fission_scratch_req(StackReq::EMPTY).size_bytes() == 0
+    {
+        let mid = rows / 2;
+
+        if let Ok((y_lo, y_hi)) = y.reborrow().split_at_rows(mid) {
+            exec.join(
+                stack,
+                |e, s| {
+                    gemm_tile_chunk(
+                        a, trans, x, y_lo, row_offset, in_cols, alpha, unit_alpha, e, s,
+                    );
+                },
+                |e, s| {
+                    gemm_tile_chunk(
+                        a,
+                        trans,
+                        x,
+                        y_hi,
+                        row_offset + mid,
+                        in_cols,
+                        alpha,
+                        unit_alpha,
+                        e,
+                        s,
+                    );
+                },
+            );
+            return;
+        }
+    }
+
+    let mut j0 = 0usize;
+
+    while j0 + 4 <= nrhs {
+        let mut i0 = 0usize;
+
+        while i0 + 4 <= rows {
+            let mut c = [[T::ZERO; 4]; 4];
+            let mut k0 = 0usize;
+
+            while k0 < in_cols {
+                let k_end = (k0 + KC).min(in_cols);
+
+                for k in k0..k_end {
+                    let x0 = x[(k, j0)];
+                    let x1 = x[(k, j0 + 1)];
+                    let x2 = x[(k, j0 + 2)];
+                    let x3 = x[(k, j0 + 3)];
+
+                    for (r_off, row_c) in c.iter_mut().enumerate() {
+                        let r = row_offset + i0 + r_off;
+                        let av = match trans {
+                            ConjTrans::NoTrans => a[(r, k)],
+                            ConjTrans::Trans => a[(k, r)],
+                            ConjTrans::ConjTrans => a[(k, r)].conj(),
+                        };
+                        row_c[0] = Arithmetic::mul_add(av, x0, row_c[0]);
+                        row_c[1] = Arithmetic::mul_add(av, x1, row_c[1]);
+                        row_c[2] = Arithmetic::mul_add(av, x2, row_c[2]);
+                        row_c[3] = Arithmetic::mul_add(av, x3, row_c[3]);
+                    }
+                }
+
+                k0 = k_end;
+            }
+
+            for (r_off, row_c) in c.iter().enumerate() {
+                for (c_off, &val) in row_c.iter().enumerate() {
+                    let scaled = if unit_alpha {
+                        val
+                    } else {
+                        KernelScalar::mul_fast(alpha, val)
+                    };
+                    y[(i0 + r_off, j0 + c_off)] += scaled;
+                }
+            }
+
+            i0 += 4;
+        }
+
+        for i in i0..rows {
+            let r = row_offset + i;
+            let mut c0 = T::ZERO;
+            let mut c1 = T::ZERO;
+            let mut c2 = T::ZERO;
+            let mut c3 = T::ZERO;
+
+            for k in 0..in_cols {
+                let av = match trans {
+                    ConjTrans::NoTrans => a[(r, k)],
+                    ConjTrans::Trans => a[(k, r)],
+                    ConjTrans::ConjTrans => a[(k, r)].conj(),
+                };
+                c0 = Arithmetic::mul_add(av, x[(k, j0)], c0);
+                c1 = Arithmetic::mul_add(av, x[(k, j0 + 1)], c1);
+                c2 = Arithmetic::mul_add(av, x[(k, j0 + 2)], c2);
+                c3 = Arithmetic::mul_add(av, x[(k, j0 + 3)], c3);
+            }
+
+            if unit_alpha {
+                y[(i, j0)] += c0;
+                y[(i, j0 + 1)] += c1;
+                y[(i, j0 + 2)] += c2;
+                y[(i, j0 + 3)] += c3;
+            } else {
+                y[(i, j0)] += KernelScalar::mul_fast(alpha, c0);
+                y[(i, j0 + 1)] += KernelScalar::mul_fast(alpha, c1);
+                y[(i, j0 + 2)] += KernelScalar::mul_fast(alpha, c2);
+                y[(i, j0 + 3)] += KernelScalar::mul_fast(alpha, c3);
+            }
+        }
+
+        j0 += 4;
+    }
+
+    for j in j0..nrhs {
+        for i in 0..rows {
+            let r = row_offset + i;
+            let mut sum = T::ZERO;
+
+            for k in 0..in_cols {
+                let av = match trans {
+                    ConjTrans::NoTrans => a[(r, k)],
+                    ConjTrans::Trans => a[(k, r)],
+                    ConjTrans::ConjTrans => a[(k, r)].conj(),
+                };
+                sum = Arithmetic::mul_add(av, x[(k, j)], sum);
+            }
+
+            y[(i, j)] += if unit_alpha {
+                sum
+            } else {
+                KernelScalar::mul_fast(alpha, sum)
+            };
+        }
+    }
+}
+
 impl<T: KernelScalar> LinOp<T> for MatrixView<'_, T> {
     #[inline]
     fn nrows(&self) -> usize {
@@ -360,6 +519,107 @@ impl<T: KernelScalar> LinOp<T> for MatrixView<'_, T> {
             }
             y[r] += sum;
         }
+        Ok(())
+    }
+
+    fn apply_block(
+        &self,
+        trans: ConjTrans,
+        x: MatrixView<'_, T>,
+        mut y: MatrixViewMut<'_, T>,
+        accum: Accum,
+        alpha: T,
+        exec: Executor<'_>,
+        scratch: &mut MemStack,
+    ) -> Result<(), SolveError> {
+        exec.check_cancelled()?;
+        let (out_rows, in_cols) = self.shape_for(trans);
+        let nrhs = x.ncols();
+
+        if x.nrows() != in_cols {
+            return Err(SolveError::DimensionMismatch {
+                expected: (in_cols, nrhs),
+                actual: x.shape(),
+            });
+        }
+
+        if y.shape() != (out_rows, nrhs) {
+            return Err(SolveError::DimensionMismatch {
+                expected: (out_rows, nrhs),
+                actual: y.shape(),
+            });
+        }
+
+        if nrhs <= 1 {
+            if nrhs == 0 {
+                return Ok(());
+            }
+
+            return self.apply_trans(
+                trans,
+                x.column(0)?,
+                y.into_column(0)?,
+                accum,
+                alpha,
+                exec,
+                scratch,
+            );
+        }
+
+        if accum == Accum::Replace {
+            y.fill(T::ZERO);
+        }
+
+        if out_rows == 0 || in_cols == 0 || alpha == T::ZERO {
+            return Ok(());
+        }
+
+        if needs_extended(alpha, in_cols, self.iter().copied(), x.iter().copied()) {
+            for col in 0..nrhs {
+                exec.check_cancelled()?;
+                let x_col = x.column(col)?;
+                let mut y_col = y.reborrow().into_column(col)?;
+
+                for r in 0..out_rows {
+                    if r % 64 == 0 {
+                        exec.check_cancelled()?;
+                    }
+
+                    y_col[r] += extended_row(
+                        alpha,
+                        (0..in_cols).map(|c| {
+                            let a_rc = match trans {
+                                ConjTrans::NoTrans => self[(r, c)],
+                                ConjTrans::Trans => self[(c, r)],
+                                ConjTrans::ConjTrans => self[(c, r)].conj(),
+                            };
+                            (a_rc, x_col[c])
+                        }),
+                    );
+                }
+            }
+
+            return Ok(());
+        }
+
+        // Cache-blocked 4×4 register-tiled BLAS-3 kernel over `MatrixView`, eliminating
+        // column-by-column matvec reloads of `A`.
+        let unit_alpha = alpha == T::ONE;
+        let a_view = *self;
+
+        gemm_tile_chunk(
+            a_view,
+            trans,
+            x,
+            y,
+            0,
+            in_cols,
+            alpha,
+            unit_alpha,
+            exec,
+            MemStack::new(&mut []),
+        );
+        exec.check_cancelled()?;
         Ok(())
     }
 }

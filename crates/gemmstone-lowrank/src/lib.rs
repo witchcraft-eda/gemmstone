@@ -9,6 +9,7 @@ extern crate std;
 
 pub mod aca;
 pub mod blr;
+pub mod device_rsvd;
 pub mod hmatrix;
 pub mod hss;
 pub mod nystrom;
@@ -22,6 +23,9 @@ pub use blr::{
     BlrBuilder, BlrDenseTile, BlrLowRankTile, BlrMatrix, BlrOptions, BlrStats, BlrTile,
     BlrTilePrecision, DEFAULT_BLR_TILE_SIZE, FP32_TILE_RATIO_THRESHOLD, blr_add_lowrank,
     classify_blr_tile_precision, f16_bits_to_f32, f32_to_f16_bits,
+};
+pub use device_rsvd::{
+    DeviceRandomizedSvd, DownloadedSvdFactors, device_rsvd, device_rsvd_with_options,
 };
 pub use hmatrix::{Admissibility, ClusterNode, ClusterTree, HMatrix, HMatrixLu, HMatrixOptions};
 pub use hss::HssMatrix;

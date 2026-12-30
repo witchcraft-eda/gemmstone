@@ -5,6 +5,8 @@ use gemmstone_core::{
     MemStack, Scratch, ShapeError, SolveError, StackReq, VectorView, VectorViewMut, check_shape,
 };
 #[cfg(feature = "kernels")]
+use gemmstone_core::{Elementary, Float};
+#[cfg(feature = "kernels")]
 use gemmstone_kernels::{gemm_conj, gemm_scratch_req, gemv};
 
 impl<T: KernelScalar> Mat<T> {
@@ -344,8 +346,15 @@ impl<T: KernelScalar> LinOp<T> for Mat<T> {
         let mut scratch = Scratch::Fixed(stack);
         let stack = scratch.try_as_stack(req)?;
 
-        // Keep the extended-range scalar path for arbitrary non-unit scaling factors.
-        if alpha != T::ONE {
+        // Use BLAS-3 GEMM for all finite normal-range alpha; fall back to extended-range only
+        // when alpha is non-finite or extreme.
+        let alpha_abs = alpha.abs();
+        let lo = T::Real::MIN_POSITIVE.sqrt() * T::Real::from_f64(1e4);
+        let hi = T::Real::MAX.sqrt() * T::Real::from_f64(1e-4);
+        let alpha_safe =
+            alpha.is_finite() && (alpha == T::ZERO || (alpha_abs >= lo && alpha_abs <= hi));
+
+        if !alpha_safe {
             return self
                 .view()
                 .apply_block(mode, x, y, accum, alpha, exec, stack);

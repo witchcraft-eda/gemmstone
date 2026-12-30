@@ -1,9 +1,10 @@
 use super::basis::{
-    DetRng, basis_axpy_add_real_tiled, basis_axpy_sub_tiled, basis_dot_conj_tiled,
+    DetRng, basis_axpy_add_real_tiled_exec, basis_axpy_sub_tiled_exec, basis_dot_conj_tiled_exec,
     compare_real_which, generate_orthogonal_unit, initialize_start_vector,
+    scale_div_slice_real_exec,
 };
 use super::{SparseEigenOptions, SymmetricEigenResult};
-use crate::norm2 as vec_norm2;
+use crate::vec_ops::par_norm2;
 use alloc::{vec, vec::Vec};
 use gemmstone_core::{
     Accum, Arithmetic, Elementary, Executor, Float, KernelReal, KernelScalar, LinOp, Magnitude,
@@ -15,7 +16,7 @@ use gemmstone_matrix::Mat;
 /// implicit QL with Wilkinson shifts, `tql2`).
 ///
 /// Input `a` is column-major `m × m` symmetric. Returns `(eigenvalues, eigenvectors_col_major)`.
-pub(super) fn symmetric_eigen_small<R: KernelReal>(
+pub(crate) fn symmetric_eigen_small<R: KernelReal>(
     a: &[R],
     m: usize,
 ) -> Result<(Vec<R>, Vec<R>), SolveError> {
@@ -262,7 +263,7 @@ where
                 MemStack::new(&mut op_buf),
             )?;
 
-            let w_norm = vec_norm2(&w);
+            let w_norm = par_norm2(&w, exec);
             if !w_norm.is_finite() {
                 return Err(SolveError::NonFinite);
             }
@@ -273,7 +274,7 @@ where
             let mut beta_next = T::Real::ZERO;
 
             for _pass in 0..3 {
-                basis_dot_conj_tiled(
+                basis_dot_conj_tiled_exec(
                     &v_basis,
                     n,
                     j + 1,
@@ -281,6 +282,7 @@ where
                     (T::Real::ONE, T::Real::ONE),
                     cur_norm,
                     &mut proj_buf[..=j],
+                    exec,
                 )?;
 
                 if proj_buf[..=j].iter().any(|val| !val.is_finite()) {
@@ -288,9 +290,9 @@ where
                 }
 
                 alpha_j += proj_buf[j].real();
-                basis_axpy_sub_tiled(&v_basis, n, j + 1, &proj_buf[..=j], &mut w);
+                basis_axpy_sub_tiled_exec(&v_basis, n, j + 1, &proj_buf[..=j], &mut w, exec);
 
-                beta_next = vec_norm2(&w);
+                beta_next = par_norm2(&w, exec);
                 if !beta_next.is_finite() {
                     return Err(SolveError::NonFinite);
                 }
@@ -322,21 +324,15 @@ where
                     h_mat[(j + 1) * m + j] = beta_next;
                     h_mat[j * m + (j + 1)] = beta_next;
 
-                    let inv = KernelScalar::div_fast(T::Real::ONE, beta_next);
                     let dst = &mut v_basis[(j + 1) * n..(j + 2) * n];
-                    for r in 0..n {
-                        dst[r] = w[r].scale(inv);
-                    }
+                    scale_div_slice_real_exec(&w, beta_next, dst, exec);
                 }
             } else if invariant {
                 beta_m = T::Real::ZERO;
             } else {
                 beta_m = beta_next;
-                let inv = KernelScalar::div_fast(T::Real::ONE, beta_next);
                 let dst = &mut v_basis[m * n..(m + 1) * n];
-                for r in 0..n {
-                    dst[r] = w[r].scale(inv);
-                }
+                scale_div_slice_real_exec(&w, beta_next, dst, exec);
             }
         }
 
@@ -378,15 +374,16 @@ where
                 best_evals[out_j] = lambda;
 
                 let mut col_vec = vec![T::ZERO; n];
-                basis_axpy_add_real_tiled(
+                basis_axpy_add_real_tiled_exec(
                     &v_basis,
                     n,
                     active_m,
                     &ritz_vecs[idx * active_m..(idx + 1) * active_m],
                     &mut col_vec,
+                    exec,
                 );
 
-                let vn = vec_norm2(&col_vec);
+                let vn = par_norm2(&col_vec, exec);
                 if vn > T::Real::ZERO {
                     let inv = KernelScalar::div_fast(T::Real::ONE, vn);
                     for entry in &mut col_vec {
@@ -410,7 +407,7 @@ where
                 for r in 0..n {
                     w[r] = Arithmetic::mul_add(neg_lam, col_vec[r], w[r]);
                 }
-                let true_res = vec_norm2(&w);
+                let true_res = par_norm2(&w, exec);
                 best_res[out_j] = true_res;
                 if true_res <= options.tol * lambda.abs().max(h_norm) {
                     best_converged += 1;
@@ -433,7 +430,14 @@ where
         v_scratch[..k * n].fill(T::ZERO);
         for (new_j, &idx) in order.iter().take(k).enumerate() {
             let dst = &mut v_scratch[new_j * n..(new_j + 1) * n];
-            basis_axpy_add_real_tiled(&v_basis, n, m, &ritz_vecs[idx * m..(idx + 1) * m], dst);
+            basis_axpy_add_real_tiled_exec(
+                &v_basis,
+                n,
+                m,
+                &ritz_vecs[idx * m..(idx + 1) * m],
+                dst,
+                exec,
+            );
         }
 
         v_basis[..k * n].copy_from_slice(&v_scratch[..k * n]);

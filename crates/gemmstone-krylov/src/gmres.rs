@@ -1,9 +1,9 @@
 //! Right-preconditioned restarted GMRES(`m`) with Modified Gram-Schmidt reorthogonalization
 //! and unitary Givens rotations for general real and complex linear operators.
 use crate::arnoldi::ArnoldiHessenberg;
+use crate::vec_ops::{par_norm_inf, par_norm2};
 use crate::{
-    IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason, norm_inf, norm2,
-    view_stopping_norm,
+    IterativeOptions, IterativeOutcome, StoppingNorm, TerminationReason, view_stopping_norm,
 };
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
@@ -101,10 +101,10 @@ impl Gmres {
                     stack,
                 )?;
 
-                let beta = norm2(&w);
+                let beta = par_norm2(&w, exec);
                 let res_norm = match options.norm {
                     StoppingNorm::L2 => beta,
-                    StoppingNorm::LInf => norm_inf(&w),
+                    StoppingNorm::LInf => par_norm_inf(&w, exec),
                 };
                 if !beta.is_finite() || !res_norm.is_finite() {
                     return Ok(IterativeOutcome::NotConverged {
@@ -152,7 +152,7 @@ impl Gmres {
                 prev_cycle_beta = beta;
                 let last_res = res_norm;
 
-                arnoldi.init_cycle(&w, beta);
+                arnoldi.init_cycle(&w, beta, exec);
                 let steps_this_cycle = m.min(options.max_iterations - total_iters);
 
                 for _ in 0..steps_this_cycle {
@@ -185,7 +185,7 @@ impl Gmres {
                     )?;
 
                     let step = match arnoldi
-                        .advance_step(&mut w)
+                        .advance_step(&mut w, exec)
                         .map_err(crate::arnoldi::termination_reason)
                     {
                         Ok(s) => s,
@@ -202,7 +202,7 @@ impl Gmres {
                     }
                 }
 
-                if let Err(error) = arnoldi.compute_direction(&mut dx) {
+                if let Err(error) = arnoldi.compute_direction(&mut dx, exec) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: crate::arnoldi::termination_reason(error),
                         iterations: total_iters,

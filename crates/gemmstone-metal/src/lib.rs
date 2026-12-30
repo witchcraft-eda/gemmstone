@@ -4,6 +4,7 @@
 mod batched_harness;
 
 pub mod batched_dense_lu;
+pub mod device_algebra;
 pub mod frontal;
 pub mod kernels;
 
@@ -11,6 +12,13 @@ pub use batched_dense_lu::{
     BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuReport,
     BatchedDensePipelinedReport, BatchedDensePrecision, Complex32Pod, DsComplex2,
     MetalBatchedDenseLu,
+};
+#[cfg(feature = "sparse")]
+pub use device_algebra::{MetalDeviceAmgPreconditioner, MetalDsAmgPreconditioner};
+pub use device_algebra::{
+    MetalDeviceVec, MetalDsCsrMatrix, MetalDsDeviceVec, MetalDsJacobiPreconditioner,
+    MetalDsVectorScratch, MetalDsVectorSpace, MetalJacobiPreconditioner, MetalVectorKernels,
+    MetalVectorScratch, MetalVectorSpace,
 };
 pub use frontal::{
     MetalCblkSlotPool, MetalCblkSlotStats, MetalFrontalOffload, MetalFrontalOptions,

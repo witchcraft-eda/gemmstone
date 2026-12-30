@@ -560,6 +560,76 @@ impl MetalAmgHierarchy {
         self.gpu_levels[0].read_x(z)?;
         Ok(Ok(()))
     }
+
+    /// Execute a GPU-resident AMG V-cycle reading directly from device buffer `r_buf` (`n_fine`
+    /// `f32` elements) and writing directly into device buffer `z_buf` with **zero fine-grid host
+    /// vector copies**.
+    pub(crate) fn apply_buffers_fallible_coarse(
+        &mut self,
+        r_buf: &SharedMetalBuffer,
+        z_buf: &mut SharedMetalBuffer,
+        solve_coarse: impl FnOnce(usize, &[f32], &mut [f32]) -> Result<(), SolveError>,
+    ) -> Result<Result<(), SolveError>, MetalError> {
+        let num_g = self.gpu_levels.len();
+        let n0 = self.gpu_levels[0].n_fine();
+        let need_bytes = n0
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(invalid_hierarchy_buffer)?;
+
+        if r_buf.logical_bytes() < need_bytes || z_buf.logical_bytes() < need_bytes {
+            return Err(invalid_hierarchy_buffer());
+        }
+
+        // Copy `r_buf -> level[0].rhs_buf` directly on GPU.
+        self.kernels.run_vec_axpby_f32(
+            self.ctx,
+            r_buf,
+            self.gpu_levels[0].rhs_buf_mut(),
+            n0,
+            1.0,
+            0.0,
+        )?;
+
+        // 1. Downward V-cycle in ONE MTLCommandBuffer.
+        self.kernels.run_amg_downward_vcycle_per_level_f32(
+            self.ctx,
+            &mut self.gpu_levels,
+            &mut self.coarse_rhs_buf,
+            &self.level_omegas,
+        )?;
+
+        // 2. Small coarse-grid solve on CPU directly out of Unified Memory.
+        let coarse_res = {
+            let nc = self.coarse_n;
+            let coarse_rhs = self.coarse_rhs_buf.as_slice::<f32>(nc);
+            let coarse_x = self.coarse_x_buf.as_mut_slice::<f32>(nc);
+            solve_coarse(num_g, coarse_rhs, coarse_x)
+        };
+
+        if let Err(err) = coarse_res {
+            return Ok(Err(err));
+        }
+
+        // 3. Upward V-cycle in ONE MTLCommandBuffer.
+        self.kernels.run_amg_upward_vcycle_per_level_f32(
+            self.ctx,
+            &mut self.gpu_levels,
+            &self.coarse_x_buf,
+            &self.level_omegas,
+        )?;
+
+        // Copy `level[0].x_buf -> z_buf` directly on GPU.
+        self.kernels.run_vec_axpby_f32(
+            self.ctx,
+            self.gpu_levels[0].x_buf(),
+            z_buf,
+            n0,
+            1.0,
+            0.0,
+        )?;
+
+        Ok(Ok(()))
+    }
 }
 
 #[cfg(test)]

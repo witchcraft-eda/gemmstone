@@ -4,9 +4,11 @@
 //! unitary Givens Hessenberg triangularization, and upper-triangular least-squares back-substitution
 //! powering [`super::Gmres`] and [`super::Fgmres`].
 
+use crate::vec_ops::{
+    par_basis_axpy, par_basis_dot_conj, par_dot_conj, par_norm2, par_scale_div_real,
+};
 use crate::{
     Gmres, IterativeOptions, IterativeOutcome, TerminationReason, inner_product as dot_conj,
-    norm2 as vec_norm2,
 };
 use alloc::vec;
 use gemmstone_core::{
@@ -15,117 +17,6 @@ use gemmstone_core::{
     VectorViewMut, Zero,
 };
 use gemmstone_matrix::{Col, Mat};
-
-/// Scale `src[0..n]` by `1 / denom` into `dst[0..n]`, multiplying by `denom.recip()` when
-/// `denom` is comfortably in normal range and falling back to componentwise division otherwise.
-#[inline]
-fn scale_div_real<T: KernelScalar>(src: &[T], denom: T::Real, dst: &mut [T]) {
-    let min_norm = T::Real::MIN_POSITIVE * T::Real::from_f64(1024.0);
-    let inv = denom.recip();
-
-    if inv.is_finite() && denom >= min_norm && inv >= min_norm {
-        for (out, &val) in dst.iter_mut().zip(src.iter()) {
-            *out = val.scale(inv);
-        }
-    } else {
-        let denom_t = T::from_real(denom);
-
-        for (out, &val) in dst.iter_mut().zip(src.iter()) {
-            *out = KernelScalar::div_fast(val, denom_t);
-        }
-    }
-}
-
-/// Compute `dst[r] += sum_{k=0..4} coeffs[k] * cols[k][r]` in a single pass over `dst`.
-#[inline]
-fn axpy4<T: KernelScalar>(dst: &mut [T], cols: [&[T]; 4], coeffs: [T; 4]) {
-    let [v0, v1, v2, v3] = cols;
-    let [c0, c1, c2, c3] = coeffs;
-
-    for ((((d, &a0), &a1), &a2), &a3) in dst.iter_mut().zip(v0).zip(v1).zip(v2).zip(v3) {
-        let mut acc = *d;
-        acc = Arithmetic::mul_add(c0, a0, acc);
-        acc = Arithmetic::mul_add(c1, a1, acc);
-        acc = Arithmetic::mul_add(c2, a2, acc);
-        acc = Arithmetic::mul_add(c3, a3, acc);
-        *d = acc;
-    }
-}
-
-/// Compute 4 Hermitian inner products `(<v0, w>, <v1, w>, <v2, w>, <v3, w>)` in a single pass
-/// over `w` with 2-way unrolled accumulators to break FMA latency chains on Apple Silicon.
-#[inline]
-fn dot4_conj<T: KernelScalar>(w: &[T], v0: &[T], v1: &[T], v2: &[T], v3: &[T]) -> [T; 4] {
-    let mut s0a = T::ZERO;
-    let mut s0b = T::ZERO;
-    let mut s1a = T::ZERO;
-    let mut s1b = T::ZERO;
-    let mut s2a = T::ZERO;
-    let mut s2b = T::ZERO;
-    let mut s3a = T::ZERO;
-    let mut s3b = T::ZERO;
-
-    let (wc, wr_rem) = w.as_chunks::<2>();
-    let (c0, r0) = v0.as_chunks::<2>();
-    let (c1, r1) = v1.as_chunks::<2>();
-    let (c2, r2) = v2.as_chunks::<2>();
-    let (c3, r3) = v3.as_chunks::<2>();
-
-    for ((((&[w0, w1], &[a0, b0]), &[a1, b1]), &[a2, b2]), &[a3, b3]) in
-        wc.iter().zip(c0).zip(c1).zip(c2).zip(c3)
-    {
-        s0a = Arithmetic::mul_add(a0.conj(), w0, s0a);
-        s0b = Arithmetic::mul_add(b0.conj(), w1, s0b);
-        s1a = Arithmetic::mul_add(a1.conj(), w0, s1a);
-        s1b = Arithmetic::mul_add(b1.conj(), w1, s1b);
-        s2a = Arithmetic::mul_add(a2.conj(), w0, s2a);
-        s2b = Arithmetic::mul_add(b2.conj(), w1, s2b);
-        s3a = Arithmetic::mul_add(a3.conj(), w0, s3a);
-        s3b = Arithmetic::mul_add(b3.conj(), w1, s3b);
-    }
-
-    let mut s0 = s0a + s0b;
-    let mut s1 = s1a + s1b;
-    let mut s2 = s2a + s2b;
-    let mut s3 = s3a + s3b;
-
-    if let (Some(&w0), Some(&a0), Some(&a1), Some(&a2), Some(&a3)) = (
-        wr_rem.first(),
-        r0.first(),
-        r1.first(),
-        r2.first(),
-        r3.first(),
-    ) {
-        s0 = Arithmetic::mul_add(a0.conj(), w0, s0);
-        s1 = Arithmetic::mul_add(a1.conj(), w0, s1);
-        s2 = Arithmetic::mul_add(a2.conj(), w0, s2);
-        s3 = Arithmetic::mul_add(a3.conj(), w0, s3);
-    }
-
-    [s0, s1, s2, s3]
-}
-
-/// Compute one Hermitian inner product `<v, w>` in working precision with 2-way unrolling.
-#[inline]
-fn dot1_conj<T: KernelScalar>(v: &[T], w: &[T]) -> T {
-    let mut sa = T::ZERO;
-    let mut sb = T::ZERO;
-    let (vc, vr) = v.as_chunks::<2>();
-    let (wc, wr) = w.as_chunks::<2>();
-
-    for (&[v0, v1], &[w0, w1]) in vc.iter().zip(wc) {
-        sa = Arithmetic::mul_add(v0.conj(), w0, sa);
-        sb = Arithmetic::mul_add(v1.conj(), w1, sb);
-    }
-
-    let mut s = sa + sb;
-
-    if let (Some(&a), Some(&b)) = (vr.first(), wr.first()) {
-        s = Arithmetic::mul_add(a.conj(), b, s);
-    }
-
-    s
-}
 
 /// Perform two-pass (DGKS) orthogonalization of `w` (`len == n`) against the first `j + 1`
 /// orthonormal basis vectors stored column-major in `v_basis` (`(j + 1) * n`), accumulating
@@ -141,8 +32,9 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
     w: &mut [T],
     h_col: &mut [T],
     v_next: &mut [T],
+    exec: Executor<'_>,
 ) -> Result<(T::Real, T::Real), SolveError> {
-    let w_norm = vec_norm2(w);
+    let w_norm = par_norm2(w, exec);
 
     if !w_norm.is_finite() {
         return Err(SolveError::NonFinite);
@@ -156,8 +48,7 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
 
     if w_norm >= min_safe && w_norm <= max_safe {
         // DGKS 4-column register-blocked Classical Gram–Schmidt (CGS2) in 128-column chunks
-        // (zero heap allocations, 4× less bandwidth on `w`). Runs the second reorthogonalization
-        // pass whenever `||w_1||_2 < 1/√2 * ||w_0||_2`, preserving machine-precision orthogonality.
+        // (zero heap allocations, 4× less bandwidth on `w`, deterministic parallel via `exec`).
         const CHUNK: usize = 128;
         let dgks_eta = T::Real::from_f64(core::f64::consts::FRAC_1_SQRT_2);
         let mut dh = [T::ZERO; CHUNK];
@@ -168,39 +59,8 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
 
             while c0 < count {
                 let c_len = (count - c0).min(CHUNK);
-                let mut offset = 0usize;
-
-                while offset + 4 <= c_len {
-                    let i = c0 + offset;
-                    let v0 = &v_basis[i * n..(i + 1) * n];
-                    let v1 = &v_basis[(i + 1) * n..(i + 2) * n];
-                    let v2 = &v_basis[(i + 2) * n..(i + 3) * n];
-                    let v3 = &v_basis[(i + 3) * n..(i + 4) * n];
-                    let projs = dot4_conj(w, v0, v1, v2, v3);
-
-                    for k in 0..4 {
-                        if !projs[k].is_finite() {
-                            return Err(SolveError::NonFinite);
-                        }
-
-                        dh[offset + k] = projs[k];
-                    }
-
-                    offset += 4;
-                }
-
-                while offset < c_len {
-                    let i = c0 + offset;
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let hij = dot1_conj(vi, w);
-
-                    if !hij.is_finite() {
-                        return Err(SolveError::NonFinite);
-                    }
-
-                    dh[offset] = hij;
-                    offset += 1;
-                }
+                let chunk_basis = &v_basis[c0 * n..(c0 + c_len) * n];
+                par_basis_dot_conj(chunk_basis, n, c_len, w, &mut dh[..c_len], exec)?;
 
                 if pass == 0 {
                     h_col[c0..c0 + c_len].copy_from_slice(&dh[..c_len]);
@@ -210,38 +70,11 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
                     }
                 }
 
-                let mut off_u = 0usize;
-
-                while off_u + 4 <= c_len {
-                    let i = c0 + off_u;
-                    let v0 = &v_basis[i * n..(i + 1) * n];
-                    let v1 = &v_basis[(i + 1) * n..(i + 2) * n];
-                    let v2 = &v_basis[(i + 2) * n..(i + 3) * n];
-                    let v3 = &v_basis[(i + 3) * n..(i + 4) * n];
-                    axpy4(
-                        w,
-                        [v0, v1, v2, v3],
-                        [-dh[off_u], -dh[off_u + 1], -dh[off_u + 2], -dh[off_u + 3]],
-                    );
-                    off_u += 4;
-                }
-
-                while off_u < c_len {
-                    let i = c0 + off_u;
-                    let vi = &v_basis[i * n..(i + 1) * n];
-                    let neg_h = -dh[off_u];
-
-                    for (dst, &a) in w.iter_mut().zip(vi.iter()) {
-                        *dst = Arithmetic::mul_add(neg_h, a, *dst);
-                    }
-
-                    off_u += 1;
-                }
-
+                par_basis_axpy(chunk_basis, n, c_len, &dh[..c_len], true, w, exec);
                 c0 += c_len;
             }
 
-            h_next = vec_norm2(w);
+            h_next = par_norm2(w, exec);
 
             if !h_next.is_finite() {
                 return Err(SolveError::NonFinite);
@@ -255,7 +88,7 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
         h_col[j + 1] = T::from_real(h_next);
 
         if h_next > T::Real::ZERO {
-            scale_div_real(w, h_next, v_next);
+            par_scale_div_real(w, h_next, v_next, exec);
         }
 
         return Ok((w_norm, h_next));
@@ -279,7 +112,7 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
         }
     }
 
-    let h_next = vec_norm2(w);
+    let h_next = par_norm2(w, exec);
 
     if !h_next.is_finite() {
         return Err(SolveError::NonFinite);
@@ -288,7 +121,7 @@ fn mgs_orthogonalize_column<T: KernelScalar>(
     h_col[j + 1] = T::from_real(h_next);
 
     if h_next > T::Real::ZERO {
-        scale_div_real(w, h_next, v_next);
+        par_scale_div_real(w, h_next, v_next, exec);
     }
 
     Ok((w_norm, h_next))
@@ -367,29 +200,14 @@ pub struct ArnoldiStep<R: KernelReal> {
     pub happy_breakdown: bool,
 }
 
-pub(crate) fn accumulate_columns<T: KernelScalar>(cols: &[T], n: usize, y: &[T], dst: &mut [T]) {
-    let mut j = 0usize;
-    let m = y.len();
-
-    while j + 4 <= m {
-        let v0 = &cols[j * n..(j + 1) * n];
-        let v1 = &cols[(j + 1) * n..(j + 2) * n];
-        let v2 = &cols[(j + 2) * n..(j + 3) * n];
-        let v3 = &cols[(j + 3) * n..(j + 4) * n];
-        axpy4(dst, [v0, v1, v2, v3], [y[j], y[j + 1], y[j + 2], y[j + 3]]);
-        j += 4;
-    }
-
-    while j < m {
-        let yj = y[j];
-        let col = &cols[j * n..(j + 1) * n];
-
-        for (d, &a) in dst.iter_mut().zip(col.iter()) {
-            *d = Arithmetic::mul_add(yj, a, *d);
-        }
-
-        j += 1;
-    }
+pub(crate) fn accumulate_columns<T: KernelScalar>(
+    cols: &[T],
+    n: usize,
+    y: &[T],
+    dst: &mut [T],
+    exec: Executor<'_>,
+) {
+    par_basis_axpy(cols, n, y.len(), y, false, dst, exec);
 }
 
 /// Zero-allocation `MemStack`-backed Arnoldi basis `V_{m+1}` and rotated upper-Hessenberg
@@ -447,12 +265,12 @@ impl<'a, T: KernelScalar> ArnoldiHessenberg<'a, T> {
     }
 
     /// Initialize a restart cycle from true residual `r0` with Euclidean norm `beta = ||r0||_2 > 0`.
-    pub(crate) fn init_cycle(&mut self, r0: &[T], beta: T::Real) {
+    pub(crate) fn init_cycle(&mut self, r0: &[T], beta: T::Real, exec: Executor<'_>) {
         self.steps = 0;
         self.finished = false;
 
         let beta_t = T::from_real(beta);
-        scale_div_real(&r0[..self.n], beta, &mut self.v_basis[..self.n]);
+        par_scale_div_real(&r0[..self.n], beta, &mut self.v_basis[..self.n], exec);
         self.g.fill(T::ZERO);
         self.g[0] = beta_t;
         self.h.fill(T::ZERO);
@@ -476,14 +294,19 @@ impl<'a, T: KernelScalar> ArnoldiHessenberg<'a, T> {
 
     // Only called after obtaining the current vector. Do not commit the step
     // until the orthogonalization and rotation have both succeeded.
-    pub(crate) fn advance_step(&mut self, w: &mut [T]) -> Result<ArnoldiStep<T::Real>, SolveError> {
+    pub(crate) fn advance_step(
+        &mut self,
+        w: &mut [T],
+        exec: Executor<'_>,
+    ) -> Result<ArnoldiStep<T::Real>, SolveError> {
         let j = self.steps;
         let n = self.n;
         let stride = self.m + 1;
         let (basis, next) = self.v_basis.split_at_mut((j + 1) * n);
         let column = &mut self.h[j * stride..(j + 1) * stride];
 
-        let (w_norm, h_next) = mgs_orthogonalize_column(basis, n, j, w, column, &mut next[..n])?;
+        let (w_norm, h_next) =
+            mgs_orthogonalize_column(basis, n, j, w, column, &mut next[..n], exec)?;
         let est_residual = apply_hessenberg_givens(column, self.rotations, self.g, j)?;
         let happy_breakdown = h_next <= T::Real::EPSILON * w_norm;
 
@@ -502,10 +325,14 @@ impl<'a, T: KernelScalar> ArnoldiHessenberg<'a, T> {
         Ok(&self.y[..self.steps])
     }
 
-    pub(crate) fn compute_direction(&mut self, dst: &mut [T]) -> Result<(), SolveError> {
+    pub(crate) fn compute_direction(
+        &mut self,
+        dst: &mut [T],
+        exec: Executor<'_>,
+    ) -> Result<(), SolveError> {
         self.solve_least_squares()?;
         dst.fill(T::ZERO);
-        accumulate_columns(self.v_basis, self.n, &self.y[..self.steps], dst);
+        accumulate_columns(self.v_basis, self.n, &self.y[..self.steps], dst, exec);
         Ok(())
     }
 }
@@ -659,7 +486,7 @@ impl Arnoldi {
         let (mut w, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |i| v0[i]);
         let (mut v_next, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
 
-        let v0_norm = vec_norm2(&w);
+        let v0_norm = par_norm2(&w, exec);
         if !v0_norm.is_finite() {
             return Err(SolveError::NonFinite);
         }
@@ -692,8 +519,15 @@ impl Arnoldi {
             )?;
 
             let h_col = &mut h_flat[j * (m + 1)..(j + 1) * (m + 1)];
-            let (w_norm, h_next) =
-                mgs_orthogonalize_column(&v_flat[..(j + 1) * n], n, j, &mut w, h_col, &mut v_next)?;
+            let (w_norm, h_next) = mgs_orthogonalize_column(
+                &v_flat[..(j + 1) * n],
+                n,
+                j,
+                &mut w,
+                h_col,
+                &mut v_next,
+                exec,
+            )?;
             steps = j + 1;
             let breakdown = h_next <= T::Real::EPSILON * w_norm;
             if breakdown {
@@ -1053,7 +887,7 @@ where
     ) -> Result<(), SolveError>,
 {
     let n = v.len();
-    let init_norm = vec_norm2(v);
+    let init_norm = par_norm2(v, exec);
     if !init_norm.is_finite() {
         return Err(SolveError::NonFinite);
     }
@@ -1078,7 +912,7 @@ where
                 exec,
                 st,
             )?;
-            let lambda = dot_conj(v_cur, av_buf)?;
+            let lambda = par_dot_conj(v_cur, av_buf, exec)?;
             if !lambda.is_finite() {
                 return Err(SolveError::NonFinite);
             }
@@ -1086,7 +920,7 @@ where
             for (a_i, &v_i) in av_buf.iter_mut().zip(v_cur.iter()) {
                 *a_i = gemmstone_core::Arithmetic::mul_add(neg_lam, v_i, *a_i);
             }
-            let res = vec_norm2(av_buf);
+            let res = par_norm2(av_buf, exec);
             if !res.is_finite() {
                 return Err(SolveError::NonFinite);
             }
@@ -1119,7 +953,7 @@ where
             exec,
             stack,
         )?;
-        let wn = vec_norm2(w);
+        let wn = par_norm2(w, exec);
         if !wn.is_finite() {
             return Err(SolveError::NonFinite);
         }

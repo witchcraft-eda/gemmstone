@@ -18,14 +18,18 @@ all-features = true
 
 [features]
 default = []
-sparse = ["dep:gemmstone-sparse"]
+sparse = ["dep:gemmstone-sparse", "dep:gemmstone-krylov"]
 lowrank = ["dep:gemmstone-lowrank"]
 
 [dependencies]
 cauldrun-metal.workspace = true
 gemmstone-core = { workspace = true, features = ["std"] }
-gemmstone-lowrank = { workspace = true, optional = true, default-features = false }
+gemmstone-krylov = { workspace = true, optional = true, features = ["std"] }
+gemmstone-lowrank = { workspace = true, optional = true, features = ["std"] }
 gemmstone-sparse = { workspace = true, optional = true, default-features = false }
 
 [dev-dependencies]
-gemmstone-krylov = { workspace = true, features = ["std"] }
+gemmstone-krylov.workspace = true
+gemmstone-lowrank.workspace = true
+gemmstone-matrix.workspace = true
+gemmstone-sparse.workspace = true

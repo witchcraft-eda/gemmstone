@@ -157,6 +157,18 @@ impl ValidatedMetalAmgLevel {
         dst.copy_from_slice(self.x_buf.as_slice::<f32>(self.n_fine));
         Ok(())
     }
+
+    #[cfg(feature = "sparse")]
+    #[inline]
+    pub(crate) fn rhs_buf_mut(&mut self) -> &mut SharedMetalBuffer {
+        &mut self.rhs_buf
+    }
+
+    #[cfg(feature = "sparse")]
+    #[inline]
+    pub(crate) fn x_buf(&self) -> &SharedMetalBuffer {
+        &self.x_buf
+    }
 }
 
 pub(super) struct MetalAmgLevelScratch {

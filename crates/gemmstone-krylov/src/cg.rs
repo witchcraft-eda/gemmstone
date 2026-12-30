@@ -1,11 +1,13 @@
 //! Preconditioned Conjugate Gradient (`Cg`) for real SPD and complex HPD linear operators.
+use crate::vec_ops::{
+    par_cg_fused_update, par_cg_p_update, par_dot_scaled_with_norms, par_stopping_norm,
+};
 use crate::{
-    IterativeOptions, IterativeOutcome, MaxGain, StoppingNorm, TerminationReason,
-    check_hermitian_positive, inner_product_scaled_with_norms, stopping_norm, view_stopping_norm,
+    IterativeOptions, IterativeOutcome, MaxGain, TerminationReason, check_hermitian_positive,
+    view_stopping_norm,
 };
 use gemmstone_core::Accum;
 use gemmstone_core::Arithmetic;
-use gemmstone_core::Magnitude;
 use gemmstone_core::SolveError;
 use gemmstone_core::{
     Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MemStack, One, StackReq, VectorView,
@@ -86,7 +88,7 @@ impl Cg {
             exec,
             stack,
         )?;
-        let mut res_norm = stopping_norm(&r, options.norm);
+        let mut res_norm = par_stopping_norm(&r, options.norm, exec);
         if !res_norm.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
@@ -127,7 +129,7 @@ impl Cg {
         let mut max_precond_gain: MaxGain<T::Real> = None;
         let mut max_op_gain: MaxGain<T::Real> = None;
 
-        let (mut rz, r_inf, z_inf) = inner_product_scaled_with_norms(&r, &z)?;
+        let (mut rz, r_inf, z_inf) = par_dot_scaled_with_norms(&r, &z, exec)?;
         if !rz.is_finite() {
             return Ok(IterativeOutcome::NotConverged {
                 reason: TerminationReason::NonFinite,
@@ -154,7 +156,7 @@ impl Cg {
                 stack,
             )?;
 
-            let (pap, p_inf, ap_inf) = inner_product_scaled_with_norms(&p, &ap)?;
+            let (pap, p_inf, ap_inf) = par_dot_scaled_with_norms(&p, &ap, exec)?;
             if !pap.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -180,101 +182,8 @@ impl Cg {
             }
 
             let alpha_t = T::from_real(alpha);
-            let neg_alpha_t = -alpha_t;
-            let min_sq = T::Real::MIN_POSITIVE * T::Real::from_f64(1e8);
-            let max_sq = T::Real::MAX * T::Real::from_f64(1e-8);
-
-            // Single-pass fused update: `x += alpha * p`, `r -= alpha * ap`, finiteness checks,
-            // and range-guarded `||r||` accumulation.
-            let mut x_nonfinite = false;
-            let mut r_nonfinite = false;
-            let mut r_any_nonzero = false;
-            let mut r_metric = T::Real::ZERO;
-
-            match options.norm {
-                StoppingNorm::L2 => {
-                    if let Some(xs) = x.as_mut_slice() {
-                        for (((xi, &pi), ri), &api) in
-                            xs.iter_mut().zip(p.iter()).zip(r.iter_mut()).zip(ap.iter())
-                        {
-                            let xv = Arithmetic::mul_add(alpha_t, pi, *xi);
-                            let rv = Arithmetic::mul_add(neg_alpha_t, api, *ri);
-                            *xi = xv;
-                            *ri = rv;
-                            x_nonfinite |= !xv.is_finite();
-                            r_nonfinite |= !rv.is_finite();
-
-                            if rv != T::ZERO {
-                                r_any_nonzero = true;
-                                r_metric += rv.abs_sq();
-                            }
-                        }
-                    } else {
-                        for i in 0..n {
-                            let xv = Arithmetic::mul_add(alpha_t, p[i], x[i]);
-                            let rv = Arithmetic::mul_add(neg_alpha_t, ap[i], r[i]);
-                            x[i] = xv;
-                            r[i] = rv;
-                            x_nonfinite |= !xv.is_finite();
-                            r_nonfinite |= !rv.is_finite();
-
-                            if rv != T::ZERO {
-                                r_any_nonzero = true;
-                                r_metric += rv.abs_sq();
-                            }
-                        }
-                    }
-                }
-                StoppingNorm::LInf => {
-                    if let Some(xs) = x.as_mut_slice() {
-                        for (((xi, &pi), ri), &api) in
-                            xs.iter_mut().zip(p.iter()).zip(r.iter_mut()).zip(ap.iter())
-                        {
-                            let xv = Arithmetic::mul_add(alpha_t, pi, *xi);
-                            let rv = Arithmetic::mul_add(neg_alpha_t, api, *ri);
-                            *xi = xv;
-                            *ri = rv;
-                            x_nonfinite |= !xv.is_finite();
-                            r_nonfinite |= !rv.is_finite();
-
-                            if rv != T::ZERO {
-                                r_any_nonzero = true;
-                                let m = if T::IS_REAL {
-                                    rv.real().abs()
-                                } else {
-                                    rv.abs_sq()
-                                };
-
-                                if m > r_metric || !m.is_finite() {
-                                    r_metric = m;
-                                }
-                            }
-                        }
-                    } else {
-                        for i in 0..n {
-                            let xv = Arithmetic::mul_add(alpha_t, p[i], x[i]);
-                            let rv = Arithmetic::mul_add(neg_alpha_t, ap[i], r[i]);
-                            x[i] = xv;
-                            r[i] = rv;
-                            x_nonfinite |= !xv.is_finite();
-                            r_nonfinite |= !rv.is_finite();
-
-                            if rv != T::ZERO {
-                                r_any_nonzero = true;
-                                let m = if T::IS_REAL {
-                                    rv.real().abs()
-                                } else {
-                                    rv.abs_sq()
-                                };
-
-                                if m > r_metric || !m.is_finite() {
-                                    r_metric = m;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (updated_res, x_nonfinite) =
+                par_cg_fused_update(alpha_t, &p, &ap, x.reborrow(), &mut r, options.norm, exec);
 
             if x_nonfinite {
                 return Ok(IterativeOutcome::NotConverged {
@@ -284,30 +193,7 @@ impl Cg {
                 });
             }
 
-            res_norm = if r_nonfinite {
-                stopping_norm(&r, options.norm)
-            } else if !r_any_nonzero {
-                T::Real::ZERO
-            } else {
-                match options.norm {
-                    StoppingNorm::L2 => {
-                        if r_metric.is_finite() && r_metric >= min_sq && r_metric <= max_sq {
-                            r_metric.sqrt()
-                        } else {
-                            stopping_norm(&r, options.norm)
-                        }
-                    }
-                    StoppingNorm::LInf => {
-                        if T::IS_REAL {
-                            r_metric
-                        } else if r_metric.is_finite() && r_metric >= min_sq {
-                            r_metric.sqrt()
-                        } else {
-                            stopping_norm(&r, options.norm)
-                        }
-                    }
-                }
-            };
+            res_norm = updated_res;
 
             if !res_norm.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
@@ -329,7 +215,7 @@ impl Cg {
                     exec,
                     stack,
                 )?;
-                res_norm = stopping_norm(&r, options.norm);
+                res_norm = par_stopping_norm(&r, options.norm, exec);
                 if !res_norm.is_finite() || x.as_view().iter().any(|v| !v.is_finite()) {
                     return Ok(IterativeOutcome::NotConverged {
                         reason: TerminationReason::NonFinite,
@@ -364,7 +250,7 @@ impl Cg {
                 });
             }
 
-            let (rz_new, rn_inf, zn_inf) = inner_product_scaled_with_norms(&r, &z)?;
+            let (rz_new, rn_inf, zn_inf) = par_dot_scaled_with_norms(&r, &z, exec)?;
             if !rz_new.is_finite() {
                 return Ok(IterativeOutcome::NotConverged {
                     reason: TerminationReason::NonFinite,
@@ -389,10 +275,7 @@ impl Cg {
                 });
             }
             let beta_t = T::from_real(beta);
-
-            for (pi, &zi) in p.iter_mut().zip(z.iter()) {
-                *pi = Arithmetic::mul_add(beta_t, *pi, zi);
-            }
+            par_cg_p_update(beta_t, &z, &mut p, exec);
 
             rz = rz_new;
         }
