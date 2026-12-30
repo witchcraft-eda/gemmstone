@@ -131,9 +131,7 @@ fn spmv_uniform_row_split(
     exec: Executor<'_>,
 ) {
     fn recurse(
-        ptrs: &[usize],
-        cols: &[usize],
-        vals: &[f64],
+        a: &CompressedMat<f64, usize>,
         x: &[f64],
         row_base: usize,
         y_sub: &mut [f64],
@@ -141,14 +139,19 @@ fn spmv_uniform_row_split(
         stack: &mut MemStack,
     ) {
         if exec.lanes() <= 1 || y_sub.len() <= 64 {
+            let v = a.as_view();
+            let ptrs = v.ptrs();
+            let cols = v.indices();
+            let vals = v.values();
+
             for (rel, dst) in y_sub.iter_mut().enumerate() {
                 let r = row_base + rel;
                 let s = ptrs[r];
                 let e = ptrs[r + 1];
                 let mut sum = 0.0_f64;
 
-                for (&c, &v) in cols[s..e].iter().zip(&vals[s..e]) {
-                    sum = v.mul_add(x[c], sum);
+                for (&c, &val) in cols[s..e].iter().zip(&vals[s..e]) {
+                    sum = val.mul_add(x[c], sum);
                 }
 
                 *dst = sum;
@@ -161,22 +164,12 @@ fn spmv_uniform_row_split(
         let (y_lo, y_hi) = y_sub.split_at_mut(mid);
         exec.join(
             stack,
-            |e, s| recurse(ptrs, cols, vals, x, row_base, y_lo, e, s),
-            |e, s| recurse(ptrs, cols, vals, x, row_base + mid, y_hi, e, s),
+            |e, s| recurse(a, x, row_base, y_lo, e, s),
+            |e, s| recurse(a, x, row_base + mid, y_hi, e, s),
         );
     }
 
-    let v = a.as_view();
-    recurse(
-        v.ptrs(),
-        v.indices(),
-        v.values(),
-        x,
-        0,
-        y,
-        exec,
-        MemStack::new(&mut []),
-    );
+    recurse(a, x, 0, y, exec, MemStack::new(&mut []));
 }
 
 fn bench_gm22(exec: Executor<'_>) {
