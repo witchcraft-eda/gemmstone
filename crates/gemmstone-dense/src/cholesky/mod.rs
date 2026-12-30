@@ -6,6 +6,7 @@ mod append;
 mod pivoted;
 mod rank1_downdate;
 mod rank1_update;
+mod se99;
 
 use crate::col::Col;
 use crate::{ConjTrans, Mat, Side, SolveError};
@@ -16,6 +17,10 @@ use gemmstone_core::{
 
 pub use gemmstone_kernels::potrf::{HermitianDiagPolicy, solve_with_cholesky_in_place};
 pub use pivoted::PivotedCholesky;
+pub use se99::{
+    ModifiedCholesky, ModifiedCholeskyOptions, ModifiedCholeskyRef, ModifiedCholeskyReport,
+    ModifiedCholeskyWorkspace,
+};
 
 /// Configuration options for [`Cholesky`] factorizations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

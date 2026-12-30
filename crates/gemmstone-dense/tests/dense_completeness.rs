@@ -315,7 +315,7 @@ fn least_squares_solve_auto_selects_qr_for_well_conditioned_and_svd_for_rank_def
     assert!((x_full[0] - 1.0).abs() < 1e-13);
     assert!((x_full[1] - 2.0).abs() < 1e-13);
 
-    // 2. Rank-deficient 4x3 (col 2 == col 0 + col 1) -> falls back to minimum-norm Svd!
+    // 2. Rank-deficient 4x3 (col 2 == col 0 + col 1) -> solves directly via COD (zero SVD fallback)!
     let a_def = Mat::from_row_major_vec(
         4,
         3,
@@ -330,7 +330,7 @@ fn least_squares_solve_auto_selects_qr_for_well_conditioned_and_svd_for_rank_def
     let (x_def, rep_def) =
         LeastSquares::solve_vec_auto(a_def.view(), b_full.view(), LeastSquaresOptions::default())
             .unwrap();
-    assert_eq!(rep_def.method, LeastSquaresMethod::Svd);
+    assert_eq!(rep_def.method, LeastSquaresMethod::CompleteOrthogonal);
     assert_eq!(rep_def.rank, 2);
     // Verify `A x == b` AND `x` is orthogonal to the nullspace vector `[1, 1, -1]`.
     for i in 0..4 {
@@ -343,7 +343,7 @@ fn least_squares_solve_auto_selects_qr_for_well_conditioned_and_svd_for_rank_def
         "minimum-norm solution must be orthogonal to nullspace, got dot={null_dot}"
     );
 
-    // 3. Underdetermined 2x4 -> routes directly to minimum-norm Svd!
+    // 3. Underdetermined 2x4 -> routes directly to Complete Orthogonal Decomposition!
     let a_under = Mat::from_row_major_vec(
         2,
         4,
@@ -360,9 +360,20 @@ fn least_squares_solve_auto_selects_qr_for_well_conditioned_and_svd_for_rank_def
         LeastSquaresOptions::default(),
     )
     .unwrap();
-    assert_eq!(rep_under.method, LeastSquaresMethod::Svd);
+    assert_eq!(rep_under.method, LeastSquaresMethod::CompleteOrthogonal);
     assert_eq!(rep_under.rank, 2);
     for i in 0..4 {
         assert!((x_under[i] - 1.0).abs() < 1e-12);
     }
+
+    // 4. Severely ill-conditioned 2x2 (`rcond ~ 1e-10 < sqrt(eps)`) -> falls back to Svd!
+    let a_ill = Mat::from_row_major_vec(2, 2, vec![1.0_f64, 0.0, 0.0, 1e-10]).unwrap();
+    let b_ill = Col::from_slice(&[2.0_f64, 3e-10]);
+    let (x_ill, rep_ill) =
+        LeastSquares::solve_vec_auto(a_ill.view(), b_ill.view(), LeastSquaresOptions::default())
+            .unwrap();
+    assert_eq!(rep_ill.method, LeastSquaresMethod::Svd);
+    assert_eq!(rep_ill.rank, 2);
+    assert!((x_ill[0] - 2.0).abs() < 1e-12);
+    assert!((x_ill[1] - 3.0).abs() < 1e-5);
 }

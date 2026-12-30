@@ -55,7 +55,9 @@ extern crate std;
 
 pub mod adaptive;
 pub mod batch;
+pub mod blocked_ldlt;
 pub mod cholesky;
+pub mod cod;
 pub mod col_piv_qr;
 pub mod complex_symmetric;
 #[cfg(feature = "double-double")]
@@ -65,6 +67,7 @@ pub mod error;
 pub mod expm;
 pub mod givens;
 pub mod householder;
+pub mod hqrrp;
 pub mod ldlt;
 pub mod least_squares;
 pub mod lq;
@@ -82,6 +85,7 @@ pub mod rcond;
 pub mod refine;
 pub mod singularity;
 pub mod spectral;
+pub mod srrqr;
 pub mod tile_dag;
 pub mod tsqr;
 #[cfg(feature = "verified")]
@@ -89,9 +93,15 @@ pub mod verified;
 
 pub use adaptive::{AdaptiveMode, AdaptiveOptions, AdaptiveReport, AdaptiveScalar, AdaptiveSolver};
 pub use batch::{BatchError, BatchedLu};
+pub use blocked_ldlt::{BlockedLdlt, BlockedLdltRef, BlockedLdltWorkspace};
 pub use cholesky::{
     Cholesky, CholeskyDowndateOptions, CholeskyOptions, CholeskyRef, CholeskyWorkspace,
-    HermitianDiagPolicy, PivotedCholesky, solve_with_cholesky_in_place,
+    HermitianDiagPolicy, ModifiedCholesky, ModifiedCholeskyOptions, ModifiedCholeskyRef,
+    ModifiedCholeskyReport, ModifiedCholeskyWorkspace, PivotedCholesky,
+    solve_with_cholesky_in_place,
+};
+pub use cod::{
+    CodRef, CodWorkspace, CompleteOrthogonalDecomp, apply_rz_left_in_place, rz_factor_in_place,
 };
 pub use col::Col;
 pub use col_piv_qr::{
@@ -129,8 +139,13 @@ pub use gemmstone_matrix::{
 };
 pub use givens::Givens;
 pub use hermitian_eigen::{
-    GeneralizedHermitianEigen, HermitianEigen, HermitianEigenRef, HermitianEigenWorkspace,
+    GeneralizedHermitianEigen, HermitianEigen, HermitianEigenAlgorithm, HermitianEigenRef,
+    HermitianEigenWorkspace,
 };
+pub use hqrrp::{
+    HQRRP_DEFAULT_BLOCK, HQRRP_DEFAULT_OVERSAMPLING, Hqrrp, HqrrpOptions, HqrrpRef, HqrrpWorkspace,
+};
+pub use jacobi_svd::{JacobiSvd, JacobiSvdOptions};
 pub use ldlt::{Inertia, PivotedLdlt, PivotedLdltRef, PivotedLdltWorkspace, SaddleWorkspace};
 pub use least_squares::{
     LeastSquares, LeastSquaresMethod, LeastSquaresOptions, LeastSquaresReport,
@@ -152,6 +167,7 @@ pub use mixed_lu::{
     MixedFactorPrecision, MixedLu, MixedLuOptions, MixedLuRef, MixedLuWorkspace,
     MixedPrecisionScalar, MixedSolveMode, MixedSolveReport,
 };
+pub use mrrr::{EigenRange, MrrrOptions};
 pub use passivity::{
     PassivityEnforcementResult, PassivityForm, PassivityOptions, PassivityReport,
     PassivityViolationBand, build_hamiltonian_matrix, check_hamiltonian_passivity,
@@ -175,15 +191,18 @@ pub use refine::{
     componentwise_backward_error_trans, validate_backward_error,
 };
 pub use riccati::{care_residual, dare_residual, solve_care, solve_dare};
-pub use schur::{Schur, SchurRef, SchurWorkspace};
+pub use schur::{Schur, SchurAlgorithm, SchurRef, SchurWorkspace};
+pub use schur_aed::{BalanceJob, MatrixBalance, balance_matrix, unbalance_eigenvectors};
 pub use singularity::{
     OffendingIndex, SingularityOptions, SingularityWitness, diagnose_singularity,
     diagnose_singularity_with_options,
 };
 pub use spectral::{
-    Eigen, GeneralizedEigen, eigen, hermitian_eigen, qz, riccati, schur, svd, sylvester,
+    Eigen, GeneralizedEigen, eigen, hermitian_eigen, jacobi_svd, mrrr, qz, riccati, schur,
+    schur_aed, svd, sylvester,
 };
-pub use svd::{SingularValues, Svd, SvdJob, SvdRef, SvdWorkspace};
+pub use srrqr::{StrongRrqr, StrongRrqrOptions};
+pub use svd::{SingularValues, Svd, SvdAlgorithm, SvdJob, SvdRef, SvdWorkspace};
 pub use sylvester::{solve_lyapunov, solve_sylvester};
 pub use tile_dag::{
     TileCaluFactors, TileCaluWorkspace, TileCholeskyWorkspace, TileDagWorkspace, TileQrFactors,

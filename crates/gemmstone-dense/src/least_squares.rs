@@ -1,7 +1,9 @@
 //! Adaptive dense linear least-squares solver (`LeastSquares::solve_auto`) combining fast
-//! column-pivoted Householder QR ([`ColPivQr`]) for well-conditioned full-column-rank systems
-//! with automatic minimum-norm [`Svd`] fallback for rank-deficient, underdetermined, or
-//! ill-conditioned systems.
+//! column-pivoted Householder QR ([`ColPivQr`]) for well-conditioned full-column-rank systems,
+//! Complete Orthogonal Decomposition ([`CompleteOrthogonalDecomp`], `dtzrzf` + `dormrz`) for
+//! rank-deficient and underdetermined systems in $O(r^2 (n - r))$ without recomputing an SVD,
+//! and automatic minimum-norm [`Svd`] fallback for genuinely ill-conditioned systems.
+use crate::cod::CompleteOrthogonalDecomp;
 use crate::col::Col;
 use crate::col_piv_qr::ColPivQr;
 use crate::mat::Mat;
@@ -18,8 +20,12 @@ pub enum LeastSquaresMethod {
     /// Fast column-pivoted Householder QR (`A P = Q R`), used when `A` has full column rank and
     /// acceptable diagonal conditioning.
     ColPivQr,
-    /// Thin Singular Value Decomposition (`A = U Σ Vᴴ`), used automatically when `A` is
-    /// underdetermined (`m < n`), rank-deficient, or below `svd_fallback_rcond`.
+    /// Complete Orthogonal Decomposition (`A P = Q [T_11, 0; 0, 0] Z`, `dtzrzf` + `dormrz`),
+    /// upgrading a rank-deficient or underdetermined [`ColPivQr`] directly into the exact
+    /// minimum-norm solution in $O(r^2 (n - r))$ without recomputing an SVD.
+    CompleteOrthogonal,
+    /// Thin Singular Value Decomposition (`A = U Σ Vᴴ`), used automatically when the leading
+    /// triangular block is ill-conditioned (`rcond_est <= svd_fallback_rcond`).
     Svd,
 }
 
@@ -156,42 +162,75 @@ impl LeastSquares {
             .svd_fallback_rcond
             .unwrap_or(dim_real * T::Real::EPSILON.sqrt());
 
-        // Underdetermined (`m < n`) systems always have infinitely many solutions; route straight
-        // to thin SVD to guarantee the exact minimum-Euclidean-norm solution.
-        if m >= n {
-            let qr = ColPivQr::factor(a, exec, scratch.reborrow())?;
-            let rank = qr.numerical_rank(rank_tol);
-            let r_lead = qr.factors()[(0, 0)].abs();
-            let r_tail = if rank > 0 {
-                qr.factors()[(rank - 1, rank - 1)].abs()
-            } else {
-                T::Real::ZERO
-            };
-            let rcond_est = if rank == 0 {
-                T::Real::ZERO
-            } else if r_lead > T::Real::ZERO {
-                KernelScalar::div_fast(r_tail, r_lead)
-            } else {
-                T::Real::ZERO
-            };
+        // Factor `A * P = Q * R` once for all aspect ratios (`m >= n` and `m < n`):
+        // - Well-conditioned full-column-rank (`m >= n && rank == n`): solve directly with `ColPivQr`.
+        // - Well-conditioned rank-deficient (`rank < n`) or underdetermined (`m < n`): upgrade
+        //   directly to Complete Orthogonal Decomposition (`dtzrzf` + `dormrz`) in `O(r^2 (n - r))`
+        //   with zero SVD recomputation!
+        // - Genuinely ill-conditioned leading `R_11` (`rcond_est <= fallback_tol`): fall back to `Svd`.
+        let qr = ColPivQr::factor(a, exec, scratch.reborrow())?;
+        let rank = qr.numerical_rank(rank_tol);
+        let r_lead = qr.factors()[(0, 0)].abs();
+        let r_tail = if rank > 0 {
+            qr.factors()[(rank - 1, rank - 1)].abs()
+        } else {
+            T::Real::ZERO
+        };
+        let rcond_est = if rank == 0 {
+            T::Real::ONE
+        } else if r_lead > T::Real::ZERO {
+            KernelScalar::div_fast(r_tail, r_lead)
+        } else {
+            T::Real::ZERO
+        };
 
-            if rank == n && rcond_est > fallback_tol {
-                let solved_rank = qr.solve_least_squares_into(
-                    b,
-                    x.view_mut(),
-                    Some(rank_tol),
-                    exec,
-                    scratch.reborrow(),
-                )?;
-                return Ok((
-                    x,
-                    LeastSquaresReport {
-                        method: LeastSquaresMethod::ColPivQr,
-                        rank: solved_rank,
-                        rcond_estimate: rcond_est,
-                    },
-                ));
-            }
+        if rank == 0 {
+            return Ok((
+                x,
+                LeastSquaresReport {
+                    method: LeastSquaresMethod::CompleteOrthogonal,
+                    rank: 0,
+                    rcond_estimate: T::Real::ONE,
+                },
+            ));
+        }
+
+        if m >= n && rank == n && rcond_est > fallback_tol {
+            let solved_rank = qr.solve_least_squares_into(
+                b,
+                x.view_mut(),
+                Some(rank_tol),
+                exec,
+                scratch.reborrow(),
+            )?;
+
+            return Ok((
+                x,
+                LeastSquaresReport {
+                    method: LeastSquaresMethod::ColPivQr,
+                    rank: solved_rank,
+                    rcond_estimate: rcond_est,
+                },
+            ));
+        }
+
+        if rcond_est > fallback_tol {
+            let cod = CompleteOrthogonalDecomp::from_col_piv_qr(
+                qr,
+                Some(rank_tol),
+                exec,
+                scratch.reborrow(),
+            )?;
+            let solved_rank = cod.solve_min_norm_into(b, x.view_mut(), exec, scratch.reborrow())?;
+
+            return Ok((
+                x,
+                LeastSquaresReport {
+                    method: LeastSquaresMethod::CompleteOrthogonal,
+                    rank: solved_rank,
+                    rcond_estimate: rcond_est,
+                },
+            ));
         }
 
         let svd = Svd::compute(a, SvdJob::Thin, exec, scratch.reborrow())?;

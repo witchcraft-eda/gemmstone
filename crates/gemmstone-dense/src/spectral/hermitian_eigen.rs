@@ -8,11 +8,15 @@
 //! ([`Side::Lower`] or [`Side::Upper`]), normalizes extreme matrix magnitudes to prevent
 //! intermediate overflow/underflow, and sorts real eigenvalues in ascending order with matching
 //! orthonormal/unitary eigenvector columns in `V`.
+use super::bdcsvd::{apply_real_right_gemm_into, apply_real_right_gemm_scratch_req};
+use super::hermitian_dc::{tridiag_dc_scratch_req, tridiag_eig_dc_into};
+use super::mrrr::{EigenRange, MrrrOptions, tridiag_mrrr, validate_mrrr_args};
 use crate::equilibrate::checked_div_field;
 use crate::error::{Side, SolveError};
 use crate::givens::Givens;
 use crate::householder::{
-    apply_householder_left, apply_wy_block_left, householder_column, wy_scratch_req,
+    apply_householder_left, apply_wy_block_left, apply_wy_sequence_left, householder_column,
+    wy_scratch_req,
 };
 use crate::mat::Mat;
 use alloc::vec::Vec;
@@ -20,13 +24,31 @@ use gemmstone_core::Arithmetic;
 use gemmstone_core::Float;
 use gemmstone_core::Magnitude;
 use gemmstone_core::{
-    Elementary, Executor, KernelReal, KernelScalar, LANE_ALIGN, MatrixView, MemStack, One,
-    StackReq, Zero,
+    Elementary, Executor, KernelReal, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut,
+    MemStack, One, StackReq, Zero,
 };
 use gemmstone_kernels::{Accum, HerkTrans, her2k, her2k_scratch_req};
 
 const HERM_BLOCK: usize = 32;
 const HERM_BLOCK_THRESHOLD: usize = 64;
+
+/// Tridiagonal eigensolver strategy for [`HermitianEigen::compute_with_algorithm`] and
+/// [`HermitianEigenWorkspace::compute_with_algorithm`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HermitianEigenAlgorithm {
+    /// Automatic selection: uses Level-3 Divide-and-Conquer (`dsyevd` / `dstedc`) for `n >= 64`,
+    /// and implicit Wilkinson-shift QL/QR (`dsteqr`) for smaller matrices.
+    #[default]
+    Auto,
+    /// Force Level-3 Divide-and-Conquer (`dsyevd` / `dstedc`) with BLAS-3 GEMM eigenvector
+    /// back-transformation.
+    DivideAndConquer,
+    /// Force implicit Wilkinson-shift QL/QR (`dsteqr`).
+    Qr,
+    /// Force Multiple Relatively Robust Representations (`MRRR` / `dsyevr`).
+    Mrrr,
+}
 
 /// Real symmetric / complex Hermitian eigendecomposition `A = V Λ Vᴴ`
 /// (`T: KernelScalar`, supporting `f32`, `f64`, `Complex<f32>`, and `Complex<f64>`).
@@ -54,13 +76,27 @@ impl<T: KernelScalar> HermitianEigen<T> {
 
     /// Workspace requirement for [`Self::compute`] and [`HermitianEigenWorkspace::compute`].
     pub fn compute_scratch_req(n: usize, exec: Executor<'_>) -> StackReq {
+        Self::compute_scratch_req_with_algorithm(n, HermitianEigenAlgorithm::Auto, exec)
+    }
+
+    /// Workspace requirement for [`Self::compute_with_algorithm`] and
+    /// [`HermitianEigenWorkspace::compute_with_algorithm`].
+    pub fn compute_scratch_req_with_algorithm(
+        n: usize,
+        algorithm: HermitianEigenAlgorithm,
+        exec: Executor<'_>,
+    ) -> StackReq {
         if n == 0 {
             return StackReq::EMPTY;
         }
+
         let base = StackReq::new_aligned::<T::Real>(n, LANE_ALIGN)
             .and(StackReq::new_aligned::<T::Real>(n, LANE_ALIGN))
             .and(StackReq::new_aligned::<T>(n, LANE_ALIGN))
             .and(StackReq::new_aligned::<T>(n, LANE_ALIGN));
+
+        let mut phase_extra = StackReq::EMPTY;
+
         if n >= HERM_BLOCK_THRESHOLD {
             let panel_elems = n.saturating_mul(HERM_BLOCK);
             let tridiag_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
@@ -68,10 +104,20 @@ impl<T: KernelScalar> HermitianEigen<T> {
                 .and(her2k_scratch_req::<T>(n, HERM_BLOCK, exec));
             let wy_q_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
                 .and(wy_scratch_req::<T>(n, HERM_BLOCK, n, exec));
-            base.and(tridiag_req.or(wy_q_req))
-        } else {
-            base
+            phase_extra = phase_extra.or(tridiag_req).or(wy_q_req);
         }
+
+        let use_dc = matches!(algorithm, HermitianEigenAlgorithm::DivideAndConquer)
+            || (matches!(algorithm, HermitianEigenAlgorithm::Auto) && n >= HERM_BLOCK_THRESHOLD);
+
+        if use_dc {
+            let q_tri_req = StackReq::new_aligned::<T::Real>(n.saturating_mul(n), LANE_ALIGN);
+            let dc_phase = tridiag_dc_scratch_req::<T::Real>(n, exec)
+                .or(apply_real_right_gemm_scratch_req::<T>(n, n, exec));
+            phase_extra = phase_extra.or(q_tri_req.and(dc_phase));
+        }
+
+        base.and(phase_extra)
     }
 
     /// Compute the symmetric / Hermitian eigendecomposition of `mat`, reading only `side`,
@@ -100,25 +146,254 @@ impl<T: KernelScalar> HermitianEigen<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
+        Self::compute_with_algorithm(mat, side, HermitianEigenAlgorithm::Auto, exec, scratch)
+    }
+
+    /// Compute the symmetric / Hermitian eigendecomposition of `mat` with an explicit
+    /// [`HermitianEigenAlgorithm`] (`DivideAndConquer` / `Qr` / `Mrrr` / `Auto`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, contains non-finite entries or non-real
+    /// diagonal entries, scratch is insufficient, allocation fails, execution is cancelled, or
+    /// the tridiagonal eigensolver fails to converge.
+    pub fn compute_with_algorithm<'s>(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        algorithm: HermitianEigenAlgorithm,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
+
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
+
+        if matches!(algorithm, HermitianEigenAlgorithm::Mrrr) {
+            return Self::compute_range(
+                mat,
+                side,
+                EigenRange::All,
+                MrrrOptions::default(),
+                exec,
+                scratch,
+            );
+        }
+
         let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(Self::compute_scratch_req(mat.nrows(), exec))?;
+        let stack = scratch.try_as_stack(Self::compute_scratch_req_with_algorithm(
+            mat.nrows(),
+            algorithm,
+            exec,
+        ))?;
         let mut out = Self::empty();
-        out.compute_into(mat, side, exec, stack)?;
+        out.compute_into_with_algorithm(mat, side, algorithm, exec, stack)?;
         Ok(out)
+    }
+
+    /// Compute a full or partial spectrum of `mat` (`EigenRange::All`, closed value interval
+    /// `EigenRange::Value { low, high }`, or 0-based inclusive index range
+    /// `EigenRange::Index { first, last }`) via `MRRR` (`dsyevr` / `dstemr`).
+    ///
+    /// Computes ONLY the `k` requested tridiagonal eigenvectors in $O(n k)$ time and
+    /// back-transforms ONLY those `k` vectors through the unitary Householder reflectors in
+    /// $O(n^2 k)$ time, returning `eigenvalues` of length `k` and `eigenvectors` of shape `n × k`.
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, `range` or `options` are invalid, `mat`
+    /// contains non-finite entries or non-real diagonals, scratch is insufficient, allocation
+    /// fails, or execution is cancelled.
+    pub fn compute_range<'s>(
+        mat: MatrixView<'_, T>,
+        side: Side,
+        range: EigenRange<T::Real>,
+        options: MrrrOptions<T::Real>,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
+        exec.check_cancelled()?;
+
+        if mat.nrows() != mat.ncols() {
+            return Err(SolveError::NonSquare);
+        }
+
+        let n = mat.nrows();
+        validate_mrrr_args(n, range, options)?;
+
+        if n == 0 {
+            return Ok(Self {
+                eigenvalues: Vec::new(),
+                eigenvectors: Mat::zeros(0, 0),
+            });
+        }
+
+        let mut scratch = scratch.into();
+        let req = Self::compute_scratch_req_with_algorithm(n, HermitianEigenAlgorithm::Qr, exec);
+        let stack = scratch.try_as_stack(req)?;
+
+        let mut h_work = Mat::<T>::try_zeros(n, n)?;
+        let (max_herm, diagonal) = validate_and_mirror_hermitian(mat, side, &mut h_work)?;
+
+        if n == 1 {
+            let ev = h_work[(0, 0)].real();
+            let keep = match range {
+                EigenRange::All | EigenRange::Index { .. } => true,
+                EigenRange::Value { low, high } => ev >= low && ev <= high,
+            };
+
+            if keep {
+                let mut v = Mat::<T>::zeros(1, 1);
+                v[(0, 0)] = T::ONE;
+                return Ok(Self {
+                    eigenvalues: alloc::vec![ev],
+                    eigenvectors: v,
+                });
+            }
+
+            return Ok(Self {
+                eigenvalues: Vec::new(),
+                eigenvectors: Mat::zeros(1, 0),
+            });
+        }
+
+        if max_herm == T::Real::ZERO {
+            let mut full_eigs = alloc::vec![T::Real::ZERO; n];
+            let mut full_vecs = Mat::<T>::identity(n);
+            return filter_diagonal_range(&mut full_eigs, &mut full_vecs, range);
+        }
+
+        if diagonal {
+            let mut full_eigs = Vec::with_capacity(n);
+            let mut full_vecs = Mat::<T>::identity(n);
+
+            for i in 0..n {
+                full_eigs.push(h_work[(i, i)].real());
+            }
+
+            for i in 0..(n - 1) {
+                let mut min_idx = i;
+                let mut min_val = full_eigs[i];
+
+                for (j, &val) in full_eigs.iter().enumerate().skip(i + 1) {
+                    if val < min_val {
+                        min_idx = j;
+                        min_val = val;
+                    }
+                }
+
+                if min_idx != i {
+                    full_eigs.swap(i, min_idx);
+
+                    for r in 0..n {
+                        let tmp = full_vecs[(r, i)];
+                        full_vecs[(r, i)] = full_vecs[(r, min_idx)];
+                        full_vecs[(r, min_idx)] = tmp;
+                    }
+                }
+            }
+
+            return filter_diagonal_range(&mut full_eigs, &mut full_vecs, range);
+        }
+
+        if !max_herm.is_finite() {
+            return Err(SolveError::OutOfRange);
+        }
+
+        let scale_t = T::from_real(max_herm);
+
+        for i in 0..n {
+            for j in 0..n {
+                h_work[(i, j)] = checked_div_field(h_work[(i, j)], scale_t)?;
+            }
+        }
+
+        let (mut d, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+        let (mut e, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+        let (mut tau, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+        let (mut work, stack) = stack.make_aligned_with::<T>(n, LANE_ALIGN, |_| T::ZERO);
+
+        let last_phase = tridiagonalize_hermitian(
+            &mut h_work,
+            &mut d,
+            &mut e,
+            &mut tau,
+            &mut work,
+            exec,
+            stack,
+        )?;
+
+        let scaled_range = match range {
+            EigenRange::All => EigenRange::All,
+            EigenRange::Index { first, last } => EigenRange::Index { first, last },
+            EigenRange::Value { low, high } => EigenRange::Value {
+                low: KernelScalar::div_fast(low, max_herm),
+                high: KernelScalar::div_fast(high, max_herm),
+            },
+        };
+        let scaled_opts = MrrrOptions {
+            abstol: options.abstol.map(|a| KernelScalar::div_fast(a, max_herm)),
+            rel_gap_tol: options.rel_gap_tol,
+        };
+
+        let (mut eigs_scaled, z_real) =
+            tridiag_mrrr(&d[..n], &e[..(n - 1)], scaled_range, scaled_opts, exec)?;
+
+        let k = eigs_scaled.len();
+        let mut v_out = Mat::<T>::try_zeros(n, k)?;
+
+        if k > 0 {
+            for r in 0..(n - 1) {
+                for j in 0..k {
+                    v_out[(r, j)] = T::from_real(z_real[(r, j)]);
+                }
+            }
+
+            for j in 0..k {
+                v_out[(n - 1, j)] = last_phase.scale(z_real[(n - 1, j)]);
+            }
+
+            if n > 2 {
+                let h_factors = h_work.view().slice(1..n, 0..(n - 2))?;
+                let v_sub = v_out.view_mut().into_slice(1..n, 0..k)?;
+                let use_wy = n >= HERM_BLOCK_THRESHOLD
+                    && stack.can_hold(wy_scratch_req::<T>(n - 1, HERM_BLOCK, k, exec));
+                apply_wy_sequence_left(
+                    h_factors,
+                    &tau[..(n - 2)],
+                    v_sub,
+                    false,
+                    HERM_BLOCK,
+                    use_wy,
+                    exec,
+                    stack,
+                )?;
+            }
+        }
+
+        for lam in &mut eigs_scaled {
+            let scaled = *lam * max_herm;
+
+            if !scaled.is_finite() {
+                return Err(SolveError::OutOfRange);
+            }
+
+            *lam = scaled;
+        }
+
+        Ok(Self {
+            eigenvalues: eigs_scaled,
+            eigenvectors: v_out,
+        })
     }
 
     /// Compute the symmetric / Hermitian eigendecomposition of `mat` into `self`, reading only `side`,
     /// reusing owned `eigenvalues` and `eigenvectors` buffers with **zero heap allocations**
     /// whenever physical capacities are `>= (n, n * n)`.
-    ///
-    pub(crate) fn compute_into(
+    fn compute_into_with_algorithm(
         &mut self,
         mat: MatrixView<'_, T>,
         side: Side,
+        algorithm: HermitianEigenAlgorithm,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
@@ -523,236 +798,33 @@ impl<T: KernelScalar> HermitianEigen<T> {
             }
         }
 
-        // 4. Implicit QL/QR iteration with Wilkinson shift, end-selection, submatrix scaling,
-        //    and analytic 2x2 solves (`dsteqr` / `zsteqr`) on real symmetric tridiagonal `(d, e)`.
-        let eps = T::Real::EPSILON;
-        let eps2 = eps * eps;
-        let safmin = T::Real::MIN_POSITIVE;
-        let safmax = KernelScalar::div_fast(T::Real::ONE, safmin);
-        let three = T::Real::from_f64(3.0);
-        let ssfmax = KernelScalar::div_fast(safmax.sqrt(), three);
-        let ssfmin = KernelScalar::div_fast(safmin.sqrt(), eps2);
-        let max_total_iter = 30usize.saturating_mul(n);
-        let mut total_iter = 0usize;
+        // 4. Solve real symmetric tridiagonal `(d, e)`:
+        //    Level-3 Divide-and-Conquer (`dstedc`) or implicit Wilkinson-shift QL/QR (`dsteqr`).
+        let use_dc = match algorithm {
+            HermitianEigenAlgorithm::DivideAndConquer => true,
+            HermitianEigenAlgorithm::Qr => false,
+            HermitianEigenAlgorithm::Auto => n >= HERM_BLOCK_THRESHOLD,
+            HermitianEigenAlgorithm::Mrrr => false,
+        };
 
-        let mut l1 = 0usize;
-        while l1 < n {
-            exec.check_cancelled()?;
-            if l1 > 0 {
-                e[l1 - 1] = T::Real::ZERO;
-            }
-            let mut m_split = n - 1;
-            for m in l1..(n - 1) {
-                let em = e[m].abs();
-                if em == T::Real::ZERO {
-                    m_split = m;
-                    break;
-                }
-                if em <= eps * d[m].abs().sqrt() * d[m + 1].abs().sqrt() {
-                    e[m] = T::Real::ZERO;
-                    m_split = m;
-                    break;
-                }
+        let dc_req = StackReq::new_aligned::<T::Real>(n.saturating_mul(n), LANE_ALIGN).and(
+            tridiag_dc_scratch_req::<T::Real>(n, exec)
+                .or(apply_real_right_gemm_scratch_req::<T>(n, n, exec)),
+        );
+
+        if use_dc && stack.can_hold(dc_req) {
+            let (mut q_tri_buf, stack) =
+                stack.make_aligned_with::<T::Real>(n * n, LANE_ALIGN, |_| T::Real::ZERO);
+
+            {
+                let q_tri_mut = MatrixViewMut::from_row_major(&mut q_tri_buf, n, n)?;
+                tridiag_eig_dc_into(&mut d[..n], &mut e[..n - 1], q_tri_mut, exec, stack)?;
             }
 
-            let lsv = l1;
-            let lendsv = m_split;
-            l1 = m_split + 1;
-            if lendsv == lsv {
-                continue;
-            }
-
-            // Compute block infinity-like max norm and scale if extreme.
-            let mut anorm = T::Real::ZERO;
-            for i in lsv..=lendsv {
-                anorm = anorm.max(d[i].abs());
-                if i < lendsv {
-                    anorm = anorm.max(e[i].abs());
-                }
-            }
-            if anorm == T::Real::ZERO {
-                continue;
-            }
-            let mut block_scale = T::Real::ONE;
-            if anorm > ssfmax {
-                block_scale = KernelScalar::div_fast(anorm, ssfmax);
-                let inv = KernelScalar::div_fast(ssfmax, anorm);
-                for i in lsv..=lendsv {
-                    d[i] *= inv;
-                    if i < lendsv {
-                        e[i] *= inv;
-                    }
-                }
-            } else if anorm < ssfmin {
-                block_scale = KernelScalar::div_fast(anorm, ssfmin);
-                let mul = KernelScalar::div_fast(ssfmin, anorm);
-                for i in lsv..=lendsv {
-                    d[i] *= mul;
-                    if i < lendsv {
-                        e[i] *= mul;
-                    }
-                }
-            }
-
-            // Choose QL when |d[lendsv]| >= |d[lsv]|, or QR when |d[lendsv]| < |d[lsv]|,
-            // so the Wilkinson shift always targets the smaller diagonal end (preventing
-            // graded-tail Givens underflow on clustered spectra like `1, ULP, ..., ULP`).
-            if d[lendsv].abs() >= d[lsv].abs() {
-                // QL iteration: advance `l` upward from `lsv` to `lendsv`.
-                let mut l = lsv;
-                let lend = lendsv;
-                while l <= lend {
-                    exec.check_cancelled()?;
-                    let mut m = lend;
-                    for idx in l..lend {
-                        let tst = e[idx] * e[idx];
-                        if tst <= (eps2 * d[idx].abs()) * d[idx + 1].abs() + safmin {
-                            e[idx] = T::Real::ZERO;
-                            m = idx;
-                            break;
-                        }
-                    }
-                    if m == l {
-                        l += 1;
-                        continue;
-                    }
-                    if m == l + 1 {
-                        let (rt1, rt2, cs1, sn1) = laev2_real(d[l], e[l], d[l + 1]);
-                        Givens::<T>::from_real(cs1, -sn1).apply_cols(q.view_mut(), l, l + 1, 0..n);
-                        d[l] = rt1;
-                        d[l + 1] = rt2;
-                        e[l] = T::Real::ZERO;
-                        l += 2;
-                        continue;
-                    }
-
-                    if total_iter >= max_total_iter {
-                        return Err(SolveError::ConvergenceFailure);
-                    }
-                    total_iter += 1;
-
-                    let el = e[l];
-                    let dl_diff = d[l + 1] - d[l];
-                    let shift_corr = {
-                        let p = KernelScalar::div_fast(dl_diff, two * el);
-                        if p.is_finite() {
-                            let r = p.hypot(T::Real::ONE);
-                            let denom = if p >= T::Real::ZERO { p + r } else { p - r };
-                            KernelScalar::div_fast(el, denom)
-                        } else {
-                            KernelScalar::div_fast(el * el, dl_diff)
-                        }
-                    };
-                    let mut g = d[m] - d[l] + shift_corr;
-                    let mut s = T::Real::ONE;
-                    let mut c = T::Real::ONE;
-                    let mut p = T::Real::ZERO;
-
-                    for i in (l..m).rev() {
-                        let f = s * e[i];
-                        let b = c * e[i];
-                        let (rot, r) = Givens::<T::Real>::lartg(g, f);
-                        if i + 1 < m {
-                            e[i + 1] = r;
-                        }
-                        c = rot.c;
-                        s = rot.s;
-                        let g_prev = d[i + 1] - p;
-                        let r_tmp = (d[i] - g_prev) * s + two * c * b;
-                        p = s * r_tmp;
-                        d[i + 1] = g_prev + p;
-                        g = c * r_tmp - b;
-
-                        Givens::<T>::from_real(c, s).apply_cols(q.view_mut(), i, i + 1, 0..n);
-                    }
-                    d[l] -= p;
-                    e[l] = g;
-                }
-            } else {
-                // QR iteration: sweep `l` downward from `lendsv` to `lsv`.
-                let mut l = lendsv;
-                let lend = lsv;
-                loop {
-                    exec.check_cancelled()?;
-                    let mut m = lend;
-                    for idx in ((lend + 1)..=l).rev() {
-                        let tst = e[idx - 1] * e[idx - 1];
-                        if tst <= (eps2 * d[idx].abs()) * d[idx - 1].abs() + safmin {
-                            e[idx - 1] = T::Real::ZERO;
-                            m = idx;
-                            break;
-                        }
-                    }
-                    if m == l {
-                        if l == lend {
-                            break;
-                        }
-                        l -= 1;
-                        continue;
-                    }
-                    if m + 1 == l {
-                        let (rt1, rt2, cs1, sn1) = laev2_real(d[l - 1], e[l - 1], d[l]);
-                        Givens::<T>::from_real(cs1, -sn1).apply_cols(q.view_mut(), l - 1, l, 0..n);
-                        d[l - 1] = rt1;
-                        d[l] = rt2;
-                        e[l - 1] = T::Real::ZERO;
-                        if l <= lend + 1 {
-                            break;
-                        }
-                        l -= 2;
-                        continue;
-                    }
-
-                    if total_iter >= max_total_iter {
-                        return Err(SolveError::ConvergenceFailure);
-                    }
-                    total_iter += 1;
-
-                    let el = e[l - 1];
-                    let dl_diff = d[l - 1] - d[l];
-                    let shift_corr = {
-                        let p = KernelScalar::div_fast(dl_diff, two * el);
-                        if p.is_finite() {
-                            let r = p.hypot(T::Real::ONE);
-                            let denom = if p >= T::Real::ZERO { p + r } else { p - r };
-                            KernelScalar::div_fast(el, denom)
-                        } else {
-                            KernelScalar::div_fast(el * el, dl_diff)
-                        }
-                    };
-                    let mut g = d[m] - d[l] + shift_corr;
-                    let mut s = T::Real::ONE;
-                    let mut c = T::Real::ONE;
-                    let mut p = T::Real::ZERO;
-
-                    for i in m..l {
-                        let f = s * e[i];
-                        let b = c * e[i];
-                        let (rot, r) = Givens::<T::Real>::lartg(g, f);
-                        if i > m {
-                            e[i - 1] = r;
-                        }
-                        c = rot.c;
-                        s = rot.s;
-                        let g_prev = d[i] - p;
-                        let r_tmp = (d[i + 1] - g_prev) * s + two * c * b;
-                        p = s * r_tmp;
-                        d[i] = g_prev + p;
-                        g = c * r_tmp - b;
-
-                        Givens::<T>::from_real(c, -s).apply_cols(q.view_mut(), i, i + 1, 0..n);
-                    }
-                    d[l] -= p;
-                    e[l - 1] = g;
-                }
-            }
-
-            // Undo submatrix scaling on converged eigenvalues `d[lsv..=lendsv]`.
-            if block_scale != T::Real::ONE {
-                for di in d.iter_mut().take(lendsv + 1).skip(lsv) {
-                    *di *= block_scale;
-                }
-            }
+            let q_tri_view = MatrixView::from_row_major(&q_tri_buf, n, n)?;
+            apply_real_right_gemm_into(q.view_mut(), q_tri_view, exec, stack)?;
+        } else {
+            tridiag_ql_qr_in_place(&mut d[..n], &mut e[..n], q.view_mut(), exec)?;
         }
 
         // 5. Rescale eigenvalues into `self.eigenvalues` and sort ascending alongside eigenvector columns.
@@ -792,6 +864,12 @@ impl<T: KernelScalar> HermitianEigen<T> {
     #[inline]
     pub fn nrows(&self) -> usize {
         self.eigenvectors.nrows()
+    }
+
+    /// Number of computed eigenpairs (`n` for full decompositions, `k <= n` for partial ranges).
+    #[inline]
+    pub fn num_eigenvalues(&self) -> usize {
+        self.eigenvalues.len()
     }
 
     /// Real eigenvalues sorted in ascending order.
@@ -893,6 +971,702 @@ impl<T: KernelScalar> HermitianEigen<T> {
     }
 }
 
+/// Real symmetric tridiagonal implicit QL/QR solver (`dsteqr`) used by [`super::hermitian_dc`]
+/// base cases.
+pub(super) fn tridiag_ql_qr_real<R: KernelReal>(
+    d: &mut [R],
+    e: &mut [R],
+    q: MatrixViewMut<'_, R>,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    tridiag_ql_qr_in_place::<R>(d, e, q, exec)
+}
+
+/// Implicit Wilkinson-shift QL/QR iteration (`dsteqr` / `zsteqr`) on real symmetric tridiagonal
+/// `(d[0..n], e[0..n-1])`, accumulating real orthogonal Givens rotations into columns of `q`.
+fn tridiag_ql_qr_in_place<T: KernelScalar>(
+    d: &mut [T::Real],
+    e: &mut [T::Real],
+    mut q: MatrixViewMut<'_, T>,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let n = d.len();
+
+    if n <= 1 {
+        return Ok(());
+    }
+
+    let q_rows = q.nrows();
+    let eps = T::Real::EPSILON;
+    let eps2 = eps * eps;
+    let safmin = T::Real::MIN_POSITIVE;
+    let safmax = KernelScalar::div_fast(T::Real::ONE, safmin);
+    let two = T::Real::from_f64(2.0);
+    let three = T::Real::from_f64(3.0);
+    let ssfmax = KernelScalar::div_fast(safmax.sqrt(), three);
+    let ssfmin = KernelScalar::div_fast(safmin.sqrt(), eps2);
+    let max_total_iter = 30usize.saturating_mul(n);
+    let mut total_iter = 0usize;
+
+    let mut l1 = 0usize;
+
+    while l1 < n {
+        exec.check_cancelled()?;
+
+        if l1 > 0 {
+            e[l1 - 1] = T::Real::ZERO;
+        }
+
+        let mut m_split = n - 1;
+
+        for m in l1..(n - 1) {
+            let em = e[m].abs();
+
+            if em == T::Real::ZERO {
+                m_split = m;
+                break;
+            }
+
+            if em <= eps * d[m].abs().sqrt() * d[m + 1].abs().sqrt() {
+                e[m] = T::Real::ZERO;
+                m_split = m;
+                break;
+            }
+        }
+
+        let lsv = l1;
+        let lendsv = m_split;
+        l1 = m_split + 1;
+
+        if lendsv == lsv {
+            continue;
+        }
+
+        let mut anorm = T::Real::ZERO;
+
+        for i in lsv..=lendsv {
+            anorm = anorm.max(d[i].abs());
+
+            if i < lendsv {
+                anorm = anorm.max(e[i].abs());
+            }
+        }
+
+        if anorm == T::Real::ZERO {
+            continue;
+        }
+
+        let mut block_scale = T::Real::ONE;
+
+        if anorm > ssfmax {
+            block_scale = KernelScalar::div_fast(anorm, ssfmax);
+            let inv = KernelScalar::div_fast(ssfmax, anorm);
+
+            for i in lsv..=lendsv {
+                d[i] *= inv;
+
+                if i < lendsv {
+                    e[i] *= inv;
+                }
+            }
+        } else if anorm < ssfmin {
+            block_scale = KernelScalar::div_fast(anorm, ssfmin);
+            let mul = KernelScalar::div_fast(ssfmin, anorm);
+
+            for i in lsv..=lendsv {
+                d[i] *= mul;
+
+                if i < lendsv {
+                    e[i] *= mul;
+                }
+            }
+        }
+
+        if d[lendsv].abs() >= d[lsv].abs() {
+            let mut l = lsv;
+            let lend = lendsv;
+
+            while l <= lend {
+                exec.check_cancelled()?;
+                let mut m = lend;
+
+                for idx in l..lend {
+                    let tst = e[idx] * e[idx];
+
+                    if tst <= (eps2 * d[idx].abs()) * d[idx + 1].abs() + safmin {
+                        e[idx] = T::Real::ZERO;
+                        m = idx;
+                        break;
+                    }
+                }
+
+                if m == l {
+                    l += 1;
+                    continue;
+                }
+
+                if m == l + 1 {
+                    let (rt1, rt2, cs1, sn1) = laev2_real(d[l], e[l], d[l + 1]);
+                    Givens::<T>::from_real(cs1, -sn1).apply_cols(q.reborrow(), l, l + 1, 0..q_rows);
+                    d[l] = rt1;
+                    d[l + 1] = rt2;
+                    e[l] = T::Real::ZERO;
+                    l += 2;
+                    continue;
+                }
+
+                if total_iter >= max_total_iter {
+                    return Err(SolveError::ConvergenceFailure);
+                }
+
+                total_iter += 1;
+
+                let el = e[l];
+                let dl_diff = d[l + 1] - d[l];
+                let shift_corr = {
+                    let p = KernelScalar::div_fast(dl_diff, two * el);
+
+                    if p.is_finite() {
+                        let r = p.hypot(T::Real::ONE);
+                        let denom = if p >= T::Real::ZERO { p + r } else { p - r };
+                        KernelScalar::div_fast(el, denom)
+                    } else {
+                        KernelScalar::div_fast(el * el, dl_diff)
+                    }
+                };
+                let mut g = d[m] - d[l] + shift_corr;
+                let mut s = T::Real::ONE;
+                let mut c = T::Real::ONE;
+                let mut p = T::Real::ZERO;
+
+                for i in (l..m).rev() {
+                    let f = s * e[i];
+                    let b = c * e[i];
+                    let (rot, r) = Givens::<T::Real>::lartg(g, f);
+
+                    if i + 1 < m {
+                        e[i + 1] = r;
+                    }
+
+                    c = rot.c;
+                    s = rot.s;
+                    let g_prev = d[i + 1] - p;
+                    let r_tmp = (d[i] - g_prev) * s + two * c * b;
+                    p = s * r_tmp;
+                    d[i + 1] = g_prev + p;
+                    g = c * r_tmp - b;
+
+                    Givens::<T>::from_real(c, s).apply_cols(q.reborrow(), i, i + 1, 0..q_rows);
+                }
+
+                d[l] -= p;
+                e[l] = g;
+            }
+        } else {
+            let mut l = lendsv;
+            let lend = lsv;
+
+            loop {
+                exec.check_cancelled()?;
+                let mut m = lend;
+
+                for idx in ((lend + 1)..=l).rev() {
+                    let tst = e[idx - 1] * e[idx - 1];
+
+                    if tst <= (eps2 * d[idx].abs()) * d[idx - 1].abs() + safmin {
+                        e[idx - 1] = T::Real::ZERO;
+                        m = idx;
+                        break;
+                    }
+                }
+
+                if m == l {
+                    if l == lend {
+                        break;
+                    }
+
+                    l -= 1;
+                    continue;
+                }
+
+                if m + 1 == l {
+                    let (rt1, rt2, cs1, sn1) = laev2_real(d[l - 1], e[l - 1], d[l]);
+                    Givens::<T>::from_real(cs1, -sn1).apply_cols(q.reborrow(), l - 1, l, 0..q_rows);
+                    d[l - 1] = rt1;
+                    d[l] = rt2;
+                    e[l - 1] = T::Real::ZERO;
+
+                    if l <= lend + 1 {
+                        break;
+                    }
+
+                    l -= 2;
+                    continue;
+                }
+
+                if total_iter >= max_total_iter {
+                    return Err(SolveError::ConvergenceFailure);
+                }
+
+                total_iter += 1;
+
+                let el = e[l - 1];
+                let dl_diff = d[l - 1] - d[l];
+                let shift_corr = {
+                    let p = KernelScalar::div_fast(dl_diff, two * el);
+
+                    if p.is_finite() {
+                        let r = p.hypot(T::Real::ONE);
+                        let denom = if p >= T::Real::ZERO { p + r } else { p - r };
+                        KernelScalar::div_fast(el, denom)
+                    } else {
+                        KernelScalar::div_fast(el * el, dl_diff)
+                    }
+                };
+                let mut g = d[m] - d[l] + shift_corr;
+                let mut s = T::Real::ONE;
+                let mut c = T::Real::ONE;
+                let mut p = T::Real::ZERO;
+
+                for i in m..l {
+                    let f = s * e[i];
+                    let b = c * e[i];
+                    let (rot, r) = Givens::<T::Real>::lartg(g, f);
+
+                    if i > m {
+                        e[i - 1] = r;
+                    }
+
+                    c = rot.c;
+                    s = rot.s;
+                    let g_prev = d[i] - p;
+                    let r_tmp = (d[i + 1] - g_prev) * s + two * c * b;
+                    p = s * r_tmp;
+                    d[i] = g_prev + p;
+                    g = c * r_tmp - b;
+
+                    Givens::<T>::from_real(c, -s).apply_cols(q.reborrow(), i, i + 1, 0..q_rows);
+                }
+
+                d[l] -= p;
+                e[l - 1] = g;
+            }
+        }
+
+        if block_scale != T::Real::ONE {
+            for di in d.iter_mut().take(lendsv + 1).skip(lsv) {
+                *di *= block_scale;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate finiteness and Hermiticity on `side`, mirroring into `q`, returning `(max_herm, is_diagonal)`.
+fn validate_and_mirror_hermitian<T: KernelScalar>(
+    mat: MatrixView<'_, T>,
+    side: Side,
+    q: &mut Mat<T>,
+) -> Result<(T::Real, bool), SolveError> {
+    let n = mat.nrows();
+    let mut max_herm = T::Real::ZERO;
+    let mut diagonal = true;
+
+    match side {
+        Side::Lower => {
+            for i in 0..n {
+                for j in 0..=i {
+                    let v = mat[(i, j)];
+
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+
+                    if i == j {
+                        let ra = v.real().abs();
+
+                        if ra > max_herm {
+                            max_herm = ra;
+                        }
+
+                        q[(i, i)] = T::from_real(v.real());
+                    } else {
+                        diagonal &= v == T::ZERO;
+                        let a = v.abs();
+
+                        if a > max_herm {
+                            max_herm = a;
+                        }
+
+                        q[(i, j)] = v;
+                        q[(j, i)] = v.conj();
+                    }
+                }
+            }
+        }
+        Side::Upper => {
+            for i in 0..n {
+                for j in i..n {
+                    let v = mat[(i, j)];
+
+                    if !v.is_finite() {
+                        return Err(SolveError::NonFinite);
+                    }
+
+                    if i == j {
+                        let ra = v.real().abs();
+
+                        if ra > max_herm {
+                            max_herm = ra;
+                        }
+
+                        q[(i, i)] = T::from_real(v.real());
+                    } else {
+                        diagonal &= v == T::ZERO;
+                        let a = v.abs();
+
+                        if a > max_herm {
+                            max_herm = a;
+                        }
+
+                        q[(i, j)] = v;
+                        q[(j, i)] = v.conj();
+                    }
+                }
+            }
+        }
+    }
+
+    let imag_tol_factor = T::Real::from_usize(n.saturating_mul(64)).unwrap_or(T::Real::ONE);
+    let diag_imag_tol = T::Real::EPSILON * imag_tol_factor * max_herm;
+
+    for i in 0..n {
+        if mat[(i, i)].imag().abs() > diag_imag_tol {
+            return Err(SolveError::NotHermitian);
+        }
+    }
+
+    Ok((max_herm, diagonal))
+}
+
+fn filter_diagonal_range<T: KernelScalar>(
+    eigs: &mut Vec<T::Real>,
+    vecs: &mut Mat<T>,
+    range: EigenRange<T::Real>,
+) -> Result<HermitianEigen<T>, SolveError> {
+    let n = eigs.len();
+
+    match range {
+        EigenRange::All => Ok(HermitianEigen {
+            eigenvalues: core::mem::take(eigs),
+            eigenvectors: core::mem::replace(vecs, Mat::empty()),
+        }),
+        EigenRange::Index { first, last } => {
+            let k = last - first + 1;
+            let mut sel_e = Vec::with_capacity(k);
+            let mut sel_v = Mat::<T>::try_zeros(n, k)?;
+
+            for (dst_c, src_c) in (first..=last).enumerate() {
+                sel_e.push(eigs[src_c]);
+
+                for r in 0..n {
+                    sel_v[(r, dst_c)] = vecs[(r, src_c)];
+                }
+            }
+
+            Ok(HermitianEigen {
+                eigenvalues: sel_e,
+                eigenvectors: sel_v,
+            })
+        }
+        EigenRange::Value { low, high } => {
+            let mut idxs = Vec::new();
+
+            for (i, &val) in eigs.iter().enumerate() {
+                if val >= low && val <= high {
+                    idxs.push(i);
+                }
+            }
+
+            let k = idxs.len();
+            let mut sel_e = Vec::with_capacity(k);
+            let mut sel_v = Mat::<T>::try_zeros(n, k)?;
+
+            for (dst_c, src_c) in idxs.into_iter().enumerate() {
+                sel_e.push(eigs[src_c]);
+
+                for r in 0..n {
+                    sel_v[(r, dst_c)] = vecs[(r, src_c)];
+                }
+            }
+
+            Ok(HermitianEigen {
+                eigenvalues: sel_e,
+                eigenvectors: sel_v,
+            })
+        }
+    }
+}
+
+/// Level-3 blocked unitary Householder tridiagonalization (`dsytrd`/`zhetrd` + unblocked cleanup),
+/// storing reflectors below the first subdiagonal of `q` and writing real tridiagonal `(d, e)`.
+/// Returns the final complex phase `last_phase` on subdiagonal `(n - 1, n - 2)`.
+fn tridiagonalize_hermitian<T: KernelScalar>(
+    q: &mut Mat<T>,
+    d: &mut [T::Real],
+    e: &mut [T::Real],
+    tau: &mut [T],
+    work: &mut [T],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<T, SolveError> {
+    let n = q.nrows();
+    let half = T::Real::from_f64(0.5);
+    let two = T::Real::from_f64(2.0);
+
+    let mut k_start = 0usize;
+
+    if n >= HERM_BLOCK_THRESHOLD {
+        let panel_elems = n.saturating_mul(HERM_BLOCK);
+        let tridiag_req = StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN)
+            .and(StackReq::new_aligned::<T>(panel_elems, LANE_ALIGN))
+            .and(her2k_scratch_req::<T>(n, HERM_BLOCK, exec));
+
+        if stack.can_hold(tridiag_req) {
+            while n - k_start > HERM_BLOCK + 2 {
+                exec.check_cancelled()?;
+                let nb = HERM_BLOCK.min(n - k_start - 2);
+                let rem = n - k_start;
+                let (mut v_buf, sub_stack) =
+                    stack.make_aligned_with::<T>(rem * nb, LANE_ALIGN, |_| T::ZERO);
+                let (mut w_buf, sub_stack) =
+                    sub_stack.make_aligned_with::<T>(rem * nb, LANE_ALIGN, |_| T::ZERO);
+
+                for j in 0..nb {
+                    let k = k_start + j;
+                    let m_k = n - 1 - k;
+
+                    if j > 0 {
+                        for r in j..rem {
+                            let mut acc = q[(k_start + r, k)];
+
+                            for p in 0..j {
+                                let v_rp = v_buf[r * nb + p];
+                                let w_rp = w_buf[r * nb + p];
+                                let v_jp = v_buf[j * nb + p];
+                                let w_jp = w_buf[j * nb + p];
+                                acc = acc
+                                    - KernelScalar::mul_fast(v_rp, w_jp.conj())
+                                    - KernelScalar::mul_fast(w_rp, v_jp.conj());
+                            }
+
+                            if r == j {
+                                q[(k, k)] = T::from_real(acc.real());
+                            } else {
+                                q[(k_start + r, k)] = acc;
+                                q[(k, k_start + r)] = acc.conj();
+                            }
+                        }
+                    }
+
+                    let tk = householder_column(q.view_mut(), k + 1, k)?;
+                    tau[k] = tk;
+                    e[k] = q[(k + 1, k)].real();
+                    q[(k, k + 1)] = T::from_real(e[k]);
+
+                    v_buf[(j + 1) * nb + j] = T::ONE;
+
+                    for r in 1..m_k {
+                        v_buf[(j + 1 + r) * nb + j] = q[(k + 1 + r, k)];
+                    }
+
+                    if tk != T::ZERO {
+                        for (r, work_slot) in work.iter_mut().enumerate().take(m_k) {
+                            let row = k + 1 + r;
+                            let mut sum = q[(row, k + 1)];
+
+                            for c in 1..m_k {
+                                let vc = v_buf[(j + 1 + c) * nb + j];
+                                let a_rc = if row >= k + 1 + c {
+                                    q[(row, k + 1 + c)]
+                                } else {
+                                    q[(k + 1 + c, row)].conj()
+                                };
+                                sum = Arithmetic::mul_add(a_rc, vc, sum);
+                            }
+
+                            *work_slot = sum;
+                        }
+
+                        if j > 0 {
+                            for p in 0..j {
+                                let mut w_dot = T::ZERO;
+                                let mut v_dot = T::ZERO;
+
+                                for r in 0..m_k {
+                                    let vr = v_buf[(j + 1 + r) * nb + j];
+                                    w_dot = Arithmetic::mul_add(
+                                        w_buf[(j + 1 + r) * nb + p].conj(),
+                                        vr,
+                                        w_dot,
+                                    );
+                                    v_dot = Arithmetic::mul_add(
+                                        v_buf[(j + 1 + r) * nb + p].conj(),
+                                        vr,
+                                        v_dot,
+                                    );
+                                }
+
+                                for r in 0..m_k {
+                                    let vp = v_buf[(j + 1 + r) * nb + p];
+                                    let wp = w_buf[(j + 1 + r) * nb + p];
+                                    work[r] = work[r]
+                                        - KernelScalar::mul_fast(vp, w_dot)
+                                        - KernelScalar::mul_fast(wp, v_dot);
+                                }
+                            }
+                        }
+
+                        let mut vh_u = work[0];
+
+                        for r in 1..m_k {
+                            let vr = v_buf[(j + 1 + r) * nb + j];
+                            vh_u = Arithmetic::mul_add(vr.conj(), work[r], vh_u);
+                        }
+
+                        let alpha = -half * tk.abs_sq() * vh_u.real();
+                        let tk_conj = tk.conj();
+                        w_buf[(j + 1) * nb + j] =
+                            KernelScalar::mul_fast(tk_conj, work[0]) + T::from_real(alpha);
+
+                        for r in 1..m_k {
+                            let vr = v_buf[(j + 1 + r) * nb + j];
+                            w_buf[(j + 1 + r) * nb + j] =
+                                KernelScalar::mul_fast(tk_conj, work[r]) + vr.scale(alpha);
+                        }
+                    }
+                }
+
+                let trail = rem - nb;
+                let v_view = MatrixView::from_row_major(&v_buf, rem, nb)?;
+                let w_view = MatrixView::from_row_major(&w_buf, rem, nb)?;
+                let v_trail = v_view.slice(nb..rem, 0..nb)?;
+                let w_trail = w_view.slice(nb..rem, 0..nb)?;
+                let c_trail = q
+                    .view_mut()
+                    .into_slice((k_start + nb)..n, (k_start + nb)..n)?;
+
+                her2k(
+                    Side::Lower,
+                    HerkTrans::NoTrans,
+                    v_trail,
+                    w_trail,
+                    c_trail,
+                    Accum::Add,
+                    -T::ONE,
+                    exec,
+                    sub_stack,
+                )?;
+
+                for i in 0..trail {
+                    let row = k_start + nb + i;
+                    q[(row, row)] = T::from_real(q[(row, row)].real());
+
+                    for j in 0..i {
+                        let col = k_start + nb + j;
+                        q[(col, row)] = q[(row, col)].conj();
+                    }
+                }
+
+                k_start += nb;
+            }
+        }
+    }
+
+    for k in k_start..n.saturating_sub(2) {
+        exec.check_cancelled()?;
+        let tk = householder_column(q.view_mut(), k + 1, k)?;
+        tau[k] = tk;
+        e[k] = q[(k + 1, k)].real();
+        q[(k, k + 1)] = T::from_real(e[k]);
+
+        if tk != T::ZERO {
+            let m_k = n - 1 - k;
+
+            for r in 0..m_k {
+                let mut sum = q[(k + 1 + r, k + 1)];
+
+                for c in 1..m_k {
+                    let vc = q[(k + 1 + c, k)];
+                    sum = Arithmetic::mul_add(q[(k + 1 + r, k + 1 + c)], vc, sum);
+                }
+
+                work[r] = sum;
+            }
+
+            let mut vh_u = work[0];
+
+            for r in 1..m_k {
+                let vr = q[(k + 1 + r, k)];
+                vh_u = Arithmetic::mul_add(vr.conj(), work[r], vh_u);
+            }
+
+            let alpha = -half * tk.abs_sq() * vh_u.real();
+            let tk_conj = tk.conj();
+            work[0] = KernelScalar::mul_fast(tk_conj, work[0]) + T::from_real(alpha);
+
+            for r in 1..m_k {
+                let vr = q[(k + 1 + r, k)];
+                work[r] = KernelScalar::mul_fast(tk_conj, work[r]) + vr.scale(alpha);
+            }
+
+            for r in 0..m_k {
+                let vr = if r == 0 { T::ONE } else { q[(k + 1 + r, k)] };
+                let wr = work[r];
+
+                for c in 0..r {
+                    let vc = if c == 0 { T::ONE } else { q[(k + 1 + c, k)] };
+                    let wc = work[c];
+                    let delta = KernelScalar::mul_fast(vr, wc.conj())
+                        + KernelScalar::mul_fast(wr, vc.conj());
+                    let updated = q[(k + 1 + r, k + 1 + c)] - delta;
+                    q[(k + 1 + r, k + 1 + c)] = updated;
+                    q[(k + 1 + c, k + 1 + r)] = updated.conj();
+                }
+
+                let diag_delta = two * KernelScalar::mul_fast(vr, wr.conj()).real();
+                let updated_diag = q[(k + 1 + r, k + 1 + r)].real() - diag_delta;
+                q[(k + 1 + r, k + 1 + r)] = T::from_real(updated_diag);
+            }
+        }
+    }
+
+    for i in 0..n {
+        d[i] = q[(i, i)].real();
+    }
+
+    let last_sub = q[(n - 1, n - 2)];
+    let last_phase = if last_sub.imag() == T::Real::ZERO {
+        e[n - 2] = last_sub.real();
+        T::ONE
+    } else {
+        let r = last_sub.abs();
+        e[n - 2] = r;
+
+        if r > T::Real::ZERO {
+            let p = KernelScalar::div_fast(last_sub, T::from_real(r));
+
+            if p.is_finite() { p } else { T::ONE }
+        } else {
+            T::ONE
+        }
+    };
+    e[n - 1] = T::Real::ZERO;
+
+    Ok(last_phase)
+}
+
 /// Analytic `2 × 2` real symmetric eigendecomposition (LAPACK `dlaev2`).
 ///
 /// Returns `(rt1, rt2, cs1, sn1)` satisfying:
@@ -986,15 +1760,50 @@ impl<T: KernelScalar> HermitianEigenWorkspace<T> {
         side: Side,
         ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<HermitianEigenRef<'_, T>, SolveError> {
+        self.compute_with_algorithm(mat, side, HermitianEigenAlgorithm::Auto, ctx)
+    }
+
+    /// Reuse storage and compute the eigendecomposition using an explicit
+    /// [`HermitianEigenAlgorithm`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` is non-square, contains non-finite entries or non-real
+    /// diagonal entries, scratch is insufficient, allocation fails, execution is cancelled, or
+    /// the eigensolver fails to converge.
+    pub fn compute_with_algorithm<'c>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        side: Side,
+        algorithm: HermitianEigenAlgorithm,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
+    ) -> Result<HermitianEigenRef<'_, T>, SolveError> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
+
         if mat.nrows() != mat.ncols() {
             return Err(SolveError::NonSquare);
         }
-        let stack =
-            scratch.try_as_stack(HermitianEigen::<T>::compute_scratch_req(mat.nrows(), exec))?;
+
+        if matches!(algorithm, HermitianEigenAlgorithm::Mrrr) {
+            self.valid = false;
+            self.factor = HermitianEigen::compute_range(
+                mat,
+                side,
+                EigenRange::All,
+                MrrrOptions::default(),
+                exec,
+                scratch,
+            )?;
+            self.valid = true;
+            return Ok(&self.factor);
+        }
+
+        let stack = scratch.try_as_stack(
+            HermitianEigen::<T>::compute_scratch_req_with_algorithm(mat.nrows(), algorithm, exec),
+        )?;
         self.valid = false;
-        self.factor.compute_into(mat, side, exec, stack)?;
+        self.factor
+            .compute_into_with_algorithm(mat, side, algorithm, exec, stack)?;
         self.valid = true;
         Ok(&self.factor)
     }

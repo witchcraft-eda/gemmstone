@@ -1,7 +1,15 @@
 //! Wave 2 (`GM23` + `GM25`) release benchmark suite covering:
 //! - `GM23`: Apple M6 SME2 `SMOPA` & Metal `simdgroup_half8x8 -> i32` Ozaki-II `DGEMM` / `ZGEMM`
 //!   (`n = 512, 1024, 2048`) vs native `FP64` `DGEMM` / `ZGEMM`.
+//! - `GM25`: Level-3 `BDCSVD` vs Golub–Kahan SVD, `dsyevd` / `MRRR` (full + partial 10%) vs `Qr`,
+//!   `dlaqr0` AED Schur vs unblocked Schur, `HQRRP` vs `ColPivQr`, `BlockedLdlt` vs `PivotedLdlt`,
+//!   `SE99` Modified Cholesky, and `JacobiSvd` (`dgejsv`) at `n = 256, 512, 1024`.
 
+use gemmstone::dense::{
+    BlockedLdlt, ColPivQr, EigenRange, HermitianEigen, HermitianEigenAlgorithm, Hqrrp,
+    HqrrpOptions, JacobiSvd, Mat, ModifiedCholesky, ModifiedCholeskyOptions, MrrrOptions,
+    PivotedLdlt, Schur, SchurAlgorithm, Side, Svd, SvdAlgorithm, SvdJob,
+};
 use gemmstone::kernels::{gemm, gemm_i8_to_i32, gemm_scratch_req, sme2_i8_smopa_available};
 use gemmstone::metal::{MetalOzakiGemm, MetalOzakiWorkspace};
 use gemmstone::{
@@ -309,6 +317,347 @@ fn bench_gm23() {
     }
 }
 
+fn rand_mat(n: usize, seed: &mut u64) -> Mat<f64> {
+    Mat::from_fn(n, n, |_, _| lcg(seed))
+}
+
+fn rand_sym(n: usize, seed: &mut u64) -> Mat<f64> {
+    let mut a = rand_mat(n, seed);
+
+    for i in 0..n {
+        for j in 0..i {
+            let v = 0.5 * (a[(i, j)] + a[(j, i)]);
+            a[(i, j)] = v;
+            a[(j, i)] = v;
+        }
+    }
+
+    a
+}
+
+fn bench_gm25() {
+    println!(
+        "\n=== GM25 Benchmarks (Level-3 Spectral, SVD, Rank-Revealing & Indefinite Solvers) ==="
+    );
+    let mut rng = 0x2026_1230_0025_9999u64;
+
+    for &n in &[256usize, 512, 1024] {
+        let reps = if n <= 256 { 3 } else { 1 };
+        let a_gen = rand_mat(n, &mut rng);
+        let a_sym = rand_sym(n, &mut rng);
+
+        // 1. BDCSVD vs Golub–Kahan SVD.
+        let mut buf_dc = MemBuffer::new(Svd::<f64>::compute_scratch_req_with_algorithm(
+            n,
+            n,
+            SvdJob::Thin,
+            SvdAlgorithm::DivideAndConquer,
+            Executor::Seq,
+        ));
+        let mut buf_gk = MemBuffer::new(Svd::<f64>::compute_scratch_req_with_algorithm(
+            n,
+            n,
+            SvdJob::Thin,
+            SvdAlgorithm::GolubKahan,
+            Executor::Seq,
+        ));
+
+        let mut t_dc = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = Svd::compute_with_algorithm(
+                a_gen.view(),
+                SvdJob::Thin,
+                SvdAlgorithm::DivideAndConquer,
+                Executor::Seq,
+                MemStack::new(&mut buf_dc),
+            )
+            .unwrap();
+            t_dc.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_gk = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = Svd::compute_with_algorithm(
+                a_gen.view(),
+                SvdJob::Thin,
+                SvdAlgorithm::GolubKahan,
+                Executor::Seq,
+                MemStack::new(&mut buf_gk),
+            )
+            .unwrap();
+            t_gk.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let dc_ms = median_ms(t_dc);
+        let gk_ms = median_ms(t_gk);
+
+        // 2. dsyevd & MRRR (full + partial 10%) vs Qr tridiagonal.
+        let mut buf_evd =
+            MemBuffer::new(HermitianEigen::<f64>::compute_scratch_req_with_algorithm(
+                n,
+                HermitianEigenAlgorithm::DivideAndConquer,
+                Executor::Seq,
+            ));
+        let mut buf_evq =
+            MemBuffer::new(HermitianEigen::<f64>::compute_scratch_req_with_algorithm(
+                n,
+                HermitianEigenAlgorithm::Qr,
+                Executor::Seq,
+            ));
+
+        let mut t_evd = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = HermitianEigen::compute_with_algorithm(
+                a_sym.view(),
+                Side::Lower,
+                HermitianEigenAlgorithm::DivideAndConquer,
+                Executor::Seq,
+                MemStack::new(&mut buf_evd),
+            )
+            .unwrap();
+            t_evd.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_evq = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = HermitianEigen::compute_with_algorithm(
+                a_sym.view(),
+                Side::Lower,
+                HermitianEigenAlgorithm::Qr,
+                Executor::Seq,
+                MemStack::new(&mut buf_evq),
+            )
+            .unwrap();
+            t_evq.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_mrrr_full = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = HermitianEigen::compute_range(
+                a_sym.view(),
+                Side::Lower,
+                EigenRange::All,
+                MrrrOptions::default(),
+                Executor::Seq,
+                MemStack::new(&mut buf_evq),
+            )
+            .unwrap();
+            t_mrrr_full.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let k_part = (n / 10).max(1);
+        let mut t_mrrr_part = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = HermitianEigen::compute_range(
+                a_sym.view(),
+                Side::Lower,
+                EigenRange::Index {
+                    first: 0,
+                    last: k_part - 1,
+                },
+                MrrrOptions::default(),
+                Executor::Seq,
+                MemStack::new(&mut buf_evq),
+            )
+            .unwrap();
+            t_mrrr_part.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let evd_ms = median_ms(t_evd);
+        let evq_ms = median_ms(t_evq);
+        let mrrr_all_ms = median_ms(t_mrrr_full);
+        let mrrr_part_ms = median_ms(t_mrrr_part);
+
+        // 3. dlaqr0 AED Schur vs Unblocked Schur.
+        let mut buf_aed = MemBuffer::new(Schur::<f64>::compute_scratch_req_with_algorithm(
+            n,
+            SchurAlgorithm::BlockedAed,
+            Executor::Seq,
+        ));
+        let mut buf_unb = MemBuffer::new(Schur::<f64>::compute_scratch_req_with_algorithm(
+            n,
+            SchurAlgorithm::Unblocked,
+            Executor::Seq,
+        ));
+
+        let mut t_aed = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = Schur::compute_with_algorithm(
+                a_gen.view(),
+                SchurAlgorithm::BlockedAed,
+                Executor::Seq,
+                MemStack::new(&mut buf_aed),
+            )
+            .unwrap();
+            t_aed.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_unb = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = Schur::compute_with_algorithm(
+                a_gen.view(),
+                SchurAlgorithm::Unblocked,
+                Executor::Seq,
+                MemStack::new(&mut buf_unb),
+            )
+            .unwrap();
+            t_unb.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let aed_ms = median_ms(t_aed);
+        let unb_ms = median_ms(t_unb);
+
+        // 4. HQRRP vs ColPivQr.
+        let hq_opts = HqrrpOptions::default();
+        let mut buf_hq = MemBuffer::new(Hqrrp::<f64>::factor_scratch_req(
+            n,
+            n,
+            hq_opts,
+            Executor::Seq,
+        ));
+        let mut buf_cpqr = MemBuffer::new(ColPivQr::<f64>::factor_scratch_req(n, n, Executor::Seq));
+
+        let mut t_hq = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = Hqrrp::factor_with_options(
+                a_gen.view(),
+                hq_opts,
+                Executor::Seq,
+                MemStack::new(&mut buf_hq),
+            )
+            .unwrap();
+            t_hq.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_cpqr = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = ColPivQr::factor(a_gen.view(), Executor::Seq, MemStack::new(&mut buf_cpqr))
+                .unwrap();
+            t_cpqr.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let hq_ms = median_ms(t_hq);
+        let cpqr_ms = median_ms(t_cpqr);
+
+        // 5. Blocked Rook LDL^H vs Unblocked PivotedLdlt + SE99 Modified Cholesky.
+        let mut buf_bldlt =
+            MemBuffer::new(BlockedLdlt::<f64>::factor_scratch_req(n, Executor::Seq));
+        let se_opts = ModifiedCholeskyOptions::default();
+        let mut buf_se = MemBuffer::new(ModifiedCholesky::<f64>::factor_scratch_req(
+            n,
+            se_opts,
+            Executor::Seq,
+        ));
+
+        let mut t_bldlt = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = BlockedLdlt::factor(
+                a_sym.view(),
+                Side::Lower,
+                Executor::Seq,
+                MemStack::new(&mut buf_bldlt),
+            )
+            .unwrap();
+            t_bldlt.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_pldlt = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = PivotedLdlt::new(a_sym.view(), Side::Lower).unwrap();
+            t_pldlt.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let mut t_se = Vec::with_capacity(reps);
+
+        for _ in 0..reps {
+            let t0 = Instant::now();
+            let _ = ModifiedCholesky::factor_with_options(
+                a_sym.view(),
+                Side::Lower,
+                se_opts,
+                Executor::Seq,
+                MemStack::new(&mut buf_se),
+            )
+            .unwrap();
+            t_se.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let bldlt_ms = median_ms(t_bldlt);
+        let pldlt_ms = median_ms(t_pldlt);
+        let se_ms = median_ms(t_se);
+
+        println!("--- n = {n} ---");
+        println!(
+            "  SVD:       BDCSVD={dc_ms:7.2}ms | GolubKahan={gk_ms:7.2}ms | speedup={:5.2}x",
+            gk_ms / dc_ms
+        );
+        println!(
+            "  HermEig:   dsyevd={evd_ms:7.2}ms | MRRR_all={mrrr_all_ms:7.2}ms | MRRR_10%={mrrr_part_ms:7.2}ms | Qr={evq_ms:7.2}ms | evd_speedup={:5.2}x | mrrr10_speedup={:5.2}x",
+            evq_ms / evd_ms,
+            evq_ms / mrrr_part_ms
+        );
+        println!(
+            "  Schur:     AED={aed_ms:7.2}ms    | Unblocked={unb_ms:7.2}ms  | speedup={:5.2}x",
+            unb_ms / aed_ms
+        );
+        println!(
+            "  RRQR:      HQRRP={hq_ms:7.2}ms  | ColPivQr={cpqr_ms:7.2}ms  | speedup={:5.2}x",
+            cpqr_ms / hq_ms
+        );
+        println!(
+            "  Indef:     BlockedLdlt={bldlt_ms:6.2}ms | PivotedLdlt={pldlt_ms:7.2}ms | speedup={:5.2}x | SE99={se_ms:6.2}ms",
+            pldlt_ms / bldlt_ms
+        );
+    }
+
+    // JacobiSvd (`dgejsv`) graded high-relative-accuracy timing at n = 64, 128.
+    for &n in &[64usize, 128] {
+        let a_g = Mat::from_fn(n, n, |r, _c| {
+            let scale = 10.0_f64.powf(-12.0 * (r as f64) / ((n - 1) as f64));
+            scale * lcg(&mut rng)
+        });
+        let t0 = Instant::now();
+        let jsvd = JacobiSvd::new(a_g.view()).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "  JacobiSvd: n={n:3} graded (kappa=1e12): {ms:6.2}ms (sweeps={}, s_min={:.3e})",
+            jsvd.sweeps(),
+            jsvd.singular_values()[n - 1]
+        );
+    }
+}
+
 fn main() {
-    bench_gm23();
+    let args: Vec<String> = std::env::args().collect();
+    let gm25_only = args.iter().any(|a| a == "--gm25-only");
+
+    if !gm25_only {
+        bench_gm23();
+    }
+
+    bench_gm25();
 }

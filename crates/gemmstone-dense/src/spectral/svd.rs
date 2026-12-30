@@ -8,6 +8,10 @@
 //!    non-negative bidiagonal core, and
 //! 3. Implicit Wilkinson-shift Golub–Kahan bidiagonal QR bulge chasing with zero-diagonal
 //!    decoupling and descending singular-value ordering.
+use super::bdcsvd::{
+    apply_real_right_gemm_into, apply_real_right_gemm_scratch_req, bdcsvd_scratch_req,
+    bidiagonal_svd_dc_into,
+};
 use crate::col::Col;
 use crate::equilibrate::checked_div_field;
 use crate::error::SolveError;
@@ -22,12 +26,31 @@ use gemmstone_core::Arithmetic;
 use gemmstone_core::Magnitude;
 use gemmstone_core::scaled::Scaled;
 use gemmstone_core::{
-    Elementary, Executor, Float, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut, MemStack,
-    One, ProductAccumulator, StackReq, VectorView, VectorViewMut, Zero,
+    Elementary, Executor, Float, KernelReal, KernelScalar, LANE_ALIGN, MatrixView, MatrixViewMut,
+    MemStack, One, ProductAccumulator, StackReq, VectorView, VectorViewMut, Zero,
 };
+use gemmstone_kernels::{Accum, Conj, gemm, gemm_conj, gemm_scratch_req, panel::axpy_contiguous};
 
 const SVD_WY_BLOCK: usize = 32;
+const SVD_BRD_BLOCK: usize = 32;
 const SVD_WY_THRESHOLD: usize = 64;
+
+/// Bidiagonal SVD solver strategy for [`Svd::compute_with_algorithm`] and
+/// [`SvdWorkspace::compute_with_algorithm`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvdAlgorithm {
+    /// Automatic selection: uses Level-3 Divide-and-Conquer (`BDCSVD` / `dgesdd`) when
+    /// `min(m, n) >= 64` and singular vectors are requested, and implicit Golub–Kahan QR
+    /// (`dbdsqr`) otherwise.
+    #[default]
+    Auto,
+    /// Force Level-3 Divide-and-Conquer bidiagonal SVD (`BDCSVD` / `dgesdd`) with BLAS-3 GEMM
+    /// singular-vector back-transformation.
+    DivideAndConquer,
+    /// Force implicit Wilkinson-shift / Demmel–Kahan Golub–Kahan bidiagonal QR (`dbdsqr`).
+    GolubKahan,
+}
 
 /// Owned `(U, singular values, Vᴴ)` returned by [`Svd::into_parts`].
 pub type SvdParts<T> = (Mat<T>, Vec<<T as gemmstone_core::Magnitude>::Real>, Mat<T>);
@@ -72,7 +95,7 @@ impl<T: KernelScalar> SingularValues<T> {
 
     /// Scratch required to compute the spectrum alone.
     pub fn compute_scratch_req(m: usize, n: usize, exec: Executor<'_>) -> StackReq {
-        Svd::<T>::scratch_req(m, n, None, exec)
+        Svd::<T>::scratch_req(m, n, None, SvdAlgorithm::Auto, exec)
     }
 
     /// Compute the spectrum without accumulating singular vectors.
@@ -235,21 +258,49 @@ impl<T: KernelScalar> Svd<T> {
 impl<T: KernelScalar> Svd<T> {
     /// Scratch memory required for [`Svd::compute`] and [`SvdWorkspace::compute`].
     pub fn compute_scratch_req(m: usize, n: usize, job: SvdJob, exec: Executor<'_>) -> StackReq {
-        Self::scratch_req(m, n, Some(job), exec)
+        Self::scratch_req(m, n, Some(job), SvdAlgorithm::Auto, exec)
     }
 
-    fn scratch_req(m: usize, n: usize, job: Option<SvdJob>, exec: Executor<'_>) -> StackReq {
+    /// Scratch memory required for [`Svd::compute_with_algorithm`] and
+    /// [`SvdWorkspace::compute_with_algorithm`].
+    pub fn compute_scratch_req_with_algorithm(
+        m: usize,
+        n: usize,
+        job: SvdJob,
+        algorithm: SvdAlgorithm,
+        exec: Executor<'_>,
+    ) -> StackReq {
+        Self::scratch_req(m, n, Some(job), algorithm, exec)
+    }
+
+    fn scratch_req(
+        m: usize,
+        n: usize,
+        job: Option<SvdJob>,
+        algorithm: SvdAlgorithm,
+        exec: Executor<'_>,
+    ) -> StackReq {
         let tall_m = m.max(n);
         let tall_n = m.min(n);
+
         if tall_n == 0 {
             return StackReq::EMPTY;
         }
+
         let tau_l = StackReq::new_aligned::<T>(tall_n, LANE_ALIGN);
         let tau_r = StackReq::new_aligned::<T>(tall_n, LANE_ALIGN);
         let work_t = StackReq::new_aligned::<T>(tall_m, LANE_ALIGN);
         let d_req = StackReq::new_aligned::<T::Real>(tall_n, LANE_ALIGN);
         let e_req = StackReq::new_aligned::<T::Real>(tall_n, LANE_ALIGN);
         let base = tau_l.and(tau_r).and(work_t).and(d_req).and(e_req);
+
+        let mut phase_extra = StackReq::EMPTY;
+
+        if tall_n >= SVD_WY_THRESHOLD {
+            let brd_req = bidiag_blocked_scratch_req::<T>(tall_m, tall_n, exec);
+            phase_extra = phase_extra.or(brd_req);
+        }
+
         if job.is_some() && tall_n >= SVD_WY_THRESHOLD {
             let u_cols = match job {
                 Some(SvdJob::Thin) => tall_n,
@@ -259,19 +310,45 @@ impl<T: KernelScalar> Svd<T> {
             let wy_u = wy_scratch_req::<T>(tall_m, SVD_WY_BLOCK, u_cols, exec);
             let wy_v =
                 wy_scratch_req::<T>(tall_n - 1, SVD_WY_BLOCK.min(tall_n - 2), tall_n - 1, exec);
-            base.and(wy_u.or(wy_v))
-        } else {
-            base
+            phase_extra = phase_extra.or(wy_u).or(wy_v);
         }
+
+        let use_dc = job.is_some()
+            && matches!(
+                algorithm,
+                SvdAlgorithm::DivideAndConquer
+                    | SvdAlgorithm::Auto if matches!(algorithm, SvdAlgorithm::DivideAndConquer)
+                        || tall_n >= SVD_WY_THRESHOLD
+            );
+
+        if use_dc {
+            let uv_b = StackReq::new_aligned::<T::Real>(tall_n.saturating_mul(tall_n), LANE_ALIGN)
+                .and(StackReq::new_aligned::<T::Real>(
+                    tall_n.saturating_mul(tall_n),
+                    LANE_ALIGN,
+                ))
+                .and(StackReq::new_aligned::<T::Real>(tall_n, LANE_ALIGN));
+            let dc_phase = bdcsvd_scratch_req::<T::Real>(tall_n, exec)
+                .or(apply_real_right_gemm_scratch_req::<T>(tall_m, tall_n, exec))
+                .or(apply_real_right_gemm_scratch_req::<T>(tall_n, tall_n, exec));
+            phase_extra = phase_extra.or(uv_b.and(dc_phase));
+        }
+
+        base.and(phase_extra)
     }
 
     /// Scratch memory required for [`Svd::solve_min_norm_into`] with `nrhs` right-hand side columns.
-    pub fn solve_scratch_req(m: usize, n: usize, nrhs: usize, _exec: Executor<'_>) -> StackReq {
+    pub fn solve_scratch_req(m: usize, n: usize, nrhs: usize, exec: Executor<'_>) -> StackReq {
         let k = m.min(n);
+
         if k == 0 || nrhs == 0 {
             return StackReq::EMPTY;
         }
-        StackReq::new_aligned::<T>(k.saturating_mul(nrhs), LANE_ALIGN)
+
+        let w_req = StackReq::new_aligned::<T>(k.saturating_mul(nrhs), LANE_ALIGN);
+        let gemm_req =
+            gemm_scratch_req::<T>(k, nrhs, m, exec).or(gemm_scratch_req::<T>(n, nrhs, k, exec));
+        w_req.and(gemm_req)
     }
 
     /// Compute the Singular Value Decomposition of `mat` (`m × n`).
@@ -286,16 +363,34 @@ impl<T: KernelScalar> Svd<T> {
         exec: Executor<'_>,
         scratch: impl Into<gemmstone_core::Scratch<'s>>,
     ) -> Result<Self, SolveError> {
+        Self::compute_with_algorithm(mat, job, SvdAlgorithm::Auto, exec, scratch)
+    }
+
+    /// Compute the Singular Value Decomposition of `mat` (`m × n`) with an explicit
+    /// [`SvdAlgorithm`] (`DivideAndConquer` / `GolubKahan` / `Auto`).
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or the bidiagonal solver fails to converge.
+    pub fn compute_with_algorithm<'s>(
+        mat: MatrixView<'_, T>,
+        job: SvdJob,
+        algorithm: SvdAlgorithm,
+        exec: Executor<'_>,
+        scratch: impl Into<gemmstone_core::Scratch<'s>>,
+    ) -> Result<Self, SolveError> {
         exec.check_cancelled()?;
         let mut scratch = scratch.into();
-        let stack = scratch.try_as_stack(Self::compute_scratch_req(
+        let stack = scratch.try_as_stack(Self::compute_scratch_req_with_algorithm(
             mat.nrows(),
             mat.ncols(),
             job,
+            algorithm,
             exec,
         ))?;
         let mut svd = Self::empty();
-        svd.compute_into(mat, Some(job), exec, stack)?;
+        svd.compute_into(mat, Some(job), algorithm, exec, stack)?;
         Ok(svd)
     }
 
@@ -308,13 +403,14 @@ impl<T: KernelScalar> Svd<T> {
         &mut self,
         mat: MatrixView<'_, T>,
         job: Option<SvdJob>,
+        algorithm: SvdAlgorithm,
         exec: Executor<'_>,
         stack: &mut MemStack,
     ) -> Result<(), SolveError> {
         exec.check_cancelled()?;
         let (m, n) = mat.shape();
         let mut scratch = gemmstone_core::Scratch::Fixed(stack);
-        let stack = scratch.try_as_stack(Self::scratch_req(m, n, job, exec))?;
+        let stack = scratch.try_as_stack(Self::scratch_req(m, n, job, algorithm, exec))?;
 
         self.values.nrows = m;
         self.values.ncols = n;
@@ -431,6 +527,7 @@ impl<T: KernelScalar> Svd<T> {
             &mut self.work,
             scale,
             job,
+            algorithm,
             u_opt,
             v_opt,
             &mut self.values.singular_values,
@@ -527,7 +624,92 @@ impl<T: KernelScalar> Svd<T> {
             return Ok(rank);
         }
 
-        let (mut w_buf, _) = stack.make_aligned_with::<T>(rank * nrhs, LANE_ALIGN, |_| T::ZERO);
+        let (mut w_buf, stack) = stack.make_aligned_with::<T>(rank * nrhs, LANE_ALIGN, |_| T::ZERO);
+
+        // Use Level-3 BLAS-3 GEMM (`W = U_r^H * B`, row-scale by `1 / sigma_k`, `X = V_r * W`)
+        // whenever inputs and singular values sit safely inside normal floating-point range;
+        // retain the extended-range `ProductAccumulator` path for extreme scales near MIN/MAX.
+        let mut rhs_max = T::Real::ZERO;
+
+        for i in 0..m {
+            for j in 0..nrhs {
+                let a = rhs[(i, j)].abs();
+
+                if a > rhs_max {
+                    rhs_max = a;
+                }
+            }
+        }
+
+        let safe_hi = T::Real::MAX.sqrt() * T::Real::from_f64(1e-3);
+        let safe_lo = T::Real::MIN_POSITIVE.sqrt() * T::Real::from_f64(1e3);
+        let s_max = self.values.singular_values[0];
+        let s_min = self.values.singular_values[rank - 1];
+        let can_gemm = (nrhs >= 2 || (rank >= 32 && m >= 32))
+            && rhs_max > T::Real::ZERO
+            && rhs_max >= safe_lo
+            && rhs_max <= safe_hi
+            && s_min >= safe_lo
+            && s_max <= safe_hi
+            && KernelScalar::div_fast(rhs_max, s_min) <= safe_hi
+            && KernelScalar::div_fast(rhs_max, s_max) >= safe_lo;
+
+        if can_gemm {
+            let u_r = u.slice(0..m, 0..rank)?;
+            let v_r = v.slice(0..n, 0..rank)?;
+
+            {
+                let w_mut = MatrixViewMut::from_row_major(&mut w_buf, rank, nrhs)?;
+                gemm_conj(
+                    u_r.transpose(),
+                    Conj::Yes,
+                    rhs,
+                    Conj::No,
+                    w_mut,
+                    Accum::Replace,
+                    T::ONE,
+                    exec,
+                    stack,
+                )?;
+            }
+
+            for (k, &sv) in self.values.singular_values.iter().enumerate().take(rank) {
+                let inv_s = T::from_real(KernelScalar::div_fast(T::Real::ONE, sv));
+                let row_off = k * nrhs;
+
+                for j in 0..nrhs {
+                    let scaled = KernelScalar::mul_fast(w_buf[row_off + j], inv_s);
+
+                    if !scaled.is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+
+                    w_buf[row_off + j] = scaled;
+                }
+            }
+
+            let w_view = MatrixView::from_row_major(&w_buf, rank, nrhs)?;
+            gemm(
+                v_r,
+                w_view,
+                sol.reborrow(),
+                Accum::Replace,
+                T::ONE,
+                exec,
+                stack,
+            )?;
+
+            for i in 0..n {
+                for j in 0..nrhs {
+                    if !sol[(i, j)].is_finite() {
+                        return Err(SolveError::OutOfRange);
+                    }
+                }
+            }
+
+            return Ok(rank);
+        }
+
         for j in 0..nrhs {
             for k in 0..rank {
                 // Keep both components of U^H b in extended range through
@@ -652,12 +834,304 @@ impl<T: KernelScalar> Svd<T> {
     }
 }
 
+fn bidiag_blocked_scratch_req<T: KernelScalar>(m: usize, n: usize, exec: Executor<'_>) -> StackReq {
+    let nb = SVD_BRD_BLOCK;
+
+    StackReq::new_aligned::<T>(m.saturating_mul(nb), LANE_ALIGN) // v_l
+        .and(StackReq::new_aligned::<T>(m.saturating_mul(nb), LANE_ALIGN)) // x_mat
+        .and(StackReq::new_aligned::<T>(nb.saturating_mul(n), LANE_ALIGN)) // y_h
+        .and(StackReq::new_aligned::<T>(nb.saturating_mul(n), LANE_ALIGN)) // v_rh
+        .and(StackReq::new_aligned::<T>(nb, LANE_ALIGN)) // w1 / s1
+        .and(StackReq::new_aligned::<T>(nb, LANE_ALIGN)) // w2 / s2
+        .and(gemm_scratch_req::<T>(m, n, nb, exec))
+}
+
+/// Level-3 blocked Householder upper-bidiagonal reduction (`dgebrd` / `zgebrd` using LAPACK
+/// `dlabrd` / `zlabrd` panel factorization with BLAS-3 trailing GEMM updates).
+///
+/// Reduces `w` (`m × n`, `m >= n`) into the exact same packed Householder/bidiagonal layout as
+/// unblocked reduction, writing left/right reflector factors into `tau_l[0..n]` and `tau_r[0..n]`.
+fn bidiagonal_reduce_blocked<T: KernelScalar>(
+    w: &mut Mat<T>,
+    tau_l: &mut [T],
+    tau_r: &mut [T],
+    work_t: &mut [T],
+    exec: Executor<'_>,
+    stack: &mut MemStack,
+) -> Result<(), SolveError> {
+    let (m, n) = w.shape();
+    let nb_max = SVD_BRD_BLOCK;
+
+    let (mut v_l_buf, stack) = stack.make_aligned_with::<T>(m * nb_max, LANE_ALIGN, |_| T::ZERO);
+    let (mut x_buf, stack) = stack.make_aligned_with::<T>(m * nb_max, LANE_ALIGN, |_| T::ZERO);
+    let (mut y_h_buf, stack) = stack.make_aligned_with::<T>(nb_max * n, LANE_ALIGN, |_| T::ZERO);
+    let (mut v_rh_buf, stack) = stack.make_aligned_with::<T>(nb_max * n, LANE_ALIGN, |_| T::ZERO);
+    let (mut w1, stack) = stack.make_aligned_with::<T>(nb_max, LANE_ALIGN, |_| T::ZERO);
+    let (mut w2, stack) = stack.make_aligned_with::<T>(nb_max, LANE_ALIGN, |_| T::ZERO);
+
+    let mut i0 = 0usize;
+
+    while n - i0 >= SVD_WY_THRESHOLD {
+        exec.check_cancelled()?;
+        let ms = m - i0;
+        let ns = n - i0;
+        let nb = nb_max.min(ns - 2);
+
+        v_l_buf[..ms * nb].fill(T::ZERO);
+        x_buf[..ms * nb].fill(T::ZERO);
+        y_h_buf[..nb * ns].fill(T::ZERO);
+        v_rh_buf[..nb * ns].fill(T::ZERO);
+
+        // Panel reduction (`dlabrd` / `zlabrd`): produce `nb` left/right reflectors and
+        // accumulate `V_L (ms × nb)`, `X (ms × nb)`, `Y_H (nb × ns)`, `V_RH (nb × ns)`.
+        for k in 0..nb {
+            exec.check_cancelled()?;
+
+            // 1. Update column `k` of `A_sub` (`w[(i0+k)..m, i0+k]`).
+            for r in k..ms {
+                let mut acc = w[(i0 + r, i0 + k)];
+                let r_off = r * nb;
+
+                for j in 0..k {
+                    acc -= KernelScalar::mul_fast(v_l_buf[r_off + j], y_h_buf[j * ns + k]);
+                    acc -= KernelScalar::mul_fast(x_buf[r_off + j], v_rh_buf[j * ns + k]);
+                }
+
+                w[(i0 + r, i0 + k)] = acc;
+            }
+
+            // 2. Generate left Householder reflector on `w[(i0+k)..m, i0+k]`.
+            let tl = householder_column(w.view_mut(), i0 + k, i0 + k)?;
+            tau_l[i0 + k] = tl;
+
+            v_l_buf[k * nb + k] = T::ONE;
+
+            for r in (k + 1)..ms {
+                v_l_buf[r * nb + k] = w[(i0 + r, i0 + k)];
+            }
+
+            // 3. Compute row `k` of `Y_H`: `y_k^H = tl * u_k^H * A_cur[k..ms, (k+1)..ns]`.
+            if tl != T::ZERO {
+                let yh_row = &mut y_h_buf[k * ns..(k + 1) * ns];
+                let yh_tail = &mut yh_row[(k + 1)..ns];
+
+                // Contiguous row-wise accumulation of `u_k^H * A_orig[k..ms, (k+1)..ns]`.
+                for r in k..ms {
+                    let ur_conj = v_l_buf[r * nb + k].conj();
+
+                    if ur_conj != T::ZERO {
+                        let a_row = w.view().slice((i0 + r)..(i0 + r + 1), (i0 + k + 1)..n)?;
+
+                        if let Some(a_slice) = a_row.row(0)?.as_slice() {
+                            axpy_contiguous(ur_conj, a_slice, yh_tail)?;
+                        } else {
+                            for (idx, dst_val) in yh_tail.iter_mut().enumerate() {
+                                let c = k + 1 + idx;
+                                *dst_val =
+                                    Arithmetic::mul_add(ur_conj, w[(i0 + r, i0 + c)], *dst_val);
+                            }
+                        }
+                    }
+                }
+
+                // Subtract `(u_k^H * V_L) * Y_H + (u_k^H * X) * V_RH`.
+                for j in 0..k {
+                    let mut d1 = T::ZERO;
+                    let mut d2 = T::ZERO;
+
+                    for r in k..ms {
+                        let ur_conj = v_l_buf[r * nb + k].conj();
+                        d1 = Arithmetic::mul_add(ur_conj, v_l_buf[r * nb + j], d1);
+                        d2 = Arithmetic::mul_add(ur_conj, x_buf[r * nb + j], d2);
+                    }
+
+                    w1[j] = d1;
+                    w2[j] = d2;
+                }
+
+                for j in 0..k {
+                    let neg_w1 = -w1[j];
+                    let neg_w2 = -w2[j];
+
+                    if neg_w1 != T::ZERO {
+                        let (prev_rows, cur_and_after) = y_h_buf.split_at_mut(k * ns);
+                        let src = &prev_rows[j * ns + k + 1..j * ns + ns];
+                        let dst = &mut cur_and_after[k + 1..ns];
+                        axpy_contiguous(neg_w1, src, dst)?;
+                    }
+
+                    if neg_w2 != T::ZERO {
+                        let src = &v_rh_buf[j * ns + k + 1..j * ns + ns];
+                        let dst = &mut y_h_buf[k * ns + k + 1..k * ns + ns];
+                        axpy_contiguous(neg_w2, src, dst)?;
+                    }
+                }
+
+                for val in &mut y_h_buf[k * ns + k + 1..k * ns + ns] {
+                    *val = KernelScalar::mul_fast(tl, *val);
+                }
+            }
+
+            // 4. Update row `k` of `A_sub` (`w[i0+k, (i0+k+1)..n]`), including left reflector `k`.
+            for j in 0..=k {
+                let coeff = -v_l_buf[k * nb + j];
+
+                if coeff != T::ZERO {
+                    let src = &y_h_buf[j * ns + k + 1..j * ns + ns];
+                    let mut row_dst = w.view_mut().into_row(i0 + k)?.into_slice((i0 + k + 1)..n)?;
+
+                    if let Some(dst_slice) = row_dst.as_mut_slice() {
+                        axpy_contiguous(coeff, src, dst_slice)?;
+                    } else {
+                        for c in (k + 1)..ns {
+                            let idx = c - (k + 1);
+                            w[(i0 + k, i0 + c)] =
+                                Arithmetic::mul_add(coeff, src[idx], w[(i0 + k, i0 + c)]);
+                        }
+                    }
+                }
+            }
+
+            for j in 0..k {
+                let coeff = -x_buf[k * nb + j];
+
+                if coeff != T::ZERO {
+                    let src = &v_rh_buf[j * ns + k + 1..j * ns + ns];
+                    let mut row_dst = w.view_mut().into_row(i0 + k)?.into_slice((i0 + k + 1)..n)?;
+
+                    if let Some(dst_slice) = row_dst.as_mut_slice() {
+                        axpy_contiguous(coeff, src, dst_slice)?;
+                    } else {
+                        for c in (k + 1)..ns {
+                            let idx = c - (k + 1);
+                            w[(i0 + k, i0 + c)] =
+                                Arithmetic::mul_add(coeff, src[idx], w[(i0 + k, i0 + c)]);
+                        }
+                    }
+                }
+            }
+
+            // 5. Generate right Householder reflector on `w[i0+k, (i0+k+1)..n]`.
+            let tr = householder_row_conj(w.view_mut(), i0 + k, i0 + k + 1)?;
+            tau_r[i0 + k] = tr;
+
+            v_rh_buf[k * ns + k + 1] = T::ONE;
+
+            for c in (k + 2)..ns {
+                v_rh_buf[k * ns + c] = w[(i0 + k, i0 + c)].conj();
+            }
+
+            // 6. Compute column `k` of `X`:
+            //    `x_k = conj(tr) * A_after_HL_k[(k+1)..ms, (k+1)..ns] * v_k`.
+            let tr_conj = tr.conj();
+
+            if tr_conj != T::ZERO {
+                // `s1[j] = Y_H[j, (k+1)..ns] * v_k` (`0..=k`),
+                // `s2[j] = V_RH[j, (k+1)..ns] * v_k` (`0..k`).
+                for j in 0..=k {
+                    let mut s = y_h_buf[j * ns + k + 1];
+
+                    for c in (k + 2)..ns {
+                        s = Arithmetic::mul_add(y_h_buf[j * ns + c], w[(i0 + k, i0 + c)], s);
+                    }
+
+                    w1[j] = s;
+                }
+
+                for j in 0..k {
+                    let mut s = v_rh_buf[j * ns + k + 1];
+
+                    for c in (k + 2)..ns {
+                        s = Arithmetic::mul_add(v_rh_buf[j * ns + c], w[(i0 + k, i0 + c)], s);
+                    }
+
+                    w2[j] = s;
+                }
+
+                for r in (k + 1)..ms {
+                    let mut dot = w[(i0 + r, i0 + k + 1)];
+
+                    for c in (k + 2)..ns {
+                        dot = Arithmetic::mul_add(w[(i0 + r, i0 + c)], w[(i0 + k, i0 + c)], dot);
+                    }
+
+                    let r_off = r * nb;
+
+                    for j in 0..=k {
+                        dot -= KernelScalar::mul_fast(v_l_buf[r_off + j], w1[j]);
+                    }
+
+                    for j in 0..k {
+                        dot -= KernelScalar::mul_fast(x_buf[r_off + j], w2[j]);
+                    }
+
+                    x_buf[r_off + k] = KernelScalar::mul_fast(tr_conj, dot);
+                }
+            }
+        }
+
+        // Trailing Level-3 BLAS-3 GEMM updates:
+        //   A_22 -= V_L[nb..ms, 0..nb] * Y_H[0..nb, nb..ns]
+        //   A_22 -= X[nb..ms, 0..nb] * V_RH[0..nb, nb..ns]
+        let rem_m = ms - nb;
+        let rem_n = ns - nb;
+
+        if rem_m > 0 && rem_n > 0 {
+            let vl_view = MatrixView::from_row_major(&v_l_buf[..ms * nb], ms, nb)?;
+            let x_view = MatrixView::from_row_major(&x_buf[..ms * nb], ms, nb)?;
+            let yh_view = MatrixView::from_row_major(&y_h_buf[..nb * ns], nb, ns)?;
+            let vrh_view = MatrixView::from_row_major(&v_rh_buf[..nb * ns], nb, ns)?;
+
+            let vl_bot = vl_view.slice(nb..ms, 0..nb)?;
+            let yh_right = yh_view.slice(0..nb, nb..ns)?;
+            let a22 = w.view_mut().into_slice((i0 + nb)..m, (i0 + nb)..n)?;
+            gemm(vl_bot, yh_right, a22, Accum::Add, -T::ONE, exec, stack)?;
+
+            let x_bot = x_view.slice(nb..ms, 0..nb)?;
+            let vrh_right = vrh_view.slice(0..nb, nb..ns)?;
+            let a22 = w.view_mut().into_slice((i0 + nb)..m, (i0 + nb)..n)?;
+            gemm(x_bot, vrh_right, a22, Accum::Add, -T::ONE, exec, stack)?;
+        }
+
+        i0 += nb;
+    }
+
+    // Unblocked cleanup for the trailing `< SVD_WY_THRESHOLD` columns.
+    for k in i0..n {
+        exec.check_cancelled()?;
+        let tl = householder_column(w.view_mut(), k, k)?;
+        tau_l[k] = tl;
+
+        if k + 1 < n && tl != T::ZERO {
+            let (left, right) = w.view_mut().split_at_columns(k + 1)?;
+            let v_tail = left.as_view().slice((k + 1)..m, k..(k + 1))?.column(0)?;
+            let trailing = right.into_slice(k..m, 0..(n - k - 1))?;
+            apply_householder_left(v_tail, tl, trailing, &mut work_t[..(n - k - 1)])?;
+        }
+
+        if k + 2 < n {
+            let tr = householder_row_conj(w.view_mut(), k, k + 1)?;
+            tau_r[k] = tr;
+
+            if tr != T::ZERO && k + 1 < m {
+                let (top, bot) = w.view_mut().split_at_rows(k + 1)?;
+                let v_tail = top.as_view().slice(k..(k + 1), (k + 2)..n)?.row(0)?;
+                let trailing = bot.into_slice(0..(m - k - 1), (k + 1)..n)?;
+                apply_householder_right(v_tail, tr.conj(), trailing)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Core allocation-free tall SVD (`m >= n >= 1`) operating in place on normalized `w` (`m × n`).
 #[allow(clippy::too_many_arguments)]
 fn compute_tall_svd_in_place<T: KernelScalar>(
     w: &mut Mat<T>,
     max_abs: T::Real,
     job: Option<SvdJob>,
+    algorithm: SvdAlgorithm,
     mut u_mat: Option<&mut Mat<T>>,
     mut v_mat: Option<&mut Mat<T>>,
     singular_values: &mut Vec<T::Real>,
@@ -673,26 +1147,31 @@ fn compute_tall_svd_in_place<T: KernelScalar>(
     let (mut d, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
     let (mut e, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
 
-    // 1. Householder upper-bidiagonalization: `U_0^H * W * V_0 = B_c`.
-    for k in 0..n {
-        exec.check_cancelled()?;
-        let tl = householder_column(w.view_mut(), k, k)?;
-        tau_l[k] = tl;
-        if k + 1 < n && tl != T::ZERO {
-            let (left, right) = w.view_mut().split_at_columns(k + 1)?;
-            let v_tail = left.as_view().slice((k + 1)..m, k..(k + 1))?.column(0)?;
-            let trailing = right.into_slice(k..m, 0..(n - k - 1))?;
-            apply_householder_left(v_tail, tl, trailing, &mut work_t[..(n - k - 1)])?;
-        }
+    // 1. Householder upper-bidiagonalization: `U_0^H * W * V_0 = B_c`
+    //    (Level-3 blocked `dgebrd`/`zgebrd` for `n >= 64`, unblocked otherwise).
+    if n >= SVD_WY_THRESHOLD {
+        bidiagonal_reduce_blocked(w, &mut tau_l, &mut tau_r, &mut work_t, exec, stack)?;
+    } else {
+        for k in 0..n {
+            exec.check_cancelled()?;
+            let tl = householder_column(w.view_mut(), k, k)?;
+            tau_l[k] = tl;
+            if k + 1 < n && tl != T::ZERO {
+                let (left, right) = w.view_mut().split_at_columns(k + 1)?;
+                let v_tail = left.as_view().slice((k + 1)..m, k..(k + 1))?.column(0)?;
+                let trailing = right.into_slice(k..m, 0..(n - k - 1))?;
+                apply_householder_left(v_tail, tl, trailing, &mut work_t[..(n - k - 1)])?;
+            }
 
-        if k + 2 < n {
-            let tr = householder_row_conj(w.view_mut(), k, k + 1)?;
-            tau_r[k] = tr;
-            if tr != T::ZERO && k + 1 < m {
-                let (top, bot) = w.view_mut().split_at_rows(k + 1)?;
-                let v_tail = top.as_view().slice(k..(k + 1), (k + 2)..n)?.row(0)?;
-                let trailing = bot.into_slice(0..(m - k - 1), (k + 1)..n)?;
-                apply_householder_right(v_tail, tr.conj(), trailing)?;
+            if k + 2 < n {
+                let tr = householder_row_conj(w.view_mut(), k, k + 1)?;
+                tau_r[k] = tr;
+                if tr != T::ZERO && k + 1 < m {
+                    let (top, bot) = w.view_mut().split_at_rows(k + 1)?;
+                    let v_tail = top.as_view().slice(k..(k + 1), (k + 2)..n)?.row(0)?;
+                    let trailing = bot.into_slice(0..(m - k - 1), (k + 1)..n)?;
+                    apply_householder_right(v_tail, tr.conj(), trailing)?;
+                }
             }
         }
     }
@@ -801,14 +1280,57 @@ fn compute_tall_svd_in_place<T: KernelScalar>(
     }
     e[n - 1] = T::Real::ZERO;
 
-    // 4. Implicit Wilkinson-shift Golub–Kahan bidiagonal SVD on `(d[0..n], e[0..n-1])`.
-    golub_kahan_real_bidiag(
-        &mut d,
-        &mut e[..n.saturating_sub(1)],
-        u_mat.as_deref_mut(),
-        v_mat.as_deref_mut(),
-        exec,
-    )?;
+    // 4. Bidiagonal SVD on `(d[0..n], e[0..n-1])`:
+    //    Level-3 Divide-and-Conquer (`BDCSVD`) or implicit Golub–Kahan QR (`dbdsqr`).
+    let use_dc = job.is_some()
+        && match algorithm {
+            SvdAlgorithm::DivideAndConquer => true,
+            SvdAlgorithm::GolubKahan => false,
+            SvdAlgorithm::Auto => n >= SVD_WY_THRESHOLD,
+        };
+
+    if use_dc {
+        let (mut u_b_buf, stack) =
+            stack.make_aligned_with::<T::Real>(n * n, LANE_ALIGN, |_| T::Real::ZERO);
+        let (mut v_b_buf, stack) =
+            stack.make_aligned_with::<T::Real>(n * n, LANE_ALIGN, |_| T::Real::ZERO);
+        let (mut s_b, stack) = stack.make_aligned_with::<T::Real>(n, LANE_ALIGN, |_| T::Real::ZERO);
+
+        {
+            let u_b_mut = MatrixViewMut::from_row_major(&mut u_b_buf, n, n)?;
+            let v_b_mut = MatrixViewMut::from_row_major(&mut v_b_buf, n, n)?;
+            bidiagonal_svd_dc_into(
+                &d[..n],
+                &e[..n.saturating_sub(1)],
+                u_b_mut,
+                &mut s_b,
+                v_b_mut,
+                exec,
+                stack,
+            )?;
+        }
+
+        d[..n].copy_from_slice(&s_b);
+
+        if let Some(ref mut u) = u_mat {
+            let u_b_view = MatrixView::from_row_major(&u_b_buf, n, n)?;
+            let u_lead = u.view_mut().into_slice(0..m, 0..n)?;
+            apply_real_right_gemm_into(u_lead, u_b_view, exec, stack)?;
+        }
+
+        if let Some(ref mut v) = v_mat {
+            let v_b_view = MatrixView::from_row_major(&v_b_buf, n, n)?;
+            apply_real_right_gemm_into(v.view_mut(), v_b_view, exec, stack)?;
+        }
+    } else {
+        golub_kahan_real_bidiag(
+            &mut d,
+            &mut e[..n.saturating_sub(1)],
+            u_mat.as_mut().map(|u| u.view_mut()),
+            v_mat.as_mut().map(|v| v.view_mut()),
+            exec,
+        )?;
+    }
 
     // 5. Ensure non-negative singular values, sort descending, and rescale by `max_abs`.
     for k in 0..n {
@@ -859,14 +1381,26 @@ fn compute_tall_svd_in_place<T: KernelScalar>(
     Ok(())
 }
 
+/// Real bidiagonal Golub–Kahan QR entry point used by [`super::bdcsvd`] base cases.
+pub(super) fn golub_kahan_bidiag_qr_real<R: KernelReal>(
+    d: &mut [R],
+    e: &mut [R],
+    u_mat: Option<MatrixViewMut<'_, R>>,
+    v_mat: Option<MatrixViewMut<'_, R>>,
+    exec: Executor<'_>,
+) -> Result<(), SolveError> {
+    let n = d.len();
+    golub_kahan_real_bidiag::<R>(d, &mut e[..n.saturating_sub(1)], u_mat, v_mat, exec)
+}
+
 /// Implicit Wilkinson-shift / Demmel–Kahan Golub–Kahan SVD on real upper bidiagonal
 /// `(d[0..n], e[0..n-1])` with adaptive downward (`|d[l]| >= |d[q]|`) QR and upward
 /// (`|d[l]| < |d[q]|`) QL sweeps (`LAPACK dbdsqr`) for relative accuracy on graded matrices.
 fn golub_kahan_real_bidiag<T: KernelScalar>(
     d: &mut [T::Real],
     e: &mut [T::Real],
-    mut u_mat: Option<&mut Mat<T>>,
-    mut v_mat: Option<&mut Mat<T>>,
+    mut u_mat: Option<MatrixViewMut<'_, T>>,
+    mut v_mat: Option<MatrixViewMut<'_, T>>,
     exec: Executor<'_>,
 ) -> Result<(), SolveError> {
     let n = d.len();
@@ -1015,7 +1549,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                     if let Some(ref mut u) = u_mat {
                         let rows = u.nrows();
                         Givens::<T>::from_real(rot.c, rot.s).apply_cols(
-                            u.view_mut(),
+                            u.reborrow(),
                             i,
                             k,
                             0..rows,
@@ -1047,7 +1581,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                 if let Some(ref mut v) = v_mat {
                     let rows = v.nrows();
                     Givens::<T>::from_real(rot.c, rot.s).adjoint().apply_cols(
-                        v.view_mut(),
+                        v.reborrow(),
                         k,
                         q,
                         0..rows,
@@ -1080,7 +1614,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                     if let Some(ref mut v) = v_mat {
                         let rows = v.nrows();
                         Givens::<T>::from_real(cr, sr).adjoint().apply_cols(
-                            v.view_mut(),
+                            v.reborrow(),
                             k,
                             k + 1,
                             0..rows,
@@ -1089,7 +1623,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                     if let Some(ref mut u) = u_mat {
                         let rows = u.nrows();
                         Givens::<T>::from_real(cl, sl).adjoint().apply_cols(
-                            u.view_mut(),
+                            u.reborrow(),
                             k,
                             k + 1,
                             0..rows,
@@ -1155,7 +1689,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                 if let Some(ref mut v) = v_mat {
                     let rows = v.nrows();
                     Givens::<T>::from_real(cr, sr).adjoint().apply_cols(
-                        v.view_mut(),
+                        v.reborrow(),
                         k,
                         k + 1,
                         0..rows,
@@ -1179,7 +1713,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                 if let Some(ref mut u) = u_mat {
                     let rows = u.nrows();
                     Givens::<T>::from_real(cl, sl).adjoint().apply_cols(
-                        u.view_mut(),
+                        u.reborrow(),
                         k,
                         k + 1,
                         0..rows,
@@ -1204,11 +1738,11 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                     d[k] = dk_new;
                     if let Some(ref mut u) = u_mat {
                         let rows = u.nrows();
-                        Givens::<T>::from_real(cr, sr).apply_cols(u.view_mut(), k - 1, k, 0..rows);
+                        Givens::<T>::from_real(cr, sr).apply_cols(u.reborrow(), k - 1, k, 0..rows);
                     }
                     if let Some(ref mut v) = v_mat {
                         let rows = v.nrows();
-                        Givens::<T>::from_real(cl, sl).apply_cols(v.view_mut(), k - 1, k, 0..rows);
+                        Givens::<T>::from_real(cl, sl).apply_cols(v.reborrow(), k - 1, k, 0..rows);
                     }
                 }
                 let tail = d[l] * cr;
@@ -1269,7 +1803,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                 d[k - 1] = cr * dkm1;
                 if let Some(ref mut u) = u_mat {
                     let rows = u.nrows();
-                    Givens::<T>::from_real(cr, sr).apply_cols(u.view_mut(), k - 1, k, 0..rows);
+                    Givens::<T>::from_real(cr, sr).apply_cols(u.reborrow(), k - 1, k, 0..rows);
                 }
 
                 let (rot_l, rl) = Givens::<T::Real>::lartg(f, g);
@@ -1288,7 +1822,7 @@ fn golub_kahan_real_bidiag<T: KernelScalar>(
                 }
                 if let Some(ref mut v) = v_mat {
                     let rows = v.nrows();
-                    Givens::<T>::from_real(cl, sl).apply_cols(v.view_mut(), k - 1, k, 0..rows);
+                    Givens::<T>::from_real(cl, sl).apply_cols(v.reborrow(), k - 1, k, 0..rows);
                 }
             }
         }
@@ -1364,7 +1898,8 @@ impl<T: KernelScalar> SvdWorkspace<T> {
         ))?;
         self.valid_svd = false;
         self.valid_values = false;
-        self.factor.compute_into(mat, None, exec, stack)?;
+        self.factor
+            .compute_into(mat, None, SvdAlgorithm::Auto, exec, stack)?;
         self.valid_values = true;
         Ok(&self.factor.values)
     }
@@ -1381,17 +1916,35 @@ impl<T: KernelScalar> SvdWorkspace<T> {
         job: SvdJob,
         ctx: impl Into<gemmstone_core::ExecContext<'c>>,
     ) -> Result<SvdRef<'_, T>, SolveError> {
+        self.compute_with_algorithm(mat, job, SvdAlgorithm::Auto, ctx)
+    }
+
+    /// Reuse storage and compute the SVD using an explicit [`SvdAlgorithm`].
+    ///
+    /// # Errors
+    /// Returns [`SolveError`] if `mat` contains non-finite entries, scratch is insufficient,
+    /// normalization loses a nonzero component ([`SolveError::OutOfRange`]), allocation fails,
+    /// execution is cancelled, or the bidiagonal solver fails to converge.
+    pub fn compute_with_algorithm<'c>(
+        &mut self,
+        mat: MatrixView<'_, T>,
+        job: SvdJob,
+        algorithm: SvdAlgorithm,
+        ctx: impl Into<gemmstone_core::ExecContext<'c>>,
+    ) -> Result<SvdRef<'_, T>, SolveError> {
         let gemmstone_core::ExecContext { exec, mut scratch } = ctx.into();
         exec.check_cancelled()?;
-        let stack = scratch.try_as_stack(Svd::<T>::compute_scratch_req(
+        let stack = scratch.try_as_stack(Svd::<T>::compute_scratch_req_with_algorithm(
             mat.nrows(),
             mat.ncols(),
             job,
+            algorithm,
             exec,
         ))?;
         self.valid_svd = false;
         self.valid_values = false;
-        self.factor.compute_into(mat, Some(job), exec, stack)?;
+        self.factor
+            .compute_into(mat, Some(job), algorithm, exec, stack)?;
         self.valid_svd = true;
         self.valid_values = true;
         Ok(&self.factor)
