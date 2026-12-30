@@ -6,6 +6,8 @@
 
 use super::{BlrDenseTile, BlrLowRankTile, BlrMatrix, BlrTile};
 use crate::util::{check_matrix_finite, gemm_alloc, gemm_into, thin_qr_q_and_r, validate_tol};
+#[cfg(not(feature = "std"))]
+use gemmstone_core::Arithmetic as _;
 use gemmstone_core::{Accum, ConjTrans, MatrixView, SolveError};
 use gemmstone_dense::{SingularValues, Svd, SvdJob};
 use gemmstone_matrix::Mat;

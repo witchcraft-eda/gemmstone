@@ -17,6 +17,8 @@ use crate::hmatrix::Admissibility;
 use crate::util::validate_tol;
 use alloc::vec::Vec;
 use core::ops::Range;
+#[cfg(not(feature = "std"))]
+use gemmstone_core::Arithmetic as _;
 use gemmstone_core::{MatrixView, SolveError};
 use gemmstone_matrix::Mat;
 

@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 use super::{BlrMatrix, BlrTile, BlrTilePrecision, f16_bits_to_f32};
+#[cfg(not(feature = "std"))]
+use gemmstone_core::Arithmetic as _;
 use gemmstone_core::{LANE_ALIGN, MatrixView, MatrixViewMut, MemStack, SolveError, StackReq};
 
 impl BlrMatrix {

@@ -36,7 +36,7 @@ gemmstone-hip = { path = "crates/gemmstone-hip", version = "0.5.3" }
 gemmstone-matrix = { path = "crates/gemmstone-matrix", version = "0.5.3", default-features = false }
 gemmstone-kernels = { path = "crates/gemmstone-kernels", version = "0.5.3", default-features = false }
 gemmstone-dense = { path = "crates/gemmstone-dense", version = "0.5.3", default-features = false }
-gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.5.3", default-features = false }
+gemmstone-lowrank = { path = "crates/gemmstone-lowrank", version = "0.5.4", default-features = false }
 gemmstone-tensor = { path = "crates/gemmstone-tensor", version = "0.5.3", default-features = false }
 gemmstone-krylov = { path = "crates/gemmstone-krylov", version = "0.5.3", default-features = false }
 gemmstone-sparse = { path = "crates/gemmstone-sparse", version = "0.5.3", default-features = false }
