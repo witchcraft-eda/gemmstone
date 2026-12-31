@@ -5,9 +5,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::Instant;
 
 use cauldrun_hip::{
-    HipBuffer, HipContext, HipError, HipFlight, HipGraphExec, PinnedHostBuffer, hip_disabled_by_env,
+    HipBuffer, HipComputeGraph, HipContext, HipError, HipFlight, HipGraphExec, PinnedHostBuffer,
+    hip_disabled_by_env,
 };
 use gemmstone_core::{
     Accum, Executor, LinOp, Major, MemBuffer, MemStack, Preconditioner, Scratch, SolveError,
@@ -21,6 +24,9 @@ use gemmstone_sparse::{
 use crate::kernels::{
     HipCoreKernels, ValidatedHipAmgLevel, build_csr_adaptive_blocks, hip_alloc_guard,
     hip_graph_capture_guard, validate_csr_u32,
+};
+use crate::telemetry::{
+    ComputeDispatchReceipt, RooflineRecorder, receipt_from_hip_ms, record_gpu_receipt,
 };
 
 /// Host descriptor for one square fine AMG grid and its coarse aggregate mapping.
@@ -158,6 +164,7 @@ pub struct HipCsrMatrix {
     /// Order of the square matrix.
     pub n: usize,
     validated_n: usize,
+    nnz: usize,
     num_row_blocks: usize,
     row_ptr: HipBuffer,
     col_idx: HipBuffer,
@@ -228,6 +235,7 @@ impl HipCsrMatrix {
             flight,
             n,
             validated_n: n,
+            nnz: csr.values().len(),
             num_row_blocks,
             row_ptr,
             col_idx,
@@ -238,6 +246,13 @@ impl HipCsrMatrix {
             pin_x: RefCell::new(pin_x),
             pin_y: RefCell::new(pin_y),
         })
+    }
+
+    /// Number of stored structural nonzeros.
+    #[must_use]
+    #[inline]
+    pub const fn nnz(&self) -> usize {
+        self.nnz
     }
 
     /// Number of precomputed CSR-Adaptive `wave32` row blocks (`CSR-Stream` + `CSR-Vector`).
@@ -310,6 +325,86 @@ impl HipCsrMatrix {
             self.enqueue_spmv_buffers(&self.flight, x, y, alpha, beta)?;
         }
         self.flight.synchronize()
+    }
+
+    /// Replay `y = alpha * A * x + beta * y` `iterations` consecutive times on device-resident
+    /// buffers using [`HipComputeGraph::launch_repeat`] when HIP Graphs are supported (falling
+    /// back to a timed [`HipFlight`] loop otherwise), returning a hardware-timed
+    /// [`ComputeDispatchReceipt`] and optionally recording a GPU roofline sample.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HipError::InvalidArgument`] if matrix/buffer dimensions do not match,
+    /// [`HipError::Unavailable`] if HIP is unavailable, or [`HipError::ExecutionFailed`] on GPU
+    /// capture or execution failure.
+    pub fn spmv_repeat_timed(
+        &self,
+        x: &HipBuffer,
+        y: &mut HipBuffer,
+        alpha: f32,
+        beta: f32,
+        iterations: usize,
+        roofline: Option<&RooflineRecorder>,
+    ) -> Result<ComputeDispatchReceipt, HipError> {
+        if self.n != self.validated_n {
+            return Err(HipError::InvalidArgument {
+                message: "HipCsrMatrix dimension mismatch".into(),
+            });
+        }
+
+        let need = self.n * size_of::<f32>();
+
+        if x.logical_bytes() < need || y.logical_bytes() < need {
+            return Err(HipError::InvalidArgument {
+                message: "HipCsrMatrix::spmv_repeat_timed buffer too small".into(),
+            });
+        }
+
+        if self.n == 0 || iterations == 0 {
+            return Ok(ComputeDispatchReceipt::default());
+        }
+
+        let ctx = HipContext::global().ok_or(HipError::Unavailable)?;
+
+        let receipt = if ctx.supports_graphs() {
+            let graph = {
+                let _cap_guard = hip_graph_capture_guard();
+                // SAFETY: `self`, `x`, and `y` remain borrowed for the entire scope of `graph`,
+                // and `graph.launch_repeat` synchronizes before `graph` is dropped here.
+                unsafe {
+                    HipComputeGraph::capture(ctx, |cap| {
+                        self.enqueue_spmv_buffers(cap, x, y, alpha, beta)
+                    })?
+                }
+            };
+            graph.launch_repeat(iterations)?
+        } else {
+            let t0 = Instant::now();
+            self.flight.record_start()?;
+
+            for _ in 0..iterations {
+                // SAFETY: `self`, `x`, and `y` remain live through `self.flight.synchronize()`.
+                unsafe {
+                    self.enqueue_spmv_buffers(&self.flight, x, y, alpha, beta)?;
+                }
+            }
+
+            self.flight.record_end()?;
+            self.flight.synchronize()?;
+            let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let gpu_ms = self.flight.elapsed_ms().unwrap_or(0.0);
+            receipt_from_hip_ms(gpu_ms, wall_us)
+        };
+
+        let flops = (iterations as u64).saturating_mul((2 * self.nnz) as u64);
+        let bytes = (iterations as u64).saturating_mul(
+            (self.nnz * (size_of::<u32>() + size_of::<f32>())
+                + (self.n + 1) * size_of::<u32>()
+                + 2 * self.n * size_of::<f32>()) as u64,
+        );
+        let _ = record_gpu_receipt(roofline, "hip_csr_spmv_repeat_f32", flops, bytes, &receipt);
+
+        Ok(receipt)
     }
 
     /// Execute `y = alpha * A * x + beta * y` on host `f32` slices via pinned-host DMA and
@@ -437,6 +532,10 @@ pub struct HipAmgHierarchy {
     coarse_rhs_pin: PinnedHostBuffer,
     coarse_x_pin: PinnedHostBuffer,
     coarse_n: usize,
+    vcycle_flops_est: u64,
+    vcycle_bytes_est: u64,
+    last_gpu_hardware_ns: u64,
+    roofline: Option<Arc<RooflineRecorder>>,
 }
 
 impl HipAmgHierarchy {
@@ -453,6 +552,20 @@ impl HipAmgHierarchy {
     #[inline]
     pub fn is_using_hip_graph(&self) -> bool {
         self.downward_graph.is_some() && self.upward_graph.is_some()
+    }
+
+    /// Hardware GPU elapsed time in nanoseconds from the most recent V-cycle (`0` before first
+    /// execution or when hardware event timestamps were unavailable).
+    #[must_use]
+    #[inline]
+    pub fn last_gpu_hardware_ns(&self) -> u64 {
+        self.last_gpu_hardware_ns
+    }
+
+    /// Attach or detach a [`RooflineRecorder`] for GPU V-cycle roofline telemetry.
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        self.roofline = recorder;
     }
 
     /// Validate and upload fine/intermediate AMG levels into HIP VRAM once at setup time,
@@ -476,11 +589,20 @@ impl HipAmgHierarchy {
         let flight = ctx.create_flight()?;
         let mut gpu_levels: Vec<ValidatedHipAmgLevel> = Vec::new();
         let mut level_omegas: Vec<(f32, f32)> = Vec::new();
+        let mut vcycle_flops_est = 0u64;
+        let mut vcycle_bytes_est = 0u64;
 
         for lvl in iter {
             let n_fine = lvl.inv_diag.len();
             let n_coarse = lvl.n_coarse;
             validate_csr_u32(n_fine, lvl.row_ptr, lvl.col_idx, lvl.values.len())?;
+            let nnz_lvl = lvl.values.len() as u64;
+            vcycle_flops_est = vcycle_flops_est.saturating_add(10u64.saturating_mul(nnz_lvl));
+            vcycle_bytes_est = vcycle_bytes_est.saturating_add(
+                40u64
+                    .saturating_mul(nnz_lvl)
+                    .saturating_add(24u64.saturating_mul(n_fine as u64)),
+            );
             if n_fine == 0
                 || n_coarse == 0
                 || n_coarse > n_fine
@@ -606,6 +728,10 @@ impl HipAmgHierarchy {
             coarse_rhs_pin,
             coarse_x_pin,
             coarse_n,
+            vcycle_flops_est,
+            vcycle_bytes_est,
+            last_gpu_hardware_ns: 0,
+            roofline: None,
         })
     }
 
@@ -617,6 +743,7 @@ impl HipAmgHierarchy {
     ) -> Result<Result<(), SolveError>, HipError> {
         let num_g = self.gpu_levels.len();
         let n0 = self.gpu_levels[0].n_fine();
+
         if r.len() != n0 || z.len() != n0 {
             return Err(HipError::InvalidArgument {
                 message: format!(
@@ -626,15 +753,28 @@ impl HipAmgHierarchy {
                 ),
             });
         }
+
         self.fine_pin.as_mut_slice::<f32>(n0).copy_from_slice(r);
+        let mut vcycle_hw_ns = 0u64;
+
         if let Some(ref dg) = self.downward_graph {
+            let t0 = Instant::now();
+
             // SAFETY: All captured level & staging buffers are exclusively owned by `self` and
-            // synchronized via `self.flight.synchronize()` before host access.
-            unsafe {
-                dg.launch(&self.flight)?;
-            }
-            self.flight.synchronize()?;
+            // synchronized inside `launch_and_sync` before host access.
+            let gpu_ms = unsafe { dg.launch_and_sync(&self.flight)? };
+            let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+            vcycle_hw_ns = vcycle_hw_ns.saturating_add(record_gpu_receipt(
+                self.roofline.as_deref(),
+                "hip_amg_downward_vcycle",
+                self.vcycle_flops_est / 2,
+                self.vcycle_bytes_est / 2,
+                &receipt,
+            ));
         } else {
+            let t0 = Instant::now();
+            self.flight.record_start()?;
             self.kernels.run_amg_downward_vcycle(
                 &self.flight,
                 &mut self.gpu_levels,
@@ -643,23 +783,46 @@ impl HipAmgHierarchy {
                 &mut self.coarse_rhs_dev,
                 &mut self.coarse_rhs_pin,
             )?;
+            self.flight.record_end()?;
+            self.flight.synchronize()?;
+            let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let gpu_ms = self.flight.elapsed_ms().unwrap_or(0.0);
+            let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+            vcycle_hw_ns = vcycle_hw_ns.saturating_add(record_gpu_receipt(
+                self.roofline.as_deref(),
+                "hip_amg_downward_vcycle",
+                self.vcycle_flops_est / 2,
+                self.vcycle_bytes_est / 2,
+                &receipt,
+            ));
         }
 
         let coarse_rhs = self.coarse_rhs_pin.as_slice::<f32>(self.coarse_n);
         let coarse_x = self.coarse_x_pin.as_mut_slice::<f32>(self.coarse_n);
         coarse_x.fill(0.0);
+
         if let Err(err) = solve_coarse(num_g, coarse_rhs, coarse_x) {
             return Ok(Err(err));
         }
 
         if let Some(ref ug) = self.upward_graph {
+            let t0 = Instant::now();
+
             // SAFETY: All captured level & staging buffers are exclusively owned by `self` and
-            // synchronized via `self.flight.synchronize()` before host access.
-            unsafe {
-                ug.launch(&self.flight)?;
-            }
-            self.flight.synchronize()?;
+            // synchronized inside `launch_and_sync` before host access.
+            let gpu_ms = unsafe { ug.launch_and_sync(&self.flight)? };
+            let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+            vcycle_hw_ns = vcycle_hw_ns.saturating_add(record_gpu_receipt(
+                self.roofline.as_deref(),
+                "hip_amg_upward_vcycle",
+                self.vcycle_flops_est / 2,
+                self.vcycle_bytes_est / 2,
+                &receipt,
+            ));
         } else {
+            let t0 = Instant::now();
+            self.flight.record_start()?;
             self.kernels.run_amg_upward_vcycle(
                 &self.flight,
                 &mut self.gpu_levels,
@@ -668,7 +831,21 @@ impl HipAmgHierarchy {
                 &mut self.coarse_x_dev,
                 &mut self.fine_pin,
             )?;
+            self.flight.record_end()?;
+            self.flight.synchronize()?;
+            let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let gpu_ms = self.flight.elapsed_ms().unwrap_or(0.0);
+            let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+            vcycle_hw_ns = vcycle_hw_ns.saturating_add(record_gpu_receipt(
+                self.roofline.as_deref(),
+                "hip_amg_upward_vcycle",
+                self.vcycle_flops_est / 2,
+                self.vcycle_bytes_est / 2,
+                &receipt,
+            ));
         }
+
+        self.last_gpu_hardware_ns = vcycle_hw_ns;
         z.copy_from_slice(self.fine_pin.as_slice::<f32>(n0));
         Ok(Ok(()))
     }
@@ -776,6 +953,24 @@ impl HipAmgPreconditioner {
     #[inline]
     pub fn gpu_vcycles_executed(&self) -> usize {
         self.gpu_vcycles_executed
+    }
+
+    /// Hardware GPU elapsed time in nanoseconds from the most recent GPU V-cycle (`0` on CPU
+    /// fallback or before first execution).
+    #[must_use]
+    #[inline]
+    pub fn last_gpu_hardware_ns(&self) -> u64 {
+        self.gpu
+            .as_ref()
+            .map_or(0, HipAmgHierarchy::last_gpu_hardware_ns)
+    }
+
+    /// Attach or detach a [`RooflineRecorder`] for GPU V-cycle roofline telemetry.
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_roofline_recorder(recorder);
+        }
     }
 
     /// Operator dimension `n`.

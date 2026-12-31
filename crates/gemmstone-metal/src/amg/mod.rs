@@ -41,6 +41,7 @@ pub struct MetalCsrMatrix {
     /// Order of the square matrix in GPU memory.
     pub n: usize,
     validated_n: usize,
+    nnz: usize,
     row_ptr: SharedMetalBuffer,
     col_idx: SharedMetalBuffer,
     values: SharedMetalBuffer,
@@ -103,6 +104,7 @@ impl MetalCsrMatrix {
             kernels,
             n,
             validated_n: n,
+            nnz: values_src.len(),
             row_ptr,
             col_idx,
             values,
@@ -149,11 +151,6 @@ impl MetalCsrMatrix {
     }
 
     #[inline]
-    pub(crate) const fn metal_ctx(&self) -> &'static MetalContext {
-        self.ctx
-    }
-
-    #[inline]
     pub(crate) const fn core_kernels(&self) -> &'static MetalCoreKernels {
         self.kernels
     }
@@ -161,6 +158,11 @@ impl MetalCsrMatrix {
     #[inline]
     pub(crate) const fn validated_dim(&self) -> usize {
         self.validated_n
+    }
+
+    #[inline]
+    pub(crate) const fn nnz(&self) -> usize {
+        self.nnz
     }
 
     #[inline]

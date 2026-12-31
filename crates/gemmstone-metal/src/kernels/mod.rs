@@ -17,12 +17,14 @@ use std::sync::{Arc, OnceLock};
 
 mod amg;
 mod shaders;
+mod smoother_graph;
 #[cfg(test)]
 mod tests;
 
 pub use amg::{MetalAmgAsyncBatch, MetalAmgSlot, ValidatedMetalAmgLevel};
 use shaders::CORE_KERNELS_MSL_BODY;
 pub use shaders::{AxpbyParams, CsrSpmvParams, SmoothParams};
+pub use smoother_graph::MetalChebyshevSmootherGraph;
 
 /// `OnceLock`-cached compiled pipelines for the core MSL kernel library.
 pub struct MetalCoreKernels {

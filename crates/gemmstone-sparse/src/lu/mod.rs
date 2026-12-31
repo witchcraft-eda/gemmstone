@@ -46,7 +46,7 @@ pub use speculative::{
     SpeculativeFactorReport, SpeculativeLuOptions,
 };
 pub use staged::{StagedLuPlan, StagedLuWorkspace, StagedSparseLu};
-pub use symbolic::SymbolicLu;
+pub use symbolic::{SymbolicLu, SymbolicLuDiskCache};
 
 fn check_csc<I: SparseIndex>(pattern: &CompressedPattern<I>) -> Result<(), SolveError> {
     if pattern.major() != Major::Col {

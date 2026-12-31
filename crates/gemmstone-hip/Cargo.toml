@@ -28,7 +28,9 @@ dense = [
 sparse = ["dep:gemmstone-sparse", "dep:gemmstone-krylov"]
 
 [dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }
 cauldrun-hip.workspace = true
+cauldrun-scheduler.workspace = true
 gemmstone-core = { workspace = true, features = ["std"] }
 gemmstone-kernels = { workspace = true, optional = true, features = ["std"] }
 thiserror.workspace = true

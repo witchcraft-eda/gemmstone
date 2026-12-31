@@ -243,6 +243,39 @@ pub(super) fn compute_real_residual_and_cberr(
 }
 
 impl SparseHostState {
+    pub(super) fn estimate_batch_flops_bytes(
+        &self,
+        lanes: usize,
+        nrhs: usize,
+        precision: HipBatchedSparsePrecision,
+        include_factor: bool,
+    ) -> (u64, u64) {
+        let domain_mult = if precision.is_complex() { 4u64 } else { 1u64 };
+        let factor_per_lane = if include_factor {
+            (self.tape.div_ops().len() + 2 * self.tape.fma_ops().len()) as u64
+        } else {
+            0
+        };
+        let solve_per_lane = (nrhs as u64).saturating_mul(
+            (2 * (self.tape.fwd_ops().len() + self.tape.back_ops().len()) + self.dim) as u64,
+        );
+        let flops = (lanes as u64)
+            .saturating_mul(factor_per_lane.saturating_add(solve_per_lane))
+            .saturating_mul(domain_mult);
+
+        let elem_bytes = precision.elem_bytes() as u64;
+        let elems_per_lane = if include_factor {
+            (self.nnz_pattern + self.tape.num_slots() + 2 * nrhs * self.dim) as u64
+        } else {
+            (self.tape.num_slots() + 2 * nrhs * self.dim) as u64
+        };
+        let bytes = (lanes as u64)
+            .saturating_mul(elems_per_lane)
+            .saturating_mul(elem_bytes);
+
+        (flops, bytes)
+    }
+
     pub(super) fn verify_and_polish_gpu_lane_real(
         &mut self,
         precision: HipBatchedSparsePrecision,
@@ -831,6 +864,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Fp64,
+            total_gpu_hardware_ns: 0,
         }
     }
 
@@ -869,6 +903,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Fp64,
+            total_gpu_hardware_ns: 0,
         }
     }
 
@@ -934,6 +969,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Fp64,
+            total_gpu_hardware_ns: 0,
         }
     }
 }

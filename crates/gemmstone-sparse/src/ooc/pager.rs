@@ -206,6 +206,13 @@ pub trait OocScalar: KernelScalar {
     /// Decode a single scalar element from a slice of length `>= Self::BYTE_SIZE`.
     fn decode_one(src: &[u8]) -> Self;
 
+    /// Encode `src` directly into pre-sized byte slice `dst` with zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidFactorization`] if `dst.len() != src.len() * Self::BYTE_SIZE`.
+    fn encode_into(src: &[Self], dst: &mut [u8]) -> Result<(), SolveError>;
+
     /// Encode `src` into `dst` (clearing `dst` first and reserving exact capacity).
     fn encode_slice(src: &[Self], dst: &mut Vec<u8>);
 
@@ -275,6 +282,52 @@ impl<T: KernelScalar> OocScalar for T {
                 T::from_real_imag(T::Real::from_f64(re), T::Real::from_f64(im))
             }
         }
+    }
+
+    fn encode_into(src: &[Self], dst: &mut [u8]) -> Result<(), SolveError> {
+        let expected = src.len().saturating_mul(Self::BYTE_SIZE);
+
+        if dst.len() != expected {
+            return Err(SolveError::InvalidFactorization);
+        }
+
+        if T::Real::IS_F32 {
+            if T::IS_REAL {
+                let (chunks, _) = dst.as_chunks_mut::<4>();
+
+                for (slot, &v) in chunks.iter_mut().zip(src.iter()) {
+                    let re = v.real().to_f64() as f32;
+                    *slot = re.to_le_bytes();
+                }
+            } else {
+                let (chunks, _) = dst.as_chunks_mut::<8>();
+
+                for (slot, &v) in chunks.iter_mut().zip(src.iter()) {
+                    let re = (v.real().to_f64() as f32).to_le_bytes();
+                    let im = (v.imag().to_f64() as f32).to_le_bytes();
+                    slot[0..4].copy_from_slice(&re);
+                    slot[4..8].copy_from_slice(&im);
+                }
+            }
+        } else if T::IS_REAL {
+            let (chunks, _) = dst.as_chunks_mut::<8>();
+
+            for (slot, &v) in chunks.iter_mut().zip(src.iter()) {
+                let re = v.real().to_f64();
+                *slot = re.to_le_bytes();
+            }
+        } else {
+            let (chunks, _) = dst.as_chunks_mut::<16>();
+
+            for (slot, &v) in chunks.iter_mut().zip(src.iter()) {
+                let re = v.real().to_f64().to_le_bytes();
+                let im = v.imag().to_f64().to_le_bytes();
+                slot[0..8].copy_from_slice(&re);
+                slot[8..16].copy_from_slice(&im);
+            }
+        }
+
+        Ok(())
     }
 
     fn encode_slice(src: &[Self], dst: &mut Vec<u8>) {
@@ -1605,7 +1658,7 @@ impl Drop for OocFactorStore {
     }
 }
 
-fn create_unique_scratch_file(dir: &Path) -> Result<(PathBuf, File), SolveError> {
+pub(crate) fn create_unique_scratch_file(dir: &Path) -> Result<(PathBuf, File), SolveError> {
     let pid = std::process::id();
 
     for _ in 0..1024 {

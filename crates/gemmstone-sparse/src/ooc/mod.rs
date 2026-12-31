@@ -17,8 +17,11 @@
 pub mod cholesky;
 mod cholesky_rl;
 pub mod lu;
+pub mod paged;
 pub mod pager;
 
+pub use cauldrun_scheduler::ooc::{OocPageId, OocPagerStats};
 pub use cholesky::OocCholesky;
 pub use lu::OocLu;
+pub use paged::OocPagedStore;
 pub use pager::{BudgetGuard, OocFactorStore, OocOptions, OocScalar, OocTelemetry, PinnedBlock};

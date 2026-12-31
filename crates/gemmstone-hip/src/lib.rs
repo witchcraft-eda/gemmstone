@@ -7,6 +7,7 @@
 pub mod batched_dense_lu;
 pub mod device_algebra;
 pub mod kernels;
+pub mod telemetry;
 
 #[cfg(feature = "sparse")]
 pub mod amg;
@@ -25,11 +26,12 @@ pub mod wmma_gmres_ir;
 
 pub use cauldrun_hip::{
     DS_FLOAT2_HIP_HEADER, HIP_BUFFER_ALIGN, HipArena, HipArenaStats, HipBuffer, HipBufferLease,
-    HipCompileOptions, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight, HipFp64Preference,
-    HipGraph, HipGraphExec, HipKernelArgs, HipPipeline, HipPipelineTelemetry, HipPod,
-    HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, c64_to_dsc, ds_to_f64,
+    HipCompileOptions, HipComputeGraph, HipContext, HipDeviceInfo, HipError, HipEvent, HipFlight,
+    HipFp64Preference, HipGraph, HipGraphExec, HipKernelArgs, HipPipeline, HipPipelineTelemetry,
+    HipPod, HipTripleBufferedPipeline, PinnedBufferLease, PinnedHostBuffer, c64_to_dsc, ds_to_f64,
     dsc_to_c64, f64_to_ds, hip_disabled_by_env,
 };
+pub use telemetry::{ComputeDispatchReceipt, RooflineRecorder, receipt_from_hip_ms};
 
 pub use batched_dense_lu::{HipBatchedDenseLu, HipBatchedDenseLuReport, HipBatchedDenseWorkspace};
 pub use device_algebra::{

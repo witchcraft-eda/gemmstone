@@ -8,6 +8,7 @@ pub mod device_algebra;
 pub mod frontal;
 pub mod kernels;
 pub mod ozaki_gemm;
+pub mod telemetry;
 
 pub use batched_dense_lu::{
     BatchedDenseComplexLuReport, BatchedDenseComplexPrecision, BatchedDenseLuReport,
@@ -26,10 +27,11 @@ pub use frontal::{
     MetalFrontalPrecision, MetalFrontalStats,
 };
 pub use kernels::{
-    AxpbyParams, CsrSpmvParams, MetalAmgAsyncBatch, MetalAmgSlot, MetalCoreKernels, SmoothParams,
-    ValidatedMetalAmgLevel, validate_csr_u32,
+    AxpbyParams, CsrSpmvParams, MetalAmgAsyncBatch, MetalAmgSlot, MetalChebyshevSmootherGraph,
+    MetalCoreKernels, SmoothParams, ValidatedMetalAmgLevel, validate_csr_u32,
 };
 pub use ozaki_gemm::{MetalInt8Kernel, MetalOzakiGemm, MetalOzakiReport, MetalOzakiWorkspace};
+pub use telemetry::{ComputeDispatchReceipt, JobPriority, MetalQueueKind, RooflineRecorder};
 
 #[cfg(feature = "lowrank")]
 pub mod blr;

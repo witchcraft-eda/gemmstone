@@ -3,10 +3,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use cauldrun_metal::{
-    MetalBufferBinding, MetalBytesBinding, MetalDispatchSpec, MetalError, MtlSize,
-    SharedMetalBuffer, ds_to_f64, f64_to_ds,
+    MetalBufferBinding, MetalBytesBinding, MetalDispatchReceipt, MetalDispatchSpec, MetalError,
+    MtlSize, SharedMetalBuffer, ds_to_f64, f64_to_ds,
 };
 use gemmstone_core::{MatrixView, MatrixViewMut};
+
+use crate::telemetry::{JobPriority, execute_specs_with_priority};
 
 use super::pack::{
     pack_view_to_ds, pack_view_to_f32, unpack_ds_to_view, unpack_f32_to_view,
@@ -32,7 +34,7 @@ impl MetalFrontalOffload {
         b: MatrixView<'_, f64>,
         beta: f64,
         mut c: MatrixViewMut<'_, f64>,
-    ) -> Result<u64, MetalError> {
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
             message: "frontal_gemm m exceeds u32".into(),
@@ -111,10 +113,12 @@ impl MetalFrontalOffload {
                 // SAFETY: `a_buf` (`m*k`), `b_buf` (`k*n`), and `c_buf` (`m*n`) are private arena
                 // leases sized for `(m, n, k)`, all shader reads/writes are bounds-guarded via
                 // `ulong` indices, and execution completes synchronously before reading `c_buf`.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 unpack_f32_to_view(c_buf.as_slice::<f32>(m * n), m, n, c.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
             MetalFrontalPrecision::DoubleSingle => {
                 let alpha_ds = f64_to_ds(alpha);
@@ -171,10 +175,12 @@ impl MetalFrontalOffload {
                 // SAFETY: `a_buf` (`m*k`), `b_buf` (`k*n`), and `c_buf` (`m*n`) hold `float2`
                 // double-single elements matching the kernel ABI, every access is bounds-guarded,
                 // and execution completes before reading `c_buf`.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 unpack_ds_to_view(c_buf.as_slice::<[f32; 2]>(m * n), m, n, c.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
         }
     }
@@ -187,7 +193,7 @@ impl MetalFrontalOffload {
         a: MatrixView<'_, f64>,
         beta: f64,
         mut c: MatrixViewMut<'_, f64>,
-    ) -> Result<u64, MetalError> {
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
             message: "frontal_syrk_lower m exceeds u32".into(),
@@ -257,10 +263,12 @@ impl MetalFrontalOffload {
                 // SAFETY: `a_buf` (`m*k`) and `c_buf` (`m*m`) are private leases matching kernel
                 // dimensions, upper tiles exit uniformly before touching memory, and lower writes
                 // are strictly bounds-guarded by `g_row < m && g_col < m && g_row >= g_col`.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 unpack_lower_f32_to_view(c_buf.as_slice::<f32>(m * m), m, c.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
             MetalFrontalPrecision::DoubleSingle => {
                 let alpha_ds = f64_to_ds(alpha);
@@ -313,10 +321,12 @@ impl MetalFrontalOffload {
                 // SAFETY: `a_buf` (`m*k`) and `c_buf` (`m*m`) hold `float2` double-single elements
                 // sized for `(m, k)`, upper tiles exit uniformly, and all reads/writes are
                 // bounds-guarded before synchronous completion.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 unpack_lower_ds_to_view(c_buf.as_slice::<[f32; 2]>(m * m), m, c.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
         }
     }
@@ -327,7 +337,7 @@ impl MetalFrontalOffload {
         k: usize,
         l: MatrixView<'_, f64>,
         mut b: MatrixViewMut<'_, f64>,
-    ) -> Result<u64, MetalError> {
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         let gpu = self.gpu.as_ref().ok_or(MetalError::Unavailable)?;
         let m_u32 = u32::try_from(m).map_err(|_| MetalError::InvalidArgument {
             message: "frontal_trsm m exceeds u32".into(),
@@ -380,7 +390,9 @@ impl MetalFrontalOffload {
                 // SAFETY: `l_buf` (`k*k`) and `b_buf` (`m*k`) are private leases matching `(m, k)`,
                 // all diagonal entries of `L` were verified finite and non-zero, and each
                 // threadgroup operates exclusively on its disjoint 16-row strip of `b_buf`.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 let b_src = b_buf.as_slice::<f32>(m * k);
                 if b_src.iter().any(|v| !v.is_finite()) {
@@ -391,7 +403,7 @@ impl MetalFrontalOffload {
                 }
 
                 unpack_f32_to_view(b_src, m, k, b.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
             MetalFrontalPrecision::DoubleSingle => {
                 let mut l_buf = gpu.arena.lease::<[f32; 2]>(k * k)?;
@@ -423,7 +435,9 @@ impl MetalFrontalOffload {
                 // SAFETY: `l_buf` (`k*k`) and `b_buf` (`m*k`) hold `float2` double-single elements
                 // matching `(m, k)`, all diagonals of `L` are finite and non-zero, and each
                 // threadgroup writes exclusively to its disjoint 16-row strip of `b_buf`.
-                let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
+                let receipt = unsafe {
+                    execute_specs_with_priority(gpu.ctx, &[spec], self.options.priority)
+                }?;
 
                 let b_src = b_buf.as_slice::<[f32; 2]>(m * k);
                 if b_src.iter().any(|&v| !ds_to_f64(v).is_finite()) {
@@ -434,12 +448,13 @@ impl MetalFrontalOffload {
                 }
 
                 unpack_ds_to_view(b_src, m, k, b.reborrow());
-                Ok(receipt.effective_elapsed_us())
+                Ok(receipt)
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_potrf_panel_f32_resident(
     gpu: &FrontalGpuState,
     front_buf: &SharedMetalBuffer,
@@ -447,7 +462,8 @@ pub(super) fn dispatch_potrf_panel_f32_resident(
     k_u32: u32,
     nb_u32: u32,
     trail: usize,
-) -> Result<u64, MetalError> {
+    priority: Option<JobPriority>,
+) -> Result<MetalDispatchReceipt, MetalError> {
     let trail_u32 = trail as u32;
     let next_u32 = k_u32 + nb_u32;
 
@@ -511,10 +527,10 @@ pub(super) fn dispatch_potrf_panel_f32_resident(
     // `(k..k+nb, k..k+nb)` and updates disjoint `A_21` at `(k+nb..n, k..k+nb)`; pass 1 inserts
     // `MTLBarrierScopeBuffers` before reading `L_21` and updating disjoint lower `A_22` at
     // `(k+nb..n, k+nb..n)`; execution finishes synchronously before any CPU access.
-    let receipt = unsafe { gpu.ctx.execute_batch_timed(&specs) }?;
-    Ok(receipt.effective_elapsed_us())
+    unsafe { execute_specs_with_priority(gpu.ctx, &specs, priority) }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_potrf_panel_ds_resident(
     gpu: &FrontalGpuState,
     front_buf: &SharedMetalBuffer,
@@ -522,7 +538,8 @@ pub(super) fn dispatch_potrf_panel_ds_resident(
     k_u32: u32,
     nb_u32: u32,
     trail: usize,
-) -> Result<u64, MetalError> {
+    priority: Option<JobPriority>,
+) -> Result<MetalDispatchReceipt, MetalError> {
     let trail_u32 = trail as u32;
     let next_u32 = k_u32 + nb_u32;
 
@@ -584,10 +601,10 @@ pub(super) fn dispatch_potrf_panel_ds_resident(
     // lower `L_11` at `(k..k+nb, k..k+nb)` and updates disjoint `A_21` at `(k+nb..n, k..k+nb)`;
     // pass 1 inserts `MTLBarrierScopeBuffers` before reading `L_21` and updating disjoint lower
     // `A_22` at `(k+nb..n, k+nb..n)`; execution completes before any CPU access.
-    let receipt = unsafe { gpu.ctx.execute_batch_timed(&specs) }?;
-    Ok(receipt.effective_elapsed_us())
+    unsafe { execute_specs_with_priority(gpu.ctx, &specs, priority) }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_lu_schur_f32_resident(
     gpu: &FrontalGpuState,
     front_buf: &SharedMetalBuffer,
@@ -595,7 +612,8 @@ pub(super) fn dispatch_lu_schur_f32_resident(
     k_u32: u32,
     nb_u32: u32,
     trail: usize,
-) -> Result<u64, MetalError> {
+    priority: Option<JobPriority>,
+) -> Result<MetalDispatchReceipt, MetalError> {
     let trail_u32 = trail as u32;
     let next_u32 = k_u32 + nb_u32;
 
@@ -638,10 +656,10 @@ pub(super) fn dispatch_lu_schur_f32_resident(
     // SAFETY: `front_buf` holds `n * n` `f32` elements; `L_21` (`k+nb..n, k..k+nb`), `U_12`
     // (`k..k+nb, k+nb..n`), and `A_22` (`k+nb..n, k+nb..n`) are strictly disjoint sub-windows of
     // `front_buf`, all shader accesses are bounds-guarded, and execution is synchronous.
-    let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
-    Ok(receipt.effective_elapsed_us())
+    unsafe { execute_specs_with_priority(gpu.ctx, &[spec], priority) }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_lu_schur_ds_resident(
     gpu: &FrontalGpuState,
     front_buf: &SharedMetalBuffer,
@@ -649,7 +667,8 @@ pub(super) fn dispatch_lu_schur_ds_resident(
     k_u32: u32,
     nb_u32: u32,
     trail: usize,
-) -> Result<u64, MetalError> {
+    priority: Option<JobPriority>,
+) -> Result<MetalDispatchReceipt, MetalError> {
     let trail_u32 = trail as u32;
     let next_u32 = k_u32 + nb_u32;
 
@@ -690,6 +709,5 @@ pub(super) fn dispatch_lu_schur_ds_resident(
     // SAFETY: `front_buf` holds `n * n` `float2` double-single elements; `L_21`, `U_12`, and
     // `A_22` occupy strictly disjoint sub-windows of `front_buf`, all shader accesses are
     // bounds-guarded, and execution finishes synchronously before CPU reads.
-    let receipt = unsafe { gpu.ctx.execute_batch_timed(&[spec]) }?;
-    Ok(receipt.effective_elapsed_us())
+    unsafe { execute_specs_with_priority(gpu.ctx, &[spec], priority) }
 }

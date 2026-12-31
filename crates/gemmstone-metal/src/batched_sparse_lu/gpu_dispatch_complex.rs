@@ -7,6 +7,7 @@ use cauldrun_metal::MetalFlight;
 use gemmstone_core::{Complex, Executor, SolveError};
 
 use crate::batched_harness::{MODE_FACTOR_AND_SOLVE, MODE_FACTOR_ONLY, MODE_SOLVE_ONLY};
+use crate::telemetry::record_gpu_receipt;
 
 use super::pack::{
     ChunkPackSpec, ChunkWindow, PackLayout, pack_chunk_complex, pack_rhs_complex_contiguous,
@@ -320,10 +321,21 @@ impl MetalBatchedSparseLu {
                 num_back_levels: gpu.schedule.num_back_levels,
             };
 
-            if let Ok(gpu_us) = gpu
+            if let Ok(receipt) = gpu
                 .schedule
                 .dispatch_timed(DispatchBuffers::from_vram_factor(&gpu.vram), params)
             {
+                let (flops, bytes) = self.host.estimate_batch_flops_bytes(batch_size, 0, true);
+                let core_receipt = record_gpu_receipt(
+                    self.roofline.as_deref(),
+                    "metal_batched_sparse_lu_factor_c64",
+                    flops,
+                    bytes,
+                    receipt,
+                );
+                let gpu_us = receipt.effective_elapsed_us();
+                let gpu_hw_ns = core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0);
+
                 let status = gpu.vram.status.as_slice::<u32>(batch_size);
                 let mut converged = 0usize;
                 let mut fallback = 0usize;
@@ -373,6 +385,7 @@ impl MetalBatchedSparseLu {
                     max_backward_error: 0.0,
                     used_gpu: true,
                     total_gpu_us: gpu_us,
+                    total_gpu_hardware_ns: gpu_hw_ns,
                 });
             }
         }
@@ -418,6 +431,7 @@ impl MetalBatchedSparseLu {
             max_backward_error: 0.0,
             used_gpu: false,
             total_gpu_us: 0,
+            total_gpu_hardware_ns: 0,
         })
     }
 
@@ -510,6 +524,8 @@ impl MetalBatchedSparseLu {
                 .is_ok()
         {
             let host = &mut self.host;
+            let roofline = self.roofline.as_deref();
+            let (flops_per_lane, bytes_per_lane) = host.estimate_batch_flops_bytes(1, nrhs, false);
             let precision = host.options.precision;
             let schedule = &gpu.schedule;
             let vram_slots = &gpu.vram.slots;
@@ -533,6 +549,7 @@ impl MetalBatchedSparseLu {
             let mut singular_lanes = Vec::new();
             let mut max_berr = 0.0_f64;
             let mut total_gpu_us = 0u64;
+            let mut total_gpu_hardware_ns = 0u64;
 
             let min_pivot_f32 = host.options.min_pivot_abs as f32;
             let target_berr_f32 = host.options.target_berr as f32;
@@ -655,7 +672,16 @@ impl MetalBatchedSparseLu {
                             break;
                         };
                         b0 = None;
+                        let c0 = record_gpu_receipt(
+                            roofline,
+                            "metal_batched_sparse_lu_solve_c64",
+                            flops_per_lane.saturating_mul(cur_len as u64),
+                            bytes_per_lane.saturating_mul(cur_len as u64),
+                            r0,
+                        );
                         total_gpu_us = total_gpu_us.saturating_add(r0.effective_elapsed_us());
+                        total_gpu_hardware_ns = total_gpu_hardware_ns
+                            .saturating_add(c0.hardware_gpu_elapsed_ns().unwrap_or(0));
                         finish_chunk(host, slot0, cur_start, cur_len, x_out);
                         overlapped_chunks += 1;
 
@@ -689,7 +715,16 @@ impl MetalBatchedSparseLu {
                                 break;
                             };
                             b1 = None;
+                            let c1 = record_gpu_receipt(
+                                roofline,
+                                "metal_batched_sparse_lu_solve_c64",
+                                flops_per_lane.saturating_mul(next_len as u64),
+                                bytes_per_lane.saturating_mul(next_len as u64),
+                                r1,
+                            );
                             total_gpu_us = total_gpu_us.saturating_add(r1.effective_elapsed_us());
+                            total_gpu_hardware_ns = total_gpu_hardware_ns
+                                .saturating_add(c1.hardware_gpu_elapsed_ns().unwrap_or(0));
                             finish_chunk(host, slot1, next_start, next_len, x_out);
                             overlapped_chunks += 1;
                             cur_chunk = next_next;
@@ -698,7 +733,16 @@ impl MetalBatchedSparseLu {
                                 gpu_failed = true;
                                 break;
                             };
+                            let c1 = record_gpu_receipt(
+                                roofline,
+                                "metal_batched_sparse_lu_solve_c64",
+                                flops_per_lane.saturating_mul(next_len as u64),
+                                bytes_per_lane.saturating_mul(next_len as u64),
+                                r1,
+                            );
                             total_gpu_us = total_gpu_us.saturating_add(r1.effective_elapsed_us());
+                            total_gpu_hardware_ns = total_gpu_hardware_ns
+                                .saturating_add(c1.hardware_gpu_elapsed_ns().unwrap_or(0));
                             finish_chunk(host, slot1, next_start, next_len, x_out);
                             break;
                         }
@@ -707,7 +751,16 @@ impl MetalBatchedSparseLu {
                             gpu_failed = true;
                             break;
                         };
+                        let c0 = record_gpu_receipt(
+                            roofline,
+                            "metal_batched_sparse_lu_solve_c64",
+                            flops_per_lane.saturating_mul(cur_len as u64),
+                            bytes_per_lane.saturating_mul(cur_len as u64),
+                            r0,
+                        );
                         total_gpu_us = total_gpu_us.saturating_add(r0.effective_elapsed_us());
+                        total_gpu_hardware_ns = total_gpu_hardware_ns
+                            .saturating_add(c0.hardware_gpu_elapsed_ns().unwrap_or(0));
                         finish_chunk(host, slot0, cur_start, cur_len, x_out);
                         break;
                     }
@@ -730,6 +783,7 @@ impl MetalBatchedSparseLu {
                         max_backward_error: max_berr,
                         used_gpu: true,
                         total_gpu_us,
+                        total_gpu_hardware_ns,
                     });
                 }
             }
@@ -780,6 +834,7 @@ impl MetalBatchedSparseLu {
             max_backward_error: max_berr,
             used_gpu: false,
             total_gpu_us: 0,
+            total_gpu_hardware_ns: 0,
         })
     }
 
@@ -823,6 +878,8 @@ impl MetalBatchedSparseLu {
                 .is_ok()
         {
             let host = &mut self.host;
+            let roofline = self.roofline.as_deref();
+            let (flops_per_lane, bytes_per_lane) = host.estimate_batch_flops_bytes(1, nrhs, true);
             let precision = host.options.precision;
             let schedule = &gpu.schedule;
             let [slot0, slot1] = &mut gpu.ping_pong;
@@ -844,6 +901,7 @@ impl MetalBatchedSparseLu {
             let mut singular_lanes = Vec::new();
             let mut max_berr = 0.0_f64;
             let mut total_gpu_us = 0u64;
+            let mut total_gpu_hardware_ns = 0u64;
 
             let min_pivot_f32 = host.options.min_pivot_abs as f32;
             let target_berr_f32 = host.options.target_berr as f32;
@@ -969,7 +1027,16 @@ impl MetalBatchedSparseLu {
                             break;
                         };
                         b0 = None;
+                        let c0 = record_gpu_receipt(
+                            roofline,
+                            "metal_batched_sparse_lu_c64",
+                            flops_per_lane.saturating_mul(cur_len as u64),
+                            bytes_per_lane.saturating_mul(cur_len as u64),
+                            r0,
+                        );
                         total_gpu_us = total_gpu_us.saturating_add(r0.effective_elapsed_us());
+                        total_gpu_hardware_ns = total_gpu_hardware_ns
+                            .saturating_add(c0.hardware_gpu_elapsed_ns().unwrap_or(0));
                         finish_chunk(slot0, cur_start, cur_len, output);
                         overlapped_chunks += 1;
 
@@ -999,7 +1066,16 @@ impl MetalBatchedSparseLu {
                                 break;
                             };
                             b1 = None;
+                            let c1 = record_gpu_receipt(
+                                roofline,
+                                "metal_batched_sparse_lu_c64",
+                                flops_per_lane.saturating_mul(next_len as u64),
+                                bytes_per_lane.saturating_mul(next_len as u64),
+                                r1,
+                            );
                             total_gpu_us = total_gpu_us.saturating_add(r1.effective_elapsed_us());
+                            total_gpu_hardware_ns = total_gpu_hardware_ns
+                                .saturating_add(c1.hardware_gpu_elapsed_ns().unwrap_or(0));
                             finish_chunk(slot1, next_start, next_len, output);
                             overlapped_chunks += 1;
                             cur_chunk = next_next;
@@ -1008,7 +1084,16 @@ impl MetalBatchedSparseLu {
                                 gpu_failed = true;
                                 break;
                             };
+                            let c1 = record_gpu_receipt(
+                                roofline,
+                                "metal_batched_sparse_lu_c64",
+                                flops_per_lane.saturating_mul(next_len as u64),
+                                bytes_per_lane.saturating_mul(next_len as u64),
+                                r1,
+                            );
                             total_gpu_us = total_gpu_us.saturating_add(r1.effective_elapsed_us());
+                            total_gpu_hardware_ns = total_gpu_hardware_ns
+                                .saturating_add(c1.hardware_gpu_elapsed_ns().unwrap_or(0));
                             finish_chunk(slot1, next_start, next_len, output);
                             break;
                         }
@@ -1017,7 +1102,16 @@ impl MetalBatchedSparseLu {
                             gpu_failed = true;
                             break;
                         };
+                        let c0 = record_gpu_receipt(
+                            roofline,
+                            "metal_batched_sparse_lu_c64",
+                            flops_per_lane.saturating_mul(cur_len as u64),
+                            bytes_per_lane.saturating_mul(cur_len as u64),
+                            r0,
+                        );
                         total_gpu_us = total_gpu_us.saturating_add(r0.effective_elapsed_us());
+                        total_gpu_hardware_ns = total_gpu_hardware_ns
+                            .saturating_add(c0.hardware_gpu_elapsed_ns().unwrap_or(0));
                         finish_chunk(slot0, cur_start, cur_len, output);
                         break;
                     }
@@ -1040,6 +1134,7 @@ impl MetalBatchedSparseLu {
                         max_backward_error: max_berr,
                         used_gpu: true,
                         total_gpu_us,
+                        total_gpu_hardware_ns,
                     });
                 }
             }
@@ -1090,6 +1185,7 @@ impl MetalBatchedSparseLu {
             max_backward_error: max_berr,
             used_gpu: false,
             total_gpu_us: 0,
+            total_gpu_hardware_ns: 0,
         })
     }
 }

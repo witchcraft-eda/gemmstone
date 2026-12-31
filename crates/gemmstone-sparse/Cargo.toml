@@ -24,6 +24,7 @@ serde = ["dep:serde", "gemmstone-core/serde", "gemmstone-krylov/serde", "gemmsto
 
 [dependencies]
 cauldrun-core = { workspace = true, features = ["std"] }
+cauldrun-scheduler.workspace = true
 thiserror = { workspace = true, features = ["std"] }
 broomstick-core = { workspace = true, optional = true, features = ["std"] }
 broomstick-interval = { workspace = true, optional = true, features = ["std"] }
@@ -35,7 +36,6 @@ gemmstone-kernels = { workspace = true, features = ["std"] }
 serde = { workspace = true, optional = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-cauldrun-scheduler.workspace = true
 gemmstone-dense = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 

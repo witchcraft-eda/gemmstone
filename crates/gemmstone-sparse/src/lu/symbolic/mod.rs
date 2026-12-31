@@ -20,7 +20,10 @@ use gemmstone_core::{
 };
 use std::mem::size_of;
 
+mod cache;
 mod etree;
+
+pub use cache::SymbolicLuDiskCache;
 
 pub(crate) use etree::{BlockSymbolic, LuEtreeParallelPlan, LuEtreeTask, MAX_SUPERNODE_PANEL};
 use etree::{

@@ -8,10 +8,14 @@ mod cpu;
 
 use self::cpu::{factor_schedule_cpu_f64, solve_vec_with_panels_f64_impl};
 use crate::frontal::MetalFrontalPrecision;
+use crate::telemetry::{record_gpu_receipt, resolve_queue_kind};
+use cauldrun_core::{ComputeDispatchReceipt, JobPriority};
 use cauldrun_metal::{
     DS_FLOAT2_MSL_HEADER, MetalBufferBinding, MetalComputeGraph, MetalContext, MetalDispatchSpec,
-    MetalError, MetalPipeline, MetalPod, MtlSize, SharedMetalBuffer, ds_to_f64, f64_to_ds,
+    MetalError, MetalPipeline, MetalPod, MetalQueueKind, MtlSize, SharedMetalBuffer, ds_to_f64,
+    f64_to_ds,
 };
+use cauldrun_scheduler::RooflineRecorder;
 use gemmstone_core::SolveError;
 use gemmstone_sparse::{
     SparseIndex, StaticSupernodalSchedule, SupernodalTaskKind, SymbolicCholesky,
@@ -207,6 +211,10 @@ pub struct MetalStaticSupernodalReport {
     pub used_icb: bool,
     /// Effective GPU execution time in microseconds (`0` on CPU fallback).
     pub gpu_us: u64,
+    /// Hardware GPU execution time in nanoseconds reported by Metal timestamp counters
+    /// (`ComputeDispatchReceipt::hardware_gpu_elapsed_ns()`), or `None` on CPU fallback or when
+    /// hardware timestamps were unavailable.
+    pub gpu_hardware_ns: Option<u64>,
 }
 
 /// Heap-pinned UMA buffers referenced by the compiled [`MetalComputeGraph`].
@@ -251,6 +259,10 @@ pub struct MetalStaticSupernodalExecutor {
     schedule: StaticSupernodalSchedule,
     precision: MetalFrontalPrecision,
     expected_nnz: usize,
+    priority: Option<JobPriority>,
+    roofline: Option<Arc<RooflineRecorder>>,
+    estimated_flops: u64,
+    estimated_bytes: u64,
     gpu: Option<GpuIcbState>,
 }
 
@@ -291,6 +303,8 @@ impl MetalStaticSupernodalExecutor {
         }
 
         let expected_nnz = symbolic.nnz();
+        let (estimated_flops, estimated_bytes) =
+            estimate_schedule_workload(&schedule, expected_nnz, precision);
         let gpu = if schedule.total_panel_elems() > 0 && !schedule.tasks().is_empty() {
             MetalContext::global()
                 .and_then(|ctx| compile_icb_state(ctx, &schedule, expected_nnz, precision).ok())
@@ -302,8 +316,55 @@ impl MetalStaticSupernodalExecutor {
             schedule,
             precision,
             expected_nnz,
+            priority: None,
+            roofline: None,
+            estimated_flops,
+            estimated_bytes,
             gpu,
         })
+    }
+
+    /// Pin this executor's GPU graph submissions onto the dedicated Metal command queue matching
+    /// `priority` (`JobPriority::Interactive` vs `JobPriority::Batch`).
+    #[must_use]
+    #[inline]
+    pub const fn with_priority(mut self, priority: JobPriority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Update or clear the explicit [`JobPriority`] queue override (`None` follows ambient
+    /// scheduler priority).
+    #[inline]
+    pub fn set_priority(&mut self, priority: Option<JobPriority>) {
+        self.priority = priority;
+    }
+
+    /// Explicitly configured [`JobPriority`] override, if any.
+    #[inline]
+    pub const fn priority(&self) -> Option<JobPriority> {
+        self.priority
+    }
+
+    /// Effective [`MetalQueueKind`] targeted by this executor.
+    #[inline]
+    pub fn queue_kind(&self) -> MetalQueueKind {
+        resolve_queue_kind(self.priority)
+    }
+
+    /// Attach a [`RooflineRecorder`] to record zero-allocation hardware GPU execution telemetry
+    /// on every factorization replay.
+    #[must_use]
+    #[inline]
+    pub fn with_roofline_recorder(mut self, recorder: Arc<RooflineRecorder>) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Update or clear the attached [`RooflineRecorder`].
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        self.roofline = recorder;
     }
 
     /// Matrix order `n`.
@@ -372,6 +433,29 @@ impl MetalStaticSupernodalExecutor {
         values: &[f64],
         panels_out: &mut [f64],
     ) -> Result<MetalStaticSupernodalReport, SolveError> {
+        let (report, _) = self.factor_repeat_into_f64(values, 1, panels_out)?;
+        Ok(report)
+    }
+
+    /// Replay the compiled static supernodal `MTLIndirectCommandBuffer` schedule `iterations`
+    /// consecutive times inside a **single** `MTLCommandBuffer` and **single** compute encoder
+    /// via [`MetalComputeGraph::execute_repeat`] (or
+    /// [`MetalComputeGraph::execute_repeat_with_priority`] when an explicit priority is configured),
+    /// recording hardware GPU timing into any attached [`RooflineRecorder`] and writing the
+    /// final factored panels into `panels_out` with **zero warm-loop Rust heap allocations**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::DimensionMismatch`] if `values.len() != self.expected_nnz()` or
+    /// `panels_out.len() != self.total_panel_elems()`, [`SolveError::NonFinite`] if `values`
+    /// contains non-finite entries, [`SolveError::Numeric`] if the matrix is not positive
+    /// definite, or [`SolveError::Operator`] if Metal execution fails.
+    pub fn factor_repeat_into_f64(
+        &mut self,
+        values: &[f64],
+        iterations: usize,
+        panels_out: &mut [f64],
+    ) -> Result<(MetalStaticSupernodalReport, ComputeDispatchReceipt), SolveError> {
         let total_elems = self.schedule.total_panel_elems();
 
         if values.len() != self.expected_nnz {
@@ -388,16 +472,20 @@ impl MetalStaticSupernodalExecutor {
             });
         }
 
-        if total_elems == 0 {
-            return Ok(MetalStaticSupernodalReport {
-                dim: self.schedule.dim(),
-                num_supernodes: self.schedule.num_supernodes(),
-                pass_count: 0,
-                num_waves: self.schedule.waves().len(),
-                used_gpu: false,
-                used_icb: false,
-                gpu_us: 0,
-            });
+        if total_elems == 0 || iterations == 0 {
+            return Ok((
+                MetalStaticSupernodalReport {
+                    dim: self.schedule.dim(),
+                    num_supernodes: self.schedule.num_supernodes(),
+                    pass_count: 0,
+                    num_waves: self.schedule.waves().len(),
+                    used_gpu: false,
+                    used_icb: false,
+                    gpu_us: 0,
+                    gpu_hardware_ns: None,
+                },
+                ComputeDispatchReceipt::default(),
+            ));
         }
 
         if let Some(ref mut gpu) = self.gpu {
@@ -449,10 +537,28 @@ impl MetalStaticSupernodalExecutor {
                 }
             }
 
-            // 2. Replay the pre-encoded `MTLIndirectCommandBuffer` in one call (0 allocs).
-            let receipt = gpu.graph.launch_timed().map_err(|err| {
+            // 2. Replay the pre-encoded `MTLIndirectCommandBuffer` in ONE command buffer (0 allocs).
+            let raw_receipt = match (iterations, self.priority) {
+                (1, None) => gpu.graph.launch_timed(),
+                (_, Some(prio)) => gpu.graph.execute_repeat_with_priority(iterations, prio),
+                (_, None) => gpu.graph.execute_repeat(iterations),
+            }
+            .map_err(|err| {
                 SolveError::operator(format!("Metal static supernodal ICB launch failed: {err}"))
             })?;
+
+            let kernel_name = if iterations == 1 {
+                "metal_supernodal_icb_factor"
+            } else {
+                "metal_supernodal_icb_repeat"
+            };
+            let core_receipt = record_gpu_receipt(
+                self.roofline.as_deref(),
+                kernel_name,
+                self.estimated_flops.saturating_mul(iterations as u64),
+                self.estimated_bytes.saturating_mul(iterations as u64),
+                raw_receipt,
+            );
 
             // 3. Inspect atomic status word written by `icb_potrf_diag` (0 allocs).
             // SAFETY: GPU command buffer completed synchronously above; `status_ptr` is valid.
@@ -491,29 +597,39 @@ impl MetalStaticSupernodalExecutor {
                 }
             }
 
-            return Ok(MetalStaticSupernodalReport {
-                dim: self.schedule.dim(),
-                num_supernodes: self.schedule.num_supernodes(),
-                pass_count: gpu.graph.pass_count(),
-                num_waves: self.schedule.waves().len(),
-                used_gpu: true,
-                used_icb: gpu.graph.uses_indirect_command_buffer(),
-                gpu_us: receipt.effective_elapsed_us(),
-            });
+            return Ok((
+                MetalStaticSupernodalReport {
+                    dim: self.schedule.dim(),
+                    num_supernodes: self.schedule.num_supernodes(),
+                    pass_count: gpu.graph.pass_count().saturating_mul(iterations),
+                    num_waves: self.schedule.waves().len(),
+                    used_gpu: true,
+                    used_icb: gpu.graph.uses_indirect_command_buffer(),
+                    gpu_us: core_receipt.effective_elapsed_us(),
+                    gpu_hardware_ns: core_receipt.hardware_gpu_elapsed_ns(),
+                },
+                core_receipt,
+            ));
         }
 
         // Transparent CPU `FP64` schedule replay fallback (`0` allocations).
-        factor_schedule_cpu_f64(&self.schedule, values, panels_out)?;
+        for _ in 0..iterations {
+            factor_schedule_cpu_f64(&self.schedule, values, panels_out)?;
+        }
 
-        Ok(MetalStaticSupernodalReport {
-            dim: self.schedule.dim(),
-            num_supernodes: self.schedule.num_supernodes(),
-            pass_count: self.schedule.tasks().len() + 2,
-            num_waves: self.schedule.waves().len(),
-            used_gpu: false,
-            used_icb: false,
-            gpu_us: 0,
-        })
+        Ok((
+            MetalStaticSupernodalReport {
+                dim: self.schedule.dim(),
+                num_supernodes: self.schedule.num_supernodes(),
+                pass_count: (self.schedule.tasks().len() + 2).saturating_mul(iterations),
+                num_waves: self.schedule.waves().len(),
+                used_gpu: false,
+                used_icb: false,
+                gpu_us: 0,
+                gpu_hardware_ns: None,
+            },
+            ComputeDispatchReceipt::default(),
+        ))
     }
 
     /// Solve `A x = rhs` in place using factored panels produced by [`Self::factor_into_f64`] and
@@ -532,6 +648,54 @@ impl MetalStaticSupernodalExecutor {
     ) -> Result<(), SolveError> {
         solve_vec_with_panels_f64_impl(&self.schedule, panels, rhs, work)
     }
+}
+
+fn estimate_schedule_workload(
+    schedule: &StaticSupernodalSchedule,
+    expected_nnz: usize,
+    precision: MetalFrontalPrecision,
+) -> (u64, u64) {
+    let elem_bytes: u64 = match precision {
+        MetalFrontalPrecision::Fp32 => 4,
+        MetalFrontalPrecision::DoubleSingle => 8,
+    };
+    let mut flops = 0u64;
+
+    for task in schedule.tasks() {
+        match task.kind {
+            SupernodalTaskKind::Potrf { width, .. } => {
+                let w = width as u64;
+                flops = flops.saturating_add(w.saturating_mul(w).saturating_mul(w) / 3);
+            }
+            SupernodalTaskKind::Trsm { row_len, width, .. } => {
+                let m = row_len as u64;
+                let w = width as u64;
+                flops = flops.saturating_add(m.saturating_mul(w).saturating_mul(w));
+            }
+            SupernodalTaskKind::SyrkGemmUpdate {
+                src_p_start,
+                src_p_end,
+                src_w,
+                dst_m,
+                ..
+            } => {
+                let rows = src_p_end.saturating_sub(src_p_start) as u64;
+                let cols = (dst_m as u64).min(rows);
+                let k = src_w as u64;
+                flops = flops.saturating_add(
+                    rows.saturating_mul(cols)
+                        .saturating_mul(k)
+                        .saturating_mul(2),
+                );
+            }
+        }
+    }
+
+    let panel_bytes = (schedule.total_panel_elems() as u64).saturating_mul(elem_bytes);
+    let input_bytes = (expected_nnz as u64).saturating_mul(elem_bytes);
+    let bytes = panel_bytes.saturating_mul(4).saturating_add(input_bytes);
+
+    (flops, bytes)
 }
 
 fn write_param_pod<P: MetalPod>(params_bytes: &mut [u8], pass_idx: usize, pod: &P) {

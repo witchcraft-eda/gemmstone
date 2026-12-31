@@ -41,6 +41,10 @@ use shaders::{
 use crate::amg::{MetalAmgPreconditioner, MetalCsrMatrix};
 #[cfg(feature = "sparse")]
 use crate::kernels::CsrSpmvParams;
+use crate::telemetry::{
+    JobPriority, MetalQueueKind, RooflineRecorder, execute_specs_with_priority, record_gpu_receipt,
+    resolve_queue_kind,
+};
 
 /// Maximum number of 4-vector passes batched into a single Metal command buffer (`16 * 4 = 64`).
 const MAX_BATCH_PASSES: usize = 16;
@@ -341,6 +345,8 @@ pub struct MetalVectorSpace {
     ctx: &'static MetalContext,
     kernels: &'static MetalVectorKernels,
     dim: usize,
+    priority: Option<JobPriority>,
+    roofline: Option<&'static RooflineRecorder>,
 }
 
 impl std::fmt::Debug for MetalVectorSpace {
@@ -348,6 +354,8 @@ impl std::fmt::Debug for MetalVectorSpace {
         f.debug_struct("MetalVectorSpace")
             .field("dim", &self.dim)
             .field("device", &self.ctx.device_name())
+            .field("priority", &self.priority)
+            .field("roofline_attached", &self.roofline.is_some())
             .finish()
     }
 }
@@ -375,13 +383,119 @@ impl MetalVectorSpace {
 
         let kernels = MetalVectorKernels::global()?;
 
-        Ok(Self { ctx, kernels, dim })
+        Ok(Self {
+            ctx,
+            kernels,
+            dim,
+            priority: None,
+            roofline: None,
+        })
+    }
+
+    /// Route dispatches from this vector space onto the dedicated Metal command queue for
+    /// `priority` (`JobPriority::Interactive` vs `JobPriority::Batch`).
+    #[inline]
+    pub const fn with_priority(mut self, priority: JobPriority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Explicitly configured [`JobPriority`], or `None` when using the ambient scheduler priority.
+    #[inline]
+    pub const fn priority(&self) -> Option<JobPriority> {
+        self.priority
+    }
+
+    /// Effective [`MetalQueueKind`] selected for dispatches on this vector space.
+    #[inline]
+    pub fn queue_kind(&self) -> MetalQueueKind {
+        resolve_queue_kind(self.priority)
+    }
+
+    /// Attach a static [`RooflineRecorder`] (such as [`RooflineRecorder::global`]) to record
+    /// hardware GPU roofline telemetry for every dispatch with zero heap allocations.
+    #[inline]
+    pub const fn with_roofline_recorder(mut self, recorder: &'static RooflineRecorder) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Attached static [`RooflineRecorder`], if any.
+    #[inline]
+    pub const fn roofline_recorder(&self) -> Option<&'static RooflineRecorder> {
+        self.roofline
     }
 
     /// Borrow the underlying [`MetalContext`].
     #[inline]
     pub const fn context(&self) -> &'static MetalContext {
         self.ctx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_1d(
+        &self,
+        pipeline: &MetalPipeline,
+        buffers: &[MetalBufferBinding<'_>],
+        bytes: &[MetalBytesBinding<'_>],
+        threads: usize,
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        let tg = pipeline.recommended_1d_threadgroup(threads);
+        let spec = MetalDispatchSpec {
+            pipeline,
+            buffers,
+            bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(threads),
+            threadgroup: MtlSize::new_1d(tg),
+            memory_barrier: false,
+        };
+
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        let receipt = unsafe { execute_specs_with_priority(self.ctx, &[spec], self.priority) }
+            .map_err(map_metal_err)?;
+        let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+        Ok(())
+    }
+
+    unsafe fn run_batch(
+        &self,
+        specs: &[MetalDispatchSpec<'_>],
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        let receipt = unsafe { execute_specs_with_priority(self.ctx, specs, self.priority) }
+            .map_err(map_metal_err)?;
+        let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+        Ok(())
+    }
+
+    unsafe fn run_batch_concurrent(
+        &self,
+        specs: &[MetalDispatchSpec<'_>],
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        if self.priority.is_none() {
+            // SAFETY: Forwarded under caller's disjoint-output concurrent dispatch contract.
+            let receipt =
+                unsafe { self.ctx.execute_batch_concurrent(specs) }.map_err(map_metal_err)?;
+            let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+            return Ok(());
+        }
+
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        unsafe { self.run_batch(specs, kernel_name, flops, bytes_moved) }
     }
 
     #[inline]
@@ -523,18 +637,19 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
         }
 
         let n_u32 = self.dim as u32;
+        let bytes = (self.dim * size_of::<f32>()) as u64;
 
         // SAFETY: `dst.buf` holds at least `self.dim` `f32` elements and is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_zero_f32,
-                    &[MetalBufferBinding::new(0, &dst.buf)],
-                    &[MetalBytesBinding::from_pod(1, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_zero_f32,
+                &[MetalBufferBinding::new(0, &dst.buf)],
+                &[MetalBytesBinding::from_pod(1, &n_u32)],
+                self.dim,
+                "metal_vec_zero_f32",
+                0,
+                bytes,
+            )
         }
     }
 
@@ -547,21 +662,22 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
         }
 
         let n_u32 = self.dim as u32;
+        let bytes = (2 * self.dim * size_of::<f32>()) as u64;
 
         // SAFETY: Both buffers hold at least `self.dim` `f32` elements; `dst` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_copy_f32,
-                    &[
-                        MetalBufferBinding::new(0, &src.buf),
-                        MetalBufferBinding::new(1, &dst.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(2, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_copy_f32,
+                &[
+                    MetalBufferBinding::new(0, &src.buf),
+                    MetalBufferBinding::new(1, &dst.buf),
+                ],
+                &[MetalBytesBinding::from_pod(2, &n_u32)],
+                self.dim,
+                "metal_vec_copy_f32",
+                0,
+                bytes,
+            )
         }
     }
 
@@ -582,18 +698,20 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
             _pad0: 0,
             _pad1: 0,
         };
+        let flops = self.dim as u64;
+        let bytes = (2 * self.dim * size_of::<f32>()) as u64;
 
         // SAFETY: `y.buf` holds at least `self.dim` `f32` elements and is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_scale_f32,
-                    &[MetalBufferBinding::new(0, &y.buf)],
-                    &[MetalBytesBinding::from_pod(1, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_scale_f32,
+                &[MetalBufferBinding::new(0, &y.buf)],
+                &[MetalBytesBinding::from_pod(1, &params)],
+                self.dim,
+                "metal_vec_scale_f32",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -625,21 +743,23 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
             beta,
             _pad: 0,
         };
+        let flops = (3 * self.dim) as u64;
+        let bytes = (3 * self.dim * size_of::<f32>()) as u64;
 
         // SAFETY: `x.buf` and `y.buf` hold at least `self.dim` `f32` elements; `y` is exclusive.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_axpby_dev_f32,
-                    &[
-                        MetalBufferBinding::new(0, &x.buf),
-                        MetalBufferBinding::new(1, &y.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(2, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_axpby_dev_f32,
+                &[
+                    MetalBufferBinding::new(0, &x.buf),
+                    MetalBufferBinding::new(1, &y.buf),
+                ],
+                &[MetalBytesBinding::from_pod(2, &params)],
+                self.dim,
+                "metal_vec_axpby_f32",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -666,22 +786,24 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
             beta,
             gamma,
         };
+        let flops = (5 * self.dim) as u64;
+        let bytes = (4 * self.dim * size_of::<f32>()) as u64;
 
         // SAFETY: `x`, `y`, `z` hold at least `self.dim` `f32` elements and `z` is exclusive.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_axpbypcz_f32,
-                    &[
-                        MetalBufferBinding::new(0, &x.buf),
-                        MetalBufferBinding::new(1, &y.buf),
-                        MetalBufferBinding::new(2, &z.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(3, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_axpbypcz_f32,
+                &[
+                    MetalBufferBinding::new(0, &x.buf),
+                    MetalBufferBinding::new(1, &y.buf),
+                    MetalBufferBinding::new(2, &z.buf),
+                ],
+                &[MetalBytesBinding::from_pod(3, &params)],
+                self.dim,
+                "metal_vec_axpbypcz_f32",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -707,8 +829,8 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
         // SAFETY: `x`/`y` hold `self.dim` floats; `scratch.partials` holds at least `num_groups`
         // floats and is exclusively borrowed through synchronous completion.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_dot_reduce_f32,
                     buffers: &[
                         MetalBufferBinding::new(0, &x.buf),
@@ -721,8 +843,11 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_vec_dot_f32",
+                (2 * self.dim) as u64,
+                (2 * self.dim * size_of::<f32>()) as u64,
+            )?;
         }
 
         let mut acc = 0.0_f64;
@@ -834,9 +959,12 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
             // SAFETY: Every basis vector and `y` hold `self.dim` floats; pass `p` writes to a
             // disjoint 256-byte-aligned region `p * stride_elems` of `scratch.partials`.
             unsafe {
-                self.ctx
-                    .execute_batch_concurrent(&specs[..num_passes])
-                    .map_err(map_metal_err)?;
+                self.run_batch_concurrent(
+                    &specs[..num_passes],
+                    "metal_vec_dot_many_f32",
+                    (2 * batch_vecs * self.dim) as u64,
+                    ((batch_vecs + 1) * self.dim * size_of::<f32>()) as u64,
+                )?;
             }
 
             let all_partials = scratch.partials.as_slice::<f32>(num_passes * stride_elems);
@@ -878,8 +1006,8 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
 
         // SAFETY: `x.buf` holds `self.dim` floats and `scratch.partials` holds `>= num_groups`.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_norm2_reduce_f32,
                     buffers: &[
                         MetalBufferBinding::new(0, &x.buf),
@@ -891,8 +1019,11 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_vec_norm2_f32",
+                (2 * self.dim) as u64,
+                (self.dim * size_of::<f32>()) as u64,
+            )?;
         }
 
         let mut acc = 0.0_f64;
@@ -1012,9 +1143,12 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
             // SAFETY: All basis vectors and `y` hold `self.dim` floats; `y` is exclusively
             // borrowed and `memory_barrier: p > 0` orders sequential accumulation into `y`.
             unsafe {
-                self.ctx
-                    .execute_batch(&specs[..num_passes])
-                    .map_err(map_metal_err)?;
+                self.run_batch(
+                    &specs[..num_passes],
+                    "metal_vec_gemv_basis_f32",
+                    (2 * batch_vecs * self.dim) as u64,
+                    ((batch_vecs + 2) * self.dim * size_of::<f32>()) as u64,
+                )?;
             }
 
             offset += batch_vecs;
@@ -1055,8 +1189,8 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
         // SAFETY: `p`, `ap`, `x`, `r` hold `self.dim` floats; `x`, `r`, and `scratch.partials`
         // are exclusively borrowed through synchronous completion.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_cg_update_norm2_f32,
                     buffers: &[
                         MetalBufferBinding::new(0, &p.buf),
@@ -1071,8 +1205,11 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_cg_update_norm2_f32",
+                (6 * self.dim) as u64,
+                (6 * self.dim * size_of::<f32>()) as u64,
+            )?;
         }
 
         let mut acc = 0.0_f64;
@@ -1087,7 +1224,6 @@ impl DeviceVectorSpace<f32> for MetalVectorSpace {
 
 /// GPU-resident `FP32` diagonal Jacobi preconditioner for [`MetalVectorSpace`].
 pub struct MetalJacobiPreconditioner {
-    ctx: &'static MetalContext,
     kernels: &'static MetalVectorKernels,
     dim: usize,
     inv_diag: SharedMetalBuffer,
@@ -1116,7 +1252,6 @@ impl MetalJacobiPreconditioner {
         }
 
         Ok(Self {
-            ctx,
             kernels,
             dim,
             inv_diag: buf,
@@ -1152,19 +1287,19 @@ impl DevicePreconditioner<f32, MetalVectorSpace> for MetalJacobiPreconditioner {
 
         // SAFETY: `inv_diag`, `r`, `z` hold `self.dim` floats; `z` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_diag_precond_f32,
-                    &[
-                        MetalBufferBinding::new(0, &self.inv_diag),
-                        MetalBufferBinding::new(1, &r.buf),
-                        MetalBufferBinding::new(2, &z.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(3, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            space.run_1d(
+                &self.kernels.vec_diag_precond_f32,
+                &[
+                    MetalBufferBinding::new(0, &self.inv_diag),
+                    MetalBufferBinding::new(1, &r.buf),
+                    MetalBufferBinding::new(2, &z.buf),
+                ],
+                &[MetalBytesBinding::from_pod(3, &n_u32)],
+                self.dim,
+                "metal_jacobi_f32",
+                self.dim as u64,
+                (3 * self.dim * size_of::<f32>()) as u64,
+            )
         }
     }
 
@@ -1211,8 +1346,8 @@ impl DevicePreconditioner<f32, MetalVectorSpace> for MetalJacobiPreconditioner {
 
         // SAFETY: Single command buffer runs diagonal scaling then dot reduction with memory barrier.
         unsafe {
-            self.ctx
-                .execute_batch(&[
+            space.run_batch(
+                &[
                     MetalDispatchSpec {
                         pipeline: &self.kernels.vec_diag_precond_f32,
                         buffers: &diag_bufs,
@@ -1233,8 +1368,11 @@ impl DevicePreconditioner<f32, MetalVectorSpace> for MetalJacobiPreconditioner {
                         threadgroup: MtlSize::new_1d(tg_dot),
                         memory_barrier: true,
                     },
-                ])
-                .map_err(map_metal_err)?;
+                ],
+                "metal_jacobi_dot_f32",
+                (3 * self.dim) as u64,
+                (4 * self.dim * size_of::<f32>()) as u64,
+            )?;
         }
 
         let mut acc = 0.0_f64;
@@ -1293,9 +1431,37 @@ impl DeviceLinOp<f32, MetalVectorSpace> for MetalCsrMatrix {
             Accum::Replace => 0.0,
             Accum::Add => 1.0,
         };
+        let spmv_params = CsrSpmvParams {
+            n: n as u32,
+            alpha,
+            beta,
+            _pad: 0,
+        };
+        let nnz = self.nnz();
+        let flops = (2 * nnz) as u64;
+        let bytes_moved = (nnz * (size_of::<u32>() + size_of::<f32>())
+            + (n + 1) * size_of::<u32>()
+            + 2 * n * size_of::<f32>()) as u64;
 
-        self.spmv_buffers(&x.buf, &mut y.buf, alpha, beta)
-            .map_err(map_metal_err)
+        // SAFETY: CSR pattern was validated on upload in `MetalCsrMatrix::from_csr`; `x` and `y`
+        // dimensions were verified above and `y` is exclusively borrowed.
+        unsafe {
+            space.run_1d(
+                self.core_kernels().csr_spmv_f32_pipeline(),
+                &[
+                    MetalBufferBinding::new(0, self.row_ptr_buf()),
+                    MetalBufferBinding::new(1, self.col_idx_buf()),
+                    MetalBufferBinding::new(2, self.values_buf()),
+                    MetalBufferBinding::new(3, &x.buf),
+                    MetalBufferBinding::new(4, &y.buf),
+                ],
+                &[MetalBytesBinding::from_pod(5, &spmv_params)],
+                n,
+                "metal_csr_spmv_f32",
+                flops,
+                bytes_moved,
+            )
+        }
     }
 
     fn apply_and_dot_device(
@@ -1349,11 +1515,17 @@ impl DeviceLinOp<f32, MetalVectorSpace> for MetalCsrMatrix {
         let dot_bytes = [MetalBytesBinding::from_pod(3, &n_u32)];
         let tg_mem = [(0usize, smem_bytes)];
 
+        let nnz = self.nnz();
+        let flops = (2 * nnz + 2 * n) as u64;
+        let bytes_moved = (nnz * (size_of::<u32>() + size_of::<f32>())
+            + (n + 1) * size_of::<u32>()
+            + 3 * n * size_of::<f32>()) as u64;
+
         // SAFETY: CSR indices were validated on upload in `MetalCsrMatrix::from_csr`; single
         // command buffer runs SpMV followed by memory-barriered dot reduction.
         unsafe {
-            self.metal_ctx()
-                .execute_batch(&[
+            space.run_batch(
+                &[
                     MetalDispatchSpec {
                         pipeline: spmv_pipe,
                         buffers: &spmv_bufs,
@@ -1374,8 +1546,11 @@ impl DeviceLinOp<f32, MetalVectorSpace> for MetalCsrMatrix {
                         threadgroup: MtlSize::new_1d(tg_dot),
                         memory_barrier: true,
                     },
-                ])
-                .map_err(map_metal_err)?;
+                ],
+                "metal_csr_spmv_dot_f32",
+                flops,
+                bytes_moved,
+            )?;
         }
 
         let mut acc = 0.0_f64;
@@ -1444,6 +1619,8 @@ pub struct MetalDsVectorSpace {
     ctx: &'static MetalContext,
     kernels: &'static MetalVectorKernels,
     dim: usize,
+    priority: Option<JobPriority>,
+    roofline: Option<&'static RooflineRecorder>,
 }
 
 impl std::fmt::Debug for MetalDsVectorSpace {
@@ -1451,6 +1628,8 @@ impl std::fmt::Debug for MetalDsVectorSpace {
         f.debug_struct("MetalDsVectorSpace")
             .field("dim", &self.dim)
             .field("device", &self.ctx.device_name())
+            .field("priority", &self.priority)
+            .field("roofline_attached", &self.roofline.is_some())
             .finish()
     }
 }
@@ -1478,13 +1657,119 @@ impl MetalDsVectorSpace {
 
         let kernels = MetalVectorKernels::global()?;
 
-        Ok(Self { ctx, kernels, dim })
+        Ok(Self {
+            ctx,
+            kernels,
+            dim,
+            priority: None,
+            roofline: None,
+        })
+    }
+
+    /// Route dispatches from this vector space onto the dedicated Metal command queue for
+    /// `priority` (`JobPriority::Interactive` vs `JobPriority::Batch`).
+    #[inline]
+    pub const fn with_priority(mut self, priority: JobPriority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Explicitly configured [`JobPriority`], or `None` when using the ambient scheduler priority.
+    #[inline]
+    pub const fn priority(&self) -> Option<JobPriority> {
+        self.priority
+    }
+
+    /// Effective [`MetalQueueKind`] selected for dispatches on this vector space.
+    #[inline]
+    pub fn queue_kind(&self) -> MetalQueueKind {
+        resolve_queue_kind(self.priority)
+    }
+
+    /// Attach a static [`RooflineRecorder`] (such as [`RooflineRecorder::global`]) to record
+    /// hardware GPU roofline telemetry for every dispatch with zero heap allocations.
+    #[inline]
+    pub const fn with_roofline_recorder(mut self, recorder: &'static RooflineRecorder) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Attached static [`RooflineRecorder`], if any.
+    #[inline]
+    pub const fn roofline_recorder(&self) -> Option<&'static RooflineRecorder> {
+        self.roofline
     }
 
     /// Borrow the underlying [`MetalContext`].
     #[inline]
     pub const fn context(&self) -> &'static MetalContext {
         self.ctx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_1d(
+        &self,
+        pipeline: &MetalPipeline,
+        buffers: &[MetalBufferBinding<'_>],
+        bytes: &[MetalBytesBinding<'_>],
+        threads: usize,
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        let tg = pipeline.recommended_1d_threadgroup(threads);
+        let spec = MetalDispatchSpec {
+            pipeline,
+            buffers,
+            bytes,
+            threadgroup_mem: &[],
+            dispatch_by_threadgroups: false,
+            grid: MtlSize::new_1d(threads),
+            threadgroup: MtlSize::new_1d(tg),
+            memory_barrier: false,
+        };
+
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        let receipt = unsafe { execute_specs_with_priority(self.ctx, &[spec], self.priority) }
+            .map_err(map_metal_err)?;
+        let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+        Ok(())
+    }
+
+    unsafe fn run_batch(
+        &self,
+        specs: &[MetalDispatchSpec<'_>],
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        let receipt = unsafe { execute_specs_with_priority(self.ctx, specs, self.priority) }
+            .map_err(map_metal_err)?;
+        let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+        Ok(())
+    }
+
+    unsafe fn run_batch_concurrent(
+        &self,
+        specs: &[MetalDispatchSpec<'_>],
+        kernel_name: &'static str,
+        flops: u64,
+        bytes_moved: u64,
+    ) -> Result<(), SolveError> {
+        if self.priority.is_none() {
+            // SAFETY: Forwarded under caller's disjoint-output concurrent dispatch contract.
+            let receipt =
+                unsafe { self.ctx.execute_batch_concurrent(specs) }.map_err(map_metal_err)?;
+            let _ = record_gpu_receipt(self.roofline, kernel_name, flops, bytes_moved, receipt);
+
+            return Ok(());
+        }
+
+        // SAFETY: Forwarded under caller's buffer-bounds and aliasing contract.
+        unsafe { self.run_batch(specs, kernel_name, flops, bytes_moved) }
     }
 
     #[inline]
@@ -1643,18 +1928,19 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
         }
 
         let n_u32 = self.dim as u32;
+        let bytes = (self.dim * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: `dst.buf` holds `self.dim` `float2` pairs and is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_zero_ds,
-                    &[MetalBufferBinding::new(0, &dst.buf)],
-                    &[MetalBytesBinding::from_pod(1, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_zero_ds,
+                &[MetalBufferBinding::new(0, &dst.buf)],
+                &[MetalBytesBinding::from_pod(1, &n_u32)],
+                self.dim,
+                "metal_vec_zero_ds",
+                0,
+                bytes,
+            )
         }
     }
 
@@ -1667,21 +1953,22 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
         }
 
         let n_u32 = self.dim as u32;
+        let bytes = (2 * self.dim * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: Both buffers hold `self.dim` `float2` pairs; `dst` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_copy_ds,
-                    &[
-                        MetalBufferBinding::new(0, &src.buf),
-                        MetalBufferBinding::new(1, &dst.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(2, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_copy_ds,
+                &[
+                    MetalBufferBinding::new(0, &src.buf),
+                    MetalBufferBinding::new(1, &dst.buf),
+                ],
+                &[MetalBytesBinding::from_pod(2, &n_u32)],
+                self.dim,
+                "metal_vec_copy_ds",
+                0,
+                bytes,
+            )
         }
     }
 
@@ -1703,18 +1990,20 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
             alpha_hi,
             alpha_lo,
         };
+        let flops = self.dim as u64;
+        let bytes = (2 * self.dim * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: `y.buf` holds `self.dim` `float2` pairs and is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_scale_ds,
-                    &[MetalBufferBinding::new(0, &y.buf)],
-                    &[MetalBytesBinding::from_pod(1, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_scale_ds,
+                &[MetalBufferBinding::new(0, &y.buf)],
+                &[MetalBytesBinding::from_pod(1, &params)],
+                self.dim,
+                "metal_vec_scale_ds",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -1752,21 +2041,23 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
             _pad2: 0,
             _pad3: 0,
         };
+        let flops = (3 * self.dim) as u64;
+        let bytes = (3 * self.dim * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: `x` and `y` hold `self.dim` `float2` pairs; `y` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_axpby_ds,
-                    &[
-                        MetalBufferBinding::new(0, &x.buf),
-                        MetalBufferBinding::new(1, &y.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(2, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_axpby_ds,
+                &[
+                    MetalBufferBinding::new(0, &x.buf),
+                    MetalBufferBinding::new(1, &y.buf),
+                ],
+                &[MetalBytesBinding::from_pod(2, &params)],
+                self.dim,
+                "metal_vec_axpby_ds",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -1800,22 +2091,24 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
             gamma_hi,
             gamma_lo,
         };
+        let flops = (5 * self.dim) as u64;
+        let bytes = (4 * self.dim * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: `x`, `y`, `z` hold `self.dim` `float2` pairs; `z` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_axpbypcz_ds,
-                    &[
-                        MetalBufferBinding::new(0, &x.buf),
-                        MetalBufferBinding::new(1, &y.buf),
-                        MetalBufferBinding::new(2, &z.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(3, &params)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            self.run_1d(
+                &self.kernels.vec_axpbypcz_ds,
+                &[
+                    MetalBufferBinding::new(0, &x.buf),
+                    MetalBufferBinding::new(1, &y.buf),
+                    MetalBufferBinding::new(2, &z.buf),
+                ],
+                &[MetalBytesBinding::from_pod(3, &params)],
+                self.dim,
+                "metal_vec_axpbypcz_ds",
+                flops,
+                bytes,
+            )
         }
     }
 
@@ -1840,8 +2133,8 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
 
         // SAFETY: `x`/`y` hold `self.dim` `float2`s and `scratch.partials` holds `>= num_groups`.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_dot_reduce_ds,
                     buffers: &[
                         MetalBufferBinding::new(0, &x.buf),
@@ -1854,8 +2147,11 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_vec_dot_ds",
+                (2 * self.dim) as u64,
+                (2 * self.dim * size_of::<[f32; 2]>()) as u64,
+            )?;
         }
 
         Ok(Self::sum_ds_partials(
@@ -1963,9 +2259,12 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
             // SAFETY: All basis vectors and `y` hold `self.dim` `float2` pairs; pass `p` writes
             // to a disjoint 256-byte-aligned region `p * stride_elems` of `scratch.partials`.
             unsafe {
-                self.ctx
-                    .execute_batch_concurrent(&specs[..num_passes])
-                    .map_err(map_metal_err)?;
+                self.run_batch_concurrent(
+                    &specs[..num_passes],
+                    "metal_vec_dot_many_ds",
+                    (2 * batch_vecs * self.dim) as u64,
+                    ((batch_vecs + 1) * self.dim * size_of::<[f32; 2]>()) as u64,
+                )?;
             }
 
             let all_partials = scratch
@@ -2004,8 +2303,8 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
 
         // SAFETY: `x.buf` holds `self.dim` `float2` pairs and `scratch.partials` holds `>= num_groups`.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_norm2_reduce_ds,
                     buffers: &[
                         MetalBufferBinding::new(0, &x.buf),
@@ -2017,8 +2316,11 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_vec_norm2_ds",
+                (2 * self.dim) as u64,
+                (self.dim * size_of::<[f32; 2]>()) as u64,
+            )?;
         }
 
         let sum = Self::sum_ds_partials(scratch.partials.as_slice::<[f32; 2]>(num_groups));
@@ -2163,9 +2465,12 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
             // SAFETY: All basis vectors and `y` hold `self.dim` `float2` pairs; `y` is exclusively
             // borrowed and `memory_barrier: p > 0` orders sequential accumulation into `y`.
             unsafe {
-                self.ctx
-                    .execute_batch(&specs[..num_passes])
-                    .map_err(map_metal_err)?;
+                self.run_batch(
+                    &specs[..num_passes],
+                    "metal_vec_gemv_basis_ds",
+                    (2 * batch_vecs * self.dim) as u64,
+                    ((batch_vecs + 2) * self.dim * size_of::<[f32; 2]>()) as u64,
+                )?;
             }
 
             offset += batch_vecs;
@@ -2207,8 +2512,8 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
         // SAFETY: `p`, `ap`, `x`, `r` hold `self.dim` `float2` pairs; `x`, `r`, and
         // `scratch.partials` are exclusively borrowed through synchronous completion.
         unsafe {
-            self.ctx
-                .execute_batch(&[MetalDispatchSpec {
+            self.run_batch(
+                &[MetalDispatchSpec {
                     pipeline: &self.kernels.vec_cg_update_norm2_ds,
                     buffers: &[
                         MetalBufferBinding::new(0, &p.buf),
@@ -2223,8 +2528,11 @@ impl DeviceVectorSpace<f64> for MetalDsVectorSpace {
                     grid: MtlSize::new_1d(num_groups),
                     threadgroup: MtlSize::new_1d(tg),
                     memory_barrier: false,
-                }])
-                .map_err(map_metal_err)?;
+                }],
+                "metal_cg_update_norm2_ds",
+                (6 * self.dim) as u64,
+                (6 * self.dim * size_of::<[f32; 2]>()) as u64,
+            )?;
         }
 
         let sum = Self::sum_ds_partials(scratch.partials.as_slice::<[f32; 2]>(num_groups));
@@ -2241,6 +2549,7 @@ pub struct MetalDsCsrMatrix {
     kernels: &'static MetalVectorKernels,
     nrows: usize,
     ncols: usize,
+    nnz: usize,
     row_ptr: SharedMetalBuffer,
     col_idx: SharedMetalBuffer,
     values: SharedMetalBuffer,
@@ -2286,6 +2595,7 @@ impl MetalDsCsrMatrix {
             kernels,
             nrows,
             ncols,
+            nnz: values_src.len(),
             row_ptr,
             col_idx,
             values,
@@ -2404,7 +2714,9 @@ impl MetalDsCsrMatrix {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_spmv(
         &self,
+        space: &MetalDsVectorSpace,
         out_rows: usize,
+        in_cols: usize,
         row_ptr: &SharedMetalBuffer,
         col_idx: &SharedMetalBuffer,
         values: &SharedMetalBuffer,
@@ -2429,25 +2741,29 @@ impl MetalDsCsrMatrix {
             _pad2: 0,
             _pad3: 0,
         };
+        let flops = (2 * self.nnz) as u64;
+        let bytes_moved = (self.nnz * (size_of::<u32>() + size_of::<[f32; 2]>())
+            + (out_rows + 1) * size_of::<u32>()
+            + (out_rows + in_cols) * size_of::<[f32; 2]>()) as u64;
 
         // SAFETY: CSR pattern was validated on upload for `(out_rows, in_cols)`; `x` and `y`
         // dimensions were checked by caller and `y` is exclusively borrowed.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.csr_spmv_ds,
-                    &[
-                        MetalBufferBinding::new(0, row_ptr),
-                        MetalBufferBinding::new(1, col_idx),
-                        MetalBufferBinding::new(2, values),
-                        MetalBufferBinding::new(3, x),
-                        MetalBufferBinding::new(4, y),
-                    ],
-                    &[MetalBytesBinding::from_pod(5, &params)],
-                    out_rows,
-                    0,
-                )
-                .map_err(map_metal_err)
+            space.run_1d(
+                &self.kernels.csr_spmv_ds,
+                &[
+                    MetalBufferBinding::new(0, row_ptr),
+                    MetalBufferBinding::new(1, col_idx),
+                    MetalBufferBinding::new(2, values),
+                    MetalBufferBinding::new(3, x),
+                    MetalBufferBinding::new(4, y),
+                ],
+                &[MetalBytesBinding::from_pod(5, &params)],
+                out_rows,
+                "metal_csr_spmv_ds",
+                flops,
+                bytes_moved,
+            )
         }
     }
 }
@@ -2661,15 +2977,15 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
 
                     // SAFETY: `y.buf` holds `self.nrows` `float2` pairs and is exclusive.
                     unsafe {
-                        self.ctx
-                            .dispatch_1d(
-                                &self.kernels.vec_zero_ds,
-                                &[MetalBufferBinding::new(0, &y.buf)],
-                                &[MetalBytesBinding::from_pod(1, &n_u32)],
-                                self.nrows,
-                                0,
-                            )
-                            .map_err(map_metal_err)?;
+                        space.run_1d(
+                            &self.kernels.vec_zero_ds,
+                            &[MetalBufferBinding::new(0, &y.buf)],
+                            &[MetalBytesBinding::from_pod(1, &n_u32)],
+                            self.nrows,
+                            "metal_vec_zero_ds",
+                            0,
+                            (self.nrows * size_of::<[f32; 2]>()) as u64,
+                        )?;
                     }
                 }
             }
@@ -2683,7 +2999,9 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
         };
 
         self.dispatch_spmv(
+            space,
             self.nrows,
+            self.ncols,
             &self.row_ptr,
             &self.col_idx,
             &self.values,
@@ -2728,15 +3046,15 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
 
                         // SAFETY: `y.buf` holds `self.ncols` `float2` pairs and is exclusive.
                         unsafe {
-                            self.ctx
-                                .dispatch_1d(
-                                    &self.kernels.vec_zero_ds,
-                                    &[MetalBufferBinding::new(0, &y.buf)],
-                                    &[MetalBytesBinding::from_pod(1, &n_u32)],
-                                    self.ncols,
-                                    0,
-                                )
-                                .map_err(map_metal_err)?;
+                            space.run_1d(
+                                &self.kernels.vec_zero_ds,
+                                &[MetalBufferBinding::new(0, &y.buf)],
+                                &[MetalBytesBinding::from_pod(1, &n_u32)],
+                                self.ncols,
+                                "metal_vec_zero_ds",
+                                0,
+                                (self.ncols * size_of::<[f32; 2]>()) as u64,
+                            )?;
                         }
                     }
 
@@ -2749,7 +3067,8 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
                 };
 
                 self.dispatch_spmv(
-                    self.ncols, &t.row_ptr, &t.col_idx, &t.values, &x.buf, &mut y.buf, alpha, beta,
+                    space, self.ncols, self.nrows, &t.row_ptr, &t.col_idx, &t.values, &x.buf,
+                    &mut y.buf, alpha, beta,
                 )
             }
         }
@@ -2813,11 +3132,16 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
         let dot_bytes = [MetalBytesBinding::from_pod(3, &n_u32)];
         let tg_mem = [(0usize, smem_bytes)];
 
+        let flops = (2 * self.nnz + 2 * n) as u64;
+        let bytes_moved = (self.nnz * (size_of::<u32>() + size_of::<[f32; 2]>())
+            + (n + 1) * size_of::<u32>()
+            + 3 * n * size_of::<[f32; 2]>()) as u64;
+
         // SAFETY: CSR pattern was validated on upload; single command buffer runs `csr_spmv_ds`
         // followed by a memory-barriered `vec_dot_reduce_ds`.
         unsafe {
-            self.ctx
-                .execute_batch(&[
+            space.run_batch(
+                &[
                     MetalDispatchSpec {
                         pipeline: &self.kernels.csr_spmv_ds,
                         buffers: &spmv_bufs,
@@ -2838,8 +3162,11 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
                         threadgroup: MtlSize::new_1d(tg_dot),
                         memory_barrier: true,
                     },
-                ])
-                .map_err(map_metal_err)?;
+                ],
+                "metal_csr_spmv_dot_ds",
+                flops,
+                bytes_moved,
+            )?;
         }
 
         Ok(MetalDsVectorSpace::sum_ds_partials(
@@ -2851,7 +3178,6 @@ impl DeviceLinOp<f64, MetalDsVectorSpace> for MetalDsCsrMatrix {
 /// GPU-resident ~48-bit double-single (`ds_float2`) diagonal Jacobi preconditioner for
 /// [`MetalDsVectorSpace`].
 pub struct MetalDsJacobiPreconditioner {
-    ctx: &'static MetalContext,
     kernels: &'static MetalVectorKernels,
     dim: usize,
     inv_diag: SharedMetalBuffer,
@@ -2885,7 +3211,6 @@ impl MetalDsJacobiPreconditioner {
         }
 
         Ok(Self {
-            ctx,
             kernels,
             dim,
             inv_diag: buf,
@@ -2921,19 +3246,19 @@ impl DevicePreconditioner<f64, MetalDsVectorSpace> for MetalDsJacobiPrecondition
 
         // SAFETY: `inv_diag`, `r`, `z` hold `self.dim` `float2` pairs; `z` is exclusive.
         unsafe {
-            self.ctx
-                .dispatch_1d(
-                    &self.kernels.vec_diag_precond_ds,
-                    &[
-                        MetalBufferBinding::new(0, &self.inv_diag),
-                        MetalBufferBinding::new(1, &r.buf),
-                        MetalBufferBinding::new(2, &z.buf),
-                    ],
-                    &[MetalBytesBinding::from_pod(3, &n_u32)],
-                    self.dim,
-                    0,
-                )
-                .map_err(map_metal_err)
+            space.run_1d(
+                &self.kernels.vec_diag_precond_ds,
+                &[
+                    MetalBufferBinding::new(0, &self.inv_diag),
+                    MetalBufferBinding::new(1, &r.buf),
+                    MetalBufferBinding::new(2, &z.buf),
+                ],
+                &[MetalBytesBinding::from_pod(3, &n_u32)],
+                self.dim,
+                "metal_jacobi_ds",
+                self.dim as u64,
+                (3 * self.dim * size_of::<[f32; 2]>()) as u64,
+            )
         }
     }
 
@@ -2980,8 +3305,8 @@ impl DevicePreconditioner<f64, MetalDsVectorSpace> for MetalDsJacobiPrecondition
 
         // SAFETY: Single command buffer executes `vec_diag_precond_ds` then barriered `vec_dot_reduce_ds`.
         unsafe {
-            self.ctx
-                .execute_batch(&[
+            space.run_batch(
+                &[
                     MetalDispatchSpec {
                         pipeline: &self.kernels.vec_diag_precond_ds,
                         buffers: &diag_bufs,
@@ -3002,8 +3327,11 @@ impl DevicePreconditioner<f64, MetalDsVectorSpace> for MetalDsJacobiPrecondition
                         threadgroup: MtlSize::new_1d(tg_dot),
                         memory_barrier: true,
                     },
-                ])
-                .map_err(map_metal_err)?;
+                ],
+                "metal_jacobi_dot_ds",
+                (3 * self.dim) as u64,
+                (4 * self.dim * size_of::<[f32; 2]>()) as u64,
+            )?;
         }
 
         Ok(MetalDsVectorSpace::sum_ds_partials(
@@ -3196,7 +3524,7 @@ pub(crate) fn upload_equil_buffers(
 #[cfg(feature = "sparse")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_ds_amg_buffers(
-    ctx: &'static MetalContext,
+    _ctx: &'static MetalContext,
     kernels: &'static MetalVectorKernels,
     space: &MetalDsVectorSpace,
     amg: &mut MetalAmgPreconditioner,
@@ -3242,7 +3570,7 @@ pub(crate) fn apply_ds_amg_buffers(
 
     // SAFETY: `r`, `inv_sqrt_ds`, and `r_f32` hold `dim` elements; `r_f32` is exclusive.
     unsafe {
-        ctx.dispatch_1d(
+        space.run_1d(
             &kernels.vec_ds_equil_to_f32,
             &[
                 MetalBufferBinding::new(0, &r.buf),
@@ -3251,9 +3579,10 @@ pub(crate) fn apply_ds_amg_buffers(
             ],
             &[MetalBytesBinding::from_pod(3, &equil_params)],
             dim,
-            0,
-        )
-        .map_err(map_metal_err)?;
+            "metal_ds_equil_to_f32",
+            (2 * dim) as u64,
+            (dim * (2 * size_of::<[f32; 2]>() + size_of::<f32>())) as u64,
+        )?;
     }
 
     if !amg.try_apply_buffers(r_f32, z_f32, exec)? {
@@ -3274,7 +3603,7 @@ pub(crate) fn apply_ds_amg_buffers(
 
     // SAFETY: `z_f32`, `inv_sqrt_ds`, and `z` hold `dim` elements; `z` is exclusive.
     unsafe {
-        ctx.dispatch_1d(
+        space.run_1d(
             &kernels.vec_f32_unequil_to_ds,
             &[
                 MetalBufferBinding::new(0, z_f32),
@@ -3283,9 +3612,10 @@ pub(crate) fn apply_ds_amg_buffers(
             ],
             &[MetalBytesBinding::from_pod(3, &unequil_params)],
             dim,
-            0,
+            "metal_f32_unequil_to_ds",
+            (2 * dim) as u64,
+            (dim * (2 * size_of::<[f32; 2]>() + size_of::<f32>())) as u64,
         )
-        .map_err(map_metal_err)
     }
 }
 

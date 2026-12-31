@@ -3,8 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use cauldrun_metal::{
-    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchSpec, MetalError,
-    MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedMetalBuffer, ds_to_f64,
+    MetalBufferBinding, MetalBytesBinding, MetalContext, MetalDispatchReceipt, MetalDispatchSpec,
+    MetalError, MetalFlight, MetalPipeline, MetalPod, MtlSize, SharedMetalBuffer, ds_to_f64,
 };
 use gemmstone_core::{Complex, SolveError, StructureError};
 use gemmstone_sparse::{
@@ -15,6 +15,9 @@ use crate::batched_dense_lu::DsComplex2;
 use crate::batched_harness::{
     aligned_soa_stride, checked_mul2, checked_mul3, checked_mul4, checked_status_bytes,
     upload_nonempty,
+};
+use crate::telemetry::{
+    JobPriority, dispatch_specs_async_with_priority, execute_specs_with_priority,
 };
 
 use super::shaders::batched_sparse_lu_pipelines;
@@ -217,6 +220,7 @@ pub(super) struct UploadedSparseSchedule {
     pipeline: &'static MetalPipeline,
     io_elem_size: usize,
     slot_elem_size: usize,
+    pub(super) priority: Option<JobPriority>,
     pub(super) use_coop_sram: bool,
     pub(super) use_gpu_ir: bool,
     pub(super) num_elim_levels: u32,
@@ -405,14 +409,14 @@ impl UploadedSparseSchedule {
         // rounded to 16-byte alignment; working buffers and `params_buf` cover `batch_size`
         // circuits; and all GPU-written buffers remain exclusively owned until the returned
         // `MetalFlight` completes.
-        unsafe { self.ctx.dispatch_batch_async(&[spec]) }
+        unsafe { dispatch_specs_async_with_priority(self.ctx, &[spec], self.priority) }
     }
 
     pub(super) fn dispatch_timed(
         &self,
         bufs: DispatchBuffers<'_>,
         params: BatchedSparseLuParams,
-    ) -> Result<u64, MetalError> {
+    ) -> Result<MetalDispatchReceipt, MetalError> {
         let DispatchBuffers {
             vals_in,
             slots,
@@ -463,9 +467,8 @@ impl UploadedSparseSchedule {
                     memory_barrier: false,
                 };
 
-                // SAFETY: Same invariants as `dispatch_bound_async` for synchronous `execute_batch_timed`.
-                let receipt = unsafe { self.ctx.execute_batch_timed(&[spec]) }?;
-                Ok(receipt.effective_elapsed_us())
+                // SAFETY: Same invariants as `dispatch_bound_async` for synchronous timed dispatch.
+                unsafe { execute_specs_with_priority(self.ctx, &[spec], self.priority) }
             }
             UploadedScheduleBuffers::DeviceDoolittle(b) => {
                 let tg = self.simd_threadgroup_width();
@@ -500,9 +503,8 @@ impl UploadedSparseSchedule {
                     memory_barrier: false,
                 };
 
-                // SAFETY: Same invariants as `dispatch_bound_async` for synchronous `execute_batch_timed`.
-                let receipt = unsafe { self.ctx.execute_batch_timed(&[spec]) }?;
-                Ok(receipt.effective_elapsed_us())
+                // SAFETY: Same invariants as `dispatch_bound_async` for synchronous timed dispatch.
+                unsafe { execute_specs_with_priority(self.ctx, &[spec], self.priority) }
             }
         }
     }
@@ -948,6 +950,7 @@ pub(super) fn try_init_gpu_state(
         pipeline,
         io_elem_size,
         slot_elem_size,
+        priority: options.priority,
         use_coop_sram,
         use_gpu_ir,
         num_elim_levels,

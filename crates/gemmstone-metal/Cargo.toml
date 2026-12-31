@@ -22,7 +22,9 @@ sparse = ["dep:gemmstone-sparse", "dep:gemmstone-krylov"]
 lowrank = ["dep:gemmstone-lowrank"]
 
 [dependencies]
+cauldrun-core = { workspace = true, features = ["std"] }
 cauldrun-metal.workspace = true
+cauldrun-scheduler.workspace = true
 gemmstone-core = { workspace = true, features = ["std"] }
 gemmstone-kernels = { workspace = true, features = ["std"] }
 gemmstone-krylov = { workspace = true, optional = true, features = ["std"] }

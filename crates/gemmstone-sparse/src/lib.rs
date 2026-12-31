@@ -136,10 +136,10 @@ pub use lu::{
     LuOptions, NumericLuOptions, Ordering, RefactorStatus, SOA_SLAB_WIDTH, SparseLu, SparseLuRef,
     SparseLuWorkspace, SpeculativeEGraphLu, SpeculativeEGraphWorkspace, SpeculativeFactorReport,
     SpeculativeLuOptions, StagedLuPlan, StagedLuWorkspace, StagedSparseLu, SymbolicLu,
-    SymbolicLuOptions, TapeDivOp, TapeFmaOp, TapeTriOp, WeightedTransversal, amd_order, amf_order,
-    btf_decompose, camd_order, colamd_order, compressed_norm_1, compressed_norm_1_scratch_req,
-    compressed_norm_1_with_scratch, incomplete_nd_camd_order, markowitz_order,
-    max_product_transversal, max_product_transversal_scratch_req,
+    SymbolicLuDiskCache, SymbolicLuOptions, TapeDivOp, TapeFmaOp, TapeTriOp, WeightedTransversal,
+    amd_order, amf_order, btf_decompose, camd_order, colamd_order, compressed_norm_1,
+    compressed_norm_1_scratch_req, compressed_norm_1_with_scratch, incomplete_nd_camd_order,
+    markowitz_order, max_product_transversal, max_product_transversal_scratch_req,
     max_product_transversal_with_scratch, max_transversal, nested_dissection_order, rcm_order,
     select_best_circuit_ordering, select_best_circuit_ordering_with_executor,
     sparse_componentwise_backward_error, sparse_componentwise_backward_error_scratch_req,
@@ -154,8 +154,8 @@ pub use memory::{FrontMemoryTelemetry, MemoryBudget};
 pub use mor::{LoewnerModel, LoewnerOptions, LoewnerSample, loewner_interpolate};
 pub use mor::{PrimaModel, PrimaOptions, SprimModel, SprimOptions, prima_reduce, sprim_reduce};
 pub use ooc::{
-    BudgetGuard, OocCholesky, OocFactorStore, OocLu, OocOptions, OocScalar, OocTelemetry,
-    PinnedBlock,
+    BudgetGuard, OocCholesky, OocFactorStore, OocLu, OocOptions, OocPageId, OocPagedStore,
+    OocPagerStats, OocScalar, OocTelemetry, PinnedBlock,
 };
 pub use op::{
     BlockDiagPreconditioner, IdentityPreconditioner, JacobiPreconditioner, LinOp, Preconditioner,

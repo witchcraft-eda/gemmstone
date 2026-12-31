@@ -330,6 +330,9 @@ pub struct HipBatchedSparseLuReport {
     pub used_gpu: bool,
     /// Resolved numeric precision executed (`Fp64`/`Complex64` on CPU fallback).
     pub used_precision: HipBatchedSparsePrecision,
+    /// Cumulative hardware GPU execution time in nanoseconds reported by HIP event timestamps
+    /// (`0` on CPU fallback or when hardware event timing is unavailable).
+    pub total_gpu_hardware_ns: u64,
 }
 
 pub(super) trait BatchSliceInput<T> {

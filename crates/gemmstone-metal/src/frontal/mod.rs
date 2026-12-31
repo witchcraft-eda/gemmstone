@@ -26,12 +26,18 @@ mod uma;
 
 pub use slot_pool::{MetalCblkSlotPool, MetalCblkSlotStats};
 
+use std::sync::Arc;
+
 #[cfg(doc)]
 use cauldrun_metal::SharedMetalBuffer;
 use cauldrun_metal::{MetalContext, SharedMetalArena};
 use gemmstone_core::{MatrixView, MatrixViewMut, NumericError, SolveError};
 #[cfg(feature = "sparse")]
 use gemmstone_sparse::{CompressedView, Major, SparseIndex, SymbolicCholesky};
+
+use crate::telemetry::{
+    JobPriority, MetalQueueKind, RooflineRecorder, record_gpu_receipt, resolve_queue_kind,
+};
 
 use cpu::{
     cpu_gemm_rm, cpu_lu_blocked_from, cpu_potrf_blocked_in_place, cpu_syrk_lower_rm,
@@ -68,6 +74,8 @@ pub struct MetalFrontalOptions {
     pub panel_width: usize,
     /// GPU compute precision (`DoubleSingle` by default, or `Fp32` for maximum throughput).
     pub precision: MetalFrontalPrecision,
+    /// Optional explicit Metal queue priority (`None` defers to the ambient scheduler priority).
+    pub priority: Option<JobPriority>,
 }
 
 impl Default for MetalFrontalOptions {
@@ -76,6 +84,7 @@ impl Default for MetalFrontalOptions {
             min_front_dim: 512,
             panel_width: 64,
             precision: MetalFrontalPrecision::DoubleSingle,
+            priority: None,
         }
     }
 }
@@ -99,6 +108,13 @@ impl MetalFrontalOptions {
     #[inline]
     pub const fn with_precision(mut self, precision: MetalFrontalPrecision) -> Self {
         self.precision = precision;
+        self
+    }
+
+    /// Route Metal GPU frontal dispatches onto the dedicated queue for `priority`.
+    #[inline]
+    pub const fn with_priority(mut self, priority: JobPriority) -> Self {
+        self.priority = Some(priority);
         self
     }
 
@@ -132,6 +148,9 @@ pub struct MetalFrontalStats {
     pub used_gpu: bool,
     /// Cumulative GPU execution time in microseconds reported by Metal dispatch receipts.
     pub total_gpu_us: u64,
+    /// Cumulative hardware GPU execution time in nanoseconds reported by Metal command-buffer
+    /// timestamps (`0` on CPU fallback or when hardware timestamps are unavailable).
+    pub total_gpu_hardware_ns: u64,
 }
 
 /// Reusable Apple Silicon Metal GPU / CPU offload engine for large supernodal frontal BLAS-3
@@ -145,6 +164,7 @@ pub struct MetalFrontalStats {
 pub struct MetalFrontalOffload {
     options: MetalFrontalOptions,
     gpu: Option<FrontalGpuState>,
+    roofline: Option<Arc<RooflineRecorder>>,
 }
 
 impl Default for MetalFrontalOffload {
@@ -158,6 +178,7 @@ impl std::fmt::Debug for MetalFrontalOffload {
         f.debug_struct("MetalFrontalOffload")
             .field("options", &self.options)
             .field("using_metal", &self.gpu.is_some())
+            .field("roofline_attached", &self.roofline.is_some())
             .finish()
     }
 }
@@ -182,13 +203,58 @@ impl MetalFrontalOffload {
             })
         });
 
-        Ok(Self { options, gpu })
+        Ok(Self {
+            options,
+            gpu,
+            roofline: None,
+        })
     }
 
     /// Active frontal offload options.
     #[inline]
     pub const fn options(&self) -> MetalFrontalOptions {
         self.options
+    }
+
+    /// Override the Metal queue priority for subsequent GPU dispatches (`None` uses the ambient
+    /// scheduler priority).
+    #[inline]
+    pub fn set_priority(&mut self, priority: Option<JobPriority>) {
+        self.options.priority = priority;
+    }
+
+    /// Effective [`MetalQueueKind`] selected for GPU dispatches on this offload engine.
+    #[inline]
+    pub fn queue_kind(&self) -> MetalQueueKind {
+        resolve_queue_kind(self.options.priority)
+    }
+
+    /// Attach a [`RooflineRecorder`] to record hardware GPU roofline samples for completed
+    /// frontal BLAS-3 dispatches.
+    #[inline]
+    pub fn with_roofline_recorder(mut self, recorder: Arc<RooflineRecorder>) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Attach or detach a [`RooflineRecorder`] in place.
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        self.roofline = recorder;
+    }
+
+    /// Attached [`RooflineRecorder`], if any.
+    #[inline]
+    pub fn roofline_recorder(&self) -> Option<&Arc<RooflineRecorder>> {
+        self.roofline.as_ref()
+    }
+
+    #[inline]
+    pub(super) const fn elem_bytes(&self) -> u64 {
+        match self.options.precision {
+            MetalFrontalPrecision::Fp32 => 4,
+            MetalFrontalPrecision::DoubleSingle => 8,
+        }
     }
 
     /// Returns `true` when Apple Metal GPU frontal pipelines are active.
@@ -258,12 +324,25 @@ impl MetalFrontalOffload {
 
         let try_gpu = front_dim >= self.options.min_front_dim && self.gpu.is_some();
         if try_gpu
-            && let Ok(gpu_us) =
+            && let Ok(receipt) =
                 self.dispatch_gemm_views_gpu(m, n, k, alpha, a, b, beta, c.reborrow())
         {
+            let flops = 2u64
+                .saturating_mul(m as u64)
+                .saturating_mul(n as u64)
+                .saturating_mul(k as u64);
+            let bytes = ((m * k + k * n + 2 * m * n) as u64).saturating_mul(self.elem_bytes());
+            let core_receipt = record_gpu_receipt(
+                self.roofline.as_deref(),
+                "metal_frontal_gemm",
+                flops,
+                bytes,
+                receipt,
+            );
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
-            stats.total_gpu_us = gpu_us;
+            stats.total_gpu_us = receipt.effective_elapsed_us();
+            stats.total_gpu_hardware_ns = core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0);
             return Ok(stats);
         }
 
@@ -330,12 +409,24 @@ impl MetalFrontalOffload {
 
         let try_gpu = m >= self.options.min_front_dim && self.gpu.is_some();
         if try_gpu
-            && let Ok(gpu_us) =
+            && let Ok(receipt) =
                 self.dispatch_syrk_lower_views_gpu(m, k, alpha, a, beta, c.reborrow())
         {
+            let flops = (m as u64)
+                .saturating_mul((m + 1) as u64)
+                .saturating_mul(k as u64);
+            let bytes = ((m * k + m * (m + 1)) as u64).saturating_mul(self.elem_bytes());
+            let core_receipt = record_gpu_receipt(
+                self.roofline.as_deref(),
+                "metal_frontal_syrk_lower",
+                flops,
+                bytes,
+                receipt,
+            );
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
-            stats.total_gpu_us = gpu_us;
+            stats.total_gpu_us = receipt.effective_elapsed_us();
+            stats.total_gpu_hardware_ns = core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0);
             return Ok(stats);
         }
 
@@ -394,10 +485,20 @@ impl MetalFrontalOffload {
         }
 
         let try_gpu = m >= self.options.min_front_dim && self.gpu.is_some();
-        if try_gpu && let Ok(gpu_us) = self.dispatch_trsm_views_gpu(m, k, l, b.reborrow()) {
+        if try_gpu && let Ok(receipt) = self.dispatch_trsm_views_gpu(m, k, l, b.reborrow()) {
+            let flops = (m as u64).saturating_mul(k as u64).saturating_mul(k as u64);
+            let bytes = ((k * (k + 1) / 2 + 2 * m * k) as u64).saturating_mul(self.elem_bytes());
+            let core_receipt = record_gpu_receipt(
+                self.roofline.as_deref(),
+                "metal_frontal_trsm",
+                flops,
+                bytes,
+                receipt,
+            );
             stats.gpu_dispatches = 1;
             stats.used_gpu = true;
-            stats.total_gpu_us = gpu_us;
+            stats.total_gpu_us = receipt.effective_elapsed_us();
+            stats.total_gpu_hardware_ns = core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0);
             return Ok(stats);
         }
 

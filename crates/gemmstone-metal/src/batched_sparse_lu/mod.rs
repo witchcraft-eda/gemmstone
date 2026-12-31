@@ -29,6 +29,8 @@ mod schedule;
 mod shaders;
 mod shaders_ds;
 
+use std::sync::Arc;
+
 #[cfg(doc)]
 use cauldrun_metal::MetalFlight;
 use cauldrun_metal::SharedMetalBuffer;
@@ -42,6 +44,7 @@ use gemmstone_sparse::{
 
 use crate::batched_dense_lu::{Complex32Pod, DsComplex2};
 use crate::batched_harness::{check_exact_len, checked_batch_rhs_len, validate_chunk_size};
+use crate::telemetry::{JobPriority, MetalQueueKind, RooflineRecorder, resolve_queue_kind};
 
 use pack::{LuLaneLayout, PackLayout};
 use schedule::{
@@ -139,6 +142,8 @@ pub struct BatchedSparseLuOptions {
     pub max_batch_size: usize,
     /// Pre-allocated right-hand-side capacity per circuit (default `1`).
     pub max_nrhs: usize,
+    /// Optional explicit Metal queue priority (`None` defers to the ambient scheduler priority).
+    pub priority: Option<JobPriority>,
 }
 
 impl Default for BatchedSparseLuOptions {
@@ -162,6 +167,7 @@ impl BatchedSparseLuOptions {
             chunk_size: 256,
             max_batch_size: 1024,
             max_nrhs: 1,
+            priority: None,
         }
     }
 
@@ -234,6 +240,13 @@ impl BatchedSparseLuOptions {
     #[inline]
     pub const fn with_max_nrhs(mut self, max_nrhs: usize) -> Self {
         self.max_nrhs = max_nrhs;
+        self
+    }
+
+    /// Route Metal GPU flights onto the dedicated queue for `priority` (`Interactive` vs `Batch`).
+    #[inline]
+    pub const fn with_priority(mut self, priority: JobPriority) -> Self {
+        self.priority = Some(priority);
         self
     }
 
@@ -319,6 +332,9 @@ pub struct BatchedSparseLuReport {
     pub used_gpu: bool,
     /// Cumulative GPU execution time in microseconds reported by Metal completion receipts.
     pub total_gpu_us: u64,
+    /// Cumulative hardware GPU execution time in nanoseconds reported by Metal command-buffer
+    /// timestamps (`0` when running on CPU fallback or when hardware timestamps are unavailable).
+    pub total_gpu_hardware_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +461,40 @@ struct SparseHostState {
     vram_cpu_lus_c64: Vec<(usize, SparseLu<Complex<f64>, u32>)>,
 }
 
+impl SparseHostState {
+    pub(super) fn estimate_batch_flops_bytes(
+        &self,
+        lanes: usize,
+        nrhs: usize,
+        include_factor: bool,
+    ) -> (u64, u64) {
+        let domain_mult = if self.is_complex { 4u64 } else { 1u64 };
+        let factor_per_lane = if include_factor {
+            (self.tape.div_ops().len() + 2 * self.tape.fma_ops().len()) as u64
+        } else {
+            0
+        };
+        let solve_per_lane = (nrhs as u64).saturating_mul(
+            (2 * (self.tape.fwd_ops().len() + self.tape.back_ops().len()) + self.dim) as u64,
+        );
+        let flops = (lanes as u64)
+            .saturating_mul(factor_per_lane.saturating_add(solve_per_lane))
+            .saturating_mul(domain_mult);
+
+        let elem_bytes = self.options.precision.elem_size() as u64;
+        let elems_per_lane = if include_factor {
+            (self.nnz_pattern + self.tape.num_slots() + 2 * nrhs * self.dim) as u64
+        } else {
+            (self.tape.num_slots() + 2 * nrhs * self.dim) as u64
+        };
+        let bytes = (lanes as u64)
+            .saturating_mul(elems_per_lane)
+            .saturating_mul(elem_bytes);
+
+        (flops, bytes)
+    }
+}
+
 /// High-level, VRAM-resident, KLU-class batched sparse LU solver for `1,000+` simultaneous sparse
 /// circuits sharing one sparsity pattern on Apple Silicon Metal GPU.
 ///
@@ -457,6 +507,7 @@ pub struct MetalBatchedSparseLu {
     host: SparseHostState,
     gpu: Option<MetalSparseGpuState>,
     vram_reallocations: usize,
+    roofline: Option<Arc<RooflineRecorder>>,
 }
 
 impl std::fmt::Debug for MetalBatchedSparseLu {
@@ -470,6 +521,7 @@ impl std::fmt::Debug for MetalBatchedSparseLu {
             .field("options", &self.host.options)
             .field("using_gpu", &self.gpu.is_some())
             .field("vram_reallocations", &self.vram_reallocations)
+            .field("roofline_attached", &self.roofline.is_some())
             .finish()
     }
 }
@@ -674,6 +726,7 @@ impl MetalBatchedSparseLu {
             host,
             gpu,
             vram_reallocations: 0,
+            roofline: None,
         })
     }
 
@@ -733,6 +786,43 @@ impl MetalBatchedSparseLu {
     #[inline]
     pub fn options(&self) -> &BatchedSparseLuOptions {
         &self.host.options
+    }
+
+    /// Override the Metal queue priority for subsequent GPU flights (`None` defers to the ambient
+    /// scheduler priority).
+    #[inline]
+    pub fn set_priority(&mut self, priority: Option<JobPriority>) {
+        self.host.options.priority = priority;
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.schedule.priority = priority;
+        }
+    }
+
+    /// Effective [`MetalQueueKind`] selected for GPU dispatches on this engine.
+    #[inline]
+    pub fn queue_kind(&self) -> MetalQueueKind {
+        resolve_queue_kind(self.host.options.priority)
+    }
+
+    /// Attach a [`RooflineRecorder`] to record hardware GPU roofline samples for completed
+    /// factorization and solve flights.
+    #[inline]
+    pub fn with_roofline_recorder(mut self, recorder: Arc<RooflineRecorder>) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Attach or detach a [`RooflineRecorder`] in place.
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        self.roofline = recorder;
+    }
+
+    /// Attached [`RooflineRecorder`], if any.
+    #[inline]
+    pub fn roofline_recorder(&self) -> Option<&Arc<RooflineRecorder>> {
+        self.roofline.as_ref()
     }
 
     /// Returns `true` when this engine has its compiled schedule and VRAM arenas active on Metal.
@@ -877,6 +967,7 @@ impl MetalBatchedSparseLu {
             max_backward_error: 0.0,
             used_gpu: false,
             total_gpu_us: 0,
+            total_gpu_hardware_ns: 0,
         }
     }
 }

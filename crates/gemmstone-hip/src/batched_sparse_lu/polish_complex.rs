@@ -762,6 +762,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Complex64,
+            total_gpu_hardware_ns: 0,
         }
     }
 
@@ -800,6 +801,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Complex64,
+            total_gpu_hardware_ns: 0,
         }
     }
 
@@ -865,6 +867,7 @@ impl SparseHostState {
             graph_replays: 0,
             used_gpu: false,
             used_precision: HipBatchedSparsePrecision::Complex64,
+            total_gpu_hardware_ns: 0,
         }
     }
 }

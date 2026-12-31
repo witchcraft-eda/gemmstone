@@ -5,6 +5,8 @@
 use cauldrun_metal::{ds_to_f64, f64_to_ds};
 use gemmstone_core::{MatrixViewMut, NumericError, SolveError};
 
+use crate::telemetry::record_gpu_receipt;
+
 use super::cpu::{
     cpu_lu_blocked_from, cpu_lu_panel_in_place, cpu_lu_solve_u12, cpu_potrf_blocked_in_place,
     cpu_potrf_lower_diag_block,
@@ -109,14 +111,38 @@ impl MetalFrontalOffload {
 
                     // 3. Fuse `TRSM(A_21)` + `SYRK(A_22)` in-place on `front_buf` in ONE command buffer.
                     if trail > 0 {
-                        let Ok(gpu_us) = dispatch_potrf_panel_f32_resident(
-                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        let Ok(receipt) = dispatch_potrf_panel_f32_resident(
+                            gpu,
+                            &front_buf,
+                            n_u32,
+                            k as u32,
+                            nb as u32,
+                            trail,
+                            self.options.priority,
                         ) else {
                             return Ok(UmaAttempt::FallbackToCpu);
                         };
+                        let flops = (trail as u64)
+                            .saturating_mul(nb as u64)
+                            .saturating_mul((nb + trail + 1) as u64);
+                        let bytes = ((nb * (nb + 1) / 2 + 2 * trail * nb + trail * (trail + 1))
+                            as u64)
+                            .saturating_mul(4);
+                        let core_receipt = record_gpu_receipt(
+                            self.roofline.as_deref(),
+                            "metal_frontal_potrf_panel_f32",
+                            flops,
+                            bytes,
+                            receipt,
+                        );
                         stats.gpu_dispatches += 2;
                         stats.used_gpu = true;
-                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gpu_us);
+                        stats.total_gpu_us = stats
+                            .total_gpu_us
+                            .saturating_add(receipt.effective_elapsed_us());
+                        stats.total_gpu_hardware_ns = stats
+                            .total_gpu_hardware_ns
+                            .saturating_add(core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0));
                     }
 
                     k += nb;
@@ -207,14 +233,38 @@ impl MetalFrontalOffload {
 
                     // 3. Fuse `TRSM(A_21)` + `SYRK(A_22)` in-place on `front_buf` in ONE command buffer.
                     if trail > 0 {
-                        let Ok(gpu_us) = dispatch_potrf_panel_ds_resident(
-                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        let Ok(receipt) = dispatch_potrf_panel_ds_resident(
+                            gpu,
+                            &front_buf,
+                            n_u32,
+                            k as u32,
+                            nb as u32,
+                            trail,
+                            self.options.priority,
                         ) else {
                             return Ok(UmaAttempt::FallbackToCpu);
                         };
+                        let flops = (trail as u64)
+                            .saturating_mul(nb as u64)
+                            .saturating_mul((nb + trail + 1) as u64);
+                        let bytes = ((nb * (nb + 1) / 2 + 2 * trail * nb + trail * (trail + 1))
+                            as u64)
+                            .saturating_mul(8);
+                        let core_receipt = record_gpu_receipt(
+                            self.roofline.as_deref(),
+                            "metal_frontal_potrf_panel_ds",
+                            flops,
+                            bytes,
+                            receipt,
+                        );
                         stats.gpu_dispatches += 2;
                         stats.used_gpu = true;
-                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gpu_us);
+                        stats.total_gpu_us = stats
+                            .total_gpu_us
+                            .saturating_add(receipt.effective_elapsed_us());
+                        stats.total_gpu_hardware_ns = stats
+                            .total_gpu_hardware_ns
+                            .saturating_add(core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0));
                     }
 
                     k += nb;
@@ -371,14 +421,37 @@ impl MetalFrontalOffload {
                         }
 
                         // 5. Trailing Schur complement `A_22 <- A_22 - L_21 U_12` directly in-place in UMA.
-                        let Ok(gemm_us) = dispatch_lu_schur_f32_resident(
-                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        let Ok(receipt) = dispatch_lu_schur_f32_resident(
+                            gpu,
+                            &front_buf,
+                            n_u32,
+                            k as u32,
+                            nb as u32,
+                            trail,
+                            self.options.priority,
                         ) else {
                             return Ok(UmaAttempt::FallbackToCpu);
                         };
+                        let flops = 2u64
+                            .saturating_mul(trail as u64)
+                            .saturating_mul(trail as u64)
+                            .saturating_mul(nb as u64);
+                        let bytes = ((2 * trail * nb + 2 * trail * trail) as u64).saturating_mul(4);
+                        let core_receipt = record_gpu_receipt(
+                            self.roofline.as_deref(),
+                            "metal_frontal_lu_schur_f32",
+                            flops,
+                            bytes,
+                            receipt,
+                        );
                         stats.gpu_dispatches += 1;
                         stats.used_gpu = true;
-                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gemm_us);
+                        stats.total_gpu_us = stats
+                            .total_gpu_us
+                            .saturating_add(receipt.effective_elapsed_us());
+                        stats.total_gpu_hardware_ns = stats
+                            .total_gpu_hardware_ns
+                            .saturating_add(core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0));
                     }
 
                     k += nb;
@@ -507,14 +580,37 @@ impl MetalFrontalOffload {
                         }
 
                         // 5. Trailing Schur complement `A_22 <- A_22 - L_21 U_12` directly in-place in UMA.
-                        let Ok(gemm_us) = dispatch_lu_schur_ds_resident(
-                            gpu, &front_buf, n_u32, k as u32, nb as u32, trail,
+                        let Ok(receipt) = dispatch_lu_schur_ds_resident(
+                            gpu,
+                            &front_buf,
+                            n_u32,
+                            k as u32,
+                            nb as u32,
+                            trail,
+                            self.options.priority,
                         ) else {
                             return Ok(UmaAttempt::FallbackToCpu);
                         };
+                        let flops = 2u64
+                            .saturating_mul(trail as u64)
+                            .saturating_mul(trail as u64)
+                            .saturating_mul(nb as u64);
+                        let bytes = ((2 * trail * nb + 2 * trail * trail) as u64).saturating_mul(8);
+                        let core_receipt = record_gpu_receipt(
+                            self.roofline.as_deref(),
+                            "metal_frontal_lu_schur_ds",
+                            flops,
+                            bytes,
+                            receipt,
+                        );
                         stats.gpu_dispatches += 1;
                         stats.used_gpu = true;
-                        stats.total_gpu_us = stats.total_gpu_us.saturating_add(gemm_us);
+                        stats.total_gpu_us = stats
+                            .total_gpu_us
+                            .saturating_add(receipt.effective_elapsed_us());
+                        stats.total_gpu_hardware_ns = stats
+                            .total_gpu_hardware_ns
+                            .saturating_add(core_receipt.hardware_gpu_elapsed_ns().unwrap_or(0));
                     }
 
                     k += nb;

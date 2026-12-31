@@ -29,6 +29,8 @@ mod schedule;
 mod shaders;
 mod types;
 
+use std::sync::Arc;
+
 use cauldrun_hip::HipContext;
 use gemmstone_core::{
     Complex64, Executor, KernelScalar, MemBuffer, SolveError, StackReq, StructureError,
@@ -37,6 +39,8 @@ use gemmstone_sparse::{
     BatchRefactorTape, CompressedPattern, CompressedView, NumericLuOptions, SparseIndex, SparseLu,
     SymbolicLu, SymbolicLuOptions,
 };
+
+use crate::telemetry::RooflineRecorder;
 
 use gpu::{execute_gpu_batch, execute_gpu_factor_vram, execute_gpu_solve_vram};
 use polish::{CsrResidualMap, HostPolishScratch, SparseHostState, VramFactorDomain, VramLaneState};
@@ -67,6 +71,7 @@ pub struct HipBatchedSparseLu {
     domain: PreparedDomain,
     gpu: Option<HipSparseGpuState>,
     vram_realloc_count: usize,
+    roofline: Option<Arc<RooflineRecorder>>,
 }
 
 impl std::fmt::Debug for HipBatchedSparseLu {
@@ -80,6 +85,7 @@ impl std::fmt::Debug for HipBatchedSparseLu {
             .field("gpu_active", &self.gpu.is_some())
             .field("vram_batch_size", &self.host.vram_factored_batch)
             .field("vram_realloc_count", &self.vram_realloc_count)
+            .field("roofline_attached", &self.roofline.is_some())
             .finish()
     }
 }
@@ -242,6 +248,7 @@ impl HipBatchedSparseLu {
             domain,
             gpu,
             vram_realloc_count: 0,
+            roofline: None,
         })
     }
 
@@ -418,6 +425,27 @@ impl HipBatchedSparseLu {
     #[inline]
     pub fn options(&self) -> &HipBatchedSparseLuOptions {
         &self.host.options
+    }
+
+    /// Attach a [`RooflineRecorder`] to capture hardware GPU timing samples from HIP flights.
+    #[must_use]
+    #[inline]
+    pub fn with_roofline_recorder(mut self, recorder: Arc<RooflineRecorder>) -> Self {
+        self.roofline = Some(recorder);
+        self
+    }
+
+    /// Attach or detach a [`RooflineRecorder`] in place.
+    #[inline]
+    pub fn set_roofline_recorder(&mut self, recorder: Option<Arc<RooflineRecorder>>) {
+        self.roofline = recorder;
+    }
+
+    /// Attached [`RooflineRecorder`], if any.
+    #[must_use]
+    #[inline]
+    pub fn roofline_recorder(&self) -> Option<&Arc<RooflineRecorder>> {
+        self.roofline.as_ref()
     }
 
     /// Borrow the underlying compiled [`BatchRefactorTape`].
@@ -684,6 +712,7 @@ impl HipBatchedSparseLu {
             } else {
                 HipBatchedSparsePrecision::Fp64
             },
+            total_gpu_hardware_ns: 0,
         }
     }
 
@@ -741,6 +770,7 @@ impl HipBatchedSparseLu {
                 &input,
                 &mut output,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -791,6 +821,7 @@ impl HipBatchedSparseLu {
                 &input,
                 &mut output,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -855,6 +886,7 @@ impl HipBatchedSparseLu {
                 &input,
                 &mut output,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -905,6 +937,7 @@ impl HipBatchedSparseLu {
                 &input,
                 &mut output,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -979,6 +1012,7 @@ impl HipBatchedSparseLu {
                 batch_values,
                 batch_size,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -1045,6 +1079,7 @@ impl HipBatchedSparseLu {
                 batch_x,
                 nrhs,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -1116,6 +1151,7 @@ impl HipBatchedSparseLu {
                 batch_values,
                 batch_size,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);
@@ -1182,6 +1218,7 @@ impl HipBatchedSparseLu {
                 batch_x,
                 nrhs,
                 exec,
+                self.roofline.as_deref(),
             )
         {
             return Ok(rep);

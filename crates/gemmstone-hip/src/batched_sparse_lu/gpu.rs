@@ -3,10 +3,13 @@
 //! with host `FP64`/`Complex64` iterative-refinement polish.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::time::Instant;
+
 use cauldrun_hip::HipError;
 use gemmstone_core::Executor;
 
 use crate::kernels::{PooledFlight, PooledTripleStreams};
+use crate::telemetry::{RooflineRecorder, receipt_from_hip_ms, record_gpu_receipt};
 
 use super::pack::{GpuBatchScalar, GpuLaneSlots};
 use super::polish::{ChunkPolishStats, SparseHostState, VramLaneState};
@@ -268,6 +271,7 @@ fn consume_vram_solve_chunk<T: GpuBatchScalar>(
     Ok(stats)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_gpu_batch<T, I, O>(
     host: &mut SparseHostState,
     gpu: &mut HipSparseGpuState,
@@ -276,6 +280,7 @@ pub(super) fn execute_gpu_batch<T, I, O>(
     input: &I,
     output: &mut O,
     exec: Executor<'_>,
+    roofline: Option<&RooflineRecorder>,
 ) -> Result<HipBatchedSparseLuReport, HipError>
 where
     T: GpuBatchScalar,
@@ -295,6 +300,13 @@ where
     let chunk_size = host.options.chunk_size.min(batch_size).max(1);
     let download_slots = host.options.polish_fp64 && nrhs > 0;
     let use_hip_graph = host.options.use_hip_graph;
+    let (flops_per_lane, bytes_per_lane) =
+        host.estimate_batch_flops_bytes(1, nrhs, precision, true);
+    let kernel_name = if T::IS_COMPLEX {
+        "hip_batched_sparse_lu_c64"
+    } else {
+        "hip_batched_sparse_lu_f64"
+    };
 
     let reallocs = gpu.ensure_chunk_capacity(
         ChunkCapacitySpec {
@@ -323,6 +335,7 @@ where
     let mut polished_lanes = 0usize;
     let mut max_berr = 0.0_f64;
     let mut graph_replays = 0usize;
+    let mut total_gpu_hardware_ns = 0u64;
 
     let mut acc_stats = |s: ChunkPolishStats| {
         gpu_lanes += s.gpu_lanes;
@@ -377,6 +390,7 @@ where
         };
 
         let mut pf = PooledFlight::checkout(gpu.schedule.ctx)?;
+        let t0 = Instant::now();
 
         // SAFETY: `chunk_slots[0]` leases remain live through `pf.flight().synchronize()`.
         unsafe {
@@ -396,6 +410,7 @@ where
                 )?;
             }
 
+            let _ = pf.flight().record_start();
             gpu.launch_stream_slot(
                 pf.flight(),
                 0,
@@ -404,6 +419,7 @@ where
                 use_hip_graph,
                 &mut graph_replays,
             )?;
+            let _ = pf.flight().record_end();
 
             if rhs_bytes > 0 {
                 pf.flight().download_async(
@@ -429,6 +445,16 @@ where
         }
 
         pf.flight().synchronize()?;
+        let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let gpu_ms = pf.flight().elapsed_ms().unwrap_or(0.0);
+        let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+        total_gpu_hardware_ns = total_gpu_hardware_ns.saturating_add(record_gpu_receipt(
+            roofline,
+            kernel_name,
+            flops_per_lane.saturating_mul(count as u64),
+            bytes_per_lane.saturating_mul(count as u64),
+            &receipt,
+        ));
         pf.mark_clean();
 
         let stats = consume_stream_chunk(
@@ -458,6 +484,17 @@ where
 
             if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
                 streams.ring().d2h_done[bi].synchronize()?;
+                let gpu_ms = streams.ring().compute_done[bi]
+                    .elapsed_ms_since(&streams.ring().compute_start[bi])
+                    .unwrap_or(0.0);
+                let receipt = receipt_from_hip_ms(gpu_ms, 0);
+                total_gpu_hardware_ns = total_gpu_hardware_ns.saturating_add(record_gpu_receipt(
+                    roofline,
+                    kernel_name,
+                    flops_per_lane.saturating_mul(p_len as u64),
+                    bytes_per_lane.saturating_mul(p_len as u64),
+                    &receipt,
+                ));
                 let stats = consume_stream_chunk(
                     host,
                     StreamChunkCtx {
@@ -541,6 +578,7 @@ where
                 ring.h2d.record_event(&ring.h2d_done[bi])?;
 
                 ring.compute.wait_event(&ring.h2d_done[bi])?;
+                ring.compute.record_event(&ring.compute_start[bi])?;
                 gpu.launch_stream_slot(
                     &ring.compute,
                     bi,
@@ -587,6 +625,17 @@ where
 
             if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
                 streams.ring().d2h_done[bi].synchronize()?;
+                let gpu_ms = streams.ring().compute_done[bi]
+                    .elapsed_ms_since(&streams.ring().compute_start[bi])
+                    .unwrap_or(0.0);
+                let receipt = receipt_from_hip_ms(gpu_ms, 0);
+                total_gpu_hardware_ns = total_gpu_hardware_ns.saturating_add(record_gpu_receipt(
+                    roofline,
+                    kernel_name,
+                    flops_per_lane.saturating_mul(p_len as u64),
+                    bytes_per_lane.saturating_mul(p_len as u64),
+                    &receipt,
+                ));
                 let stats = consume_stream_chunk(
                     host,
                     StreamChunkCtx {
@@ -622,6 +671,7 @@ where
         graph_replays,
         used_gpu: true,
         used_precision: precision,
+        total_gpu_hardware_ns,
     })
 }
 
@@ -632,6 +682,7 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
     batch_values: &[T],
     batch_size: usize,
     exec: Executor<'_>,
+    roofline: Option<&RooflineRecorder>,
 ) -> Result<HipBatchedSparseLuReport, HipError> {
     let precision = if T::IS_COMPLEX {
         gpu.resolved_complex_precision
@@ -685,6 +736,7 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
 
     let mut pf = PooledFlight::checkout(gpu.schedule.ctx)?;
     let mut graph_replays = 0usize;
+    let t0 = Instant::now();
 
     // SAFETY: `gpu.vram` leases stay live through `pf.flight().synchronize()`.
     unsafe {
@@ -693,6 +745,7 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
                 .upload_async(&gpu.vram.vals_pin, &mut gpu.vram.vals_dev, vals_bytes)?;
         }
 
+        let _ = pf.flight().record_start();
         gpu.launch_vram_factor(
             pf.flight(),
             params,
@@ -700,11 +753,22 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
             host.options.use_hip_graph,
             &mut graph_replays,
         )?;
+        let _ = pf.flight().record_end();
         pf.flight()
             .download_async(&gpu.vram.status_dev, &mut gpu.vram.status_pin, st_bytes)?;
     }
 
     pf.flight().synchronize()?;
+    let wall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let gpu_ms = pf.flight().elapsed_ms().unwrap_or(0.0);
+    let (flops, bytes) = host.estimate_batch_flops_bytes(batch_size, 0, precision, true);
+    let kernel_name = if T::IS_COMPLEX {
+        "hip_batched_sparse_lu_factor_c64"
+    } else {
+        "hip_batched_sparse_lu_factor_f64"
+    };
+    let receipt = receipt_from_hip_ms(gpu_ms, wall_us);
+    let total_gpu_hardware_ns = record_gpu_receipt(roofline, kernel_name, flops, bytes, &receipt);
     pf.mark_clean();
 
     let status = gpu.vram.status_pin.as_slice::<u32>(batch_size);
@@ -743,9 +807,11 @@ pub(super) fn execute_gpu_factor_vram<T: GpuBatchScalar>(
         graph_replays,
         used_gpu: true,
         used_precision: precision,
+        total_gpu_hardware_ns,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     host: &mut SparseHostState,
     gpu: &mut HipSparseGpuState,
@@ -754,6 +820,7 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     batch_x: &mut [T],
     nrhs: usize,
     exec: Executor<'_>,
+    roofline: Option<&RooflineRecorder>,
 ) -> Result<HipBatchedSparseLuReport, HipError> {
     let precision = host.vram_precision;
     let elem_bytes = precision.elem_bytes();
@@ -764,6 +831,13 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     let num_slots = host.tape.num_slots();
     let chunk_size = host.options.chunk_size.min(batch_size).max(1);
     let use_hip_graph = host.options.use_hip_graph;
+    let (flops_per_lane, bytes_per_lane) =
+        host.estimate_batch_flops_bytes(1, nrhs, precision, false);
+    let kernel_name = if T::IS_COMPLEX {
+        "hip_batched_sparse_lu_solve_c64"
+    } else {
+        "hip_batched_sparse_lu_solve_f64"
+    };
 
     let reallocs = gpu.ensure_chunk_capacity(
         ChunkCapacitySpec {
@@ -794,6 +868,7 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
     let mut polished_lanes = 0usize;
     let mut max_berr = 0.0_f64;
     let mut graph_replays = 0usize;
+    let mut total_gpu_hardware_ns = 0u64;
 
     let mut acc_stats = |s: ChunkPolishStats| {
         gpu_lanes += s.gpu_lanes;
@@ -813,6 +888,17 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
 
         if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
             streams.ring().d2h_done[bi].synchronize()?;
+            let gpu_ms = streams.ring().compute_done[bi]
+                .elapsed_ms_since(&streams.ring().compute_start[bi])
+                .unwrap_or(0.0);
+            let receipt = receipt_from_hip_ms(gpu_ms, 0);
+            total_gpu_hardware_ns = total_gpu_hardware_ns.saturating_add(record_gpu_receipt(
+                roofline,
+                kernel_name,
+                flops_per_lane.saturating_mul(p_len as u64),
+                bytes_per_lane.saturating_mul(p_len as u64),
+                &receipt,
+            ));
             let stats = consume_vram_solve_chunk(
                 host,
                 gpu,
@@ -884,6 +970,7 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
             ring.h2d.record_event(&ring.h2d_done[bi])?;
 
             ring.compute.wait_event(&ring.h2d_done[bi])?;
+            ring.compute.record_event(&ring.compute_start[bi])?;
             gpu.launch_vram_solve_slot(
                 &ring.compute,
                 bi,
@@ -918,6 +1005,17 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
 
         if let Some((p_start, p_len, p_stride)) = in_flight[bi].take() {
             streams.ring().d2h_done[bi].synchronize()?;
+            let gpu_ms = streams.ring().compute_done[bi]
+                .elapsed_ms_since(&streams.ring().compute_start[bi])
+                .unwrap_or(0.0);
+            let receipt = receipt_from_hip_ms(gpu_ms, 0);
+            total_gpu_hardware_ns = total_gpu_hardware_ns.saturating_add(record_gpu_receipt(
+                roofline,
+                kernel_name,
+                flops_per_lane.saturating_mul(p_len as u64),
+                bytes_per_lane.saturating_mul(p_len as u64),
+                &receipt,
+            ));
             let stats = consume_vram_solve_chunk(
                 host,
                 gpu,
@@ -953,5 +1051,6 @@ pub(super) fn execute_gpu_solve_vram<T: GpuBatchScalar>(
         graph_replays,
         used_gpu: true,
         used_precision: precision,
+        total_gpu_hardware_ns,
     })
 }
